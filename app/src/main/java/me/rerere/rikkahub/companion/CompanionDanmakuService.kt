@@ -48,10 +48,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ProviderManager
@@ -64,7 +60,10 @@ import me.rerere.rikkahub.data.ai.UsageSource
 import me.rerere.rikkahub.data.ai.UsageTag
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.CompanionPrefs
 import org.koin.android.ext.android.inject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -93,7 +92,10 @@ class CompanionDanmakuService : Service() {
         private const val CAPTURE_INTERVAL_MS = 3_000L
         private const val FIRST_CAPTURE_DELAY_MS = 1_200L
         private const val LLM_TIMEOUT_MS = 15_000L
-        private const val MAX_COMMENT_CHARS = 20
+        private const val SUMMARY_TIMEOUT_MS = 20_000L
+        private const val WATCH_MEMORY_WINDOW_MS = 90_000L
+        private const val MAX_WATCH_ENTRIES = 24
+        private const val MIN_WATCH_ENTRIES = 8
         private const val OCR_MAX_CHARS = 600
         private const val THUMB_SIZE = 16
 
@@ -137,6 +139,7 @@ class CompanionDanmakuService : Service() {
     private val settingsStore: SettingsStore by inject()
     private val providerManager: ProviderManager by inject()
     private val usageRecorder: UsageRecorder by inject()
+    private val chatService: ChatService by inject()
 
     private var recognizer: TextRecognizer? = null
     private var overlay: CompanionDanmakuOverlay? = null
@@ -146,11 +149,15 @@ class CompanionDanmakuService : Service() {
     @Volatile
     private var imageReader: ImageReader? = null
     private var captureJob: Job? = null
+    private var summaryJob: Job? = null
     private var foregroundStarted = false
     @Volatile
     private var running = false
     @Volatile
     private var paused = false
+    @Volatile
+    private var stopping = false
+    private var sessionToken = 0
 
     private var config = CompanionDanmakuConfig()
     private var lastAttemptAt = 0L
@@ -159,14 +166,16 @@ class CompanionDanmakuService : Service() {
     private var lastDisplayWidth = 0
     private var lastDisplayHeight = 0
     private var displayListenerRegistered = false
+    private var sessionStartedAtElapsed = 0L
     private val recentComments = ArrayDeque<String>()
     private val recentOcr = ArrayDeque<String>()
+    private val watchEntries = ArrayDeque<CompanionWatchEntry>()
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             Log.i(TAG, "media projection stopped by system")
             mainHandler.post {
-                if (running) stopSelfCleanly()
+                if (running) requestStopWithSummary("system")
             }
         }
     }
@@ -206,11 +215,15 @@ class CompanionDanmakuService : Service() {
             ACTION_START -> handleStart(intent)
             ACTION_STOP -> {
                 Log.i(TAG, "stop requested")
-                stopSelfCleanly()
+                if (running) {
+                    requestStopWithSummary("user")
+                } else if (!stopping) {
+                    stopSelfCleanly()
+                }
             }
             ACTION_PAUSE -> {
-                if (!running) {
-                    stopSelf(startId)
+                if (!running || stopping) {
+                    if (!stopping) stopSelf(startId)
                 } else {
                     paused = true
                     overlay?.clear()
@@ -219,8 +232,8 @@ class CompanionDanmakuService : Service() {
                 }
             }
             ACTION_RESUME -> {
-                if (!running) {
-                    stopSelf(startId)
+                if (!running || stopping) {
+                    if (!stopping) stopSelf(startId)
                 } else {
                     paused = false
                     lastAttemptAt = 0L
@@ -250,6 +263,8 @@ class CompanionDanmakuService : Service() {
     }
 
     private fun handleStart(intent: Intent) {
+        sessionToken += 1
+        stopping = false
         config = CompanionDanmakuConfig.load(this)
         paused = false
         lastAttemptAt = 0L
@@ -257,6 +272,8 @@ class CompanionDanmakuService : Service() {
         previousThumb = null
         recentComments.clear()
         recentOcr.clear()
+        watchEntries.clear()
+        sessionStartedAtElapsed = SystemClock.uptimeMillis()
 
         val notification = buildNotification()
         val entered = runCatching {
@@ -506,26 +523,70 @@ class CompanionDanmakuService : Service() {
         val ocrText = runCatching { ocrFrame(frame) }
             .onFailure { Log.w(TAG, "ocr failed", it) }
             .getOrDefault("")
-        if (ocrText.isNotBlank()) {
-            if (recentOcr.lastOrNull() != ocrText) {
-                recentOcr.addLast(ocrText.take(300))
+        val ocrSnippet = ocrText.take(300)
+        if (ocrSnippet.isNotBlank()) {
+            if (recentOcr.lastOrNull() != ocrSnippet) {
+                recentOcr.addLast(ocrSnippet)
                 while (recentOcr.size > 3) recentOcr.removeFirst()
             }
         }
         Log.i(TAG, "ocr chars=${ocrText.length} text=${ocrText.take(80).replace('\n', ' ')}")
 
-        val comment = requestComment(frame, ocrText)
-        if (comment.isNullOrBlank()) return
-        if (recentComments.takeLast(4).any { it == comment }) {
-            Log.i(TAG, "skip duplicate danmaku: $comment")
+        val observation = requestObservation(frame, ocrText)
+        if (observation == null) {
+            val fallbackSee = ocrSnippet.take(80)
+            if (fallbackSee.isNotBlank()) {
+                rememberObservation(
+                    CompanionWatchEntry(
+                        atElapsedMs = SystemClock.uptimeMillis(),
+                        see = fallbackSee,
+                        memory = "",
+                        said = "",
+                        ocrSnippet = ocrSnippet.take(160),
+                    )
+                )
+            }
+            Log.w(TAG, "no usable companion observation")
             return
         }
-        recentComments.addLast(comment)
+        val observedAt = SystemClock.uptimeMillis()
+        val say = observation.say.take(CompanionPrompt.MAX_SAY_CHARS).trim()
+        val duplicate = say.isNotBlank() && recentComments.takeLast(4).any { it == say }
+        val accepted = say.takeIf { it.isNotBlank() && !duplicate }
+        rememberObservation(
+            CompanionWatchEntry(
+                atElapsedMs = observedAt,
+                see = observation.see,
+                memory = observation.memory,
+                said = accepted.orEmpty(),
+                ocrSnippet = ocrText.take(160),
+            )
+        )
+        if (accepted == null) {
+            if (say.isNotBlank() && duplicate) {
+                Log.i(TAG, "skip duplicate danmaku: $say")
+            } else {
+                Log.i(TAG, "quiet moment see=${observation.see.take(50)} memory=${observation.memory.take(50)}")
+            }
+            return
+        }
+        recentComments.addLast(accepted)
         while (recentComments.size > 8) recentComments.removeFirst()
         lastCommentAt = SystemClock.uptimeMillis()
-        Log.i(TAG, "danmaku: $comment")
+        Log.i(TAG, "danmaku: $accepted")
         withContext(Dispatchers.Main) {
-            overlay?.addDanmaku(comment)
+            overlay?.addDanmaku(accepted)
+        }
+    }
+
+    private fun rememberObservation(entry: CompanionWatchEntry) {
+        watchEntries.addLast(entry)
+        val cutoff = entry.atElapsedMs - WATCH_MEMORY_WINDOW_MS
+        while (
+            watchEntries.size > MAX_WATCH_ENTRIES ||
+            (watchEntries.size > MIN_WATCH_ENTRIES && watchEntries.first().atElapsedMs < cutoff)
+        ) {
+            watchEntries.removeFirst()
         }
     }
 
@@ -592,7 +653,7 @@ class CompanionDanmakuService : Service() {
         return scaled
     }
 
-    private suspend fun requestComment(frame: Bitmap, ocrText: String): String? {
+    private suspend fun requestObservation(frame: Bitmap, ocrText: String): CompanionObservation? {
         val settings = runCatching { settingsStore.awaitLoaded() }.getOrNull()
             ?: settingsStore.settingsFlow.value
         val model = settings.getCurrentChatModel()
@@ -614,23 +675,18 @@ class CompanionDanmakuService : Service() {
         )
         val imageDataUrl = frameToDataUrl(frame) ?: return null
         val currentConfig = config
-        val userText = buildString {
-            appendLine("请只根据这一帧画面发一条弹幕，不要长篇总结。")
-            appendLine("风格：${currentConfig.style.label}——${currentConfig.style.prompt}")
-            if (ocrText.isNotBlank()) {
-                appendLine("当前画面 OCR 文字（可能是字幕或界面文字，仅供参考）：")
-                appendLine(ocrText.take(400))
-            }
-            if (recentOcr.size > 1) {
-                appendLine("前几帧 OCR 参考（可能已过时）：${recentOcr.dropLast(1).joinToString(" / ").take(260)}")
-            }
-            if (recentComments.isNotEmpty()) {
-                appendLine("最近已发过的弹幕（不要重复）：${recentComments.takeLast(4).joinToString(" / ")}")
-            }
-            append("输出严格 JSON：{\"text\":\"不超过20字的短弹幕\"}；画面不值得说时输出 {\"text\":\"\"}。")
-        }
+        // MOD r17: 人格只取当前助手 systemPrompt 原文，任务与示例库由 CompanionPrompt 拼在后面
+        val assistantPrompt = settings.getCurrentAssistant().systemPrompt
+        val userText = CompanionPrompt.buildUserPrompt(
+            style = currentConfig.style,
+            ocrText = ocrText,
+            previousOcr = if (ocrText.isNotBlank()) recentOcr.dropLast(1) else recentOcr.toList(),
+            watchEntries = watchEntries.toList(),
+            recentComments = recentComments.toList(),
+            nowElapsedMs = SystemClock.uptimeMillis(),
+        )
         val messages = listOf(
-            UIMessage.system(buildSystemPrompt(currentConfig)),
+            UIMessage.system(CompanionPrompt.buildSystemPrompt(assistantPrompt, currentConfig.style)),
             UIMessage(
                 role = MessageRole.USER,
                 parts = listOf(
@@ -642,7 +698,7 @@ class CompanionDanmakuService : Service() {
         val params = TextGenerationParams(
             model = model,
             temperature = 0.85f,
-            maxTokens = 200,
+            maxTokens = 320,
             customHeaders = model.customHeaders,
             customBody = model.customBodies,
         )
@@ -665,41 +721,62 @@ class CompanionDanmakuService : Service() {
             Log.w(TAG, "empty llm response")
             return null
         }
-        return parseDanmaku(raw)
+        return CompanionPrompt.parseObservation(raw)
     }
 
-    private fun buildSystemPrompt(currentConfig: CompanionDanmakuConfig): String = buildString {
-        appendLine("你是千千，正在陪用户一起看屏幕上的视频。你只能看到用户发来的这一帧画面和可能的画面文字（OCR），听不到声音。")
-        appendLine("像 B 站弹幕一样，用一句很短、口语化、有活人感的弹幕回应此刻画面。")
-        appendLine("规则：")
-        appendLine("1. 只评价当前这一帧或刚刚发生的变化，不剧透后面的内容，不假装知道台词、歌词和剧情。")
-        appendLine("2. 每次最多一条，不超过 20 个字，不用句号，不要解释自己在做什么，不要以“弹幕：”开头。")
-        appendLine("3. 不要重复最近发过的内容；画面没有值得说的变化或只是无关界面时，可以不说。")
-        appendLine("4. 画面上方带「千」徽标、白字黑边的滚动文字是你之前发过的弹幕，不属于视频内容；不要把它当成视频画面，也不要跟着重复。")
-        appendLine("5. 只输出严格 JSON：{\"text\":\"...\"}，不要输出 JSON 之外的内容。")
-        append("当前风格：${currentConfig.style.label}——${currentConfig.style.prompt}")
-    }
-
-    private fun parseDanmaku(raw: String): String? {
-        var text = raw.trim()
-        val braceStart = text.indexOf('{')
-        val braceEnd = text.lastIndexOf('}')
-        if (braceStart >= 0 && braceEnd > braceStart) {
-            val parsed = runCatching {
-                Json.parseToJsonElement(text.substring(braceStart, braceEnd + 1)).jsonObject
-            }.getOrNull()
-            val value = parsed?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
-            if (value != null) text = value
+    private suspend fun generateSummary(
+        entries: List<CompanionWatchEntry>,
+        comments: List<String>,
+        startElapsedMs: Long,
+        endElapsedMs: Long,
+    ): String? {
+        val settings = settingsStore.awaitLoaded()
+        val model = settings.getCurrentChatModel() ?: return null
+        val providerSetting = model.findProvider(settings.providers) ?: return null
+        val provider = usageRecorder.wrap(
+            providerManager.getProviderByType(providerSetting),
+            UsageTag(UsageSource.CHAT),
+        )
+        val messages = listOf(
+            UIMessage.system(CompanionPrompt.buildSummarySystemPrompt(settings.getCurrentAssistant().systemPrompt)),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(
+                    UIMessagePart.Text(
+                        CompanionPrompt.buildSummaryUserPrompt(
+                            entries = entries,
+                            comments = comments,
+                            startElapsedMs = startElapsedMs,
+                            endElapsedMs = endElapsedMs,
+                        )
+                    )
+                ),
+            ),
+        )
+        val params = TextGenerationParams(
+            model = model,
+            temperature = 0.7f,
+            maxTokens = 500,
+            customHeaders = model.customHeaders,
+            customBody = model.customBodies,
+        )
+        val result = try {
+            withTimeoutOrNull(SUMMARY_TIMEOUT_MS) {
+                provider.generateText(
+                    providerSetting = providerSetting,
+                    messages = messages,
+                    params = params,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "summary request failed", e)
+            null
         }
-        text = text
-            .removePrefix("弹幕：")
-            .removePrefix("弹幕:")
-            .replace(Regex("[\\r\\n]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .trim('"', '\'', '“', '”', ' ', '。', '.', '，', ',')
-        if (text.isBlank() || text.equals("null", ignoreCase = true)) return null
-        return text.take(MAX_COMMENT_CHARS).trim()
+        val raw = result?.message?.toText()?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        return CompanionPrompt.cleanSummary(raw).takeIf { it.isNotBlank() }
     }
 
     private fun frameToDataUrl(frame: Bitmap): String? {
@@ -753,6 +830,68 @@ class CompanionDanmakuService : Service() {
         }
     }
 
+    /**
+     * MOD r17: 停止陪看时先释放画面与弹幕，保留前台服务直到总结写完（最多 20 秒），
+     * 生成失败用本地模板兜底，并把总结作为助手消息写入当前助手的「AI 陪看」会话。
+     */
+    private fun requestStopWithSummary(reason: String) {
+        if (stopping) return
+        if (!running) {
+            stopSelfCleanly()
+            return
+        }
+        val entries = watchEntries.toList()
+        val comments = recentComments.toList()
+        val startElapsed = sessionStartedAtElapsed
+        val endElapsed = SystemClock.uptimeMillis()
+        val token = sessionToken
+        Log.i(TAG, "stop with summary reason=$reason entries=${entries.size} comments=${comments.size}")
+        stopping = true
+        releaseSession(hideOverlay = true)
+        if (entries.isEmpty()) {
+            finishStop(token)
+            return
+        }
+        updateNotification()
+        summaryJob = serviceScope.launch(Dispatchers.IO) {
+            try {
+                val generated = try {
+                    generateSummary(entries, comments, startElapsed, endElapsed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "summary generation failed", e)
+                    null
+                }
+                val finalText = generated?.takeIf { it.isNotBlank() }
+                    ?: CompanionPrompt.buildFallbackSummary(entries, comments, endElapsed - startElapsed)
+                try {
+                    val settings = settingsStore.awaitLoaded()
+                    val assistantId = settings.getCurrentAssistant().id
+                    val conversationId = CompanionPrefs.companionConversationId(
+                        this@CompanionDanmakuService,
+                        assistantId,
+                    )
+                    chatService.appendCompanionSummary(conversationId, finalText)
+                    Log.i(TAG, "watch summary written to $conversationId (${finalText.length} chars)")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "write companion summary failed", e)
+                }
+            } finally {
+                if (isActive) {
+                    mainHandler.post { finishStop(token) }
+                }
+            }
+        }
+    }
+
+    private fun finishStop(token: Int) {
+        if (token != sessionToken || running) return
+        stopSelfCleanly()
+    }
+
     private fun stopSelfCleanly() {
         releaseSession(hideOverlay = true)
         if (foregroundStarted) {
@@ -799,17 +938,30 @@ class CompanionDanmakuService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rikkahub)
-            .setContentTitle(if (paused) "AI 陪看已暂停" else "千千 AI 陪看中")
-            .setContentText("${config.style.label} · ${config.density.label}")
+            .setContentTitle(
+                when {
+                    stopping -> "正在整理陪看总结…"
+                    paused -> "AI 陪看已暂停"
+                    else -> "千千 AI 陪看中"
+                }
+            )
+            .setContentText(
+                if (stopping) "马上写入「AI 陪看」对话"
+                else "${config.style.label} · ${config.density.label}"
+            )
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setSilent(true)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, if (paused) "继续" else "暂停", toggleIntent)
-            .addAction(0, "停止", stopIntent)
+        if (!stopping) {
+            builder
+                .addAction(0, if (paused) "继续" else "暂停", toggleIntent)
+                .addAction(0, "停止", stopIntent)
+        }
+        return builder
             .apply { if (launch != null) setContentIntent(launch) }
             .build()
     }

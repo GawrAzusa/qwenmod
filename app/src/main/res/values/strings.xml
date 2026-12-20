@@ -1962,7 +1962,7 @@
   <string name="quick_start_cmd_interrupt">Continue</string>
   <string name="companion_danmaku_title">AI companion danmaku</string>
   <string name="companion_danmaku_start">Start AI companion</string>
-  <string name="companion_danmaku_start_desc">Captures the screen every 3 seconds, reads on-screen text with OCR and sends the frame to your current vision model, then scrolls short comments like danmaku over any app. Requires screen-capture consent; the current chat model must support image input.</string>
+  <string name="companion_danmaku_start_desc">Captures the screen every 3 seconds, reads on-screen text with OCR and sends the frame to your current vision model, then scrolls short comments like danmaku over any app. Uses the current assistant system prompt as persona and keeps a short rolling memory; stopping writes a brief recap into its “AI Watch” conversation. Requires screen-capture consent and a vision-capable model.</string>
   <string name="companion_danmaku_style">Comment style</string>
   <string name="companion_danmaku_density">Danmaku density</string>
   <string name="companion_danmaku_need_overlay">Grant overlay permission to Qianqian first, then start AI companion.</string>

@@ -1961,7 +1961,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="quick_start_cmd_interrupt">继续</string>
   <string name="companion_danmaku_title">AI 陪看弹幕</string>
   <string name="companion_danmaku_start">开启 AI 陪看</string>
-  <string name="companion_danmaku_start_desc">每 3 秒系统内录抽一帧，本地 OCR 读画面文字并交给当前会话的视觉模型，全屏透明弹幕陪你看任意 App。首次需要授权屏幕录制；当前模型需支持图片输入。</string>
+  <string name="companion_danmaku_start_desc">每 3 秒系统内录抽一帧，本地 OCR 读画面文字并交给当前会话的视觉模型，沿用人格并记住刚才看了什么，全屏透明弹幕陪你一起看任意 App；停止后会生成简要总结写入当前助手的「AI 陪看」对话。首次需要授权屏幕录制；当前模型需支持图片输入。</string>
   <string name="companion_danmaku_style">陪看风格</string>
   <string name="companion_danmaku_density">弹幕密度</string>
   <string name="companion_danmaku_need_overlay">请先给「千问大小姐」授予悬浮窗权限，再开启 AI 陪看。</string>

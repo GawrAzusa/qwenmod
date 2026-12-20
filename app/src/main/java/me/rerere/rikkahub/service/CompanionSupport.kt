@@ -48,6 +48,7 @@ internal object CompanionPrefs {
     private const val KEY_LAST_PHOTO_DATE = "last_photo_date"
     private const val KEY_LAST_NUDGE_DATE = "last_nudge_date"
     private const val KEY_DAILY_CONVERSATION_ID = "daily_conversation_id"
+    private const val KEY_WATCH_CONVERSATION_PREFIX = "watch_conversation_"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -74,6 +75,18 @@ internal object CompanionPrefs {
         if (parsed != null) return parsed
         val created = Uuid.random()
         prefs.edit().putString(KEY_DAILY_CONVERSATION_ID, created.toString()).apply()
+        return created
+    }
+
+    /** MOD r17: 每个助手固定一个「AI 陪看」会话，陪看结束总结写入这里，下次也能翻到前情 */
+    fun companionConversationId(context: Context, assistantId: Uuid): Uuid {
+        val prefs = prefs(context)
+        val key = KEY_WATCH_CONVERSATION_PREFIX + assistantId
+        val raw = prefs.getString(key, null)
+        val parsed = raw?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        if (parsed != null) return parsed
+        val created = Uuid.random()
+        prefs.edit().putString(key, created.toString()).apply()
         return created
     }
 }

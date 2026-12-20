@@ -96,6 +96,7 @@ import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
@@ -531,6 +532,32 @@ class ChatService(
     ) {
         sessionManager.getOrCreate(conversationId).inbox.post(key, notice, wakeWhenPaused)
         dispatchInbox(conversationId)
+    }
+
+    /**
+     * MOD r17: 陪看结束后把总结作为一条助手消息直接写进对话（不触发新一轮模型生成）。
+     * 会话不存在时按当前助手新建，首次写入同时补上标题。
+     */
+    suspend fun appendCompanionSummary(
+        conversationId: Uuid,
+        text: String,
+        title: String = "AI 陪看",
+    ) {
+        if (text.isBlank()) return
+        withLoadedSession(conversationId) { session ->
+            session.update { conversation ->
+                val summary = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text(text)),
+                )
+                conversation.copy(
+                    title = conversation.title.ifBlank { title },
+                    messageNodes = conversation.messageNodes + summary.toMessageNode(),
+                    updateAt = Instant.now(),
+                )
+            }
+            session.flush()
+        }
     }
 
     /** 会话空闲时从收件箱开始下一轮：先发用户输入，只剩通知时单独开一轮 */
