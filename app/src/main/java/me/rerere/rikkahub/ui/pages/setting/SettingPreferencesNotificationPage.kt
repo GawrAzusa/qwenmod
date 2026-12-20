@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -39,7 +40,12 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.companion.CompanionDanmakuConfig
+import me.rerere.rikkahub.companion.CompanionDanmakuDensity
+import me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity
+import me.rerere.rikkahub.companion.CompanionDanmakuStyle
 import me.rerere.rikkahub.data.datastore.DisplaySetting
+import me.rerere.rikkahub.service.ScreenPeekNotifier
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
@@ -82,6 +88,8 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var ignoringBatteryOptimizations by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var companionConfig by remember { mutableStateOf(CompanionDanmakuConfig.load(context)) }
+    var screenPeekHidden by remember { mutableStateOf(ScreenPeekNotifier.isQuickEntryHidden(context)) }
     // 从系统设置页授权回来后刷新
     LifecycleResumeEffect(Unit) {
         canDrawOverlays = Settings.canDrawOverlays(context)
@@ -207,6 +215,82 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
                         trailingContent = {
                             Icon(HugeIcons.ArrowRight01, contentDescription = null)
                         },
+                    )
+                }
+            }
+            // MOD r16: AI 陪看弹幕（系统内录 + OCR + 视觉模型 + 透明弹幕层）
+            item {
+                CardGroup(title = { Text(stringResource(R.string.companion_danmaku_title)) }) {
+                    item(
+                        onClick = {
+                            context.startActivity(Intent(context, CompanionDanmakuPermissionActivity::class.java))
+                        },
+                        headlineContent = { Text(stringResource(R.string.companion_danmaku_start)) },
+                        supportingContent = { Text(stringResource(R.string.companion_danmaku_start_desc)) },
+                        trailingContent = {
+                            Icon(HugeIcons.ArrowRight01, contentDescription = null)
+                        },
+                    )
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.companion_danmaku_style),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            ConnectedChoiceButtons(
+                                options = CompanionDanmakuStyle.entries,
+                                selected = companionConfig.style,
+                                onSelect = { style ->
+                                    companionConfig = companionConfig.copy(style = style)
+                                    CompanionDanmakuConfig.save(context, companionConfig)
+                                },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            ) { style, selected ->
+                                ConnectedChoiceLabel(text = style.label, selected = selected)
+                            }
+                        }
+                    }
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.companion_danmaku_density),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            ConnectedChoiceButtons(
+                                options = CompanionDanmakuDensity.entries,
+                                selected = companionConfig.density,
+                                onSelect = { density ->
+                                    companionConfig = companionConfig.copy(density = density)
+                                    CompanionDanmakuConfig.save(context, companionConfig)
+                                },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            ) { density, selected ->
+                                ConnectedChoiceLabel(text = density.label, selected = selected)
+                            }
+                        }
+                    }
+                    switchItem(
+                        checked = !screenPeekHidden,
+                        onCheckedChange = { visible ->
+                            screenPeekHidden = !visible
+                            if (visible) {
+                                ScreenPeekNotifier.showQuickEntry(context, force = true)
+                            } else {
+                                ScreenPeekNotifier.hideQuickEntry(context)
+                            }
+                        },
+                        headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_screen_peek)) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_preferences_notification_screen_peek_desc)) },
                     )
                 }
             }

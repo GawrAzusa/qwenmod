@@ -1945,7 +1945,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="quick_start_cmd_skill_manage_desc">查看已录制的技能、查看具体步骤，或者删掉不再用的技能。</string>
   <string name="quick_start_cmd_skill_manage">列出我录过的技能</string>
   <string name="quick_start_cmd_screen_peek_title">通知栏读屏吐槽 / 分析</string>
-  <string name="quick_start_cmd_screen_peek_desc">不用悬浮球：AI 发通知并尝试拉下通知栏，你点「吐槽一下」或「认真分析」，它会自己看截图回答；消息气泡里只显示这句短语和截图。</string>
+  <string name="quick_start_cmd_screen_peek_desc">不用悬浮球：AI 发通知并尝试拉下通知栏，你点「吐槽一下」或「认真分析」，它会自己看截图回答；点「AI 陪看」可开启弹幕陪看。消息气泡里只显示这句短语和截图。</string>
   <string name="quick_start_cmd_screen_peek">看一下我现在屏幕，吐槽一下</string>
   <string name="quick_start_cmd_morning_voice_title">早安语音气泡</string>
   <string name="quick_start_cmd_morning_voice_desc">用早安简报预设（morning_brief）的提醒到点后，AI 回复末尾会自动附上可点击播放的「▶ 千千的语音」气泡，需要先配置 TTS。也可以设一个 2 分钟后的测试闹钟来试听。</string>
@@ -1959,6 +1959,16 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="quick_start_cmd_interrupt_title">任务中插话与续跑</string>
   <string name="quick_start_cmd_interrupt_desc">AI 执行任务时你直接发消息，会作为最高优先级插话插入下一步；点停止后说「继续」会自动从检查点续跑，重复操作陷入死胡同时也有保护。</string>
   <string name="quick_start_cmd_interrupt">继续</string>
+  <string name="companion_danmaku_title">AI 陪看弹幕</string>
+  <string name="companion_danmaku_start">开启 AI 陪看</string>
+  <string name="companion_danmaku_start_desc">每 3 秒系统内录抽一帧，本地 OCR 读画面文字并交给当前会话的视觉模型，全屏透明弹幕陪你看任意 App。首次需要授权屏幕录制；当前模型需支持图片输入。</string>
+  <string name="companion_danmaku_style">陪看风格</string>
+  <string name="companion_danmaku_density">弹幕密度</string>
+  <string name="companion_danmaku_need_overlay">请先给「千问大小姐」授予悬浮窗权限，再开启 AI 陪看。</string>
+  <string name="companion_danmaku_need_model">还没有可用的聊天模型，请先配置模型。</string>
+  <string name="companion_danmaku_need_vision_model">当前会话模型不支持图片输入，请先在对话里切换到支持视觉的模型，再开启 AI 陪看。</string>
+  <string name="setting_page_preferences_notification_screen_peek">读屏通知栏快捷入口</string>
+  <string name="setting_page_preferences_notification_screen_peek_desc">在通知栏保留「点一下看当前屏幕」入口，可吐槽、分析或开启 AI 陪看</string>
   <string name="quick_start_page_current_service">当前：%1$s</string>
   <string name="quick_start_page_service_settings">设置</string>
   <string name="quick_start_page_not_selected">未选择</string>

@@ -56,7 +56,7 @@ object ScreenPeekNotifier {
         val notification = buildNotification(
             context = context,
             title = "千千 · 点一下看当前屏幕",
-            text = if (controller != null) "下拉通知栏点这里，吐槽一下或认真分析当前页面"
+            text = if (controller != null) "下拉通知栏点这里：吐槽、分析，或开启 AI 陪看弹幕"
             else "点一下试试；需要先在系统无障碍里开启「Phone Use」服务",
             ongoing = true,
         )
@@ -64,6 +64,17 @@ object ScreenPeekNotifier {
             .onFailure { Log.w(TAG, "post peek notification failed", it) }
             .isSuccess
     }
+
+    /** MOD r16: 读屏常驻入口也可以从通知设置里隐藏/恢复，把通知栏 3 个动作让给「AI 陪看」。 */
+    fun hideQuickEntry(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_QUICK_HIDDEN, true)
+            .apply()
+        NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+    }
+
+    fun isQuickEntryHidden(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_QUICK_HIDDEN, false)
 
     fun trigger(context: Context, conversationId: Uuid? = null): Boolean {
         if (conversationId != null) {
@@ -108,6 +119,14 @@ object ScreenPeekNotifier {
 
         val roast = actionIntent(1, MODE_ROAST)
         val analyze = actionIntent(2, MODE_ANALYZE)
+        // MOD r16: 通知栏第 3 个动作改为「AI 陪看」，隐藏读屏入口挪到 设置→通知 里的开关
+        val companion = PendingIntent.getActivity(
+            context,
+            4,
+            Intent(context, me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rikkahub)
             .setContentTitle(title)
@@ -121,7 +140,7 @@ object ScreenPeekNotifier {
             .addAction(R.drawable.ic_stat_rikkahub, "吐槽一下", roast)
             .addAction(R.drawable.ic_stat_rikkahub, "认真分析", analyze)
         if (includeHide) {
-            builder.addAction(R.drawable.ic_stat_rikkahub, "隐藏入口", actionIntent(3, MODE_CLOSE))
+            builder.addAction(R.drawable.ic_stat_rikkahub, "AI 陪看", companion)
         }
         return builder.build()
     }

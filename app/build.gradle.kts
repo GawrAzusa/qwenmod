@@ -198,6 +198,8 @@ dependencies {
     // MOD 3.4.3: Shizuku API for the background virtual screen (shell-uid UserService)
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // MOD r16: 本地中文 OCR，给 AI 陪看弹幕提取画面字幕/文字
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.process)

@@ -1,0 +1,782 @@
+package me.rerere.rikkahub.companion
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Base64
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.Modality
+import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.UsageRecorder
+import me.rerere.rikkahub.data.ai.UsageSource
+import me.rerere.rikkahub.data.ai.UsageTag
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import org.koin.android.ext.android.inject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.max
+
+/**
+ * MOD r16: AI 陪看弹幕前台服务。
+ *
+ * 流程：MediaProjection 系统内录每 3 秒抽一帧 → 裁掉顶部弹幕区后跑 ML Kit 中文 OCR →
+ * 关键帧 + OCR 文字交给当前会话的视觉模型生成一条 20 字内短弹幕 → 全屏透明弹幕层滚过。
+ * 不再识别语音；OCR 只是附加信息，是否调用视觉模型由画面变化和密度决定，不以 OCR 是否为空为前提。
+ */
+class CompanionDanmakuService : Service() {
+    companion object {
+        private const val TAG = "CompanionDanmaku"
+        private const val CHANNEL_ID = "companion_danmaku"
+        const val NOTIFICATION_ID = 0x43444D4B
+        private const val ACTION_START = "me.rerere.rikkahub.action.COMPANION_DANMAKU_START"
+        private const val ACTION_STOP = "me.rerere.rikkahub.action.COMPANION_DANMAKU_STOP"
+        private const val ACTION_PAUSE = "me.rerere.rikkahub.action.COMPANION_DANMAKU_PAUSE"
+        private const val ACTION_RESUME = "me.rerere.rikkahub.action.COMPANION_DANMAKU_RESUME"
+        private const val EXTRA_RESULT_CODE = "result_code"
+        private const val EXTRA_RESULT_DATA = "result_data"
+        private const val CAPTURE_INTERVAL_MS = 3_000L
+        private const val FIRST_CAPTURE_DELAY_MS = 1_200L
+        private const val LLM_TIMEOUT_MS = 15_000L
+        private const val MAX_COMMENT_CHARS = 20
+        private const val OCR_MAX_CHARS = 600
+        private const val THUMB_SIZE = 16
+
+        private val RUNNING = AtomicBoolean(false)
+        val isRunning: Boolean get() = RUNNING.get()
+
+        fun start(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, CompanionDanmakuService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, data)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, CompanionDanmakuService::class.java).apply {
+                action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun pause(context: Context) {
+            val intent = Intent(context, CompanionDanmakuService::class.java).apply {
+                action = ACTION_PAUSE
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun resume(context: Context) {
+            val intent = Intent(context, CompanionDanmakuService::class.java).apply {
+                action = ACTION_RESUME
+            }
+            runCatching { context.startService(intent) }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureLock = Any()
+    private val settingsStore: SettingsStore by inject()
+    private val providerManager: ProviderManager by inject()
+    private val usageRecorder: UsageRecorder by inject()
+
+    private var recognizer: TextRecognizer? = null
+    private var overlay: CompanionDanmakuOverlay? = null
+    private var projection: MediaProjection? = null
+    @Volatile
+    private var virtualDisplay: VirtualDisplay? = null
+    @Volatile
+    private var imageReader: ImageReader? = null
+    private var captureJob: Job? = null
+    private var foregroundStarted = false
+    @Volatile
+    private var running = false
+    @Volatile
+    private var paused = false
+
+    private var config = CompanionDanmakuConfig()
+    private var lastAttemptAt = 0L
+    private var lastCommentAt = 0L
+    private var previousThumb: IntArray? = null
+    private var lastDisplayWidth = 0
+    private var lastDisplayHeight = 0
+    private var displayListenerRegistered = false
+    private val recentComments = ArrayDeque<String>()
+    private val recentOcr = ArrayDeque<String>()
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            Log.i(TAG, "media projection stopped by system")
+            mainHandler.post {
+                if (running) stopSelfCleanly()
+            }
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || !running) return
+            val (w, h) = currentDisplayBounds()
+            if (w != lastDisplayWidth || h != lastDisplayHeight) {
+                Log.i(TAG, "display changed: ${lastDisplayWidth}x$lastDisplayHeight -> ${w}x$h")
+                mainHandler.post {
+                    if (running) recreateVirtualDisplay()
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel()
+        recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        overlay = CompanionDanmakuOverlay(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> handleStart(intent)
+            ACTION_STOP -> {
+                Log.i(TAG, "stop requested")
+                stopSelfCleanly()
+            }
+            ACTION_PAUSE -> {
+                if (!running) {
+                    stopSelf(startId)
+                } else {
+                    paused = true
+                    overlay?.clear()
+                    updateNotification()
+                    Log.i(TAG, "paused")
+                }
+            }
+            ACTION_RESUME -> {
+                if (!running) {
+                    stopSelf(startId)
+                } else {
+                    paused = false
+                    lastAttemptAt = 0L
+                    previousThumb = null
+                    updateNotification()
+                    Log.i(TAG, "resumed")
+                }
+            }
+            else -> {
+                if (!running) stopSelf(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        Log.i(TAG, "service destroyed")
+        releaseSession(hideOverlay = true)
+        runCatching { recognizer?.close() }
+        recognizer = null
+        serviceScope.cancel()
+        if (foregroundStarted) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+        }
+        super.onDestroy()
+    }
+
+    private fun handleStart(intent: Intent) {
+        config = CompanionDanmakuConfig.load(this)
+        paused = false
+        lastAttemptAt = 0L
+        lastCommentAt = 0L
+        previousThumb = null
+        recentComments.clear()
+        recentOcr.clear()
+
+        val notification = buildNotification()
+        val entered = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            foregroundStarted = true
+        }.onFailure {
+            Log.e(TAG, "startForeground failed", it)
+        }.isSuccess
+        if (!entered) {
+            stopSelf()
+            return
+        }
+
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+        val resultData = getResultData(intent)
+        if (resultCode != -1 && resultData == null) {
+            failStart("缺少屏幕录制授权数据")
+            return
+        }
+        if (resultCode == android.app.Activity.RESULT_CANCELED || resultData == null) {
+            failStart("没有拿到屏幕录制授权")
+            return
+        }
+
+        val settings = settingsStore.settingsFlow.value.takeUnless { it.init }
+        val model = settings?.getCurrentChatModel()
+        if (settings != null && (model == null || !model.inputModalities.contains(Modality.IMAGE))) {
+            failStart(
+                if (model == null) getString(R.string.companion_danmaku_need_model)
+                else getString(R.string.companion_danmaku_need_vision_model)
+            )
+            return
+        }
+
+        releaseSession(hideOverlay = false)
+
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        projection = runCatching { projectionManager.getMediaProjection(resultCode, resultData) }
+            .onFailure { Log.e(TAG, "getMediaProjection failed", it) }
+            .getOrNull()
+        val mediaProjection = projection
+        if (mediaProjection == null) {
+            failStart("获取屏幕录制失败，请重新开启 AI 陪看")
+            return
+        }
+        mediaProjection.registerCallback(projectionCallback, mainHandler)
+
+        if (overlay?.show() != true) {
+            failStart(getString(R.string.companion_danmaku_need_overlay))
+            return
+        }
+
+        running = true
+        RUNNING.set(true)
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, mainHandler)
+        displayListenerRegistered = true
+        createCaptureResources()
+        startCaptureLoop()
+        updateNotification()
+        Log.i(
+            TAG,
+            "started style=${config.style.name} density=${config.density.name} " +
+                "model=${model?.modelId ?: settings?.getCurrentChatModel()?.modelId ?: "?"} " +
+                "screen=${lastDisplayWidth}x$lastDisplayHeight"
+        )
+    }
+
+    private fun getResultData(intent: Intent): Intent? {
+        val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+        return data
+    }
+
+    private fun failStart(message: String) {
+        Log.w(TAG, "start failed: $message")
+        mainHandler.post { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+        stopSelfCleanly()
+    }
+
+    private fun currentDisplayBounds(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val real = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(real)
+            if (real.widthPixels > 0 && real.heightPixels > 0) {
+                return real.widthPixels to real.heightPixels
+            }
+        }
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun createCaptureResources() {
+        val mediaProjection = projection ?: return
+        val (width, height) = currentDisplayBounds()
+        if (width <= 0 || height <= 0) return
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val display = mediaProjection.createVirtualDisplay(
+            "companion-capture",
+            width,
+            height,
+            resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            mainHandler,
+        )
+        synchronized(captureLock) {
+            virtualDisplay?.release()
+            imageReader?.close()
+            imageReader = reader
+            virtualDisplay = display
+        }
+        lastDisplayWidth = width
+        lastDisplayHeight = height
+        Log.i(TAG, "virtual display ready ${width}x$height")
+    }
+
+    private fun recreateVirtualDisplay() {
+        if (!running || projection == null) return
+        createCaptureResources()
+    }
+
+    private fun startCaptureLoop() {
+        captureJob?.cancel()
+        captureJob = serviceScope.launch(Dispatchers.Default) {
+            var first = true
+            while (isActive && running) {
+                delay(if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
+                first = false
+                if (!running) break
+                if (paused) continue
+                val powerManager = getSystemService(PowerManager::class.java)
+                if (!powerManager.isInteractive) continue
+
+                val image = synchronized(captureLock) {
+                    val reader = imageReader ?: return@synchronized null
+                    runCatching { reader.acquireLatestImage() }.getOrNull()
+                } ?: continue
+                val frame = runCatching { imageToBitmap(image) }
+                    .onFailure { Log.w(TAG, "image convert failed", it) }
+                    .getOrNull()
+                image.close()
+                if (frame == null) continue
+                try {
+                    processFrame(frame)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "process frame failed", e)
+                } finally {
+                    if (!frame.isRecycled) frame.recycle()
+                }
+            }
+        }
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap? {
+        val plane = image.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * image.width
+        val bmpWidth = image.width + rowPadding / pixelStride
+        val bmp = Bitmap.createBitmap(bmpWidth, image.height, Bitmap.Config.ARGB_8888)
+        buffer.rewind()
+        bmp.copyPixelsFromBuffer(buffer)
+        if (bmpWidth == image.width) return bmp
+        val cropped = Bitmap.createBitmap(bmp, 0, 0, image.width, image.height)
+        bmp.recycle()
+        return cropped
+    }
+
+    private suspend fun processFrame(frame: Bitmap) {
+        val thumb = makeThumbLuma(frame)
+        val diff = computeDiff(thumb)
+        val now = SystemClock.uptimeMillis()
+        val sinceLast = if (lastAttemptAt == 0L) Long.MAX_VALUE else now - lastAttemptAt
+        val density = config.density
+        val intervalReady = sinceLast >= density.minIntervalMs
+        val sceneReady = diff >= density.sceneThreshold
+        val due = lastAttemptAt == 0L || (intervalReady && (sceneReady || sinceLast >= density.maxIntervalMs))
+        Log.i(
+            TAG,
+            "frame ${frame.width}x${frame.height} diff=${"%.1f".format(diff)} " +
+                "since=${if (lastAttemptAt == 0L) "first" else sinceLast.toString()} due=$due"
+        )
+        if (!due) return
+
+        lastAttemptAt = now
+
+        val ocrText = runCatching { ocrFrame(frame) }
+            .onFailure { Log.w(TAG, "ocr failed", it) }
+            .getOrDefault("")
+        if (ocrText.isNotBlank()) {
+            if (recentOcr.lastOrNull() != ocrText) {
+                recentOcr.addLast(ocrText.take(300))
+                while (recentOcr.size > 3) recentOcr.removeFirst()
+            }
+        }
+        Log.i(TAG, "ocr chars=${ocrText.length} text=${ocrText.take(80).replace('\n', ' ')}")
+
+        val comment = requestComment(frame, ocrText)
+        if (comment.isNullOrBlank()) return
+        if (recentComments.takeLast(4).any { it == comment }) {
+            Log.i(TAG, "skip duplicate danmaku: $comment")
+            return
+        }
+        recentComments.addLast(comment)
+        while (recentComments.size > 8) recentComments.removeFirst()
+        lastCommentAt = SystemClock.uptimeMillis()
+        Log.i(TAG, "danmaku: $comment")
+        withContext(Dispatchers.Main) {
+            overlay?.addDanmaku(comment)
+        }
+    }
+
+    private fun makeThumbLuma(frame: Bitmap): IntArray {
+        val thumb = Bitmap.createScaledBitmap(frame, THUMB_SIZE, THUMB_SIZE, true)
+        val pixels = IntArray(THUMB_SIZE * THUMB_SIZE)
+        thumb.getPixels(pixels, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE)
+        if (thumb !== frame) thumb.recycle()
+        return IntArray(pixels.size) { index ->
+            // 画面顶部 45% 是自己的弹幕轨道：屏蔽掉，避免自己的弹幕滚动被当成视频场景变化
+            if (index / THUMB_SIZE < (THUMB_SIZE * 0.45f).toInt()) {
+                0
+            } else {
+                val p = pixels[index]
+                (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+            }
+        }
+    }
+
+    private fun computeDiff(thumb: IntArray): Float {
+        val previous = previousThumb
+        previousThumb = thumb
+        if (previous == null || previous.size != thumb.size) return 255f
+        var sum = 0
+        for (i in thumb.indices) {
+            sum += kotlin.math.abs(thumb[i] - previous[i])
+        }
+        return sum.toFloat() / thumb.size
+    }
+
+    private suspend fun ocrFrame(frame: Bitmap): String {
+        val textRecognizer = recognizer ?: return ""
+        val crop = cropForOcr(frame) ?: return ""
+        try {
+            val input = InputImage.fromBitmap(crop, 0)
+            val result = withContext(Dispatchers.Main) {
+                textRecognizer.process(input).awaitTask()
+            }
+            return result.text.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
+        } finally {
+            if (!crop.isRecycled) crop.recycle()
+        }
+    }
+
+    private fun cropForOcr(frame: Bitmap): Bitmap? {
+        val left = (frame.width * 0.02f).toInt()
+        val top = (frame.height * 0.46f).toInt()
+        val right = (frame.width * 0.98f).toInt()
+        val bottom = (frame.height * 0.90f).toInt()
+        val w = (right - left).coerceAtLeast(1)
+        val h = (bottom - top).coerceAtLeast(1)
+        if (left < 0 || top < 0 || left + w > frame.width || top + h > frame.height) return null
+        val cropped = Bitmap.createBitmap(frame, left, top, w, h)
+        val maxSide = 1400
+        val scale = minOf(1f, maxSide.toFloat() / max(w, h))
+        if (scale >= 0.99f) return cropped
+        val scaled = Bitmap.createScaledBitmap(
+            cropped,
+            (w * scale).toInt().coerceAtLeast(1),
+            (h * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+        cropped.recycle()
+        return scaled
+    }
+
+    private suspend fun requestComment(frame: Bitmap, ocrText: String): String? {
+        val settings = runCatching { settingsStore.awaitLoaded() }.getOrNull()
+            ?: settingsStore.settingsFlow.value
+        val model = settings.getCurrentChatModel()
+        if (model == null) {
+            Log.w(TAG, "no chat model available")
+            return null
+        }
+        if (!model.inputModalities.contains(Modality.IMAGE)) {
+            Log.w(TAG, "current model does not support image input: ${model.modelId}")
+            return null
+        }
+        val providerSetting = model.findProvider(settings.providers) ?: run {
+            Log.w(TAG, "no provider found for model: ${model.modelId}")
+            return null
+        }
+        val provider = usageRecorder.wrap(
+            providerManager.getProviderByType(providerSetting),
+            UsageTag(UsageSource.CHAT),
+        )
+        val imageDataUrl = frameToDataUrl(frame) ?: return null
+        val currentConfig = config
+        val userText = buildString {
+            appendLine("请只根据这一帧画面发一条弹幕，不要长篇总结。")
+            appendLine("风格：${currentConfig.style.label}——${currentConfig.style.prompt}")
+            if (ocrText.isNotBlank()) {
+                appendLine("当前画面 OCR 文字（可能是字幕或界面文字，仅供参考）：")
+                appendLine(ocrText.take(400))
+            }
+            if (recentOcr.size > 1) {
+                appendLine("前几帧 OCR 参考（可能已过时）：${recentOcr.dropLast(1).joinToString(" / ").take(260)}")
+            }
+            if (recentComments.isNotEmpty()) {
+                appendLine("最近已发过的弹幕（不要重复）：${recentComments.takeLast(4).joinToString(" / ")}")
+            }
+            append("输出严格 JSON：{\"text\":\"不超过20字的短弹幕\"}；画面不值得说时输出 {\"text\":\"\"}。")
+        }
+        val messages = listOf(
+            UIMessage.system(buildSystemPrompt(currentConfig)),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(
+                    UIMessagePart.Image(url = imageDataUrl),
+                    UIMessagePart.Text(userText),
+                ),
+            ),
+        )
+        val params = TextGenerationParams(
+            model = model,
+            temperature = 0.85f,
+            maxTokens = 200,
+            customHeaders = model.customHeaders,
+            customBody = model.customBodies,
+        )
+        val result = try {
+            withTimeoutOrNull(LLM_TIMEOUT_MS) {
+                provider.generateText(
+                    providerSetting = providerSetting,
+                    messages = messages,
+                    params = params,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "llm request failed", e)
+            null
+        }
+        val raw = result?.message?.toText()?.trim().orEmpty()
+        if (raw.isBlank()) {
+            Log.w(TAG, "empty llm response")
+            return null
+        }
+        return parseDanmaku(raw)
+    }
+
+    private fun buildSystemPrompt(currentConfig: CompanionDanmakuConfig): String = buildString {
+        appendLine("你是千千，正在陪用户一起看屏幕上的视频。你只能看到用户发来的这一帧画面和可能的画面文字（OCR），听不到声音。")
+        appendLine("像 B 站弹幕一样，用一句很短、口语化、有活人感的弹幕回应此刻画面。")
+        appendLine("规则：")
+        appendLine("1. 只评价当前这一帧或刚刚发生的变化，不剧透后面的内容，不假装知道台词、歌词和剧情。")
+        appendLine("2. 每次最多一条，不超过 20 个字，不用句号，不要解释自己在做什么，不要以“弹幕：”开头。")
+        appendLine("3. 不要重复最近发过的内容；画面没有值得说的变化或只是无关界面时，可以不说。")
+        appendLine("4. 画面上方带「千」徽标、白字黑边的滚动文字是你之前发过的弹幕，不属于视频内容；不要把它当成视频画面，也不要跟着重复。")
+        appendLine("5. 只输出严格 JSON：{\"text\":\"...\"}，不要输出 JSON 之外的内容。")
+        append("当前风格：${currentConfig.style.label}——${currentConfig.style.prompt}")
+    }
+
+    private fun parseDanmaku(raw: String): String? {
+        var text = raw.trim()
+        val braceStart = text.indexOf('{')
+        val braceEnd = text.lastIndexOf('}')
+        if (braceStart >= 0 && braceEnd > braceStart) {
+            val parsed = runCatching {
+                Json.parseToJsonElement(text.substring(braceStart, braceEnd + 1)).jsonObject
+            }.getOrNull()
+            val value = parsed?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
+            if (value != null) text = value
+        }
+        text = text
+            .removePrefix("弹幕：")
+            .removePrefix("弹幕:")
+            .replace(Regex("[\\r\\n]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('"', '\'', '“', '”', ' ', '。', '.', '，', ',')
+        if (text.isBlank() || text.equals("null", ignoreCase = true)) return null
+        return text.take(MAX_COMMENT_CHARS).trim()
+    }
+
+    private fun frameToDataUrl(frame: Bitmap): String? {
+        val maxSide = 1024
+        val scale = minOf(1f, maxSide.toFloat() / max(frame.width, frame.height))
+        val bmp = if (scale < 0.99f) {
+            Bitmap.createScaledBitmap(
+                frame,
+                (frame.width * scale).toInt().coerceAtLeast(1),
+                (frame.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            frame
+        }
+        return try {
+            val out = ByteArrayOutputStream()
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)) return null
+            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            "data:image/jpeg;base64,$encoded"
+        } finally {
+            if (bmp !== frame && !bmp.isRecycled) bmp.recycle()
+        }
+    }
+
+    private fun releaseSession(hideOverlay: Boolean) {
+        running = false
+        RUNNING.set(false)
+        captureJob?.cancel()
+        captureJob = null
+        if (displayListenerRegistered) {
+            runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
+            displayListenerRegistered = false
+        }
+        synchronized(captureLock) {
+            virtualDisplay?.release()
+            virtualDisplay = null
+            imageReader?.close()
+            imageReader = null
+        }
+        projection?.let { p ->
+            runCatching { p.unregisterCallback(projectionCallback) }
+            runCatching { p.stop() }
+        }
+        projection = null
+        if (hideOverlay) {
+            overlay?.hide()
+        } else {
+            overlay?.clear()
+        }
+    }
+
+    private fun stopSelfCleanly() {
+        releaseSession(hideOverlay = true)
+        if (foregroundStarted) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+        }
+        stopSelf()
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "AI 陪看弹幕", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "AI 陪看时的常驻控制条，可暂停或停止"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            }
+        )
+    }
+
+    private fun buildNotification(): Notification {
+        val launch = packageManager.getLaunchIntentForPackage(packageName)?.let { intent ->
+            PendingIntent.getActivity(
+                this,
+                10,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+        val stopIntent = PendingIntent.getService(
+            this,
+            11,
+            Intent(this, CompanionDanmakuService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val toggleIntent = PendingIntent.getService(
+            this,
+            12,
+            Intent(this, CompanionDanmakuService::class.java).apply {
+                action = if (paused) ACTION_RESUME else ACTION_PAUSE
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+            .setContentTitle(if (paused) "AI 陪看已暂停" else "千千 AI 陪看中")
+            .setContentText("${config.style.label} · ${config.density.label}")
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .addAction(0, if (paused) "继续" else "暂停", toggleIntent)
+            .addAction(0, "停止", stopIntent)
+            .apply { if (launch != null) setContentIntent(launch) }
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!foregroundStarted) return
+        runCatching {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
+        }.onFailure { Log.w(TAG, "update notification failed", it) }
+    }
+
+    private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
+        addOnFailureListener { error -> if (cont.isActive) cont.resumeWithException(error) }
+        addOnCanceledListener { if (cont.isActive) cont.cancel() }
+    }
+}
