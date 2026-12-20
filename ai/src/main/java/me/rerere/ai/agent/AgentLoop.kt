@@ -1,7 +1,9 @@
 package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.buildJsonObject
@@ -35,6 +37,14 @@ internal class AgentLoop(
     // 本轮的助手消息；新的一轮在第一次请求模型时才创建
     private var message: UIMessage?
 
+    // MOD r14: 插话打断当前模型请求后，下一步要强制把插话拼进去并重新请求
+    private var steerInterrupted = false
+
+    // MOD r14: 防死胡同保护：连续相同工具+相同参数达到阈值后停止调用工具，让模型直接向用户交代
+    private var forceFinalAnswer = false
+    private var lastToolFingerprint: String? = null
+    private var sameToolStreak = 0
+
     init {
         val last = request.messages.lastOrNull()
         if (last?.role == MessageRole.ASSISTANT) {
@@ -56,13 +66,17 @@ internal class AgentLoop(
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
                 toolsExecuted = true
-            } else if (current != null && steps > 0) {
+            } else if (current != null && steps > 0 && !steerInterrupted && !hooks.hasPendingInput()) {
                 return finish(AgentFinishReason.Completed)
             }
             if (steps == request.maxSteps) return finish(AgentFinishReason.StepLimitReached)
             // 只在刚执行完工具时问：接着一条已经执行完的消息继续时不问，否则暂停之后再运行又会立刻暂停
-            if (toolsExecuted && hooks.shouldPause(checkNotNull(message))) return finish(AgentFinishReason.Paused)
-            generateStep()
+            if (toolsExecuted && !forceFinalAnswer && hooks.shouldPause(checkNotNull(message))) {
+                return finish(AgentFinishReason.Paused)
+            }
+            // 上一段回复结束时才到的插话也要强制拼进消息，让模型把它当作用户的新指示，而不是续写
+            if (hooks.hasPendingInput()) steerInterrupted = true
+            steerInterrupted = generateStep()
             steps++
         }
     }
@@ -85,29 +99,41 @@ internal class AgentLoop(
         return updated.getTools().filter { it.isPending }.mapTo(LinkedHashSet()) { it.toolCallId }
     }
 
-    private suspend fun generateStep() {
-        appendPendingParts()
+    /** 返回 true 表示本次模型请求被用户插话打断，需要带着插话立刻重新请求 */
+    private suspend fun generateStep(): Boolean {
+        appendPendingParts(force = steerInterrupted)
         val current = message
         val step = hooks.prepareStep(if (current == null) history else history + current)
-        val params = step.params.copy(tools = request.tools)
+        val params = step.params.copy(tools = if (forceFinalAnswer) emptyList() else request.tools)
         // 只带着追加内容创建的消息还没有模型 id
         val base = current?.let { it.copy(modelId = it.modelId ?: params.model.id) } ?: UIMessage(
             role = MessageRole.ASSISTANT,
             parts = emptyList(),
             modelId = params.model.id,
         )
-        val generated = if (request.stream) {
+        val (generated, interrupted) = if (request.stream) {
             stream(step.messages, params, base)
         } else {
             generate(step.messages, params, base)
         }
+        if (interrupted) {
+            // 保留被打断前已经流出的半截内容，丢弃这批没跑完的工具调用（否则下一轮会去执行它们）；
+            // 下轮把插话拼进来重新请求。已执行完的历史工具调用保留。
+            val cleaned = generated.copy(
+                parts = generated.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
+                finishedAt = null,
+            )
+            update(cleaned)
+            return true
+        }
         update(hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now()))
+        return false
     }
 
     // 续写普通回复时最后一个 part 不是执行完的工具或通知，这时追加会把续写变成新的一轮
-    private suspend fun appendPendingParts() {
+    private suspend fun appendPendingParts(force: Boolean = false) {
         val current = message
-        if (current != null && !current.parts.lastOrNull().isModelsTurn()) return
+        if (!force && current != null && !current.parts.lastOrNull().isModelsTurn()) return
         val parts = hooks.pendingParts()
         if (parts.isEmpty()) return
         val base = current ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
@@ -118,31 +144,49 @@ internal class AgentLoop(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         base: UIMessage,
-    ): UIMessage {
+    ): Pair<UIMessage, Boolean> {
         // 多轮工具调用共用同一条助手消息，消息上已有的 usage 和耗时来自之前的步骤。
         // 本步从清空的统计开始（merge 只适合同一次请求内的快照），再与之前的步骤累加。
         val stepStart = base.copy(usage = null, generationTimeMs = null)
-        return try {
-            withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
-                // 每次重试都从本步开始时的消息重新合并，不会把重试的响应接在已经展示的半截回复后面；
-                // 各次尝试共用同一个消息 id，调用方直接覆盖即可。
-                val handler = StreamChunkHandler(params.model)
-                var attempt = stepStart
-                var firstChunk: TimeMark? = null
-                request.provider.streamText(request.providerSetting, messages, params).collect { chunk ->
-                    try {
-                        val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
-                        attempt = handler.handle(listOf(attempt), chunk).single()
-                        preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        // 合并失败或下游处理失败都不是网络故障，不能重放模型请求
-                        throw StreamChunkHandlingException(e)
+        var latest = stepStart
+        var interrupted = false
+        try {
+            coroutineScope {
+                val work = launch {
+                    latest = withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
+                        // 每次重试都从本步开始时的消息重新合并，不会把重试的响应接在已经展示的半截回复后面；
+                        // 各次尝试共用同一个消息 id，调用方直接覆盖即可。
+                        val handler = StreamChunkHandler(params.model)
+                        var attempt = stepStart
+                        var firstChunk: TimeMark? = null
+                        request.provider.streamText(request.providerSetting, messages, params).collect { chunk ->
+                            try {
+                                val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
+                                attempt = handler.handle(listOf(attempt), chunk).single()
+                                latest = attempt
+                                preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                // 合并失败或下游处理失败都不是网络故障，不能重放模型请求
+                                throw StreamChunkHandlingException(e)
+                            }
+                        }
+                        attempt.withStepStats(base, firstChunk?.elapsedNow() ?: Duration.ZERO)
                     }
                 }
-                attempt.withStepStats(base, firstChunk?.elapsedNow() ?: Duration.ZERO)
+                val redirect = launch {
+                    hooks.awaitRedirect()
+                    interrupted = true
+                    work.cancel()
+                }
+                try {
+                    work.join()
+                } finally {
+                    redirect.cancel()
+                }
             }
+            return latest to interrupted
         } catch (e: StreamChunkHandlingException) {
             throw e.cause
         }
@@ -152,30 +196,84 @@ internal class AgentLoop(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         base: UIMessage,
-    ): UIMessage {
+    ): Pair<UIMessage, Boolean> {
         // 非流式拿不到首 token 时间，只能统计最后一次尝试的整个请求耗时
         var requestMark = TimeSource.Monotonic.markNow()
-        val result = withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
-            requestMark = TimeSource.Monotonic.markNow()
-            request.provider.generateText(request.providerSetting, messages, params)
+        var latest = base
+        var interrupted = false
+        coroutineScope {
+            val work = launch {
+                val result = withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
+                    requestMark = TimeSource.Monotonic.markNow()
+                    request.provider.generateText(request.providerSetting, messages, params)
+                }
+                val requestTime = requestMark.elapsedNow()
+                // 和流式一样只追加 part，不并进之前步骤的文本或推理里，否则 newPartsFrom 之后就不全是这一步的内容了。
+                // 一次请求只有一份 usage；没有返回时保持为空，累加时沿用之前步骤的统计
+                val generated = base.copy(
+                    parts = base.parts + result.message.parts,
+                    annotations = result.message.annotations.ifEmpty { base.annotations },
+                    modelId = params.model.id,
+                    usage = result.usage,
+                ).finishReasoning().withStepStats(base, requestTime)
+                latest = generated
+                preview(generated, newPartsFrom = base.parts.size)
+            }
+            val redirect = launch {
+                hooks.awaitRedirect()
+                interrupted = true
+                work.cancel()
+            }
+            try {
+                work.join()
+            } finally {
+                redirect.cancel()
+            }
         }
-        val requestTime = requestMark.elapsedNow()
-        // 和流式一样只追加 part，不并进之前步骤的文本或推理里，否则 newPartsFrom 之后就不全是这一步的内容了。
-        // 一次请求只有一份 usage；没有返回时保持为空，累加时沿用之前步骤的统计
-        val generated = base.copy(
-            parts = base.parts + result.message.parts,
-            annotations = result.message.annotations.ifEmpty { base.annotations },
-            modelId = params.model.id,
-            usage = result.usage,
-        ).finishReasoning().withStepStats(base, requestTime)
-        preview(generated, newPartsFrom = base.parts.size)
-        return generated
+        return latest to interrupted
     }
 
     // 按调用顺序逐个执行，每执行完一个就更新一次，中途取消时已经执行的结果不会丢
     private suspend fun executeTools() {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
+        var guardNoticeAdded = false
         for (tool in tools) {
+            val fingerprint = "${tool.toolName}\n${tool.input}"
+            if (fingerprint == lastToolFingerprint) {
+                sameToolStreak++
+            } else {
+                lastToolFingerprint = fingerprint
+                sameToolStreak = 1
+            }
+
+            // MOD r14: 用户刚插话：不再执行旧计划里的工具，标记为跳过，让模型下一步重新决策
+            if (hooks.hasPendingInput()) {
+                markSkipped(
+                    tool,
+                    "用户刚插入新消息，这一步按旧计划跳过了；请先按用户的新要求重新判断下一步，不要重复旧步骤。",
+                )
+                continue
+            }
+
+            // MOD r14: 防死胡同：连续多步用相同参数调同一个工具，直接停掉工具，让模型向用户交代
+            if (sameToolStreak >= 6) {
+                forceFinalAnswer = true
+                markSkipped(
+                    tool,
+                    "防死胡同保护：已连续多次用相同参数调用 ${tool.toolName} 且没有进展，自动停止本次调用。",
+                )
+                if (!guardNoticeAdded) {
+                    guardNoticeAdded = true
+                    appendGuardNotice(
+                        "防死胡同保护已触发",
+                        "你已经连续 6 次用相同参数调用同一个工具，仍然没有进展，因此工具已被自动停用。" +
+                            "现在不要再调用任何工具：请直接向用户说明卡在哪里、已经尝试过什么、当前屏幕/状态是什么，" +
+                            "并询问用户下一步该怎么做。",
+                    )
+                }
+                continue
+            }
+
             // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
             val runs = tool.approvalState == ToolApprovalState.Auto || tool.approvalState == ToolApprovalState.Approved
             if (runs) updateTool(tool.toolCallId) { it.copy(startedAt = Clock.System.now(), finishedAt = null) }
@@ -183,7 +281,30 @@ internal class AgentLoop(
             updateTool(tool.toolCallId) {
                 it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt)
             }
+
+            if (sameToolStreak == 3 && !guardNoticeAdded) {
+                guardNoticeAdded = true
+                appendGuardNotice(
+                    "进度提醒",
+                    "你已经连续 3 次用相同参数调用同一个工具，看起来没有进展。" +
+                        "下一步请重新读屏/检查上一步结果，换一种做法；如果确实卡住或信息不足，直接向用户说明并询问，不要继续重复同样的操作。",
+                )
+            }
         }
+    }
+
+    private suspend fun markSkipped(tool: UIMessagePart.Tool, reason: String) {
+        updateTool(tool.toolCallId) {
+            it.copy(
+                output = errorOutput(reason),
+                finishedAt = Clock.System.now(),
+            )
+        }
+    }
+
+    private suspend fun appendGuardNotice(title: String, text: String) {
+        val current = checkNotNull(message)
+        update(current.copy(parts = current.parts + UIMessagePart.Notice(title = title, text = text)))
     }
 
     private suspend fun updateTool(toolCallId: String, transform: (UIMessagePart.Tool) -> UIMessagePart.Tool) {

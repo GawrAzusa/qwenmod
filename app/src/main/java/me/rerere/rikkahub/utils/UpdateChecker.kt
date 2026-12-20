@@ -10,12 +10,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -41,18 +38,10 @@ class UpdateChecker(
     )
 
     /**
-     * 要展示给用户的更新状态：Play 版、设置还没加载完、用户暂时关闭了更新提醒时都不检查，保持 Loading。
+     * 自己编译的版本走不了官方更新通道，更新检查已禁用：永远返回 Loading，不发起任何网络请求。
      */
-    fun visibleUpdateState(settings: Flow<Settings>): Flow<UiState<UpdateInfo>> = settings
-        .map { settings ->
-            !BuildConfig.IS_PLAY_STORE &&
-                !settings.init &&
-                settings.displaySetting.updateCheckDisabledUntilEpochMillis <= System.currentTimeMillis()
-        }
-        .distinctUntilChanged()
-        .flatMapLatest { enabled ->
-            if (enabled) updateState else flowOf(UiState.Loading)
-        }
+    @Suppress("UNUSED_PARAMETER")
+    fun visibleUpdateState(settings: Flow<Settings>): Flow<UiState<UpdateInfo>> = flowOf(UiState.Loading)
 
     private fun checkUpdate(): Flow<UiState<UpdateInfo>> = flow {
         emit(UiState.Loading)

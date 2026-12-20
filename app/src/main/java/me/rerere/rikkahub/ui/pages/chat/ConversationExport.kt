@@ -872,6 +872,7 @@ private fun ChainOfThoughtScope.ExportedToolStep(
                     "search_web" -> HugeIcons.Search01
                     "scrape_web" -> HugeIcons.Earth
                     MemoryToolNames.DELETE -> HugeIcons.Book02
+                    MemoryToolNames.READ, MemoryToolNames.LIST, MemoryToolNames.SEARCH -> HugeIcons.Book02
                     in MemoryToolNames.WRITES -> HugeIcons.Book04
                     else -> HugeIcons.Wrench01
                 },

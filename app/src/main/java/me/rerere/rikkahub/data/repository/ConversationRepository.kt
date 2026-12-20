@@ -350,16 +350,68 @@ class ConversationRepository(
         messageFtsManager.indexConversation(conversation)
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
+    /**
+     * r13: 增量保存会话。传入上一次落库的 [previous] 时只更新新增/内容变化的节点、
+     * 只调整顺序变化节点的 node_index、删除已移除节点，并只重算这些节点的全文索引；
+     * [previous] 为空（边界情况）时退回“整会话重写”，保证结果与旧行为一致。
+     */
+    suspend fun updateConversation(conversation: Conversation, previous: Conversation? = null) {
+        val conversationId = conversation.id.toString()
         database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
             )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            if (previous == null) {
+                // 删除旧的节点，插入新的节点
+                messageNodeDAO.deleteByConversation(conversationId)
+                saveMessageNodes(conversationId, conversation.messageNodes)
+                messageFtsManager.indexConversation(conversation)
+                return@withTransaction
+            }
+            val previousNodes = previous.messageNodes
+            val previousById = HashMap<Uuid, MessageNode>(previousNodes.size)
+            val previousIndexById = HashMap<Uuid, Int>(previousNodes.size)
+            previousNodes.forEachIndexed { index, node ->
+                previousById[node.id] = node
+                previousIndexById[node.id] = index
+            }
+            val currentIds = HashSet<Uuid>(conversation.messageNodes.size)
+            val changed = ArrayList<Pair<Int, MessageNode>>()
+            val reordered = ArrayList<Pair<Uuid, Int>>()
+            conversation.messageNodes.forEachIndexed { index, node ->
+                currentIds += node.id
+                val old = previousById[node.id]
+                when {
+                    old == null -> changed += index to node
+                    old.messages != node.messages || old.selectIndex != node.selectIndex -> changed += index to node
+                    previousIndexById[node.id] != index -> reordered += node.id to index
+                }
+            }
+            val removedIds = previousNodes.mapNotNull { node ->
+                node.id.takeIf { it !in currentIds }?.toString()
+            }
+            if (removedIds.isNotEmpty()) {
+                removedIds.chunked(500).forEach { messageNodeDAO.deleteByIds(it) }
+            }
+            if (reordered.isNotEmpty()) {
+                reordered.forEach { (nodeId, index) ->
+                    messageNodeDAO.updateNodeIndex(nodeId.toString(), index)
+                }
+            }
+            if (changed.isNotEmpty()) {
+                val entities = changed.map { (index, node) ->
+                    nodeEntity(conversationId, index, node)
+                }
+                messageNodeDAO.insertAll(entities)
+            }
+            if (changed.isNotEmpty() || removedIds.isNotEmpty()) {
+                messageFtsManager.indexNodes(
+                    conversationId = conversationId,
+                    nodes = changed.map { it.second },
+                    removedNodeIds = removedIds,
+                )
+            }
         }
-        messageFtsManager.indexConversation(conversation)
     }
 
     suspend fun deleteConversation(conversation: Conversation) {
@@ -593,16 +645,16 @@ class ConversationRepository(
         }
     }
 
+    private fun nodeEntity(conversationId: String, index: Int, node: MessageNode) = MessageNodeEntity(
+        id = node.id.toString(),
+        conversationId = conversationId,
+        nodeIndex = index,
+        messages = JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),
+        selectIndex = node.selectIndex
+    )
+
     private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
-            MessageNodeEntity(
-                id = node.id.toString(),
-                conversationId = conversationId,
-                nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),
-                selectIndex = node.selectIndex
-            )
-        }
+        val entities = nodes.mapIndexed { index, node -> nodeEntity(conversationId, index, node) }
         messageNodeDAO.insertAll(entities)
     }
 }

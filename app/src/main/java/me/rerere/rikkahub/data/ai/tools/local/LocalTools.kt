@@ -8,7 +8,9 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.phoneuse.isFloatingChatWindowOn
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
+import me.rerere.rikkahub.vscreen.VirtualScreenManager
 import me.rerere.tts.provider.TTSManager
+import kotlin.uuid.Uuid
 
 class LocalTools(
     private val context: Context,
@@ -17,10 +19,13 @@ class LocalTools(
     private val settingsStore: SettingsStore,
     private val phoneUseManager: PhoneUseManager,
     private val filesManager: FilesManager,
+    private val virtualScreenManager: VirtualScreenManager,
 ) {
     val javascriptTool by lazy { buildJavascriptTool() }
 
     val timeTool by lazy { buildTimeInfoTool() }
+
+    val deviceInfoTool by lazy { buildDeviceInfoTool(context) }
 
     val clipboardTool by lazy { buildClipboardTool(context) }
 
@@ -32,13 +37,22 @@ class LocalTools(
 
     val calendarQueryTool by lazy { buildCalendarQueryTool(context) }
 
-    val calendarCreateTool by lazy { buildCalendarCreateTool(context) }
+    // r11: calendar_create 需要知道所在会话（日历伴生提醒到点回原会话由 AI 发言），按轮创建，见 getTools
 
     val chartDisplayTool by lazy { buildChartDisplayTool() }
 
+    val systemSettingsTool by lazy { buildSystemSettingsTool(context) }
+
+    // r11: alarm_reminder 需要知道所在会话并支持 ai_message/note/repeat/preset，按轮创建，见 getTools
+
+    val notificationTool by lazy { buildNotificationTool(context) }
+
+    val weatherTool by lazy { buildWeatherTool(context) }
+
+    // MOD r14: 通知栏点按读屏，不用悬浮球
+
     val phoneUseTool by lazy {
         buildPhoneUseTool(
-            ownPackageName = context.packageName,
             manager = phoneUseManager,
             isFloatingWindowOn = { isFloatingChatWindowOn(context, settingsStore.settingsFlow.value) },
             isCheckedInSystem = { isPhoneUseCheckedInSystem(context) },
@@ -52,13 +66,29 @@ class LocalTools(
         )
     }
 
-    fun getTools(options: List<LocalToolOption>): List<Tool> {
+    val virtualScreenTool by lazy {
+        buildVirtualScreenTool(
+            manager = virtualScreenManager,
+            saveScreenshot = { bytes ->
+                filesManager.createChatFilesByByteArrays(
+                    byteArrays = listOf(bytes),
+                    displayName = "vscreen.png",
+                    mimeType = "image/png",
+                ).first().toString()
+            },
+        )
+    }
+
+    fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
             tools.add(javascriptTool)
         }
         if (options.contains(LocalToolOption.TimeInfo)) {
             tools.add(timeTool)
+        }
+        if (options.contains(LocalToolOption.DeviceInfo)) {
+            tools.add(deviceInfoTool)
         }
         if (options.contains(LocalToolOption.Clipboard)) {
             tools.add(clipboardTool)
@@ -74,14 +104,35 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.Calendar)) {
             tools.add(calendarQueryTool)
-            tools.add(calendarCreateTool)
+            tools.add(buildCalendarCreateTool(context, conversationId))
         }
         if (options.contains(LocalToolOption.ChartDisplay)) {
             tools.add(chartDisplayTool)
         }
+        if (options.contains(LocalToolOption.SystemSettings)) {
+            tools.add(systemSettingsTool)
+        }
+        if (options.contains(LocalToolOption.Alarms)) {
+            tools.add(buildAlarmTool(context, conversationId))
+        }
+        if (options.contains(LocalToolOption.Notifications)) {
+            tools.add(notificationTool)
+        }
+        if (options.contains(LocalToolOption.Weather)) {
+            tools.add(weatherTool)
+        }
+        if (options.contains(LocalToolOption.VirtualScreen)) {
+            tools.add(virtualScreenTool)
+        }
         // 不支持的渠道和系统版本上，之前在别处开过（比如导入的备份）也不提供
         if (options.contains(LocalToolOption.PhoneUse) && PhoneUseManager.isSupported) {
             tools.add(phoneUseTool)
+        }
+        // MOD r14: 只要系统支持读屏，就允许 AI 通过通知栏询问能否看当前屏幕（用户需点通知才生效）
+        if (PhoneUseManager.isSupported) {
+            tools.add(buildScreenPeekTool(context, conversationId))
+            // MOD r15: 手机技能录制回放（演示一次，之后 AI 自己点；回放对不上交还模型）
+            tools.add(buildSkillManagerTool(context, virtualScreenManager))
         }
         return tools
     }

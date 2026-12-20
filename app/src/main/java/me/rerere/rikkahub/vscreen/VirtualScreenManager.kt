@@ -1,0 +1,839 @@
+package me.rerere.rikkahub.vscreen
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Message
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.BuildConfig
+import rikka.shizuku.Shizuku
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
+
+private const val TAG = "VirtualScreenManager"
+private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+private const val REQUEST_CODE = 1001
+private const val FRAME_INTERVAL_MS = 100L
+private const val PREVIEW_SHORT_SIDE = 360
+private const val MSG_FRAME = 1
+private const val PREVIEW_BUFFER_COUNT = 3
+
+data class VirtualScreenState(
+    val installed: Boolean = false,
+    val running: Boolean = false,
+    val granted: Boolean = false,
+    val bound: Boolean = false,
+)
+
+data class VirtualScreenSession(
+    val displayId: Int,
+    val reader: ImageReader,
+    val width: Int,
+    val height: Int,
+    var launchedPackage: String? = null,
+)
+
+/** r13: 预览帧带递增序号，复用同一个 Bitmap 时 StateFlow 也能正常发出每一次更新 */
+data class VirtualScreenFrame(
+    val bitmap: Bitmap,
+    val seq: Long,
+)
+
+/** r15: 副屏读树返回的扁平节点（i 为模型点按用的索引） */
+data class VirtualScreenNode(
+    val index: Int,
+    val text: String,
+    val desc: String,
+    val resourceId: String,
+    val className: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val editable: Boolean,
+    val scrollable: Boolean,
+    val checked: Boolean?,
+    val focused: Boolean,
+    val enabled: Boolean,
+    val password: Boolean,
+) {
+    val cx: Int get() = (left + right) / 2
+    val cy: Int get() = (top + bottom) / 2
+    fun label(): String = text.ifBlank { desc }.ifBlank { resourceId.substringAfterLast('/') }.ifBlank { className }
+    fun signature(): String =
+        "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled"
+}
+
+data class VirtualScreenTree(
+    val raw: String,
+    val displayId: Int,
+    val rotation: Int,
+    val packageName: String?,
+    val nodeCount: Int,
+    val truncatedBy: List<String>,
+    val nodes: List<VirtualScreenNode>,
+    val windowTitles: List<String>,
+) {
+    fun signature(): String = buildString {
+        append(packageName.orEmpty())
+        for (n in nodes) {
+            append('\n')
+            append(n.signature())
+        }
+    }
+}
+
+/**
+ * MOD: app-side owner of the background virtual screen. Frames arrive in this process through an
+ * ImageReader surface handed to the shell-side UserService, so screenshots never touch the main
+ * screen and never need the accessibility screenshot API. Frame pipeline ported from Mika
+ * (Apache-2.0): throttled <=10fps, reusable full frame, downscaled preview for the floating window.
+ *
+ * MOD r13 performance/race rewrite:
+ * - zero-copy from the Image plane buffer into ping-pong full-frame bitmaps (no per-frame ByteArray;
+ *   screenshot no longer races with the frame thread mutating the published bitmap);
+ * - one deduplicated frame message at a time (60Hz producer can no longer queue burst copies);
+ * - idle polling stops once the screen is static (new frames wake the listener; input wakes retry);
+ * - preview bitmaps are reused from a small ring and preview work is skipped while no preview window;
+ * - all public actions are serialized on [opMutex] and guarded by a session token across destroy().
+ */
+class VirtualScreenManager(private val context: Context) {
+    private val _state = MutableStateFlow(VirtualScreenState())
+    val state: StateFlow<VirtualScreenState> = _state.asStateFlow()
+
+    private val _preview = MutableStateFlow<VirtualScreenFrame?>(null)
+    /** Downscaled live frames for the floating preview window. */
+    val preview: StateFlow<VirtualScreenFrame?> = _preview.asStateFlow()
+
+    private val opMutex = Mutex()
+
+    @Volatile
+    private var binder: IVirtualScreen? = null
+
+    @Volatile
+    var session: VirtualScreenSession? = null
+        private set
+
+    private val frameLock = Any()
+    // 已发布的整帧 / 下一帧要写入的空闲整帧（乒乓复用，写空闲帧不会动到正在截图/预览的那一帧）
+    private var fullFrame: Bitmap? = null
+    private var spareFrame: Bitmap? = null
+    @Volatile
+    private var lastFrameAt = 0L
+    /** r12: 最近一次输入/启动动作完成的时间（uptimeMillis），截图时据此等待新帧，避免拿到动作前的旧画面 */
+    @Volatile
+    private var lastInputAt = 0L
+    /** r13: 这个时间点之前即使没有新帧也继续轮询（建屏/输入/截图后的短窗口），之后静止画面不再空转 */
+    @Volatile
+    private var retryUntil = 0L
+    @Volatile
+    private var sessionToken = 0
+    private var frameThread: HandlerThread? = null
+    private var frameHandler: Handler? = null
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    // 仅帧线程访问（previewLock 保护旧帧线程收尾与新会话帧线程交叠的极小窗口）
+    private val previewLock = Any()
+    private val previewBuffers = arrayOfNulls<Bitmap>(PREVIEW_BUFFER_COUNT)
+    private var previewIndex = 0
+    private var previewSeq = 0L
+    private var previewCanvas: Canvas? = null
+    private val previewSrcRect = Rect()
+    private val previewDstRect = Rect()
+    // r15: 当前虚拟屏旋转（0..3）与最近一次读树结果；读树结果供 tap_node 使用
+    @Volatile
+    private var currentRotation = 0
+    @Volatile
+    private var lastInspect: VirtualScreenTree? = null
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            binder = service?.let { IVirtualScreen.Stub.asInterface(it) }
+            refresh()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            binder = null
+            session = null
+            refresh()
+        }
+    }
+
+    private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(context, VirtualScreenUserService::class.java))
+            .daemon(false)
+            .processNameSuffix("vscreen")
+            // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
+            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 11)
+    }
+
+    init {
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky { refresh() }
+            Shizuku.addBinderDeadListener {
+                binder = null
+                session = null
+                refresh()
+            }
+            Shizuku.addRequestPermissionResultListener { requestCode, _ ->
+                if (requestCode == REQUEST_CODE) refresh()
+            }
+        }
+        refresh()
+    }
+
+    fun refresh(): VirtualScreenState {
+        val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val installed = running || runCatching {
+            context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
+        }.isSuccess
+        val granted = running && runCatching {
+            !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        val next = VirtualScreenState(installed, running, granted, binder != null)
+        _state.value = next
+        return next
+    }
+
+    fun requestPermission() {
+        runCatching { Shizuku.requestPermission(REQUEST_CODE) }
+    }
+
+    fun openShizuku(): Boolean {
+        val intent = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) ?: return false
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(intent) }.isSuccess
+    }
+
+    private suspend fun ensureBinder(): IVirtualScreen {
+        binder?.let { return it }
+        val state = refresh()
+        if (!state.installed) {
+            error("Shizuku is not installed. Install the Shizuku app and activate it via wireless debugging first.")
+        }
+        if (!state.running) {
+            openShizuku()
+            error("Shizuku is not running. The Shizuku app was opened: start it via wireless debugging, then retry.")
+        }
+        if (!state.granted) {
+            requestPermission()
+            error("Shizuku permission not granted. Allow it in the Shizuku dialog, then retry.")
+        }
+        var tempConn: ServiceConnection? = null
+        var bindError: String? = null
+        val bound = withTimeoutOrNull(15000) {
+            suspendCancellableCoroutine { cont ->
+                val conn = object : ServiceConnection {
+                    override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                        if (cont.isActive) cont.resume(service)
+                    }
+
+                    override fun onServiceDisconnected(name: ComponentName?) {}
+                }
+                tempConn = conn
+                runCatching { Shizuku.bindUserService(userServiceArgs, conn) }
+                    .onFailure {
+                        bindError = "${it.javaClass.simpleName}: ${it.message}"
+                        if (cont.isActive) cont.resume(null)
+                    }
+                cont.invokeOnCancellation { runCatching { Shizuku.unbindUserService(userServiceArgs, conn, true) } }
+            }
+        }
+        val service = bound?.let { IVirtualScreen.Stub.asInterface(it) }
+            ?: error(
+                "Failed to bind the Shizuku user service${bindError?.let { " ($it)" } ?: " (timeout)"}" +
+                    collectLogcat().let { if (it.isBlank()) "" else "\n--- logcat ---\n$it" }
+            )
+        binder = service
+        // keep one official connection alive so the service process survives, drop the temp one
+        runCatching { Shizuku.bindUserService(userServiceArgs, connection) }
+        tempConn?.let { runCatching { Shizuku.unbindUserService(userServiceArgs, it, false) } }
+        refresh()
+        return service
+    }
+
+    suspend fun create(width: Int, height: Int, dpi: Int): VirtualScreenSession = opMutex.withLock {
+        destroyLocked()
+        // r10: default to the MAIN display's size/density. A mismatch makes the cross-display
+        // move-back a configuration change, which apps like WeChat answer by rebuilding their UI
+        // (losing the page the AI left). Same metrics = no config change = stack survives.
+        val dm = context.resources.displayMetrics
+        val w = if (width > 0) width else dm.widthPixels
+        val h = if (height > 0) height else dm.heightPixels
+        val d = if (dpi > 0) dpi else dm.densityDpi
+        val service = ensureBinder()
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val id = service.createDisplay(reader.surface, w, h, d)
+        if (id < 0) {
+            reader.close()
+            error("Virtual display creation failed [r10] (shell createVirtualDisplay returned -1)")
+        }
+        val s = VirtualScreenSession(id, reader, w, h)
+        session = s
+        sessionToken++
+        lastFrameAt = 0L
+        lastInputAt = 0L
+        retryUntil = SystemClock.uptimeMillis() + 3000L
+        val thread = HandlerThread("vscreen-frames").apply { start() }
+        frameThread = thread
+        val handler = Handler(thread.looper, Handler.Callback { msg: Message ->
+            if (msg.what == MSG_FRAME) {
+                processFrame()
+                true
+            } else {
+                false
+            }
+        })
+        frameHandler = handler
+        reader.setOnImageAvailableListener({ scheduleFrame() }, handler)
+        handler.post { scheduleFrame() }
+        Log.i(TAG, "virtual display created: id=$id ${w}x$h dpi=$d")
+        s
+    }
+
+    /** r13: 同一时间只保留一条待执行的取帧消息；onImageAvailable 高频触发时不会堆积成连续拷贝尖峰 */
+    private fun scheduleFrame() {
+        val handler = frameHandler ?: return
+        val now = SystemClock.uptimeMillis()
+        val due = maxOf(now, lastFrameAt + FRAME_INTERVAL_MS)
+        handler.removeMessages(MSG_FRAME)
+        handler.sendEmptyMessageAtTime(MSG_FRAME, due)
+    }
+
+    private fun processFrame() {
+        val s = session ?: return
+        val token = sessionToken
+        val image = runCatching { s.reader.acquireLatestImage() }.getOrNull()
+        if (image == null) {
+            // r13: 刚建屏/刚输入后的短窗口继续轮询拿首帧；静止画面之后不再每 100ms 空转，等新帧回调唤醒
+            val now = SystemClock.uptimeMillis()
+            val waitingFirst = synchronized(frameLock) { fullFrame == null }
+            if (sessionToken == token && (waitingFirst || now < retryUntil)) {
+                frameHandler?.sendEmptyMessageDelayed(MSG_FRAME, FRAME_INTERVAL_MS)
+            }
+            return
+        }
+        try {
+            if (sessionToken != token) return
+            val bmp = copyFrame(image, s.width, s.height) ?: return
+            var published = false
+            synchronized(frameLock) {
+                if (sessionToken == token) {
+                    val old = fullFrame
+                    spareFrame = old?.takeIf { it !== bmp && it.width == bmp.width && it.height == bmp.height }
+                    fullFrame = bmp
+                    published = true
+                }
+            }
+            if (!published) return
+            lastFrameAt = SystemClock.uptimeMillis()
+            val rotation = queryRotation(s)
+            val changed = rotation != currentRotation
+            currentRotation = rotation
+            if (changed && VirtualScreenPreview.isActive) {
+                VirtualScreenPreview.updateAspect(logicalAspect(s))
+            }
+            if (VirtualScreenPreview.isActive) emitPreview(bmp)
+        } catch (t: Throwable) {
+            Log.w(TAG, "frame copy failed", t)
+        } finally {
+            image.close()
+        }
+    }
+
+    /**
+     * r13: 直接把 Image 的 RGBA_8888 plane buffer 拷进空闲的整帧 Bitmap（零额外数组、一次拷贝）。
+     * 写入的永远是 [spareFrame]（不是已发布的 [fullFrame]），发布时在锁内交换，截图不会读到写一半的帧。
+     */
+    private fun copyFrame(image: Image, width: Int, height: Int): Bitmap? {
+        val plane = image.planes[0]
+        if (plane.pixelStride != 4) {
+            Log.w(TAG, "unsupported pixel stride ${plane.pixelStride}")
+            return null
+        }
+        val strideWidth = plane.rowStride / plane.pixelStride
+        val buffer = plane.buffer
+        buffer.rewind()
+        if (buffer.remaining() < strideWidth * height * 4) {
+            Log.w(TAG, "frame buffer too small: remaining=${buffer.remaining()}, need=${strideWidth * height * 4}")
+            return null
+        }
+        var dst = synchronized(frameLock) { spareFrame }
+        if (dst == null || dst.width != strideWidth || dst.height != height) {
+            dst = Bitmap.createBitmap(strideWidth, height, Bitmap.Config.ARGB_8888)
+        }
+        dst.copyPixelsFromBuffer(buffer)
+        if (strideWidth == width) return dst
+        // 行对齐有额外 padding 的设备：裁到实际宽度（极少见，仅此路径会新建 Bitmap）
+        val cropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        Canvas(cropped).drawBitmap(dst, 0f, 0f, null)
+        return cropped
+    }
+
+    private fun queryRotation(s: VirtualScreenSession): Int =
+        runCatching { binder?.getDisplayRotation(s.displayId) ?: 0 }.getOrDefault(0)
+
+    private fun logicalSize(s: VirtualScreenSession, rotation: Int): Pair<Int, Int> =
+        if (rotation % 2 == 1) s.height to s.width else s.width to s.height
+
+    private fun logicalAspect(s: VirtualScreenSession): Float {
+        val (w, h) = logicalSize(s, currentRotation)
+        return h.toFloat() / w.toFloat().coerceAtLeast(1f)
+    }
+
+    /** 把系统旋转写入物理缓冲的画面转回应用逻辑坐标（Mika DisplayFrame 移植）。 */
+    private fun drawUpright(src: Bitmap, canvas: Canvas, rotation: Int, dst: Rect, paint: Paint) {
+        val srcW = src.width.toFloat()
+        val srcH = src.height.toFloat()
+        val logicalW = if (rotation % 2 == 1) srcH else srcW
+        val logicalH = if (rotation % 2 == 1) srcW else srcH
+        val srcRect = Rect(0, 0, src.width, src.height)
+        canvas.save()
+        canvas.translate(dst.left.toFloat(), dst.top.toFloat())
+        canvas.scale(dst.width() / logicalW, dst.height() / logicalH)
+        when (rotation) {
+            1 -> { canvas.translate(0f, srcW); canvas.rotate(-90f) }
+            2 -> { canvas.translate(srcW, srcH); canvas.rotate(180f) }
+            3 -> { canvas.translate(srcH, 0f); canvas.rotate(90f) }
+        }
+        canvas.drawBitmap(src, srcRect, srcRect, paint)
+        canvas.restore()
+    }
+
+    /** r13/r15: 复用一组预览位图做缩略图（带序号），旋转后按逻辑方向显示；仅在帧线程调用 */
+    private fun emitPreview(src: Bitmap) = synchronized(previewLock) {
+        val rotation = currentRotation
+        val logicalW = if (rotation % 2 == 1) src.height else src.width
+        val logicalH = if (rotation % 2 == 1) src.width else src.height
+        val minSide = minOf(logicalW, logicalH)
+        val scale = PREVIEW_SHORT_SIDE.toFloat() / minSide
+        val pw: Int
+        val ph: Int
+        if (scale >= 1f) {
+            pw = logicalW
+            ph = logicalH
+        } else {
+            pw = (logicalW * scale).toInt().coerceAtLeast(1)
+            ph = (logicalH * scale).toInt().coerceAtLeast(1)
+        }
+        var bmp = previewBuffers[previewIndex]
+        if (bmp == null || bmp.isRecycled || bmp.width != pw || bmp.height != ph) {
+            bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+            previewBuffers[previewIndex] = bmp
+        }
+        previewDstRect.set(0, 0, pw, ph)
+        val canvas = previewCanvas ?: Canvas().also { previewCanvas = it }
+        canvas.setBitmap(bmp)
+        drawUpright(src, canvas, rotation, previewDstRect, paint)
+        previewIndex = (previewIndex + 1) % PREVIEW_BUFFER_COUNT
+        previewSeq++
+        _preview.value = VirtualScreenFrame(bmp, previewSeq)
+    }
+
+    /** r13: 预览窗重新显示时立刻把当前这一帧补上（静止画面时不必等下一帧） */
+    private fun refreshPreviewNow() {
+        if (!VirtualScreenPreview.isActive) return
+        val src = synchronized(frameLock) { fullFrame } ?: return
+        runCatching { emitPreview(src) }.onFailure { Log.w(TAG, "preview refresh failed", it) }
+    }
+
+    /** r8: shell-side summary of task fates when the display was finished (moved back / closed). */
+    @Volatile
+    var lastFinishSummary: String? = null
+        private set
+
+    suspend fun destroy() {
+        opMutex.withLock { destroyLocked() }
+    }
+
+    private suspend fun destroyLocked() {
+        val s = session
+        session = null
+        sessionToken++
+        if (s != null) {
+            // r8: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
+            // plain release remains the fallback if the shell side cannot inspect/move tasks.
+            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId) }
+                .getOrElse {
+                    runCatching { binder?.releaseDisplay(s.displayId) }
+                    null
+                }
+            runCatching { s.reader.setOnImageAvailableListener(null, null) }
+            runCatching { s.reader.close() }
+        }
+        frameHandler?.removeCallbacksAndMessages(null)
+        frameThread?.quitSafely()
+        frameThread = null
+        frameHandler = null
+        lastFrameAt = 0L
+        lastInputAt = 0L
+        retryUntil = 0L
+        currentRotation = 0
+        lastInspect = null
+        synchronized(frameLock) {
+            fullFrame = null
+            spareFrame = null
+        }
+        _preview.value = null
+        if (VirtualScreenPreview.isActive) {
+            VirtualScreenPreview.hideAwait()
+        }
+    }
+
+    /** Latest full-res frame as PNG; waits for the first frame after creation/launch. */
+    suspend fun screenshot(): Pair<ByteArray, Pair<Int, Int>> = opMutex.withLock {
+        val s = session ?: error("No virtual screen session. Call create first.")
+        runCatching { binder?.pokeDisplay(s.displayId) }
+        val now = SystemClock.uptimeMillis()
+        retryUntil = maxOf(retryUntil, now + 1500L)
+        scheduleFrame()
+        var bmp = synchronized(frameLock) { fullFrame }
+        if (bmp == null) {
+            for (i in 0 until 60) {
+                delay(100)
+                bmp = synchronized(frameLock) { fullFrame }
+                if (bmp != null) break
+            }
+        } else {
+            // r12: 如果刚做完输入/启动动作还没过多久且之后没有新帧，先等一帧新画面（最多 ~1s），
+            // 再多等 120ms 让界面画完，避免并行工具调用或快速截图时拿到动作前的旧画面。
+            val inputAt = lastInputAt
+            if (inputAt > 0 && lastFrameAt < inputAt) {
+                val remaining = 1000L - (SystemClock.uptimeMillis() - inputAt)
+                if (remaining > 0) {
+                    val deadline = SystemClock.uptimeMillis() + remaining
+                    while (SystemClock.uptimeMillis() < deadline && lastFrameAt < inputAt) {
+                        delay(40)
+                    }
+                    if (lastFrameAt >= inputAt) delay(120)
+                    bmp = synchronized(frameLock) { fullFrame } ?: bmp
+                }
+            }
+        }
+        // r13: 在锁内复制一份快照，帧线程之后复用/覆盖旧位图不会影响这次 PNG 编码
+        val snapshot = synchronized(frameLock) { (fullFrame ?: bmp)?.copy(Bitmap.Config.ARGB_8888, false) }
+        val b = snapshot ?: run {
+            val diag = runCatching {
+                requireBinder().exec(
+                    arrayOf(
+                        "sh", "-c",
+                        "dumpsys display | grep -E 'mDisplayId=|state=|uniqueId' | head -30; echo ---; " +
+                            "dumpsys activity activities | grep -E 'displayId=|Hist #' | head -25",
+                    )
+                )
+            }.getOrDefault("")
+            error(
+                "No frame received from the virtual display yet [r10]. The launched app may still be on the main screen " +
+                    "(existing task); try launch again or screenshot after a tap.\n--- diag ---\n$diag"
+            )
+        }
+        try {
+            // r15: 按当前旋转把物理缓冲帧转回应用逻辑方向；截图尺寸与 AI 坐标都是逻辑尺寸
+            val rotation = queryRotation(s).also { currentRotation = it }
+            val upright = if (rotation % 2 == 0 && rotation == 0) b else {
+                val (lw, lh) = logicalSize(s, rotation)
+                runCatching {
+                    Bitmap.createBitmap(lw, lh, Bitmap.Config.ARGB_8888).also { outBmp ->
+                        val canvas = Canvas(outBmp)
+                        // 旋转 180 也走这套；按逻辑尺寸缩放 1:1
+                        val srcW = b.width.toFloat()
+                        val srcH = b.height.toFloat()
+                        canvas.save()
+                        canvas.scale(lw / (if (rotation % 2 == 1) srcH else srcW), lh / (if (rotation % 2 == 1) srcW else srcH))
+                        when (rotation) {
+                            1 -> { canvas.translate(0f, srcW); canvas.rotate(-90f) }
+                            2 -> { canvas.translate(srcW, srcH); canvas.rotate(180f) }
+                            3 -> { canvas.translate(srcH, 0f); canvas.rotate(90f) }
+                        }
+                        canvas.drawBitmap(b, 0f, 0f, paint)
+                        canvas.restore()
+                    }
+                }.getOrDefault(b)
+            }
+            try {
+                val out = ByteArrayOutputStream()
+                upright.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val size = if (upright !== b) {
+                    val (lw, lh) = logicalSize(s, rotation)
+                    lw to lh
+                } else {
+                    s.width to s.height
+                }
+                out.toByteArray() to size
+            } finally {
+                if (upright !== b) upright.recycle()
+            }
+        } finally {
+            b.recycle()
+        }
+    }
+
+    /** r15: 读取当前虚拟屏控件树（副屏读树），并把结果缓存给 tap_node 用 */
+    suspend fun inspectTree(): VirtualScreenTree = opMutex.withLock {
+        val s = requireSession()
+        currentRotation = queryRotation(s)
+        val raw = requireBinder().inspectDisplay(s.displayId)
+        val tree = parseTree(raw, s)
+        lastInspect = tree
+        tree
+    }
+
+    /** r15: 点按最近一次 inspect 里的第 index 个节点中心 */
+    suspend fun tapInspectNode(index: Int): Pair<Boolean, String> {
+        val tree = lastInspect
+        val node = tree?.nodes?.firstOrNull { it.index == index }
+            ?: return false to "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values."
+        val ok = tap(node.cx, node.cy)
+        return ok to if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
+        else "tap injection failed for node #$index"
+    }
+
+    private fun parseTree(raw: String, s: VirtualScreenSession): VirtualScreenTree {
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrElse {
+            error("bad inspect JSON: ${raw.take(200)}")
+        }
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull
+        if (status != "ok") {
+            val code = obj["code"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+            error("inspect failed: $code")
+        }
+        val rotation = obj["rotation"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: currentRotation
+        val nodes = mutableListOf<VirtualScreenNode>()
+        val titles = mutableListOf<String>()
+        var topPackage: String? = null
+        val windows = obj["windows"] as? JsonArray ?: JsonArray(emptyList())
+        for (wEl in windows) {
+            val w = runCatching { wEl.jsonObject }.getOrNull() ?: continue
+            val pkg = w["package"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (topPackage == null && pkg.isNotBlank()) topPackage = pkg
+            val title = w["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (title.isNotBlank() && title !in titles) titles += title
+            val arr = w["nodes"] as? JsonArray ?: continue
+            for (nEl in arr) {
+                val n = runCatching { nEl.jsonObject }.getOrNull() ?: continue
+                fun str(key: String) = n[key]?.jsonPrimitive?.contentOrNull.orEmpty()
+                fun bool(key: String) = n[key]?.jsonPrimitive?.contentOrNull == "true"
+                val b = (n["bounds"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.toIntOrNull() }
+                    ?: listOf(0, 0, 0, 0)
+                val index = str("i").toIntOrNull() ?: continue
+                nodes += VirtualScreenNode(
+                    index = index,
+                    text = str("text"),
+                    desc = str("desc"),
+                    resourceId = str("id"),
+                    className = str("class"),
+                    left = b.getOrElse(0) { 0 },
+                    top = b.getOrElse(1) { 0 },
+                    right = b.getOrElse(2) { 0 },
+                    bottom = b.getOrElse(3) { 0 },
+                    clickable = bool("click"),
+                    longClickable = bool("long_click"),
+                    editable = bool("editable"),
+                    scrollable = bool("scroll"),
+                    checked = n["checked"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull(),
+                    focused = bool("focused"),
+                    enabled = !n.containsKey("enabled") || bool("enabled"),
+                    password = bool("password"),
+                )
+            }
+        }
+        nodes.sortBy { it.index }
+        val truncatedBy = (obj["truncated_by"] as? JsonArray)?.mapNotNull {
+            it.jsonPrimitive.contentOrNull
+        } ?: emptyList()
+        val count = obj["node_count"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: nodes.size
+        return VirtualScreenTree(raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles)
+    }
+
+    /** r12: 记录一次输入/启动动作，截图据此判断是否需要等新帧 */
+    private fun markInput() {
+        val now = SystemClock.uptimeMillis()
+        lastInputAt = now
+        retryUntil = maxOf(retryUntil, now + 1500L)
+        scheduleFrame()
+    }
+
+    private fun requireSession(): VirtualScreenSession =
+        session ?: error("No virtual screen session. Call create first.")
+
+    suspend fun launch(packageName: String): String = opMutex.withLock {
+        val s = requireSession()
+        context.packageManager.getLaunchIntentForPackage(packageName)
+            ?: error("App not installed: $packageName")
+        // r8 (Mika parity): occupancy guard + single-task reuse live shell-side. NEW_TASK only, so an
+        // existing background task reparents here and finishDisplay hands the SAME task back to main.
+        when (val code = requireBinder().startApp(s.displayId, packageName)) {
+            0 -> {
+                s.launchedPackage = packageName
+                markInput()
+                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot."
+            }
+            1 -> "REFUSED: $packageName is currently visible on the user's main screen. " +
+                "Ask the user to switch to another app first, then retry launch (occupancy guard)."
+            2 -> error("No launchable activity for $packageName")
+            else -> error("launch failed on display ${s.displayId} (shell startApp=$code) [r10]")
+        }
+    }
+
+    suspend fun tap(x: Int, y: Int): Boolean = opMutex.withLock {
+        val ok = requireBinder().injectTap(requireSession().displayId, x, y)
+        if (ok) markInput()
+        ok
+    }
+
+    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = opMutex.withLock {
+        val ms = durationMs.coerceIn(50L, 10_000L)
+        val steps = 8
+        val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
+        val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
+        val times = LongArray(steps + 1) { ms * it / steps }
+        val ok = requireBinder().injectStroke(requireSession().displayId, xs, ys, times)
+        if (ok) markInput()
+        ok
+    }
+
+    suspend fun key(keyCode: Int): Boolean = opMutex.withLock {
+        val s = requireSession()
+        val ok = requireBinder().injectKey(s.displayId, keyCode, s.launchedPackage)
+        if (ok) markInput()
+        ok
+    }
+
+    suspend fun text(text: String): Boolean = opMutex.withLock {
+        val s = requireSession()
+        val service = requireBinder()
+        // r13: 纯 ASCII 只走按键注入；注入失败直接报错，不再误走剪贴板粘贴把已打出的前缀重复一遍
+        if (text.all { it.code <= 127 }) {
+            val ok = service.injectText(s.displayId, text, s.launchedPackage)
+            if (ok) markInput()
+            return@withLock ok
+        }
+        // non-ASCII: borrow the clipboard, paste with Ctrl+V, then restore the user's clipboard.
+        // r12: Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val old = runCatching { clipboard.primaryClip }.getOrNull()
+        clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", text))
+        val ok = service.injectCtrlV(s.displayId, s.launchedPackage)
+        if (ok) markInput()
+        delay(800)
+        if (old != null) {
+            runCatching { clipboard.setPrimaryClip(old) }
+        }
+        ok
+    }
+
+    suspend fun showPreview(): Boolean = opMutex.withLock {
+        val s = session ?: return@withLock false
+        currentRotation = queryRotation(s)
+        val aspect = logicalAspect(s)
+        val ok = VirtualScreenPreview.show(context, preview, aspect)
+        if (ok) frameHandler?.post { refreshPreviewNow() }
+        ok
+    }
+
+    suspend fun hidePreview() {
+        opMutex.withLock {
+            VirtualScreenPreview.hideAwait()
+            _preview.value = null
+        }
+    }
+
+    /** r9: live task-stack dump across all displays, works without an active session. */
+    suspend fun listTasks(): String = opMutex.withLock { ensureBinder().listTasks() }
+
+    /** r10: user switch (local tools page). Off = keep screen+preview after the turn. */
+    private val prefs = context.getSharedPreferences("vscreen", Context.MODE_PRIVATE)
+    var autoDestroyEnabled: Boolean
+        get() = prefs.getBoolean("auto_destroy", true)
+        set(value) {
+            prefs.edit().putBoolean("auto_destroy", value).apply()
+        }
+
+    /** Called at assistant turn end: never keep a virtual screen alive between tasks. */
+    suspend fun autoDestroy() {
+        if (!autoDestroyEnabled) {
+            if (session != null) {
+                Log.i(TAG, "turn ended: keeping virtual screen (auto-destroy switch off)")
+            }
+            return
+        }
+        opMutex.withLock {
+            if (session != null) {
+                destroyLocked()
+                Log.i(TAG, "turn ended: auto-destroyed virtual screen; ${lastFinishSummary ?: "no summary"}")
+            }
+        }
+    }
+
+    /** On bind failure, pull recent crash/shizuku lines via Shizuku shell so the error self-diagnoses. */
+    private fun collectLogcat(): String = runCatching {
+        // Shizuku.newProcess is private in api 13.x; reflect it (library class, not hidden framework API)
+        val method = Shizuku::class.java.getDeclaredMethod(
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+        ).apply { isAccessible = true }
+        val process = method.invoke(null, arrayOf("logcat", "-d", "-t", "400"), null, null) as Process
+        // r13: 后台线程排空输出 + 等进程退出（最多 2s），避免子进程卡住时永久阻塞
+        val out = StringBuilder()
+        val drain = Thread {
+            runCatching {
+                process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        synchronized(out) {
+                            if (out.length < 64_000) out.append(buf, 0, n)
+                        }
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        val finished = process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            process.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        drain.join(300)
+        synchronized(out) { out.toString() }.lines().filter {
+            it.contains("AndroidRuntime") || it.contains("FATAL") || it.contains("vscreen") ||
+                it.contains("Shizuku") || it.contains("rikkahub")
+        }.takeLast(14).joinToString("\n")
+    }.getOrDefault("")
+
+    private suspend fun requireBinder(): IVirtualScreen = ensureBinder()
+}

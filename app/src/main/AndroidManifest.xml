@@ -3,6 +3,12 @@
   xmlns:tools="http://schemas.android.com/tools">
 
   <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission
+    android:name="android.permission.WRITE_SETTINGS"
+    tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
   <uses-permission
@@ -21,6 +27,8 @@
     tools:ignore="ProtectedPermissions" />
   <uses-permission android:name="android.permission.READ_CALENDAR" />
   <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+  <!-- MOD r11: 开机后重排闹钟/提醒 -->
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
   <uses-feature
     android:name="android.hardware.camera"
@@ -148,6 +156,53 @@
         android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="local web server for LLM chat UI" />
     </service>
+    <service
+      android:name=".service.PhoneNotificationListener"
+      android:exported="true"
+      android:label="@string/app_name"
+      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+      <intent-filter>
+        <action android:name="android.service.notification.NotificationListenerService" />
+      </intent-filter>
+    </service>
+
+    <receiver
+      android:name=".service.AlarmReceiver"
+      android:exported="false" />
+
+    <!-- MOD r14: 23:30 催睡检查（一次性精确闹钟，到点只判断一次） -->
+    <receiver
+      android:name=".service.CompanionAlarmReceiver"
+      android:exported="false" />
+
+    <!-- MOD r14: 通知栏点按读屏的动作接收器 -->
+    <receiver
+      android:name=".service.ScreenPeekReceiver"
+      android:exported="false" />
+
+    <!-- MOD r15: 技能录制通知栏「完成保存 / 放弃」接收器 -->
+    <receiver
+      android:name=".skill.SkillRecordReceiver"
+      android:exported="false" />
+
+    <!-- MOD r11: 开机/应用更新后重排闹钟与提醒 -->
+    <receiver
+      android:name=".service.BootReceiver"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+      </intent-filter>
+    </receiver>
+
+    <!-- MOD: Shizuku provider, required by the Shizuku API for binder handoff -->
+    <provider
+      android:name="rikka.shizuku.ShizukuProvider"
+      android:authorities="${applicationId}.shizuku"
+      android:multiprocess="false"
+      android:enabled="true"
+      android:exported="true"
+      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
     <provider
       android:name="androidx.core.content.FileProvider"

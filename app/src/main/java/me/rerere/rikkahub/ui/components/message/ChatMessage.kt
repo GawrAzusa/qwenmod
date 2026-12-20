@@ -508,10 +508,7 @@ private fun MessagePartsBlock(
                     }
 
                     is UIMessagePart.Audio -> {
-                        ChatMessageMediaTile(
-                            icon = HugeIcons.MusicNote03,
-                            onClick = { context.openLocalFile(part.url) },
-                        )
+                        ChatMessageAudioBubble(url = part.url)
                     }
 
                     is UIMessagePart.Image -> {

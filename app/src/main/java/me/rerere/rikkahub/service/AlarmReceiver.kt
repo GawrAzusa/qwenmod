@@ -1,0 +1,151 @@
+package me.rerere.rikkahub.service
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import me.rerere.rikkahub.ALARM_CLOCK_NOTIFICATION_CHANNEL_ID
+import me.rerere.rikkahub.ALARM_REMINDER_NOTIFICATION_CHANNEL_ID
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.conversationIntent
+import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
+import me.rerere.rikkahub.data.ai.tools.local.AlarmRegistry
+import me.rerere.rikkahub.data.ai.tools.local.ReminderRepeat
+import me.rerere.rikkahub.data.ai.tools.local.nextDailyTrigger
+import me.rerere.rikkahub.data.ai.tools.local.scheduleAlarmEntry
+
+private const val TAG = "AlarmReceiver"
+
+// 基础提醒通知的 id 偏移：避开聊天完成通知（1）等其它通知 id
+private const val ALARM_NOTIFICATION_ID_BASE = 30000
+
+// r12: 日历事件被改到未来时，至少提前这么多毫秒才算"改期了"（避免几秒内的抖动反复重排）
+private const val CALENDAR_MOVED_SLACK_MS = 60_000L
+
+/**
+ * 闹钟/提醒到点触发：发高优先级通知（alarm 类型用闹钟铃声）。
+ * MOD r11: 额外做三件事——日历伴生提醒先确认事件还在、每日提醒续排下一天、需要时让 AI 在原会话里说话。
+ * MOD r12: 日历事件被改到更晚时把伴生提醒顺延到新时间；每日续排沿用原 id（通知覆盖而不是越堆越多）；
+ * 通知点击直达绑定会话。
+ */
+class AlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getIntExtra("id", -1)
+        if (id < 0) return
+        // r13: 查系统日历、重排闹钟、拿 ChatService 都挪到 IO 线程 + goAsync，避免日历提供者慢时广播主线程 ANR
+        val pendingResult = goAsync()
+        val appContext = context.applicationContext
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                handleAlarm(appContext, intent, id)
+            } catch (t: Throwable) {
+                Log.e(TAG, "handle alarm #$id failed", t)
+            } finally {
+                runCatching { pendingResult.finish() }
+            }
+        }
+    }
+
+    private fun handleAlarm(context: Context, intent: Intent, id: Int) {
+        val entry = AlarmRegistry.find(context, id)
+        val label = entry?.label ?: intent.getStringExtra("label") ?: "提醒"
+        val kind = entry?.kind ?: intent.getStringExtra("kind") ?: "reminder"
+        AlarmRegistry.remove(context, id)
+
+        // r11: 日历伴生提醒——事件在系统日历里被删了就什么都不发；
+        // r12: 事件被改到更晚就顺延伴生提醒，不提前吵用户
+        if (entry?.eventId != null) {
+            when (val lookup = ReminderWake.loadCalendarEvent(context, entry.eventId)) {
+                CalendarEventLookup.Missing -> {
+                    Log.i(TAG, "calendar event #${entry.eventId} deleted, skip alarm #$id")
+                    return
+                }
+
+                is CalendarEventLookup.Found -> {
+                    val desiredAt = ReminderWake.companionTriggerFor(lookup)
+                    if (desiredAt != null && desiredAt > System.currentTimeMillis() + CALENDAR_MOVED_SLACK_MS) {
+                        val moved = entry.copy(triggerAt = desiredAt)
+                        if (scheduleAlarmEntry(context, moved, allowInexactFallback = true)) {
+                            AlarmRegistry.add(context, moved)
+                            Log.i(
+                                TAG,
+                                "calendar event #${entry.eventId} moved to $desiredAt, companion alarm #$id rescheduled",
+                            )
+                            return
+                        }
+                        Log.w(TAG, "failed to reschedule moved calendar alarm #$id, firing now")
+                    }
+                }
+
+                CalendarEventLookup.Unavailable -> Unit
+            }
+        }
+
+        // 基础提醒通知：不依赖网络与模型，先保证提醒本身送达
+        postBaseNotification(context, id, label, kind, entry?.conversationId)
+
+        // r11: 每日重复——先排下一天（失败只记日志，不影响本次提醒）
+        // r12: 复用原 id，PendingIntent 和通知 id 都稳定（第二天覆盖旧通知，不越堆越多）
+        if (entry?.repeat == ReminderRepeat.DAILY) {
+            val nextEntry = entry.copy(
+                triggerAt = nextDailyTrigger(entry.triggerAt, System.currentTimeMillis()),
+            )
+            if (scheduleAlarmEntry(context, nextEntry, allowInexactFallback = true)) {
+                AlarmRegistry.add(context, nextEntry)
+            } else {
+                Log.w(TAG, "failed to reschedule daily alarm #${entry.id}")
+            }
+        }
+
+        // r11: 到点让 AI 在原会话里说话（总闸在 WakePrefs；生成由 ChatService 负责，会自动占前台服务保活）
+        if (entry != null) {
+            runCatching { ReminderWake.wake(context, entry) }
+                .onFailure { Log.e(TAG, "ReminderWake failed for alarm #$id", it) }
+        }
+    }
+
+    private fun postBaseNotification(
+        context: Context,
+        id: Int,
+        label: String,
+        kind: String,
+        conversationId: String?,
+    ) {
+        val notificationManager = NotificationManagerCompat.from(context)
+        if (!notificationManager.areNotificationsEnabled()) return
+
+        // r12: 绑定了会话就点通知直达那个会话，否则回退到打开 App
+        val targetIntent = conversationId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { conversationIntent(context, it) }
+            ?: context.packageManager.getLaunchIntentForPackage(context.packageName)
+        val contentIntent = targetIntent?.let {
+            PendingIntent.getActivity(
+                context,
+                id,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        val builder = NotificationCompat.Builder(
+            context,
+            if (kind == "alarm") ALARM_CLOCK_NOTIFICATION_CHANNEL_ID else ALARM_REMINDER_NOTIFICATION_CHANNEL_ID,
+        )
+            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+            .setContentTitle(label)
+            .setContentText(if (kind == "alarm") "闹钟" else "提醒")
+            .setPriority(if (kind == "alarm") NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
+            .setCategory(if (kind == "alarm") NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+        runCatching { notificationManager.notify(ALARM_NOTIFICATION_ID_BASE + id, builder.build()) }
+    }
+}

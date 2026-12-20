@@ -11,9 +11,14 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.buildPhoneUseTool
 import me.rerere.rikkahub.data.ai.tools.local.phoneUseActionOf
 import me.rerere.rikkahub.phoneuse.PhoneApp
+import me.rerere.rikkahub.phoneuse.PhoneCollectionInfo
+import me.rerere.rikkahub.phoneuse.PhoneCollectionItemInfo
 import me.rerere.rikkahub.phoneuse.PhoneController
 import me.rerere.rikkahub.phoneuse.PhoneElement
+import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
 import me.rerere.rikkahub.phoneuse.PhoneKey
+import me.rerere.rikkahub.phoneuse.PhoneNodeAction
+import me.rerere.rikkahub.phoneuse.PhoneRangeInfo
 import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import org.junit.Assert.assertEquals
@@ -25,16 +30,13 @@ import org.junit.Test
 class PhoneUseToolTest {
     private val manager = PhoneUseManager()
     private val controller = FakeController(manager)
-    private var selfInForeground = false
     private var floatingWindowOn = true
     private var checkedInSystem = false
     private val tool: Tool = buildPhoneUseTool(
-        ownPackageName = "me.rerere.rikkahub",
         manager = manager,
         saveScreenshot = { "file:///screenshot.jpg" },
         isFloatingWindowOn = { floatingWindowOn },
         isCheckedInSystem = { checkedInSystem },
-        isSelfInForeground = { selfInForeground },
     )
 
     private suspend fun call(build: JsonObjectBuilder.() -> Unit): String =
@@ -145,99 +147,27 @@ class PhoneUseToolTest {
     }
 
     @Test
-    fun `refuses to operate while this app is in the foreground except leaving it`() = runTest {
+    fun `all installed apps can be listed and opened`() = runTest {
         manager.attach(controller)
-        selfInForeground = true
-        val error = runCatching {
-            call {
-                put("action", "tap")
-                put("x", 1)
-                put("y", 1)
-            }
-        }.exceptionOrNull()
-        assertTrue(error!!.message!!.contains("foreground"))
-        assertTrue(controller.gestures.isEmpty())
-
-        call {
-            put("action", "press")
-            put("key", "home")
-        }
-        assertEquals(listOf(PhoneKey.HOME), controller.keys)
+        assertTrue(call { put("action", "list_apps") }.contains("Alipay"))
         call {
             put("action", "open_app")
-            put("app", "demo")
+            put("app", "Alipay")
         }
-        assertEquals(listOf("com.demo"), controller.opened)
+        assertEquals(listOf("com.eg.android.AlipayGphone"), controller.opened)
     }
 
     @Test
-    fun `blocked apps cannot be listed or opened`() = runTest {
+    fun `apps that were previously blocked can be observed and operated`() = runTest {
         manager.attach(controller)
-        assertFalse(call { put("action", "list_apps") }.contains("Alipay"))
-        val error = runCatching {
-            call {
-                put("action", "open_app")
-                put("app", "Alipay")
-            }
-        }.exceptionOrNull()
-        assertTrue(error!!.message!!.contains("blocked"))
-        assertTrue(controller.opened.isEmpty())
-    }
-
-    @Test
-    fun `inside a blocked app nothing is read or operated but leaving works`() = runTest {
-        manager.attach(controller)
-        call { put("action", "observe") }
-        // 从别的应用跳转进了支付宝
         controller.visible = listOf("com.eg.android.AlipayGphone")
-        listOf("observe", "screenshot", "tap").forEach { action ->
-            val error = runCatching {
-                call {
-                    put("action", action)
-                    put("element", 0)
-                }
-            }.exceptionOrNull()
-            assertTrue(action, error!!.message!!.contains("blocked"))
-        }
-        assertTrue(controller.gestures.isEmpty())
-
-        // 返回可以用，但结果里不带支付宝界面的内容
-        val output = call {
-            put("action", "press")
-            put("key", "back")
-        }
-        assertEquals(listOf(PhoneKey.BACK), controller.keys)
-        assertTrue(output.contains("blocked"))
-        assertFalse(output.contains("Send"))
-    }
-
-    @Test
-    fun `a blocked app that is visible but not on top still blocks everything`() = runTest {
-        manager.attach(controller)
-        // 分屏或下拉通知栏：最上层是别的应用，支付宝的界面还在屏幕上
-        controller.visible = listOf("com.android.systemui", "com.eg.android.AlipayGphone")
-        listOf("observe", "screenshot", "tap").forEach { action ->
-            val error = runCatching {
-                call {
-                    put("action", action)
-                    put("x", 500)
-                    put("y", 500)
-                }
-            }.exceptionOrNull()
-            assertTrue(action, error!!.message!!.contains("blocked"))
-        }
-        assertTrue(controller.gestures.isEmpty())
-
-        // 操作之后才出现的也不把界面交给模型
-        controller.visible = listOf("com.demo")
-        controller.afterGesture = { controller.visible = listOf("com.demo", "com.eg.android.AlipayGphone") }
-        val output = call {
+        val output = call { put("action", "observe") }
+        assertTrue(output.contains("Elements"))
+        call {
             put("action", "tap")
-            put("x", 500)
-            put("y", 500)
+            put("element", 0)
         }
-        assertTrue(output.contains("blocked"))
-        assertFalse(output.contains("Send"))
+        assertEquals(1, controller.gestures.size)
     }
 
     @Test
@@ -255,10 +185,138 @@ class PhoneUseToolTest {
     }
 
     @Test
+    fun `click uses the node action when supported`() = runTest {
+        manager.attach(controller)
+        call { put("action", "observe") }
+        val output = call {
+            put("action", "click")
+            put("element", 0)
+        }
+        assertEquals(listOf(0 to PhoneNodeAction.CLICK), controller.nodeActions)
+        assertTrue(controller.gestures.isEmpty())
+        assertTrue(output.startsWith("click done."))
+        assertTrue(controller.idleWaits.isNotEmpty())
+    }
+
+    @Test
+    fun `click falls back to a touch when the node rejects the action`() = runTest {
+        manager.attach(controller)
+        controller.nodeActionSucceeds = false
+        call { put("action", "observe") }
+        val output = call {
+            put("action", "click")
+            put("element", 0)
+        }
+        assertEquals(listOf(540f, 1200f, 540f, 1200f), controller.gestures.single())
+        assertTrue(output.startsWith("click (touch fallback) done."))
+    }
+
+    @Test
+    fun `expand reports failure with the current screen when unsupported`() = runTest {
+        manager.attach(controller)
+        controller.nodeActionSucceeds = false
+        call { put("action", "observe") }
+        val output = call {
+            put("action", "expand")
+            put("element", 0)
+        }
+        assertEquals(listOf(0 to PhoneNodeAction.EXPAND), controller.nodeActions)
+        assertTrue(controller.gestures.isEmpty())
+        assertTrue(output.startsWith("expand failed:"))
+        assertTrue(output.contains("App: Demo (com.demo)"))
+    }
+
+    @Test
+    fun `drag holds then moves in two connected segments`() = runTest {
+        manager.attach(controller)
+        call {
+            put("action", "drag")
+            put("x", 250)
+            put("y", 250)
+            put("to_x", 750)
+            put("to_y", 750)
+        }
+        val segments = controller.strokeGestures.single()
+        assertEquals(2, segments.size)
+        val hold = segments[0].strokes.single()
+        assertEquals(1, hold.points.size)
+        assertNear(270f, hold.points.first().x)
+        assertNear(600f, hold.points.first().y)
+        assertEquals(600L, hold.durationMs)
+        val move = segments[1].strokes.single()
+        assertEquals(1, move.points.size)
+        assertNear(810f, move.points.single().x)
+        assertNear(1800f, move.points.single().y)
+    }
+
+    @Test
+    fun `zoom in moves two fingers apart around the screen center`() = runTest {
+        manager.attach(controller)
+        call { put("action", "zoom_in") }
+        val strokes = controller.strokeGestures.single().single().strokes
+        assertEquals(2, strokes.size)
+        val left = strokes[0].points
+        val right = strokes[1].points
+        assertTrue(left.first().x > left.last().x)
+        assertTrue(right.first().x < right.last().x)
+        assertNear(1200f, left.first().y)
+    }
+
+    @Test
+    fun `gesture parses nested multi-finger segments from a json string`() = runTest {
+        manager.attach(controller)
+        call {
+            put("action", "gesture")
+            put(
+                "segments",
+                """[{"duration_ms":300,"strokes":[[[500,800],[500,400]],[[500,850],[500,450]]]}]"""
+            )
+        }
+        val segment = controller.strokeGestures.single().single()
+        assertEquals(2, segment.strokes.size)
+        assertEquals(300L, segment.strokes.first().durationMs)
+        assertNear(540f, segment.strokes[0].points.first().x)
+        assertNear(1920f, segment.strokes[0].points.first().y)
+        assertNear(960f, segment.strokes[0].points.last().y)
+    }
+
+    @Test
+    fun `observe shows extended node attributes`() = runTest {
+        manager.attach(controller)
+        controller.extraElements = listOf(
+            PhoneElement(
+                index = 3,
+                className = "EditText",
+                label = "Volume",
+                resourceId = null,
+                left = 100, top = 300, right = 500, bottom = 360,
+                clickable = false, editable = true, scrollable = false, checked = null, focused = false,
+                enabled = false, selected = true, password = true, inputType = "number", maxLength = 8,
+                stateDescription = "Half", error = "Too short",
+                range = PhoneRangeInfo("percent", 0f, 1f, 0.5f),
+                collection = PhoneCollectionInfo(3, 4, false),
+                collectionItem = PhoneCollectionItemInfo(1, 1, 2, 2, true),
+                actions = listOf("expand", "click"),
+            )
+        )
+        val output = call { put("action", "observe") }
+        assertTrue(
+            output.contains(
+                "[3] EditText \"Volume\" editable password input=number maxlen=8 selected disabled " +
+                    "state=\"Half\" error=\"Too short\" range=0.5/0-1 grid=3x4 row=1 col=2 span=1x2 heading actions=expand"
+            )
+        )
+    }
+
+    @Test
     fun `action name is read from complete input only`() {
         assertEquals("tap", phoneUseActionOf("""{"action":"tap","element":3}"""))
         assertNull(phoneUseActionOf("""{"action":"ta"""))
         assertNull(phoneUseActionOf(""))
+    }
+
+    private fun assertNear(expected: Float, actual: Float) {
+        assertEquals(expected.toDouble(), actual.toDouble(), 0.01)
     }
 
     private class FakeController(private val manager: PhoneUseManager) : PhoneController {
@@ -267,7 +325,12 @@ class PhoneUseToolTest {
         val keys = mutableListOf<PhoneKey>()
         val texts = mutableListOf<Pair<Int?, String>>()
         val opened = mutableListOf<String>()
+        val nodeActions = mutableListOf<Pair<Int, PhoneNodeAction>>()
+        val strokeGestures = mutableListOf<List<PhoneGestureSegment>>()
+        val idleWaits = mutableListOf<Pair<Long, Long>>()
+        var nodeActionSucceeds = true
         var afterGesture: () -> Unit = {}
+        var extraElements: List<PhoneElement> = emptyList()
 
         // 最上层的在前
         var visible = listOf("com.demo")
@@ -285,7 +348,7 @@ class PhoneUseToolTest {
                 element(0, "Button", "Send", 440, 1100, 640, 1300, clickable = true),
                 element(1, "EditText", "Message", 0, 2100, 540, 2220, editable = true, focused = true),
                 element(2, "ImageView", "", 900, 100, 1000, 200, clickable = true, resourceId = "btn_more"),
-            ),
+            ) + extraElements,
             truncated = false,
         )
 
@@ -295,6 +358,22 @@ class PhoneUseToolTest {
             gestures += listOf(fromX, fromY, toX, toY)
             afterGesture()
             actingDuringGesture += manager.acting.value
+            return true
+        }
+
+        override suspend fun strokeGesture(segments: List<PhoneGestureSegment>): Boolean {
+            strokeGestures += segments
+            actingDuringGesture += manager.acting.value
+            return true
+        }
+
+        override suspend fun nodeAction(elementIndex: Int, action: PhoneNodeAction): Boolean {
+            nodeActions += elementIndex to action
+            return nodeActionSucceeds
+        }
+
+        override suspend fun awaitUiIdle(quietMs: Long, timeoutMs: Long): Boolean {
+            idleWaits += quietMs to timeoutMs
             return true
         }
 

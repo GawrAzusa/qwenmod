@@ -1,16 +1,14 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -25,8 +23,12 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.phoneuse.PhoneController
 import me.rerere.rikkahub.phoneuse.PhoneElement
+import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
 import me.rerere.rikkahub.phoneuse.PhoneKey
+import me.rerere.rikkahub.phoneuse.PhoneNodeAction
+import me.rerere.rikkahub.phoneuse.PhonePoint
 import me.rerere.rikkahub.phoneuse.PhoneScreen
+import me.rerere.rikkahub.phoneuse.PhoneStroke
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 
 const val PHONE_USE_TOOL_NAME = "phone_use"
@@ -40,36 +42,33 @@ private const val OVERLAY_HIDE_MS = 120L
 // 操作之后等界面稳定再读屏幕，结果直接带回新界面，省掉模型再调一次 observe
 private const val SETTLE_MS = 800L
 private const val OPEN_APP_SETTLE_MS = 1500L
+// 固定等待之后再等界面安静下来，避免动画/加载还没结束时抓到旧界面
+// r12: 必须大于无障碍配置的 notificationTimeout(500ms)，否则事件被节流在队列里时会被误判为"已安静"
+private const val SETTLE_QUIET_MS = 650L
+private const val SETTLE_MAX_EXTRA_MS = 1500L
 private const val TAP_MS = 60L
 private const val LONG_PRESS_MS = 700L
 private const val SWIPE_MS = 350L
+private const val ZOOM_MS = 400L
+private const val DRAG_HOLD_MS = 600L
+private const val DRAG_MOVE_MS = 450L
 private const val SCREENSHOT_MAX_SIDE = 1568
 
 // 应用刚被拉起时系统还在绑定无障碍服务，稍等一下再判定服务没在运行
 private const val SERVICE_CONNECT_WAIT_MS = 2000L
 
-/**
- * 不允许 AI 操作的应用：支付和银行类
- * 不能打开，从别的应用跳转进去后也不能读屏和操作，只能返回或回到桌面
- */
-internal val PHONE_USE_BLOCKED_APPS = setOf(
-    "com.eg.android.AlipayGphone", // 支付宝
-    "com.unionpay", // 云闪付
-    "com.tencent.mm", // 微信
-    "com.paypal.android.p2pmobile", // PayPal
-    "com.google.android.apps.walletnfcrel", // Google Wallet
-    "com.google.android.apps.nbu.paisa.user", // Google Pay
-    "com.icbc", // 工商银行
-    "com.chinamworld.main", // 建设银行
-    "com.android.bankabc", // 农业银行
-    "com.chinamworld.bocmbci", // 中国银行
-    "com.bankcomm.Bankcomm", // 交通银行
-    "cmb.pb", // 招商银行
-    "com.yitong.mbank.psbc", // 邮储银行
-)
+private const val MAX_GESTURE_FINGERS = 10
+private const val MAX_GESTURE_SEGMENTS = 20
+private const val MAX_GESTURE_POINTS_PER_STROKE = 200
+private const val DEFAULT_GESTURE_DURATION_MS = 400.0
+
+// 列表里只额外标出这些不常见的节点动作，click/scroll/set_text 已经由 clickable/scrollable/editable 表达
+private val EXTRA_NODE_ACTIONS = setOf("long_click", "expand", "collapse", "select", "clear_selection", "dismiss")
 
 private val ACTIONS = listOf(
     "observe", "screenshot", "tap", "long_press", "swipe", "scroll", "type", "press", "open_app", "list_apps", "wait",
+    "click", "long_click", "scroll_forward", "scroll_backward", "expand", "collapse", "select", "dismiss",
+    "zoom_in", "zoom_out", "drag", "gesture",
 )
 
 /** 悬浮窗和通知里显示当前在做哪个动作；参数还在流式输出时解析不出来，返回 null */
@@ -78,38 +77,36 @@ fun phoneUseActionOf(input: String): String? = runCatching {
 }.getOrNull()
 
 /**
- * [saveScreenshot] 把 JPEG 存成聊天文件并返回地址；[isSelfInForeground] 判断本应用是否在前台，单测里替换。
+ * [saveScreenshot] 把 JPEG 存成聊天文件并返回地址。
  * [isCheckedInSystem] 是系统无障碍设置里有没有勾选，用来区分「没开」和「开了但被系统停掉」。
  */
 internal fun buildPhoneUseTool(
-    ownPackageName: String,
     manager: PhoneUseManager,
     saveScreenshot: (ByteArray) -> String,
     isFloatingWindowOn: () -> Boolean,
     isCheckedInSystem: () -> Boolean,
-    isSelfInForeground: suspend () -> Boolean = ::isAppInForeground,
 ): Tool {
     val session = PhoneUseSession(
-        ownPackageName,
         manager,
         saveScreenshot,
         isFloatingWindowOn,
         isCheckedInSystem,
-        isSelfInForeground,
     )
     return Tool(
         name = PHONE_USE_TOOL_NAME,
         description = """
             Operate the user's Android phone: read the screen, tap, swipe, type and open apps.
             Workflow: open_app (or press home) first, then observe to get the on-screen elements, then act.
+            Each element line shows flags: clickable, editable, scrollable, selected, disabled, password, state, error,
+            range, grid/row/col and extra node actions. Prefer node actions (click, long_click, scroll_forward,
+            scroll_backward, expand, collapse, select, dismiss) on 'element'; they are more reliable than coordinates.
+            Touch gestures: tap, long_press, swipe, scroll, drag (press-hold then drag for drag and drop),
+            zoom_in / zoom_out (two-finger pinch) and gesture (custom multi-finger, multi-step paths).
             Every action that changes the screen returns the new element list, so you rarely need to call observe again.
             Prefer targeting elements by their index from the latest element list; indexes are only valid for that list.
             Coordinates are on a $GRID x $GRID grid: (0,0) is the top-left of the screen and ($GRID,$GRID) the bottom-right,
             in both the element list and screenshots.
             Use screenshot only when the element list is not enough (images, canvas, games, custom views).
-            This app itself cannot be operated; leave it with open_app or press home before acting.
-            Payment and banking apps are blocked: you cannot open, read or operate them. If a task ends up in one,
-            press back or home and tell the user to finish that step themselves.
             Stop and ask the user before irreversible steps such as paying, sending messages or deleting data,
             unless they already told you to do exactly that.
         """.trimIndent().replace("\n", " "),
@@ -127,7 +124,12 @@ internal fun buildPhoneUseTool(
                                 "scroll: scroll the content in 'direction', optionally inside 'element'. " +
                                 "type: replace the text of an input field ('element', or the focused field) with 'text'. " +
                                 "press: press 'key'. open_app: launch an app by 'app' (name or package). " +
-                                "list_apps: list installed apps. wait: wait 'seconds' for loading."
+                                "list_apps: list installed apps. wait: wait 'seconds' for loading. " +
+                                "click / long_click / scroll_forward / scroll_backward / expand / collapse / select / dismiss: " +
+                                "run that accessibility action on 'element' (click and long_click fall back to touch). " +
+                                "zoom_in / zoom_out: two-finger pinch around 'element' or 'x','y' (default screen center). " +
+                                "drag: press and hold 'element' or 'x','y' for 'hold_ms', then drag to 'to_x','to_y'. " +
+                                "gesture: custom multi-finger, multi-step gesture described by 'segments'."
                         )
                     })
                     put("element", buildJsonObject {
@@ -157,6 +159,37 @@ internal fun buildPhoneUseTool(
                         put("description", "App name or package name for open_app")
                     })
                     put("seconds", buildJsonObject { put("type", "number"); put("description", "For wait, up to 10") })
+                    put("hold_ms", buildJsonObject {
+                        put("type", "number")
+                        put("description", "For drag: how long to hold before dragging, default $DRAG_HOLD_MS, 100-3000")
+                    })
+                    put("segments", buildJsonObject {
+                        put("type", "array")
+                        put(
+                            "description",
+                            "For gesture: steps executed in order without lifting fingers. Each step is an object with " +
+                                "'duration_ms' and 'strokes': each stroke is one finger's list of [x,y] grid points; " +
+                                "an empty stroke [] holds that finger still. All steps need the same number of strokes. " +
+                                "Example two-finger swipe: [{\"duration_ms\":400,\"strokes\":[[[500,800],[500,300]],[[500,850],[500,350]]]}]"
+                        )
+                        put("items", buildJsonObject {
+                            put("type", "object")
+                            put("properties", buildJsonObject {
+                                put("duration_ms", buildJsonObject { put("type", "number") })
+                                put("strokes", buildJsonObject {
+                                    put("type", "array")
+                                    put("items", buildJsonObject {
+                                        put("type", "array")
+                                        put("items", buildJsonObject {
+                                            put("type", "array")
+                                            put("items", buildJsonObject { put("type", "number") })
+                                        })
+                                    })
+                                })
+                            })
+                            put("required", buildJsonArray { add("strokes") })
+                        })
+                    })
                 },
                 required = listOf("action"),
             )
@@ -165,17 +198,11 @@ internal fun buildPhoneUseTool(
     )
 }
 
-private suspend fun isAppInForeground(): Boolean = withContext(Dispatchers.Main) {
-    ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-}
-
 private class PhoneUseSession(
-    private val ownPackageName: String,
     private val manager: PhoneUseManager,
     private val saveScreenshot: (ByteArray) -> String,
     private val isFloatingWindowOn: () -> Boolean,
     private val isCheckedInSystem: () -> Boolean,
-    private val isSelfInForeground: suspend () -> Boolean,
 ) {
     // 模型可能一次发出多个调用，手势和元素编号都依赖顺序
     private val mutex = Mutex()
@@ -185,13 +212,13 @@ private class PhoneUseSession(
 
     private suspend fun awaitController(): PhoneController {
         check(isCheckedInSystem()) {
-            "Phone Use is not enabled. Ask the user to turn on \"RikkaHub Phone Use\" in the system accessibility settings."
+            "Phone Use is not enabled. Ask the user to turn on \"千问大小姐 Phone Use\" in the system accessibility settings."
         }
         return withTimeoutOrNull(SERVICE_CONNECT_WAIT_MS) { manager.controller.filterNotNull().first() } ?: error(
-            "\"RikkaHub Phone Use\" is on in the system accessibility settings, but the system has stopped the service " +
+            "\"千问大小姐 Phone Use\" is on in the system accessibility settings, but the system has stopped the service " +
                 "(some phones do this when the app is swiped away from recent apps) and will not restart it by itself. " +
                 "Ask the user to turn it off and on again in the accessibility settings. To keep it from happening again, " +
-                "they can lock RikkaHub in recent apps and allow it to auto-start."
+                "they can lock 千问大小姐 in recent apps and allow it to auto-start."
         )
     }
 
@@ -205,46 +232,34 @@ private class PhoneUseSession(
         when (val action = params.string("action") ?: error("action is required")) {
             "list_apps" -> text(
                 controller.listApps()
-                    .filterNot { it.packageName in PHONE_USE_BLOCKED_APPS }
                     .joinToString("\n") { "${it.label} (${it.packageName})" }
             )
 
             "open_app" -> {
                 val app = resolveApp(controller, params.string("app") ?: error("app is required"))
-                check(app.packageName != ownPackageName) { "This app itself cannot be operated." }
-                check(app.packageName !in PHONE_USE_BLOCKED_APPS) {
-                    "${app.label} is blocked for safety. Tell the user to do this step themselves."
-                }
                 check(controller.openApp(app.packageName)) { "Failed to open ${app.label}" }
                 delay(OPEN_APP_SETTLE_MS)
+                controller.awaitUiIdle(SETTLE_QUIET_MS, SETTLE_MAX_EXTRA_MS)
                 text("Opened ${app.label}.\n" + describeCurrent(controller))
             }
 
             "wait" -> {
                 delay(((params.number("seconds") ?: 2.0).coerceIn(0.5, 10.0) * 1000).toLong())
+                controller.awaitUiIdle(SETTLE_QUIET_MS, SETTLE_MAX_EXTRA_MS)
                 text(describeCurrent(controller))
             }
 
             "press" -> {
                 val key = params.string("key")?.let { name -> PhoneKey.entries.find { it.name.equals(name, true) } }
                     ?: error("key must be one of ${PhoneKey.entries.joinToString { it.name.lowercase() }}")
-                when (key) {
-                    // 回到桌面是离开本应用和被禁应用的办法
-                    PhoneKey.HOME -> {}
-                    // 返回也能离开被禁的应用，但本应用在前台时会落在本应用上
-                    PhoneKey.BACK -> ensureNotSelf()
-                    else -> ensureOperable(controller)
-                }
                 act(controller, "press ${key.name.lowercase()}") { controller.pressKey(key) }
             }
 
             "observe" -> {
-                ensureOperable(controller)
                 text(describeCurrent(controller))
             }
 
             "screenshot" -> {
-                ensureOperable(controller)
                 val screen = capture(controller)
                 val bytes = hidingOverlays { controller.screenshot(SCREENSHOT_MAX_SIDE) }
                 listOf(
@@ -257,14 +272,12 @@ private class PhoneUseSession(
             }
 
             "tap", "long_press" -> {
-                ensureOperable(controller)
                 val (x, y) = targetPoint(controller, params)
                 val duration = if (action == "tap") TAP_MS else LONG_PRESS_MS
                 act(controller, action) { controller.gesture(x, y, x, y, duration) }
             }
 
             "swipe" -> {
-                ensureOperable(controller)
                 val screen = lastScreen ?: capture(controller)
                 val (fromX, fromY) = targetPoint(controller, params)
                 val toX = screen.gridToX(params.number("to_x") ?: error("to_x is required"))
@@ -273,7 +286,6 @@ private class PhoneUseSession(
             }
 
             "scroll" -> {
-                ensureOperable(controller)
                 val screen = lastScreen ?: capture(controller)
                 val area = params.int("element")?.let { screen.element(it) }
                 val left = area?.left ?: 0
@@ -296,13 +308,70 @@ private class PhoneUseSession(
             }
 
             "type" -> {
-                ensureOperable(controller)
                 val input = params.string("text") ?: error("text is required")
                 val element = params.int("element")?.also { (lastScreen ?: capture(controller)).element(it) }
                 act(controller, action) {
                     controller.setText(element, input) &&
                         (params.boolean("submit") != true || controller.pressKey(PhoneKey.ENTER))
                 }
+            }
+
+            "click", "long_click", "scroll_forward", "scroll_backward", "expand", "collapse", "select", "dismiss" -> {
+                val index = params.int("element") ?: error("element is required for $action")
+                val element = (lastScreen ?: capture(controller)).element(index)
+                val nodeAction = PhoneNodeAction.entries.first { it.name.equals(action, ignoreCase = true) }
+                if (controller.nodeAction(index, nodeAction)) {
+                    // 有些应用执行节点动作后界面异步变化，短等一下再抓界面
+                    settleAndDescribe(controller, action)
+                } else if (action == "click" || action == "long_click") {
+                    val x = (element.left + element.right) / 2f
+                    val y = (element.top + element.bottom) / 2f
+                    val duration = if (action == "click") TAP_MS else LONG_PRESS_MS
+                    act(controller, "$action (touch fallback)") { controller.gesture(x, y, x, y, duration) }
+                } else {
+                    text(
+                        "$action failed: element $index (${element.className}) did not accept the accessibility action. " +
+                            "Try 'scroll'/'swipe' or pick another element.\n" + describeCurrent(controller)
+                    )
+                }
+            }
+
+            "zoom_in", "zoom_out" -> {
+                val screen = lastScreen ?: capture(controller)
+                val (centerX, centerY) = screen.focusPoint(params)
+                val small = minOf(screen.width, screen.height) * 0.08f
+                val large = minOf(screen.width, screen.height) * 0.22f
+                val (startRadius, endRadius) = if (action == "zoom_in") small to large else large to small
+                val maxX = screen.width.toFloat()
+                val cy = centerY.coerceIn(0f, screen.height.toFloat())
+                fun finger(sign: Float) = PhoneStroke(
+                    points = listOf(
+                        PhonePoint((centerX + sign * startRadius).coerceIn(0f, maxX), cy),
+                        PhonePoint((centerX + sign * endRadius).coerceIn(0f, maxX), cy),
+                    ),
+                    durationMs = ZOOM_MS,
+                )
+                val segments = listOf(PhoneGestureSegment(listOf(finger(-1f), finger(1f))))
+                act(controller, action) { controller.strokeGesture(segments) }
+            }
+
+            "drag" -> {
+                val screen = lastScreen ?: capture(controller)
+                val (fromX, fromY) = targetPoint(controller, params)
+                val toX = screen.gridToX(params.number("to_x") ?: error("to_x is required"))
+                val toY = screen.gridToY(params.number("to_y") ?: error("to_y is required"))
+                val holdMs = (params.number("hold_ms") ?: DRAG_HOLD_MS.toDouble()).coerceIn(100.0, 3000.0).toLong()
+                val segments = listOf(
+                    PhoneGestureSegment(listOf(PhoneStroke(listOf(PhonePoint(fromX, fromY)), holdMs))),
+                    PhoneGestureSegment(listOf(PhoneStroke(listOf(PhonePoint(toX, toY)), DRAG_MOVE_MS))),
+                )
+                act(controller, action) { controller.strokeGesture(segments) }
+            }
+
+            "gesture" -> {
+                val screen = lastScreen ?: capture(controller)
+                val segments = parseGestureSegments(params, screen)
+                act(controller, action) { controller.strokeGesture(segments) }
             }
 
             else -> error("unknown action: $action, must be one of $ACTIONS")
@@ -319,7 +388,13 @@ private class PhoneUseSession(
         if (!done) {
             return text("$name failed: the system rejected it. Observe the screen and try another way.")
         }
+        return settleAndDescribe(controller, name)
+    }
+
+    /** 动作成功后等界面稳定，返回带新界面的结果 */
+    private suspend fun settleAndDescribe(controller: PhoneController, name: String): List<UIMessagePart> {
         delay(SETTLE_MS)
+        controller.awaitUiIdle(SETTLE_QUIET_MS, SETTLE_MAX_EXTRA_MS)
         return text("$name done.\n" + describeCurrent(controller))
     }
 
@@ -336,31 +411,11 @@ private class PhoneUseSession(
     private suspend fun capture(controller: PhoneController): PhoneScreen =
         controller.captureScreen().also { lastScreen = it }
 
-    // 本应用在前台时不操作：模型不能替用户点自己的工具审批，也不该改动应用设置
-    private suspend fun ensureNotSelf() {
-        check(!isSelfInForeground()) {
-            "This app is in the foreground and cannot be operated. Use open_app or press home first."
-        }
-    }
-
-    // 每次操作前都看一眼屏幕上有谁：被禁的应用可能是从别的应用跳转进来的（比如购物应用拉起支付）。
-    // 要看所有可见窗口：分屏或下拉通知栏时最上层是别的应用，被禁应用的界面照样会被读到、点到、截进图里
-    private suspend fun ensureOperable(controller: PhoneController) {
-        ensureNotSelf()
-        controller.visiblePackages().blocked()?.let { error(blockedMessage(it)) }
-    }
-
-    /** 读取并描述当前界面；到了被禁的应用里不把界面内容交给模型 */
+    /** 读取并描述当前界面 */
     private suspend fun describeCurrent(controller: PhoneController): String {
         val screen = capture(controller)
-        return screen.packages.blocked()?.let(::blockedMessage) ?: describe(screen)
+        return describe(screen)
     }
-
-    private fun Set<String>.blocked(): String? = firstOrNull { it in PHONE_USE_BLOCKED_APPS }
-
-    private fun blockedMessage(packageName: String) =
-        "$packageName is now on screen and is blocked for safety: you cannot read or operate anything " +
-            "while it is visible. Press back or home, and tell the user to finish this step themselves."
 
     private suspend fun targetPoint(controller: PhoneController, params: JsonObject): Pair<Float, Float> {
         val screen = lastScreen ?: capture(controller)
@@ -385,6 +440,69 @@ private fun text(text: String) = listOf(UIMessagePart.Text(text))
 
 private fun PhoneScreen.element(index: Int): PhoneElement =
     elements.getOrNull(index) ?: error("Element $index is not in the latest element list. Observe the screen again.")
+
+/** 缩放等手势的落点：'element' 的中心，或网格 'x','y'，都没给时用屏幕中心 */
+private fun PhoneScreen.focusPoint(params: JsonObject): Pair<Float, Float> {
+    params.int("element")?.let { index ->
+        val element = element(index)
+        return (element.left + element.right) / 2f to (element.top + element.bottom) / 2f
+    }
+    val x = params.number("x")
+    val y = params.number("y")
+    if (x == null && y == null) return width / 2f to height / 2f
+    if (x == null || y == null) error("x and y must be given together")
+    return gridToX(x) to gridToY(y)
+}
+
+/** 解析 gesture 动作的 segments：每段手指数量相同，第一段每根手指至少一个点，后续段空数组表示停住不动 */
+private fun parseGestureSegments(params: JsonObject, screen: PhoneScreen): List<PhoneGestureSegment> {
+    val rawSegments = params.array("segments") ?: error("segments is required for gesture")
+    require(rawSegments.isNotEmpty()) { "segments must not be empty" }
+    require(rawSegments.size <= MAX_GESTURE_SEGMENTS) { "Too many segments (max $MAX_GESTURE_SEGMENTS)" }
+    val segments = rawSegments.mapIndexed { segIndex, rawSegment ->
+        val segment = rawSegment as? JsonObject
+            ?: error("Segment $segIndex must be an object like {\"duration_ms\":400,\"strokes\":[...]}")
+        val durationMs = (segment.number("duration_ms") ?: DEFAULT_GESTURE_DURATION_MS)
+            .coerceIn(10.0, 10_000.0).toLong()
+        val rawStrokes = segment.array("strokes") ?: error("Segment $segIndex needs 'strokes'")
+        val strokes = rawStrokes.mapIndexed { strokeIndex, rawStroke ->
+            val rawPoints = rawStroke as? JsonArray
+                ?: error("Segment $segIndex stroke $strokeIndex must be a list of [x,y] points")
+            require(rawPoints.size <= MAX_GESTURE_POINTS_PER_STROKE) {
+                "Segment $segIndex stroke $strokeIndex has too many points (max $MAX_GESTURE_POINTS_PER_STROKE)"
+            }
+            val points = rawPoints.mapIndexed { pointIndex, rawPoint ->
+                val pair = rawPoint as? JsonArray
+                    ?: error("Segment $segIndex stroke $strokeIndex point $pointIndex must be [x,y]")
+                if (pair.size != 2) error("Segment $segIndex stroke $strokeIndex point $pointIndex must be [x,y]")
+                val x = pair[0].gridNumber(segIndex, strokeIndex, pointIndex)
+                val y = pair[1].gridNumber(segIndex, strokeIndex, pointIndex)
+                PhonePoint(screen.gridToX(x), screen.gridToY(y))
+            }
+            PhoneStroke(points = points, durationMs = durationMs)
+        }
+        PhoneGestureSegment(strokes)
+    }
+    val fingers = segments.first().strokes.size
+    require(fingers in 1..MAX_GESTURE_FINGERS) { "gesture needs 1-$MAX_GESTURE_FINGERS strokes per segment" }
+    require(segments.all { it.strokes.size == fingers }) { "Every segment must have the same number of strokes" }
+    require(segments.first().strokes.all { it.points.isNotEmpty() }) {
+        "The first segment needs at least one point in every stroke"
+    }
+    return segments
+}
+
+private fun JsonElement.gridNumber(seg: Int, stroke: Int, point: Int): Double =
+    (this as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+        ?: error("Segment $seg stroke $stroke point $point needs numeric coordinates")
+
+// 模型有时把数组也写成 JSON 字符串，两种都接受
+private fun JsonObject.array(key: String): JsonArray? {
+    val element = this[key] ?: return null
+    if (element is JsonArray) return element
+    val content = (element as? JsonPrimitive)?.contentOrNull ?: return null
+    return runCatching { Json.parseToJsonElement(content) as? JsonArray }.getOrNull()
+}
 
 private fun PhoneScreen.gridToX(value: Double) = (value.coerceIn(0.0, GRID.toDouble()) / GRID * width).toFloat()
 
@@ -414,15 +532,43 @@ internal fun describe(screen: PhoneScreen): String = buildString {
         }
         if (element.clickable) append(" clickable")
         if (element.editable) append(" editable")
+        if (element.password) append(" password")
+        element.inputType?.takeIf { it != "password" || !element.password }?.let { append(" input=$it") }
+        element.maxLength?.let { append(" maxlen=$it") }
         if (element.scrollable) append(" scrollable")
         element.checked?.let { append(if (it) " checked" else " unchecked") }
+        if (element.selected) append(" selected")
         if (element.focused) append(" focused")
+        if (!element.enabled) append(" disabled")
+        element.stateDescription?.let { append(" state=\"${it.oneLine()}\"") }
+        element.error?.let { append(" error=\"${it.oneLine()}\"") }
+        element.range?.let { range ->
+            append(" range=${formatNumber(range.current)}/${formatNumber(range.min)}-${formatNumber(range.max)}")
+        }
+        element.collection?.let { collection ->
+            if (collection.rowCount > 0 || collection.columnCount > 0) {
+                append(" grid=${collection.rowCount}x${collection.columnCount}")
+            }
+        }
+        element.collectionItem?.let { item ->
+            append(" row=${item.row} col=${item.column}")
+            if (item.rowSpan > 1 || item.columnSpan > 1) append(" span=${item.rowSpan}x${item.columnSpan}")
+            if (item.heading) append(" heading")
+        }
+        val extraActions = element.actions.filter { it in EXTRA_NODE_ACTIONS }
+        if (extraActions.isNotEmpty()) append(" actions=${extraActions.joinToString(",")}")
         val x = (element.left + element.right) / 2 * GRID / screen.width.coerceAtLeast(1)
         val y = (element.top + element.bottom) / 2 * GRID / screen.height.coerceAtLeast(1)
         appendLine(" @($x,$y)")
     }
     if (screen.truncated) append("More elements were omitted; scroll or take a screenshot to see the rest.")
 }.trimEnd()
+
+private fun String.oneLine(): String =
+    replace('\n', ' ').trim().let { if (it.length > 40) it.take(40) + "…" else it }
+
+private fun formatNumber(value: Float): String =
+    if (value == value.toInt().toFloat()) value.toInt().toString() else value.toString()
 
 // 模型有时把数字写成字符串，按内容解析
 private fun JsonObject.string(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull

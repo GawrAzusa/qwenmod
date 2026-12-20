@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.quickstart
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,8 +18,12 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -39,6 +47,7 @@ import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.tts.provider.TTSProviderSetting
 import androidx.compose.ui.res.stringResource
+import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 
 // 必要步骤只有提供商和默认模型，搜索和语音都有不用配置就能用的默认服务
 private const val REQUIRED_STEPS = 2
@@ -47,6 +56,14 @@ private const val REQUIRED_STEPS = 2
 internal fun QuickStartGeneralTab(vm: QuickStartVM) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
+    val context = LocalContext.current
+    val copyCommand: (String) -> Unit = { command ->
+        runCatching {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            clipboard?.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.quick_start_page_hidden_commands), command))
+            Toast.makeText(context, context.getString(R.string.quick_start_page_command_copied, command), Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val readyProviders = settings.providers.filter { it.enabled && it.models.isNotEmpty() }
     val providerReady = readyProviders.isNotEmpty()
@@ -183,6 +200,58 @@ internal fun QuickStartGeneralTab(vm: QuickStartVM) {
                 )
             }
         }
+
+        // MOD r15: 需要“对 AI 说”才会触发的玩法速查；点右侧「复制」直接抄走近义词句
+        CardGroup(title = { Text(stringResource(R.string.quick_start_page_hidden_commands)) }) {
+            commandItem(
+                title = R.string.quick_start_cmd_skill_record_title,
+                description = R.string.quick_start_cmd_skill_record_desc,
+                command = R.string.quick_start_cmd_skill_record,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_skill_replay_title,
+                description = R.string.quick_start_cmd_skill_replay_desc,
+                command = R.string.quick_start_cmd_skill_replay,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_skill_manage_title,
+                description = R.string.quick_start_cmd_skill_manage_desc,
+                command = R.string.quick_start_cmd_skill_manage,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_screen_peek_title,
+                description = R.string.quick_start_cmd_screen_peek_desc,
+                command = R.string.quick_start_cmd_screen_peek,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_morning_voice_title,
+                description = R.string.quick_start_cmd_morning_voice_desc,
+                command = R.string.quick_start_cmd_morning_voice,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_daily_photo_title,
+                description = R.string.quick_start_cmd_daily_photo_desc,
+                command = R.string.quick_start_cmd_daily_photo,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_virtual_screen_title,
+                description = R.string.quick_start_cmd_virtual_screen_desc,
+                command = R.string.quick_start_cmd_virtual_screen,
+                onCopy = copyCommand,
+            )
+            commandItem(
+                title = R.string.quick_start_cmd_interrupt_title,
+                description = R.string.quick_start_cmd_interrupt_desc,
+                command = R.string.quick_start_cmd_interrupt,
+                onCopy = copyCommand,
+            )
+        }
     }
 
     ModelListSheet(state = chatModelState) { vm.setDefaultChatModel(it) }
@@ -233,6 +302,46 @@ private fun CurrentServiceRow(current: String, onClick: () -> Unit) {
 private fun currentSearchServiceName(settings: Settings): String =
     settings.searchServices.getOrNull(settings.searchServiceSelected)?.displayName
         ?: stringResource(R.string.quick_start_page_not_selected)
+
+private fun CardGroupScope.commandItem(
+    @StringRes title: Int,
+    @StringRes description: Int,
+    @StringRes command: Int,
+    onCopy: (String) -> Unit,
+) = formItem(
+    headlineContent = {
+        Text(text = stringResource(title), style = MaterialTheme.typography.titleMediumEmphasized)
+    },
+    supportingContent = {
+        Text(
+            text = stringResource(description),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    },
+    trailingContent = {
+        val text = stringResource(command)
+        TextButton(onClick = { onCopy(text) }) {
+            Text(stringResource(R.string.quick_start_page_copy))
+        }
+    },
+) {
+    val text = stringResource(command)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = "“$text”",
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
 
 @Composable
 private fun currentTTSName(settings: Settings): String = when (val provider = settings.getSelectedTTSProvider()) {

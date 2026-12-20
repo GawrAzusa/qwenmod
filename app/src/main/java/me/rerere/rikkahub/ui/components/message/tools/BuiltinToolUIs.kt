@@ -95,7 +95,7 @@ import java.time.format.DateTimeFormatter
  */
 class MemoryFileToolUI(override val toolName: String) : ToolUIRenderer {
     override fun icon(context: ToolUIContext): ImageVector = when (toolName) {
-        MemoryToolNames.READ, MemoryToolNames.LIST -> HugeIcons.Book02
+        MemoryToolNames.READ, MemoryToolNames.LIST, MemoryToolNames.SEARCH -> HugeIcons.Book02
         MemoryToolNames.DELETE -> HugeIcons.Eraser
         else -> HugeIcons.QuillWrite01
     }
@@ -173,6 +173,7 @@ class MemoryFileToolUI(override val toolName: String) : ToolUIRenderer {
             MemoryToolNames.APPEND,
             MemoryToolNames.DELETE,
             MemoryToolNames.LIST,
+            MemoryToolNames.SEARCH,
         ).map(::MemoryFileToolUI)
     }
 }
@@ -182,6 +183,7 @@ class MemoryFileToolUI(override val toolName: String) : ToolUIRenderer {
 internal fun memoryToolTitle(toolName: String, arguments: JsonElement?): String? = when (toolName) {
     MemoryToolNames.READ -> stringResource(R.string.chat_message_tool_read_memory)
     MemoryToolNames.LIST -> stringResource(R.string.chat_message_tool_list_memory)
+    MemoryToolNames.SEARCH -> stringResource(R.string.chat_message_tool_search_memory)
     MemoryToolNames.WRITE -> if (arguments.getStringContent("if_version") == MemoryRepository.NEW_FILE_VERSION) {
         stringResource(R.string.chat_message_tool_create_memory)
     } else {

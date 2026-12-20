@@ -1,0 +1,212 @@
+package me.rerere.rikkahub.data.ai.tools.local
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.vscreen.VirtualScreenManager
+
+/**
+ * MOD 3.4.3: background virtual screen. The AI operates apps on an invisible secondary display
+ * (created through Shizuku, shell uid) while the user keeps using the main screen unaffected.
+ * Vision-driven loop: screenshot -> read coordinates -> tap/swipe/key/text -> screenshot ...
+ * Display/input recipes ported from Mika (Apache-2.0, github.com/wangzan101/Mika).
+ */
+internal fun buildVirtualScreenTool(
+    manager: VirtualScreenManager,
+    saveScreenshot: (ByteArray) -> String,
+): Tool = Tool(
+    name = "virtual_screen",
+    description = """
+        Operate Android apps on an INVISIBLE background virtual display while the user keeps using
+        the phone normally on the main screen. Requires Shizuku (activated and permission granted).
+        Workflow (tree-first): create -> launch(package_name) -> inspect (accessibility node tree with
+        index i and bounds) -> tap_node(index) / tap(x,y) -> inspect again ...; use screenshot when
+        the tree has no target or for visual checks. Tree inspect is faster and more reliable than
+        guessing pixel coordinates from screenshots, and supports typing/reading text/labels.
+        Coordinates are pixels of the CURRENT virtual screen image (see screenshot size), NOT the main
+        screen. The virtual screen follows app orientation automatically: when an app switches to
+        landscape, screenshots/tree/bounds/input all use the rotated logical size, and the preview
+        window aspect follows too.
+        launch REFUSES while the app is visible on the user's main screen (occupancy guard): ask the
+        user to switch away first, then retry. At destroy / turn end the app tasks are moved to the
+        BACK of the main screen and kept in recents, so the user opening the app afterwards continues
+        the AI's page; only the display itself is released.
+        A floating preview window shows the virtual screen live (preview_on/preview_off);
+        drag to move, pinch to resize, double-tap to toggle size, long-press to hide.
+        The virtual screen is AUTO-DESTROYED when the assistant turn ends: create a fresh one per task.
+        Always destroy the virtual screen when done to free GPU/memory.
+        Diagnostics: action=tasks dumps every task on every display (display/task/pkg/visible/top)
+        without needing a session; status also carries last_finish_summary (task fates at last destroy).
+        The local-tools settings page has an "auto-destroy at turn end" switch: when off, the screen
+        and preview stay alive after the turn so the user can keep viewing/operating in the preview;
+        create() always rebuilds (destroying the previous screen first).
+        create defaults (width/height/dpi omitted) match the MAIN display metrics, so moving tasks
+        back to the main screen does not trigger app configuration-change restarts.
+    """.trimIndent().replace("\n", " "),
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("action", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "enum", JsonArray(
+                            listOf(
+                                "status", "create", "launch", "screenshot", "inspect",
+                                "tap", "tap_node", "swipe", "key", "text", "destroy",
+                                "preview_on", "preview_off", "tasks",
+                            ).map { JsonPrimitive(it) }
+                        )
+                    )
+                })
+                put("package_name", buildJsonObject { put("type", "string") })
+                put("x", buildJsonObject { put("type", "integer") })
+                put("y", buildJsonObject { put("type", "integer") })
+                put("index", buildJsonObject { put("type", "integer") })
+                put("x1", buildJsonObject { put("type", "integer") })
+                put("y1", buildJsonObject { put("type", "integer") })
+                put("x2", buildJsonObject { put("type", "integer") })
+                put("y2", buildJsonObject { put("type", "integer") })
+                put("duration_ms", buildJsonObject { put("type", "integer") })
+                put("key_code", buildJsonObject { put("type", "integer") })
+                put("text", buildJsonObject { put("type", "string") })
+                put("width", buildJsonObject { put("type", "integer") })
+                put("height", buildJsonObject { put("type", "integer") })
+                put("dpi", buildJsonObject { put("type", "integer") })
+            },
+            required = listOf("action")
+        )
+    },
+    execute = { args ->
+        val json = args.jsonObject
+        fun text(value: String) = listOf(UIMessagePart.Text(value))
+        fun err(value: String) = text(buildJsonObject { put("error", value) }.toString())
+        fun int(name: String): Int? = json[name]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        try {
+            when (val action = json["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")) {
+                "status" -> {
+                    val s = manager.refresh()
+                    val session = manager.session
+                    text(
+                        buildJsonObject {
+                            put("build", "r10")
+                            put("last_finish_summary", manager.lastFinishSummary ?: "")
+                            put("auto_destroy", manager.autoDestroyEnabled)
+                            put("shizuku_installed", s.installed)
+                            put("shizuku_running", s.running)
+                            put("shizuku_granted", s.granted)
+                            put("virtual_screen_active", session != null)
+                            if (session != null) {
+                                put("display_id", session.displayId)
+                                put("size", "${session.width}x${session.height}")
+                                put("foreground_app", session.launchedPackage ?: "")
+                            }
+                        }.toString()
+                    )
+                }
+
+                "create" -> {
+                    val s = manager.create(int("width") ?: 0, int("height") ?: 0, int("dpi") ?: 0)
+                    val preview = manager.showPreview()
+                    text(
+                        "Virtual screen created: displayId=${s.displayId}, ${s.width}x${s.height}. " +
+                            "Floating preview window: ${if (preview) "ON (top-right)" else "off (overlay permission missing or window add failed)"}. " +
+                            "The user's main screen is unaffected. Next: launch an app, then screenshot."
+                    )
+                }
+
+                "launch" -> {
+                    val pkg = json["package_name"]?.jsonPrimitive?.contentOrNull
+                        ?: return@Tool err("package_name is required for launch")
+                    val out = manager.launch(pkg)
+                    text(out)
+                }
+
+                "screenshot" -> {
+                    val (png, size) = manager.screenshot()
+                    listOf(
+                        UIMessagePart.Image(url = saveScreenshot(png)),
+                        UIMessagePart.Text(
+                            "Virtual screen screenshot, ${size.first}x${size.second} pixels. " +
+                                "Use these pixel coordinates for tap/swipe (origin top-left)."
+                        ),
+                    )
+                }
+
+                "inspect" -> {
+                    val tree = manager.inspectTree()
+                    text(
+                        tree.raw + "\n\n(hint: use tap_node with index i from this tree; " +
+                            "root_package=${tree.packageName.orEmpty()}, rotation=${tree.rotation}. " +
+                            "Password fields hide text. If the tree has no usable node, fall back to screenshot.)"
+                    )
+                }
+
+                "tap_node" -> {
+                    val index = int("index") ?: return@Tool err("index is required for tap_node (call inspect first)")
+                    val (ok, msg) = manager.tapInspectNode(index)
+                    if (ok) text(msg) else err(msg)
+                }
+
+                "tap" -> {
+                    val x = int("x") ?: return@Tool err("x is required for tap")
+                    val y = int("y") ?: return@Tool err("y is required for tap")
+                    if (manager.tap(x, y)) text("Tapped ($x, $y)") else err("tap injection failed")
+                }
+
+                "swipe" -> {
+                    val x1 = int("x1") ?: return@Tool err("x1 is required for swipe")
+                    val y1 = int("y1") ?: return@Tool err("y1 is required for swipe")
+                    val x2 = int("x2") ?: return@Tool err("x2 is required for swipe")
+                    val y2 = int("y2") ?: return@Tool err("y2 is required for swipe")
+                    val ms = (int("duration_ms") ?: 300).toLong()
+                    if (manager.swipe(x1, y1, x2, y2, ms)) {
+                        text("Swiped ($x1,$y1)->($x2,$y2) in ${ms}ms")
+                    } else {
+                        err("swipe injection failed")
+                    }
+                }
+
+                "key" -> {
+                    val code = int("key_code") ?: return@Tool err("key_code is required for key")
+                    if (manager.key(code)) text("Key $code sent (4=BACK, 3=HOME, 66=ENTER)") else err("key injection failed")
+                }
+
+                "text" -> {
+                    val t = json["text"]?.jsonPrimitive?.contentOrNull ?: return@Tool err("text is required")
+                    if (manager.text(t)) text("Text sent to the focused field") else err("text input failed; tap a text field first")
+                }
+
+                "destroy" -> {
+                    manager.destroy()
+                    text(
+                        "Virtual screen released. " + (manager.lastFinishSummary ?: "") +
+                            " Moved apps stay in the main screen's recents: the user can open them to continue the AI's page."
+                    )
+                }
+
+                "preview_on" -> {
+                    if (manager.showPreview()) text("Floating preview ON") else err("preview failed: grant display-over-other-apps (overlay) permission and try again")
+                }
+
+                "preview_off" -> {
+                    manager.hidePreview()
+                    text("Floating preview OFF")
+                }
+
+                "tasks" -> text(manager.listTasks())
+
+                else -> err("unknown action: $action")
+            }
+        } catch (t: Throwable) {
+            err(t.message ?: t.javaClass.simpleName)
+        }
+    },
+)

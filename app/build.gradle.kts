@@ -9,8 +9,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.google.services)
-    alias(libs.plugins.firebase.crashlytics)
     alias(libs.plugins.baselineprofile)
 }
 
@@ -22,18 +20,20 @@ android {
         }
     }
 
+    lint {
+        // 本地自签 release 构建关闭 lintVital，避免 4G 内存云主机在 lint 阶段 OOM
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
     defaultConfig {
         applicationId = "me.rerere.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 202
-        versionName = "3.4.0"
+        versionCode = 205
+        versionName = "3.4.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
     }
 
     splits {
@@ -43,8 +43,8 @@ android {
             val isBuildingBundle = gradle.startParameter.taskNames.any { it.lowercase().contains("bundle") }
             isEnable = !isBuildingBundle
             reset()
-            include("arm64-v8a", "x86_64")
-            isUniversalApk = true
+            include("arm64-v8a")
+            isUniversalApk = false
         }
     }
 
@@ -75,9 +75,15 @@ android {
 
     buildTypes {
         release {
+            // 自签名 release 与官方签名不同，加 .mod 后缀才能和官方版共存安装
+            applicationIdSuffix = ".mod"
             signingConfig = signingConfigs.getByName("release")
             optimization {
                 enable = true
+                // MOD 3.4.3: 虚拟屏/Shizuku 反射路径保活（AGP9 新 DSL，替代 proguardFiles）
+                keepRules {
+                    files.add(project.file("vscreen-keep.pro"))
+                }
             }
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
@@ -88,18 +94,13 @@ android {
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
         }
     }
-    // 按分发渠道区分：github 是 GitHub Release / 每日构建的 APK，play 是上架 Google Play 的 AAB
-    // 两个渠道共用同一个 applicationId，Play 版不能自更新，相关入口通过 BuildConfig.IS_PLAY_STORE 关闭
+    // 只保留 github 渠道：没有上架 Google Play 的 play 渠道
     flavorDimensions += "distribution"
     productFlavors {
         create("github") {
             dimension = "distribution"
             isDefault = true
             buildConfigField("boolean", "IS_PLAY_STORE", "false")
-        }
-        create("play") {
-            dimension = "distribution"
-            buildConfigField("boolean", "IS_PLAY_STORE", "true")
         }
     }
     compileOptions {
@@ -109,6 +110,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
     sourceSets {
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
@@ -163,8 +165,8 @@ composeCompiler {
 }
 
 tasks.register("buildAll") {
-    dependsOn("assembleGithubRelease", "bundlePlayRelease")
-    description = "Build GitHub APK and Play AAB"
+    dependsOn("assembleGithubRelease")
+    description = "Build GitHub release APK"
 }
 
 ksp {
@@ -193,6 +195,9 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configu
 
 dependencies {
     implementation(libs.quickjs)
+    // MOD 3.4.3: Shizuku API for the background virtual screen (shell-uid UserService)
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.process)
@@ -220,11 +225,6 @@ dependencies {
     implementation(libs.androidx.navigation3.ui)
     implementation(libs.androidx.lifecycle.viewmodel.navigation3)
     implementation(libs.androidx.material3.adaptive.navigation3)
-
-    // Firebase
-    implementation(platform(libs.firebase.bom))
-    implementation(libs.firebase.analytics)
-    implementation(libs.firebase.crashlytics)
 
     // DataStore
     implementation(libs.androidx.datastore.preferences)

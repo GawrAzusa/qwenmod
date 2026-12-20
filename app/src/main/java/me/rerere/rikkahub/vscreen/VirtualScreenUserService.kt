@@ -1,0 +1,613 @@
+package me.rerere.rikkahub.vscreen
+
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.util.Log
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.os.Build
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "VscreenService"
+
+/**
+ * MOD: runs inside a Shizuku UserService process (shell uid, or root when Shizuku runs as root).
+ * Creates an invisible virtual display and injects input targeted at it, so the AI can operate
+ * apps on a background screen while the user keeps using the main screen.
+ * Recipes ported from Mika (Apache-2.0, github.com/wangzan101/Mika): display flags, fullscreen
+ * windowing mode, IME policy, InputManager injection with displayId + targeted-uid fallbacks.
+ */
+@androidx.annotation.Keep
+class VirtualScreenUserService @androidx.annotation.Keep constructor(
+    @Suppress("UNUSED_PARAMETER") ignored: Context?,
+) : IVirtualScreen.Stub() {
+    init {
+        ensureMainLooper()
+    }
+
+    @androidx.annotation.Keep
+    constructor() : this(null)
+
+    // shell-uid process: report com.android.shell so system services accept our calls (Mika/scrcpy pattern)
+    private val context: Context = ShellContext.create()
+    private val displays = HashMap<Int, VirtualDisplay>()
+    // r15: 方向同步（Mika DisplayOrientationWatch 移植）
+    @Volatile private var orientationWatch: DisplayOrientationWatch? = null
+    private val requestedOrientations = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    private val displayManager: DisplayManager by lazy {
+        // getSystemService would bind the system context (package/uid mismatch); construct with ShellContext
+        runCatching {
+            DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
+                .apply { isAccessible = true }.newInstance(context)
+        }.getOrElse {
+            context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        }
+    }
+
+    private fun ensureMainLooper() {
+        if (Looper.getMainLooper() == null) {
+            @Suppress("DEPRECATION")
+            Looper.prepareMainLooper()
+        }
+    }
+
+    // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (some are hidden constants)
+    private val flagPublic = 1 shl 0
+    private val flagOwnContentOnly = 1 shl 3
+    private val flagSupportsTouch = 1 shl 6
+    private val flagRotatesWithContent = 1 shl 7
+    private val flagDestroyContentOnRemoval = 1 shl 8
+    private val flagTrusted = 1 shl 10
+    private val flagOwnDisplayGroup = 1 shl 11
+    private val flagAlwaysUnlocked = 1 shl 12
+    private val flagTouchFeedbackDisabled = 1 shl 13
+    private val flagOwnFocus = 1 shl 14
+    private val flagStealTopFocusDisabled = 1 shl 16
+
+    private fun displayFlags(trusted: Boolean): Int {
+        var flags = flagPublic or flagOwnContentOnly or flagSupportsTouch or
+            flagRotatesWithContent or flagDestroyContentOnRemoval
+        if (Build.VERSION.SDK_INT >= 33) {
+            flags = flags or flagTouchFeedbackDisabled
+            if (trusted) flags = flags or flagTrusted or flagOwnDisplayGroup or flagAlwaysUnlocked
+        }
+        if (Build.VERSION.SDK_INT >= 34 && trusted) {
+            flags = flags or flagOwnFocus or flagStealTopFocusDisabled
+        }
+        return flags
+    }
+
+    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+        // let non-security exceptions propagate across binder so the client sees the real cause
+        return try {
+            buildDisplay(surface, width, height, dpi, trusted = true)
+        } catch (t: SecurityException) {
+            // some ROMs deny ADD_TRUSTED_DISPLAY to shell: retry without trusted-only flags
+            buildDisplay(surface, width, height, dpi, trusted = false)
+        }
+    }
+
+    private fun buildDisplay(surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean): Int {
+        val vd = displayManager.createVirtualDisplay(
+            "qianwen-vscreen", width, height, dpi, surface, displayFlags(trusted)
+        )
+        val id = vd.display.displayId
+        synchronized(displays) { displays[id] = vd }
+        setFullscreenWindowingMode(id)
+        ensureOrientationWatch()
+        setImePolicy(id)
+        pokeDisplay(id)
+        return id
+    }
+
+    override fun releaseDisplay(displayId: Int) {
+        synchronized(displays) { displays.remove(displayId) }?.release()
+        val empty = synchronized(displays) { displays.isEmpty() }
+        if (empty) closeOrientationWatch()
+    }
+
+    override fun getDisplayRotation(displayId: Int): Int =
+        runCatching { displayManager.getDisplay(displayId)?.rotation ?: 0 }.getOrDefault(0)
+
+    override fun inspectDisplay(displayId: Int): String {
+        if (!ownDisplay(displayId)) {
+            return "{\"status\":\"error\",\"code\":\"unknown_display\"}"
+        }
+        return ScreenInspect.inspect(displayId, getDisplayRotation(displayId))
+    }
+
+    private fun ensureOrientationWatch() {
+        if (Build.VERSION.SDK_INT < 34 || synchronized(displays) { orientationWatch != null }) return
+        val watch = runCatching {
+            DisplayOrientationWatch(
+                taskManager = taskManager,
+                active = { synchronized(displays) { displays.isNotEmpty() } },
+                onRequestedOrientation = { taskId, orientation -> requestedOrientations[taskId] = orientation },
+                onTaskRemoved = { taskId -> requestedOrientations.remove(taskId) },
+                sync = ::syncDisplayOrientations,
+            )
+        }.onFailure { Log.w(TAG, "display orientation watcher unavailable", it) }.getOrNull() ?: return
+        val spare = synchronized(displays) {
+            if (orientationWatch == null && displays.isNotEmpty()) {
+                orientationWatch = watch
+                null
+            } else {
+                watch
+            }
+        }
+        spare?.close()
+    }
+
+    private fun closeOrientationWatch() {
+        val watch = synchronized(displays) { orientationWatch.also { orientationWatch = null } }
+        runCatching { watch?.close() }
+        requestedOrientations.clear()
+    }
+
+    /**
+     * Ported from Mika ShellDisplayOps.syncDisplayOrientations:
+     * 按各屏最上面任务的应用窗口比例纠正虚拟屏方向（只改自己创建的屏）。
+     */
+    @SuppressLint("PrivateApi")
+    private fun syncDisplayOrientations() {
+        val ours = synchronized(displays) { displays.toMap() }
+        if (ours.isEmpty()) return
+        val top = try {
+            tasksOn(-1).groupBy { taskInfo.getField("displayId").getInt(it) }
+        } catch (t: Throwable) {
+            Log.w(TAG, "orientation sync list tasks failed", t)
+            return
+        }
+        for ((id, vd) in ours) runCatching {
+            val task = top[id]?.firstOrNull() ?: return@runCatching
+            val taskId = taskInfo.getField("taskId").getInt(task)
+            val compat = runCatching { taskInfo.getField("appCompatTaskInfo").get(task) }.getOrNull() ?: task
+            val cls = compat.javaClass
+            if (runCatching { cls.getField("topActivityBoundsLetterboxed").getBoolean(compat) }
+                    .getOrDefault(true).not()) return@runCatching
+            val width = runCatching { cls.getField("topActivityLetterboxWidth").getInt(compat) }.getOrDefault(0)
+            val height = runCatching { cls.getField("topActivityLetterboxHeight").getInt(compat) }.getOrDefault(0)
+            val display = runCatching { displayManager.getDisplay(id) }.getOrNull() ?: return@runCatching
+            val mode = display.mode
+            val rotation = DisplayOrientation.rotation(
+                mode.physicalWidth,
+                mode.physicalHeight,
+                display.rotation,
+                width,
+                height,
+                requestedOrientations[taskId] ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            ) ?: return@runCatching
+            if (!ownDisplay(id)) return@runCatching
+            val ok = runCatching {
+                val wm = Class.forName("android.view.WindowManagerGlobal")
+                    .getMethod("getWindowManagerService").invoke(null)!!
+                val method = wm.javaClass.methods.first { it.name == "freezeDisplayRotation" }
+                if (method.parameterTypes.size == 3) method.invoke(wm, id, rotation, "qianwen")
+                else method.invoke(wm, id, rotation)
+            }.isSuccess
+            if (!ok) exec(arrayOf("wm", "user-rotation", "-d", "$id", "lock", "$rotation"))
+            Log.i(TAG, "display $id orientation synced -> $rotation (task=$taskId ${width}x$height)")
+        }.onFailure { Log.w(TAG, "orientation sync failed on display $id", it) }
+    }
+
+    /** Keep the virtual display awake (Mika DisplayAwake equivalent): userActivity on its display id. */
+    override fun pokeDisplay(displayId: Int) {
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            pm.javaClass.getMethod(
+                "userActivity", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+            ).invoke(pm, displayId, SystemClock.uptimeMillis(), 0, 0)
+        }
+    }
+
+    private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
+
+    @SuppressLint("PrivateApi")
+    private fun setFullscreenWindowingMode(displayId: Int) {
+        runCatching {
+            val wm = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)!!
+            wm.javaClass.getMethod("setWindowingMode", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(wm, displayId, 1) // WINDOWING_MODE_FULLSCREEN
+        }.onFailure {
+            exec(arrayOf("wm", "set-display-windowing-mode", "-d", "$displayId", "1"))
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun setImePolicy(displayId: Int) {
+        runCatching {
+            val wm = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)!!
+            // DISPLAY_IME_POLICY_LOCAL: IME shows on the virtual display, not on the user's main screen
+            wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(wm, displayId, 0)
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun inputManager(): Any = runCatching {
+        Class.forName("android.hardware.input.InputManagerGlobal").getMethod("getInstance").invoke(null)
+    }.getOrNull() ?: Class.forName("android.hardware.input.InputManager").getMethod("getInstance").invoke(null)!!
+
+    private fun inject(event: InputEvent, displayId: Int, mode: Int, targetUid: Int? = null): Boolean = try {
+        pokeDisplay(displayId)
+        event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType).invoke(event, displayId)
+        val manager = inputManager()
+        if (targetUid != null && Build.VERSION.SDK_INT >= 33) {
+            try {
+                manager.javaClass.getMethod(
+                    "injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+                ).invoke(manager, event, mode, targetUid) as Boolean
+            } catch (e: NoSuchMethodException) {
+                manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .invoke(manager, event, mode) as Boolean
+            }
+        } else {
+            manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                .invoke(manager, event, mode) as Boolean
+        }
+    } catch (t: Throwable) {
+        false
+    }
+
+    private fun targetUid(packageName: String?): Int? {
+        if (Build.VERSION.SDK_INT < 33 || packageName.isNullOrEmpty()) return null
+        return runCatching { context.packageManager.getPackageUid(packageName, 0) }.getOrNull()?.takeIf { it >= 0 }
+    }
+
+    override fun injectTap(displayId: Int, x: Int, y: Int): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x.toFloat(), y.toFloat(), 0)
+        val up = MotionEvent.obtain(now, now + 50, MotionEvent.ACTION_UP, x.toFloat(), y.toFloat(), 0)
+        return try {
+            down.source = InputDevice.SOURCE_TOUCHSCREEN
+            up.source = InputDevice.SOURCE_TOUCHSCREEN
+            if (!inject(down, displayId, 0)) {
+                exec(arrayOf("input", "-d", "$displayId", "tap", "$x", "$y")).startsWith("exit=0")
+            } else {
+                val upOk = inject(up, displayId, 0)
+                // r13: UP 注入失败时补发 CANCEL，避免虚拟屏留下一直按住的指针
+                if (!upOk) injectCancel(displayId, now, SystemClock.uptimeMillis(), x.toFloat(), y.toFloat())
+                upOk
+            }
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    private fun injectCancel(displayId: Int, downTime: Long, eventTime: Long, x: Float, y: Float) {
+        val cancel = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_CANCEL, x, y, 0)
+        try {
+            cancel.source = InputDevice.SOURCE_TOUCHSCREEN
+            inject(cancel, displayId, 0)
+        } finally {
+            cancel.recycle()
+        }
+    }
+
+    override fun injectStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val n = times.size
+        if (n < 2 || n > 1024 || xs.size != n || ys.size != n || times[0] != 0L || times.last() > 10_000L) return false
+        val down = SystemClock.uptimeMillis()
+        fun event(i: Int, action: Int): MotionEvent {
+            val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            val coords = MotionEvent.PointerCoords().apply {
+                x = xs[i].toFloat(); y = ys[i].toFloat(); pressure = 1f; size = 1f
+            }
+            return MotionEvent.obtain(
+                down, down + times[i], action, 1, arrayOf(props), arrayOf(coords),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+            )
+        }
+        fun send(i: Int, action: Int): Boolean {
+            val wait = down + times[i] - SystemClock.uptimeMillis()
+            if (wait > 0) SystemClock.sleep(wait)
+            val e = event(i, action)
+            return try { inject(e, displayId, 0) } finally { e.recycle() }
+        }
+        if (!send(0, MotionEvent.ACTION_DOWN)) {
+            return exec(
+                arrayOf("input", "-d", "$displayId", "swipe", "${xs[0]}", "${ys[0]}", "${xs[n - 1]}", "${ys[n - 1]}", "${times.last()}")
+            ).startsWith("exit=0")
+        }
+        for (i in 1 until n - 1) send(i, MotionEvent.ACTION_MOVE)
+        val upOk = send(n - 1, MotionEvent.ACTION_UP)
+        if (!upOk) injectCancel(displayId, down, SystemClock.uptimeMillis(), xs[n - 1].toFloat(), ys[n - 1].toFloat())
+        return upOk
+    }
+
+    override fun injectKey(displayId: Int, keyCode: Int, packageName: String?): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val uid = targetUid(packageName)
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        // keys route by input focus: target the launched app's uid so BACK reaches the virtual screen
+        if (!inject(down, displayId, 1, uid)) {
+            return exec(arrayOf("input", "-d", "$displayId", "keyevent", "$keyCode")).startsWith("exit=0")
+        }
+        if (inject(KeyEvent.changeAction(down, KeyEvent.ACTION_UP), displayId, 1, uid)) return true
+        // r13: 用新的 KeyEvent 重试一次 UP，不要复用已经注入过的事件对象
+        return inject(KeyEvent.changeAction(down, KeyEvent.ACTION_UP), displayId, 1, uid)
+    }
+
+    override fun injectCtrlV(displayId: Int, packageName: String?): Boolean {
+        if (!ownDisplay(displayId)) return false
+        val uid = targetUid(packageName)
+        val now = SystemClock.uptimeMillis()
+        val meta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        fun event(code: Int, action: Int, modifiers: Int) = KeyEvent(
+            now, SystemClock.uptimeMillis(), action, code, 0, modifiers, -1, 0, 0, InputDevice.SOURCE_KEYBOARD
+        )
+        var ctrlDown = false
+        return try {
+            if (!inject(event(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.ACTION_DOWN, 0), displayId, 1, uid)) return false
+            ctrlDown = true
+            if (!inject(event(KeyEvent.KEYCODE_V, KeyEvent.ACTION_DOWN, meta), displayId, 1, uid)) return false
+            inject(event(KeyEvent.KEYCODE_V, KeyEvent.ACTION_UP, meta), displayId, 1, uid)
+        } finally {
+            if (ctrlDown) inject(event(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.ACTION_UP, 0), displayId, 1, uid)
+        }
+    }
+
+    override fun injectText(displayId: Int, text: String, packageName: String?): Boolean {
+        if (!ownDisplay(displayId)) return false
+        if (text.any { it.code > 127 }) return false // non-ASCII handled app-side via clipboard paste
+        val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray())
+            ?: return false
+        if (events.isEmpty()) return false
+        val uid = targetUid(packageName)
+        for (event in events) {
+            event.source = InputDevice.SOURCE_KEYBOARD
+            if (!inject(event, displayId, 2, uid)) return false
+        }
+        return true
+    }
+
+    // ---- r8: task-level launch + move-back to main (Mika ShellLaunchOps/ShellTaskOps parity) ----
+
+    private val taskManager: Any by lazy {
+        Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
+    }
+    private val taskInfo: Class<*> by lazy { Class.forName("android.app.TaskInfo") }
+    private val wctClass: Class<*> by lazy { Class.forName("android.window.WindowContainerTransaction") }
+
+    /** IActivityTaskManager.getTasks; API33+ has a displayId overload, older: filter by TaskInfo.displayId. */
+    private fun tasksOn(displayId: Int): List<Any> {
+        val methods = taskManager.javaClass.methods.filter { it.name == "getTasks" }
+        val withDisplay = methods.firstOrNull { it.parameterTypes.size == 4 }
+        val rows = (
+            if (withDisplay != null) withDisplay.invoke(taskManager, 64, false, false, displayId)
+            else methods.first { it.parameterTypes.size == 3 }.invoke(taskManager, 64, false, false)
+            ) as List<*>
+        val displayField = taskInfo.getField("displayId")
+        val all = rows.filterNotNull()
+        if (displayId < 0) return all
+        return all.filter { displayField.getInt(it) == displayId }
+    }
+
+    private fun packagesOf(row: Any): List<String> =
+        listOf("topActivity", "baseActivity").mapNotNull {
+            runCatching { (taskInfo.getField(it).get(row) as? ComponentName)?.packageName }.getOrNull()
+        }.distinct()
+
+    private fun taskToken(row: Any): Any? = runCatching { taskInfo.getField("token").get(row) }.getOrNull()
+
+    /** The package has a visible task on the main screen: the user is using it, never disturb. */
+    private fun inUseOnMainScreen(packageName: String): Boolean {
+        val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull()
+        return tasksOn(0).withIndex().any { (index, row) ->
+            packageName in packagesOf(row) && (visibleField?.getBoolean(row) ?: (index == 0))
+        }
+    }
+
+    /** WindowContainerTransaction via IWindowOrganizerController.applyTransaction (Mika transact). */
+    private fun transact(build: (Any) -> Unit): Boolean = try {
+        val wct = wctClass.getConstructor().newInstance()
+        build(wct)
+        val controller = taskManager.javaClass.getMethod("getWindowOrganizerController").invoke(taskManager)!!
+        controller.javaClass.methods.first { it.name == "applyTransaction" && it.parameterTypes.size == 1 }
+            .invoke(controller, wct)
+        true
+    } catch (t: Throwable) {
+        false
+    }
+
+    private fun wctCall(wct: Any, method: String, token: Any, flag: Boolean) {
+        wctClass.getMethod(method, IBinder::class.java, Boolean::class.javaPrimitiveType).invoke(wct, token, flag)
+    }
+
+    /** IActivityTaskManager.moveRootTaskToDisplay; fallback am display move-stack (same call). */
+    private fun moveRoot(taskId: Int, displayId: Int): Boolean = try {
+        taskManager.javaClass.getMethod(
+            "moveRootTaskToDisplay", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(taskManager, taskId, displayId)
+        true
+    } catch (t: Throwable) {
+        exec(arrayOf("am", "display", "move-stack", "$taskId", "$displayId")).startsWith("exit=0")
+    }
+
+    /**
+     * Mika keepBehind: hide the task, move it to the main display (system always puts it on top,
+     * hidden means no focus / no pause of the user's foreground app), then reorder to back and
+     * unhide in ONE transaction. The task stays in recents: opening the app resumes the AI's page.
+     * r9: if the WCT hide path is unavailable on this ROM, fall back to a PLAIN move so the task
+     * still survives (it pops to front once) instead of dying with the display.
+     * Returns kept / moved_plain / closed.
+     */
+    private fun keepBehind(row: Any): String {
+        val id = taskInfo.getField("taskId").getInt(row)
+        val token = taskToken(row)
+        val hidden = token != null && transact { w -> wctCall(w, "setHidden", token, true) }
+        if (!moveRoot(id, 0)) {
+            if (hidden) transact { w -> wctCall(w, "setHidden", token!!, false) }
+            return "closed"
+        }
+        if (hidden) {
+            val placed = transact { w ->
+                wctCall(w, "reorder", token!!, false)
+                wctCall(w, "setHidden", token, false)
+            }
+            if (!placed) transact { w -> wctCall(w, "setHidden", token!!, false) }
+            return "kept"
+        }
+        if (token != null) transact { w -> wctCall(w, "reorder", token, false) }
+        return "moved_plain"
+    }
+
+    /** r9: after moving, make sure the task really settled at the back of the main screen. */
+    private fun settleBehind(ids: List<Int>) {
+        val idField = taskInfo.getField("taskId")
+        val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull()
+        repeat(3) {
+            val front = tasksOn(0).filter { row ->
+                idField.getInt(row) in ids && (visibleField?.getBoolean(row) ?: false)
+            }
+            if (front.isEmpty()) return
+            for (row in front) {
+                taskToken(row)?.let { t -> transact { w -> wctCall(w, "reorder", t, false) } }
+            }
+            SystemClock.sleep(300)
+        }
+    }
+
+    override fun startApp(displayId: Int, packageName: String): Int {
+        if (!ownDisplay(displayId)) return 3
+        return try {
+            if (inUseOnMainScreen(packageName)) return 1
+            // unhide tasks a previous finish left hidden on main (Mika resumeKept equivalent)
+            for (row in tasksOn(0)) {
+                if (packageName in packagesOf(row)) {
+                    taskToken(row)?.let { t -> transact { w -> wctCall(w, "setHidden", t, false) } }
+                }
+            }
+            val component = context.packageManager.getLaunchIntentForPackage(packageName)?.component ?: return 2
+            // NEW_TASK only (no MULTIPLE_TASK): an existing background task reparents to this display,
+            // so there is exactly one task and finishDisplay can hand it back to the main screen.
+            val out = exec(
+                arrayOf(
+                    "am", "start", "--display", "$displayId",
+                    "-n", component.flattenToString(),
+                    "-f", "0x10000000",
+                    "--windowingMode", "1",
+                )
+            )
+            if (out.startsWith("exit=0")) 0 else 3
+        } catch (t: Throwable) {
+            3
+        }
+    }
+
+    override fun finishDisplay(displayId: Int): String {
+        if (!ownDisplay(displayId)) return "display not owned"
+        val fates = mutableListOf<String>()
+        val movedIds = mutableListOf<Int>()
+        val notes = mutableListOf<String>()
+        try {
+            val idField = taskInfo.getField("taskId")
+            val typeField = runCatching { taskInfo.getField("topActivityType") }.getOrNull()
+            for (row in tasksOn(displayId)) {
+                val id = idField.getInt(row)
+                val pkgs = packagesOf(row).joinToString("/").ifEmpty { "task$id" }
+                val type = runCatching { typeField?.getInt(row) }.getOrNull()
+                // undefined/standard = app pages; home/recents/assistant die with the display
+                val standard = type == null || type == 0 || type == 1
+                val fate = if (standard) keepBehind(row) else "closed"
+                fates += "$pkgs#$id:$fate"
+                if (fate != "closed") movedIds += id
+            }
+            settleBehind(movedIds)
+        } catch (t: Throwable) {
+            notes += "inspect failed: ${t.javaClass.simpleName}: ${t.message}"
+        }
+        releaseDisplay(displayId)
+        // r9: post-verify the moved tasks survived the display removal and where they are now
+        try {
+            val idField = taskInfo.getField("taskId")
+            val displayField = taskInfo.getField("displayId")
+            val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull()
+            val alive = tasksOn(-1).filter { idField.getInt(it) in movedIds }
+            // r9: belt-and-braces unhide on main; a task left hidden is skipped by launcher task
+            // lookup, which would make the user's next icon tap create a fresh home-page task
+            for (row in alive) {
+                if (displayField.getInt(row) == 0) {
+                    taskToken(row)?.let { t -> transact { w -> wctCall(w, "setHidden", t, false) } }
+                }
+            }
+            val post = movedIds.map { id ->
+                val row = alive.firstOrNull { idField.getInt(it) == id }
+                if (row == null) "$id:GONE"
+                else "$id@d${displayField.getInt(row)}/vis=${visibleField?.getBoolean(row) ?: "?"}"
+            }
+            if (post.isNotEmpty()) notes += "post=${post.joinToString(",")}"
+        } catch (t: Throwable) {
+            notes += "post-check failed: ${t.javaClass.simpleName}"
+        }
+        return "fates=${fates.joinToString(",").ifEmpty { "-" }}" +
+            if (notes.isEmpty()) "" else "; ${notes.joinToString("; ")}"
+    }
+
+    override fun listTasks(): String = try {
+        val idField = taskInfo.getField("taskId")
+        val displayField = taskInfo.getField("displayId")
+        val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull()
+        val topField = runCatching { taskInfo.getField("topActivity") }.getOrNull()
+        tasksOn(-1).joinToString("\n") { row ->
+            val top = runCatching { (topField?.get(row) as? ComponentName)?.flattenToShortString() }.getOrNull()
+            "display=${displayField.getInt(row)} task=${idField.getInt(row)} " +
+                "pkg=${packagesOf(row).joinToString("/")} visible=${visibleField?.getBoolean(row) ?: "?"} top=$top"
+        }.ifEmpty { "no tasks" }
+    } catch (t: Throwable) {
+        "error: ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    override fun exec(cmd: Array<String>): String {
+        return try {
+            val process = ProcessBuilder(cmd.toList()).redirectErrorStream(true).start()
+            // r13: 后台线程持续排空输出，主线程按 10 秒超时等待；子命令卡住时不再被 readBytes() 永久阻塞
+            val out = StringBuilder()
+            val drain = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val buf = CharArray(4096)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            synchronized(out) {
+                                if (out.length < 8000) out.append(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = process.waitFor(10, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+            drain.join(500)
+            val output = synchronized(out) { out.toString().take(4000) }
+            if (!finished) "exit=-1\ntimeout\n$output" else "exit=${process.exitValue()}\n$output"
+        } catch (t: Throwable) {
+            "exit=-1\n${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+}

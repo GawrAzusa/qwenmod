@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
@@ -21,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -35,14 +37,21 @@ import me.rerere.hugeicons.stroke.Calendar03
 import me.rerere.hugeicons.stroke.ChartLineData01
 import me.rerere.hugeicons.stroke.ClipboardPaste
 import me.rerere.hugeicons.stroke.Clock01
+import me.rerere.hugeicons.stroke.Cloud
+import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.JavaScript
+import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.MessageQuestion
+import me.rerere.hugeicons.stroke.Notification01
+import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Tap01
+import me.rerere.hugeicons.stroke.Time02
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
@@ -59,9 +68,15 @@ import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.utils.canScheduleExactAlarms
+import me.rerere.rikkahub.utils.canWriteSystemSettings
 import me.rerere.rikkahub.utils.hasUsageStatsPermission
+import me.rerere.rikkahub.utils.isNotificationListenerEnabled
 import me.rerere.rikkahub.utils.openAccessibilitySettings
+import me.rerere.rikkahub.utils.openExactAlarmSettings
+import me.rerere.rikkahub.utils.openNotificationListenerSettings
 import me.rerere.rikkahub.utils.openUsageAccessSettings
+import me.rerere.rikkahub.utils.openWriteSettingsSettings
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
@@ -111,6 +126,12 @@ private fun AssistantLocalToolContent(
     val navController = LocalNavController.current
     val settingsStore: SettingsStore = koinInject()
     val phoneUseManager: PhoneUseManager = koinInject()
+    // r10: 虚拟屏轮结束自动销毁开关（全局，放在虚拟屏工具旁边便于发现）
+    val virtualScreenManager: me.rerere.rikkahub.vscreen.VirtualScreenManager = koinInject()
+    var vsAutoDestroy by remember { mutableStateOf(virtualScreenManager.autoDestroyEnabled) }
+    // r11: 到点让 AI 在原会话发言（用户独占总闸）、天气默认城市
+    var wakeAiMessage by remember { mutableStateOf(WakePrefs.aiMessageEnabled(context)) }
+    var weatherCity by remember { mutableStateOf(WakePrefs.weatherCity(context)) }
     val phoneUseServiceOn = phoneUseManager.controller.collectAsStateWithLifecycle().value != null
     // 系统设置里勾选着但服务没连上：被系统停掉了，要关掉重开。从系统设置回来时重新读
     var phoneUseCheckedInSystem by remember { mutableStateOf(isPhoneUseCheckedInSystem(context)) }
@@ -125,6 +146,12 @@ private fun AssistantLocalToolContent(
         stringResource(R.string.assistant_page_local_tools_phone_use_floating_window_required)
     val enableServiceText = stringResource(R.string.assistant_page_local_tools_phone_use_enable_service)
     val restartServiceText = stringResource(R.string.assistant_page_local_tools_phone_use_restart_service)
+    val systemSettingsPermissionText =
+        stringResource(R.string.assistant_page_local_tools_system_settings_permission_required)
+    val alarmsPermissionText =
+        stringResource(R.string.assistant_page_local_tools_alarms_permission_required)
+    val notificationsPermissionText =
+        stringResource(R.string.assistant_page_local_tools_notifications_permission_required)
 
     val calendarPermissionState = rememberPermissionState(
         permissions = setOf(
@@ -168,6 +195,19 @@ private fun AssistantLocalToolContent(
         if (enabled && option == LocalToolOption.Calendar && !calendarPermissionState.allPermissionsGranted) {
             calendarPermissionState.requestPermissions()
             return
+        }
+        // 特殊权限没给时带用户去授权页，开关照常打开，授完权就能用
+        if (enabled && option == LocalToolOption.SystemSettings && !context.canWriteSystemSettings()) {
+            toaster.show(message = systemSettingsPermissionText, type = ToastType.Warning)
+            context.openWriteSettingsSettings()
+        }
+        if (enabled && option == LocalToolOption.Alarms && !context.canScheduleExactAlarms()) {
+            toaster.show(message = alarmsPermissionText, type = ToastType.Warning)
+            context.openExactAlarmSettings()
+        }
+        if (enabled && option == LocalToolOption.Notifications && !context.isNotificationListenerEnabled()) {
+            toaster.show(message = notificationsPermissionText, type = ToastType.Warning)
+            context.openNotificationListenerSettings()
         }
         val newLocalTools = if (enabled) {
             assistant.localTools + option
@@ -245,6 +285,12 @@ private fun AssistantLocalToolContent(
                 description = R.string.assistant_page_local_tools_time_info_desc,
             )
             toolItem(
+                option = LocalToolOption.DeviceInfo,
+                icon = HugeIcons.DashboardSpeed02,
+                title = R.string.assistant_page_local_tools_device_info_title,
+                description = R.string.assistant_page_local_tools_device_info_desc,
+            )
+            toolItem(
                 option = LocalToolOption.Clipboard,
                 icon = HugeIcons.ClipboardPaste,
                 title = R.string.assistant_page_local_tools_clipboard_title,
@@ -274,11 +320,115 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_calendar_title,
                 description = R.string.assistant_page_local_tools_calendar_desc,
             )
+            // r11: 天气工具 + 默认城市（早安简报和手动问天气都用它）
+            toolItem(
+                option = LocalToolOption.Weather,
+                icon = HugeIcons.Cloud,
+                title = R.string.assistant_page_local_tools_weather_title,
+                description = R.string.assistant_page_local_tools_weather_desc,
+            )
+            if (LocalToolOption.Weather in assistant.localTools) {
+                formItem(
+                    headlineContent = { Text(stringResource(R.string.assistant_page_local_tools_weather_city_label)) },
+                    supportingContent = { Text(stringResource(R.string.assistant_page_local_tools_weather_city_desc)) },
+                ) {
+                    OutlinedTextField(
+                        value = weatherCity,
+                        onValueChange = {
+                            weatherCity = it
+                            WakePrefs.setWeatherCity(context, it)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                }
+            }
             toolItem(
                 option = LocalToolOption.ChartDisplay,
                 icon = HugeIcons.ChartLineData01,
                 title = R.string.assistant_page_local_tools_chart_display_title,
                 description = R.string.assistant_page_local_tools_chart_display_desc,
+            )
+            toolItem(
+                option = LocalToolOption.SystemSettings,
+                icon = HugeIcons.Settings02,
+                title = R.string.assistant_page_local_tools_system_settings_title,
+                description = R.string.assistant_page_local_tools_system_settings_desc,
+            )
+            toolItem(
+                option = LocalToolOption.Alarms,
+                icon = HugeIcons.Time02,
+                title = R.string.assistant_page_local_tools_alarms_title,
+                description = R.string.assistant_page_local_tools_alarms_desc,
+            )
+            // r11: 到点让 AI 在原会话发言的总闸（用户独占，AI 无法修改；关掉后只剩普通提醒通知）
+            switchItem(
+                checked = wakeAiMessage,
+                onCheckedChange = {
+                    wakeAiMessage = it
+                    WakePrefs.setAiMessageEnabled(context, it)
+                },
+                leadingContent = {
+                    CardGroupIcon(
+                        icon = HugeIcons.Time02,
+                        containerColor = if (wakeAiMessage) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (wakeAiMessage) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                },
+                supportingContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_wake_ai_message_desc))
+                },
+                headlineContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_wake_ai_message_title))
+                },
+            )
+            toolItem(
+                option = LocalToolOption.Notifications,
+                icon = HugeIcons.Notification01,
+                title = R.string.assistant_page_local_tools_notifications_title,
+                description = R.string.assistant_page_local_tools_notifications_desc,
+            )
+            toolItem(
+                option = LocalToolOption.VirtualScreen,
+                icon = HugeIcons.Layers01,
+                title = R.string.assistant_page_local_tools_virtual_screen_title,
+                description = R.string.assistant_page_local_tools_virtual_screen_desc,
+            )
+            switchItem(
+                checked = vsAutoDestroy,
+                onCheckedChange = {
+                    vsAutoDestroy = it
+                    virtualScreenManager.autoDestroyEnabled = it
+                },
+                leadingContent = {
+                    CardGroupIcon(
+                        icon = HugeIcons.Layers01,
+                        containerColor = if (vsAutoDestroy) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (vsAutoDestroy) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                },
+                supportingContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_virtual_screen_auto_destroy_desc))
+                },
+                headlineContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_virtual_screen_auto_destroy_title))
+                },
             )
             // 只有 github 渠道的 Android 11 及以上才有
             if (PhoneUseManager.isSupported) {

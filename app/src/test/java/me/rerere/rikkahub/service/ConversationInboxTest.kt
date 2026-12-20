@@ -252,4 +252,20 @@ class ConversationInboxTest {
         assertTrue(removed is QueuedNotice)
         assertTrue(inbox.takeNotices().isEmpty())
     }
+
+    @Test
+    fun `reminder notice wakes a paused inbox without releasing queued user input`() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("queued question"))
+        inbox.post("reminder-1", notice("wake up"), wakeWhenPaused = true)
+        inbox.pause()
+
+        assertEquals(InboxTurn.Notices, inbox.takeNext())
+        assertEquals(listOf("queued question"), inbox.state.value.messages.map { (it.parts.single() as me.rerere.ai.ui.UIMessagePart.Text).text })
+        assertEquals(listOf(notice("wake up")), inbox.takeNotices())
+        // 普通通知在暂停时仍然被挡住
+        inbox.post("shell-1", notice("shell done"))
+        assertNull(inbox.takeNext())
+        assertTrue(inbox.state.value.messages.isNotEmpty())
+    }
 }

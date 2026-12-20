@@ -49,7 +49,7 @@ internal fun MessageQueuePanel(
     onResume: () -> Unit,
 ) {
     var editing by remember { mutableStateOf<QueuedMessage?>(null) }
-    if (state.items.isNotEmpty()) {
+    if (state.items.isNotEmpty() || state.steers.isNotEmpty()) {
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -60,11 +60,11 @@ internal fun MessageQueuePanel(
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = stringResource(
-                            if (state.paused) R.string.chat_page_queue_paused_count
-                            else R.string.chat_page_queue_pending_count,
-                            state.items.size,
-                        ),
+                        text = when {
+                            state.steers.isNotEmpty() && state.items.isEmpty() -> "插话将在下一步生效（${state.steers.size}）"
+                            state.paused -> stringResource(R.string.chat_page_queue_paused_count, state.items.size)
+                            else -> stringResource(R.string.chat_page_queue_pending_count, state.items.size)
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -139,6 +139,31 @@ internal fun MessageQueuePanel(
                                 enabled = !message.isEditing,
                                 onClick = { onRemove(message.id) },
                             ) { Text(stringResource(R.string.chat_page_queue_remove)) }
+                        }
+                    }
+                    itemsIndexed(
+                        state.steers,
+                        key = { _, item -> item.id }) { _, steer ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Notification01,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "插话：${steer.text}",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(onClick = { onRemove(steer.id) }) {
+                                Text(stringResource(R.string.chat_page_queue_remove))
+                            }
                         }
                     }
                 }

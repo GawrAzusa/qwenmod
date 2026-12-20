@@ -202,6 +202,12 @@ class RouteActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handleIntent(intent)
         }
+        // MOD r14: 每次打开 App 确保通知栏读屏快捷入口存在（用户隐藏过或没开无障碍时不打扰）
+        runCatching {
+            if (me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem(this)) {
+                me.rerere.rikkahub.service.ScreenPeekNotifier.showQuickEntry(this)
+            }
+        }
         setContent {
             RikkahubTheme {
                 setSingletonImageLoaderFactory { context ->

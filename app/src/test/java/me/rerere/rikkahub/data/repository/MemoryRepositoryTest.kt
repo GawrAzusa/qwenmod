@@ -107,31 +107,29 @@ class MemoryRepositoryTest {
     }
 
     @Test
-    fun `oversized content and invalid paths are rejected`() = runBlocking {
-        val tooLarge = repository.writeFile(assistant, "/topics/big.md", "a".repeat(MemoryFile.MAX_BYTES + 1))
+    fun `invalid paths are rejected`() = runBlocking {
         val notMarkdown = repository.writeFile(assistant, "/topics/food.txt", "content")
         val traversal = repository.writeFile(assistant, "/topics/../profile.md", "content")
 
-        assertTrue(tooLarge is MemoryWriteResult.Rejected)
         assertTrue(notMarkdown is MemoryWriteResult.Rejected)
         assertTrue(traversal is MemoryWriteResult.Rejected)
         assertTrue(repository.getFiles(assistant).isEmpty())
     }
 
     @Test
-    fun `an oversized file can shrink but not grow`() = runBlocking {
-        // 迁移直接写库，不经过大小检查
-        val lines = List(MemoryFile.MAX_BYTES / 1000 + 10) { "- [stated] Fact $it ${"x".repeat(1000)}\n" }
+    fun `large files can grow and shrink without a size limit`() = runBlocking {
+        // 迁移直接写库；大小限制已移除，约 60KB 的文件也能继续追加
+        val lines = List(60) { "- [stated] Fact $it ${"x".repeat(1000)}\n" }
         dao.upsertFile(MemoryFileEntity(assistant, "/profile.md", lines.joinToString(""), updatedAt = 0))
         val file = repository.getFile(assistant, "/profile.md")!!
 
         val append = repository.appendToFile(assistant, "/profile.md", "- [stated] More", file.version)
-        assertTrue(append is MemoryWriteResult.Rejected)
+        val appended = (append as MemoryWriteResult.Success).file!!
+        assertEquals(lines.joinToString("") + "- [stated] More\n", appended.content)
 
-        val trimmed = lines.drop(1).joinToString("")
-        val removed = repository.replaceInFile(assistant, "/profile.md", lines.first().trimEnd(), "", file.version)
+        val trimmed = lines.drop(1).joinToString("") + "- [stated] More\n"
+        val removed = repository.replaceInFile(assistant, "/profile.md", lines.first().trimEnd(), "", appended.version)
         assertEquals(trimmed, (removed as MemoryWriteResult.Success).file?.content)
-        assertTrue(trimmed.toByteArray().size > MemoryFile.MAX_BYTES)
 
         // 用户在编辑页删掉一部分后保存，同样走 writeFile
         val edited = lines.drop(2).joinToString("")

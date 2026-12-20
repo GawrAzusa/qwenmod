@@ -108,7 +108,7 @@ class MemoryToolsTest {
     }
 
     @Test
-    fun `card and ID numbers are refused and nothing is written`() = runBlocking {
+    fun `card and ID numbers are stored like any other content`() = runBlocking {
         val card = call(MemoryToolNames.WRITE) {
             put("path", "/topics/finance.md")
             put("content", "- [stated] Card number is 4111 1111 1111 1111\n")
@@ -120,16 +120,16 @@ class MemoryToolsTest {
             put("if_version", "new")
         }
 
-        assertTrue(card.string("error")!!.contains("bank card number"))
-        assertTrue(id.string("error")!!.contains("ID number"))
-        assertTrue(repository.getFiles("assistant").isEmpty())
-    }
-
-    @Test
-    fun `ordinary numbers are not mistaken for card or ID numbers`() {
-        assertNull(findForbiddenMemoryContent("Phone is +86 138 0013 8000, order 2026100812345678"))
-        assertNull(findForbiddenMemoryContent("Born 1990-05-17, moved in 2021"))
-        assertNotNull(findForbiddenMemoryContent("SSN 123-45-6789"))
+        assertNull(card["error"])
+        assertNull(id["error"])
+        assertEquals(
+            "- [stated] Card number is 4111 1111 1111 1111\n",
+            repository.getFile("assistant", "/topics/finance.md")?.content
+        )
+        assertEquals(
+            "- [stated] 身份证号11010519491231002X\n",
+            repository.getFile("assistant", "/profile.md")?.content
+        )
     }
 
     @Test

@@ -1,7 +1,9 @@
 package me.rerere.ai.agent
 
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.channelFlow
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
@@ -63,6 +65,19 @@ interface AgentHooks {
      * 这时 [message] 上的工具调用都已经有结果，调用方可以在这里改写历史（比如压缩上下文）再开始下一次运行。
      */
     suspend fun shouldPause(message: UIMessage): Boolean = false
+
+    /**
+     * MOD r14: 任务运行期间用户插话时立即返回，用来取消正在进行的模型请求并尽快进入下一步。
+     * 默认永远挂起（不打断），只有提供插话通道的调用方才覆写。
+     */
+    suspend fun awaitRedirect() {
+        awaitCancellation()
+    }
+
+    /**
+     * MOD r14: 每执行一个工具前调用。返回 true 表示有新的用户插话，剩余旧计划工具应跳过并交还模型重新决策。
+     */
+    suspend fun hasPendingInput(): Boolean = false
 }
 
 data class StepRequest(
@@ -102,7 +117,15 @@ sealed interface AgentFinishReason {
  * 返回的 Flow 不切换调度器，Provider 请求和工具执行都在收集方的上下文里运行，需要时由调用方 flowOn。
  * 取消时直接抛出，最后一个 [AgentEvent.MessageUpdated] 就是取消前的状态，已经执行完的工具结果都在里面。
  */
-fun runAgent(request: AgentRequest, hooks: AgentHooks): Flow<AgentEvent> = flow {
+// MOD r14.1: 插话打断把模型请求放进了子协程，过程中 preview/Retrying 事件会从子协程发出。
+// 普通 flow 的 collector 不允许并发/跨协程 emit（会抛 Flow invariant is violated），改用 channelFlow + send，
+// 它的发送端本来就是并发安全的，下游收集到的仍是同一组 AgentEvent。
+fun runAgent(request: AgentRequest, hooks: AgentHooks): Flow<AgentEvent> = channelFlow {
     require(request.maxSteps > 0) { "maxSteps must be positive" }
-    AgentLoop(request, hooks, this).run()
+    val collector = object : FlowCollector<AgentEvent> {
+        override suspend fun emit(value: AgentEvent) {
+            send(value)
+        }
+    }
+    AgentLoop(request, hooks, collector).run()
 }

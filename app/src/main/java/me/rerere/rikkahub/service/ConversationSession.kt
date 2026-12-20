@@ -214,6 +214,10 @@ class ConversationSession(
     // 从队列取出到写入会话历史之间，附件仍需作为有效引用保留。
     @Volatile
     var submittingMessage: QueuedMessage? = null
+
+    /** MOD r14: 这一轮来自早安简报通知；完成后据此附带语音和偶尔的日常照片 */
+    @Volatile
+    var pendingMorningCompanion: Boolean = false
         internal set
 
     // 原子引用计数

@@ -9,6 +9,8 @@ import android.widget.Toast
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.tooling.ComposeStackTraceMode
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -52,22 +54,44 @@ import org.koin.android.ext.koin.androidLogger
 import org.koin.androidx.workmanager.koin.workManagerFactory
 import org.koin.core.context.startKoin
 import java.io.File
+import java.util.Locale
 
 private const val TAG = "RikkaHubApp"
+// r13: 通知渠道配置版本+语言都没变时跳过重复创建（省掉冷启动 7 次系统 binder 调用）
+private const val NOTIFICATION_CHANNELS_VERSION = 1
 
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
 const val WEB_SERVER_NOTIFICATION_CHANNEL_ID = "web_server"
 const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
+const val ALARM_REMINDER_NOTIFICATION_CHANNEL_ID = "alarm_reminder"
+const val ALARM_CLOCK_NOTIFICATION_CHANNEL_ID = "alarm_clock"
 
 class RikkaHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // MOD 3.4.3: Shizuku UserService 跑在本包的独立进程（shell uid），会执行 Application.onCreate；
+        // shell uid 读不了应用数据目录，完整初始化会直接崩溃导致 bind 超时。非主进程一律跳过初始化。
+        val processName = if (Build.VERSION.SDK_INT >= 28) {
+            Application.getProcessName()
+        } else {
+            runCatching { File("/proc/self/cmdline").readText().trim('\u0000') }.getOrNull()
+        }
+        if (processName != null && processName != packageName) {
+            Log.i(TAG, "skip app init in process $processName")
+            return
+        }
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
-            val restored = runBlocking(Dispatchers.IO) {
-                BackupManager.applyPendingRestore(this@RikkaHubApp, JsonInstant)
+            // r13: 没有恢复暂存目录时（绝大多数启动）不做主线程 runBlocking + IO 线程切换
+            val restoreRoot = File(noBackupFilesDir, "backup-restore")
+            val restored = if (restoreRoot.exists()) {
+                runBlocking(Dispatchers.IO) {
+                    BackupManager.applyPendingRestore(this@RikkaHubApp, JsonInstant)
+                }
+            } else {
+                false
             }
             if (restored) {
                 Toast.makeText(this, R.string.backup_page_restore_success, Toast.LENGTH_LONG).show()
@@ -82,7 +106,16 @@ class RikkaHubApp : Application() {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
-        this.createNotificationChannel()
+        this.ensureNotificationChannels()
+        // MOD r14: 通知栏读屏快捷入口（已开启 Phone Use 且用户没隐藏时显示）
+        runCatching {
+            if (me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem(this)) {
+                me.rerere.rikkahub.service.ScreenPeekNotifier.showQuickEntry(this)
+            }
+        }.onFailure { Log.w(TAG, "show quick peek entry failed", it) }
+        // MOD r14: 确保每天 23:30 的催睡检查已排期（没有早安简报时发到固定日常会话）
+        runCatching { me.rerere.rikkahub.service.CompanionAlarmScheduler.sync(this) }
+            .onFailure { Log.w(TAG, "sync companion alarm failed", it) }
 
         // set cursor window size to 32MB
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
@@ -275,6 +308,21 @@ class RikkaHubApp : Application() {
         }
     }
 
+    private fun ensureNotificationChannels() {
+        val prefs = getSharedPreferences("mod_boot", MODE_PRIVATE)
+        val locale = Locale.getDefault().toString()
+        if (prefs.getInt("notification_channels_version", 0) == NOTIFICATION_CHANNELS_VERSION &&
+            prefs.getString("notification_channels_locale", null) == locale
+        ) {
+            return
+        }
+        createNotificationChannel()
+        prefs.edit()
+            .putInt("notification_channels_version", NOTIFICATION_CHANNELS_VERSION)
+            .putString("notification_channels_locale", locale)
+            .apply()
+    }
+
     private fun createNotificationChannel() {
         val notificationManager = NotificationManagerCompat.from(this)
         val chatCompletedChannel = NotificationChannelCompat
@@ -318,6 +366,27 @@ class RikkaHubApp : Application() {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(memoryDreamChannel)
+
+        val alarmReminderChannel = NotificationChannelCompat
+            .Builder(ALARM_REMINDER_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+            .setName(getString(R.string.notification_channel_alarm_reminder))
+            .setVibrationEnabled(true)
+            .build()
+        notificationManager.createNotificationChannel(alarmReminderChannel)
+
+        val alarmClockChannel = NotificationChannelCompat
+            .Builder(ALARM_CLOCK_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+            .setName(getString(R.string.notification_channel_alarm_clock))
+            .setVibrationEnabled(true)
+            .setSound(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            .build()
+        notificationManager.createNotificationChannel(alarmClockChannel)
     }
 
     override fun onTerminate() {

@@ -9,6 +9,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.time.Instant
 
@@ -117,6 +118,80 @@ class MessageFtsManager(private val database: AppDatabase) {
         stale.forEach { rowid ->
             db.execSQL("DELETE FROM message_fts WHERE rowid = ?", arrayOf(rowid))
             db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid = ?", arrayOf(rowid))
+        }
+    }
+
+    /**
+     * r13: 只重算指定节点的索引并删掉被移除节点的索引（节点数多时避免每次保存都扫描整个会话）。
+     * 与 [indexConversation] 使用同一套比对规则：同一节点内文字没变的消息保留原索引行。
+     */
+    suspend fun indexNodes(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        removedNodeIds: Collection<String>,
+    ) = database.withTransaction {
+        if (removedNodeIds.isNotEmpty()) {
+            removedNodeIds.toList().chunked(500).forEach { chunk ->
+                val placeholders = chunk.joinToString(",") { "?" }
+                val rowIds = mutableListOf<Long>()
+                db.query(
+                    "SELECT r.fts_rowid FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid " +
+                        "WHERE r.conversation_id = ? AND f.node_id IN ($placeholders)",
+                    arrayOf(conversationId, *chunk.toTypedArray())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) rowIds.add(cursor.getLong(0))
+                }
+                rowIds.chunked(500).forEach { ids ->
+                    val idPlaceholders = ids.joinToString(",") { "?" }
+                    db.execSQL("DELETE FROM message_fts WHERE rowid IN ($idPlaceholders)", ids.toTypedArray())
+                    db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid IN ($idPlaceholders)", ids.toTypedArray())
+                }
+            }
+        }
+        if (nodes.isEmpty()) return@withTransaction
+        val nodeIds = nodes.map { it.id.toString() }
+        val indexed = HashMap<String, IndexedMessage>()
+        val stale = mutableListOf<Long>()
+        nodeIds.chunked(500).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.query(
+                """
+                SELECT f.rowid, f.node_id, f.message_id, f.text
+                FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid
+                WHERE r.conversation_id = ? AND f.node_id IN ($placeholders)
+                """.trimIndent(),
+                arrayOf(conversationId, *chunk.toTypedArray())
+            ).use {
+                while (it.moveToNext()) {
+                    val row = IndexedMessage(it.getLong(0), it.getString(1), it.getString(3))
+                    if (indexed.putIfAbsent(it.getString(2), row) != null) stale.add(row.rowid)
+                }
+            }
+        }
+        nodes.forEach { node ->
+            val nodeId = node.id.toString()
+            node.messages.forEach { message ->
+                val text = message.extractFtsText()
+                val existing = indexed.remove(message.id.toString())
+                if (existing != null && existing.nodeId == nodeId && existing.text == text) return@forEach
+                existing?.let { stale.add(it.rowid) }
+                if (text.isNotBlank()) {
+                    db.execSQL(
+                        "INSERT INTO message_fts(text, node_id, message_id, conversation_id) VALUES (?, ?, ?, ?)",
+                        arrayOf(text, nodeId, message.id.toString(), conversationId)
+                    )
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO message_fts_rowid(fts_rowid, conversation_id) VALUES (last_insert_rowid(), ?)",
+                        arrayOf(conversationId)
+                    )
+                }
+            }
+        }
+        indexed.values.forEach { stale.add(it.rowid) }
+        stale.chunked(500).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.execSQL("DELETE FROM message_fts WHERE rowid IN ($placeholders)", chunk.toTypedArray())
+            db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid IN ($placeholders)", chunk.toTypedArray())
         }
     }
 

@@ -27,12 +27,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.ToolApprovalState
@@ -86,6 +91,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
+import me.rerere.tts.provider.TTSManager
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -100,6 +106,12 @@ private const val TAG = "ChatService"
 
 // 一轮回复里连续调用工具可以跑很久，每隔这么久把已经执行完的步骤落一次库
 private val TurnCheckpointInterval = 30.seconds
+
+// MOD r14: 暂停后用户说这些话就自动带上续跑检查点
+private val ResumeCommandRegex = Regex("(继续|接着做|接着来|继续吧|继续弄|接着弄|continue|resume)", RegexOption.IGNORE_CASE)
+
+// r13: 流式文本增量最快按这个间隔合并推给界面（工具状态/通知等非文本更新仍立即生效）
+private const val STREAM_UI_MIN_INTERVAL_MS = 50L
 
 data class ChatError(
     val id: Uuid = Uuid.random(),
@@ -129,6 +141,8 @@ class ChatService(
     private val folderRepository: FolderRepository,
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
+    private val ttsManager: TTSManager,
+    private val providerManager: ProviderManager,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -172,7 +186,8 @@ class ChatService(
             if (previous == null && !conversationRepo.existsConversationById(current.id)) {
                 conversationRepo.insertConversation(current)
             } else {
-                conversationRepo.updateConversation(current)
+                // r13: 传入上一次落库的快照，只重写新增/改动的节点和对应全文索引
+                conversationRepo.updateConversation(current, previous)
             }
             if (previous != null && previous.messageNodes !== current.messageNodes) {
                 withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, current) }
@@ -242,6 +257,11 @@ class ChatService(
         if (cause != null && cause !is CancellationException) session.inbox.pause()
         if (session.state.value.isAwaitingToolApproval) {
             session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
+        }
+        // MOD r14: 本轮结束前用户发来的插话如果没被模型取走，转成下一轮的普通消息，不能丢。
+        // 等工具审批时任务还没结束，插话留在插话队列里，审批后下一轮模型请求会直接取走。
+        if (!session.state.value.isAwaitingToolApproval) {
+            session.inbox.promoteSteersToQueue()
         }
         appScope.launch {
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
@@ -400,9 +420,11 @@ class ChatService(
     fun getInboxFlow(conversationId: Uuid): StateFlow<InboxState> =
         sessionManager.getInboxFlow(conversationId)
 
-    /** 删除收件箱里的一项：用户输入连同只被它引用的附件一起删，通知直接丢弃 */
+    /** 删除收件箱里的一项：用户输入连同只被它引用的附件一起删，通知/插话直接丢弃 */
     fun removeInboxItem(conversationId: Uuid, itemId: Uuid) {
-        (sessionManager.get(conversationId)?.inbox?.remove(itemId) as? QueuedMessage)
+        val session = sessionManager.get(conversationId)
+        if (session?.inbox?.removeSteer(itemId) == true) return
+        (session?.inbox?.remove(itemId) as? QueuedMessage)
             ?.let(::cleanupQueuedAttachments)
         dispatchInbox(conversationId)
     }
@@ -457,8 +479,22 @@ class ChatService(
         if (content.isEmptyInputMessage()) return
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
+            // MOD r14: 正在执行任务时发来的纯文字直接作为“插话”注入当前任务，不再等这一轮结束
+            val steerText = content.singleOrNull()?.let { it as? UIMessagePart.Text }?.text
+            if (answer && steerText != null && session.isGenerating &&
+                session.activity.value == SessionActivity.Generating
+            ) {
+                session.inbox.enqueueSteer(steerText)
+                return
+            }
             // 没有排队的用户输入时，新消息就是用户要继续的意思；等待中的通知跟着这一轮发出
-            if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
+            // MOD r14: 停止后用户直接说“继续/接着做”时，即使队列里还有别的待发消息也恢复队列
+            val resumeText = content.filterIsInstance<UIMessagePart.Text>().joinToString(" ").trim()
+            if (session.inbox.state.value.messages.isEmpty() ||
+                (resumeText.isNotEmpty() && ResumeCommandRegex.containsMatchIn(resumeText))
+            ) {
+                session.inbox.resume()
+            }
             session.inbox.enqueue(content, answer)
             dispatchInbox(conversationId)
         }
@@ -487,8 +523,13 @@ class ChatService(
      * 放入一条运行时通知，例如后台命令结束。
      * 正在生成时这一轮在下一步请求模型前取走；空闲时主动开一轮，不用等用户再发消息。
      */
-    fun postNotice(conversationId: Uuid, key: String, notice: UIMessagePart.Notice) {
-        sessionManager.getOrCreate(conversationId).inbox.post(key, notice)
+    fun postNotice(
+        conversationId: Uuid,
+        key: String,
+        notice: UIMessagePart.Notice,
+        wakeWhenPaused: Boolean = false,
+    ) {
+        sessionManager.getOrCreate(conversationId).inbox.post(key, notice, wakeWhenPaused)
         dispatchInbox(conversationId)
     }
 
@@ -527,10 +568,16 @@ class ChatService(
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
                 val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
+                if (notices.any { it.isMorningBriefNotice() }) session.pendingMorningCompanion = true
+                // MOD r14: 上次任务被手动暂停，这句“继续/接着做”把断点提示放在用户消息之前
+                val resumeNotice = if (queued.answer) buildResumeNotice(session, processedContent) else null
                 session.update {
                     it.copy(
                         messageNodes = it.messageNodes +
-                            listOfNotNull(notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode()) +
+                            listOfNotNull(
+                                notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode(),
+                                resumeNotice?.let { notice -> UIMessage(role = MessageRole.USER, parts = listOf(notice)).toMessageNode() },
+                            ) +
                             UIMessage(
                                 role = MessageRole.USER,
                                 parts = processedContent,
@@ -585,6 +632,7 @@ class ChatService(
                 if (session.state.value.isAwaitingToolApproval) return@launchGenerationJob
                 val notices = session.inbox.takeNotices()
                 if (notices.isEmpty()) return@launchGenerationJob
+                if (notices.any { it.isMorningBriefNotice() }) session.pendingMorningCompanion = true
                 // 存成 user 节点：重新生成和分支都和普通消息一样
                 session.update { it.copy(messageNodes = it.messageNodes + notices.toNoticeNode()) }
                 session.flush()
@@ -603,6 +651,56 @@ class ChatService(
 
     private fun List<UIMessagePart.Notice>.toNoticeNode() =
         UIMessage(role = MessageRole.USER, parts = this).toMessageNode()
+
+    private fun UIMessagePart.Notice.isMorningBriefNotice(): Boolean =
+        metadata?.get("morning_brief")?.jsonPrimitive?.contentOrNull == "true"
+
+    /**
+     * MOD r14: 上一次任务是手动停止的（末尾有一条带 paused_task 标记的“任务已暂停”通知），
+     * 用户这次消息里说“继续/接着做”时，在用户消息前插一条明确的续跑指令。
+     */
+    private fun buildResumeNotice(session: ConversationSession, content: List<UIMessagePart>): UIMessagePart.Notice? {
+        val text = content.filterIsInstance<UIMessagePart.Text>().joinToString(" ").trim()
+        if (text.isEmpty() || !ResumeCommandRegex.containsMatchIn(text)) return null
+        val messages = session.state.value.currentMessages
+        val paused = messages.asReversed()
+            .firstOrNull { it.role == MessageRole.ASSISTANT }
+            ?.parts
+            ?.filterIsInstance<UIMessagePart.Notice>()
+            ?.any { it.metadata?.get("paused_task")?.jsonPrimitive?.contentOrNull == "true" } == true
+        if (!paused) return null
+        return UIMessagePart.Notice(
+            title = "续跑检查点",
+            text = "用户要你接着上次暂停的任务继续。请先重新读取当前屏幕/已执行工具结果确认状态，" +
+                "从未完成处接着做，不要重复已经完成的步骤；上次中断时结果不确定的操作要先核实，再决定是否重新执行。" +
+                "如果用户在这句话里补充了新要求，以新要求为准。",
+            metadata = buildJsonObject { put("resume_task", "true") },
+        )
+    }
+
+    /** MOD r14: 手动停止时在会话末尾留一个可续跑的断点卡片，不要求模型额外调用，立即落库 */
+    private suspend fun appendPausedCheckpoint(session: ConversationSession) {
+        if (!session.isInitialized) return
+        val messages = session.state.value.currentMessages
+        val lastUserText = messages.lastOrNull { it.role == MessageRole.USER && !it.isNoticeOnly }
+            ?.toText()?.trim()?.take(400).orEmpty()
+        val lastAssistant = messages.lastOrNull { it.role == MessageRole.ASSISTANT }
+        val toolNames = lastAssistant?.getTools()?.map { it.toolName }?.distinct()?.take(12).orEmpty()
+        val text = buildString {
+            if (lastUserText.isNotBlank()) appendLine("上次请求：$lastUserText")
+            if (toolNames.isNotEmpty()) appendLine("本轮尝试过的工具：${toolNames.joinToString("、")}")
+            append("任务已手动暂停。直接回复“继续”或补充新的要求，我会先核对当前屏幕，再从断点接着做，不重走已完成的步骤。")
+        }
+        val notice = UIMessagePart.Notice(
+            title = "任务已暂停 · 可续跑",
+            text = text,
+            metadata = buildJsonObject { put("paused_task", "true") },
+        )
+        session.update {
+            it.copy(messageNodes = it.messageNodes + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(notice)).toMessageNode())
+        }
+        session.flush()
+    }
 
     // 发送、重新生成和审批失败时报告错误并暂停队列，排队的消息等用户处理完再继续
     private fun reportFailure(session: ConversationSession, error: Exception, @StringRes title: Int) {
@@ -747,15 +845,19 @@ class ChatService(
             var afterCompression = false
             var compressionUseless = false
             var lastCheckpoint = TimeSource.Monotonic.markNow()
+            var lastReplyNodeId: Uuid? = null
             try {
                 while (true) {
                     val replyNodeId = target.nodeId
+                    lastReplyNodeId = replyNodeId
                     val freshReply = afterCompression
                     val (request, hooks) = requestFactory.createAgent(
                         turn = turn,
                         messages = target.history,
                         processingStatus = session.processingStatus,
-                        takePendingParts = session.inbox::takeNotices,
+                        takePendingParts = { session.inbox.takeSteers() + session.inbox.takeNotices() },
+                        awaitRedirect = { session.inbox.redirects.first() },
+                        hasPendingInput = { session.inbox.hasSteers() },
                         pauseAfterTools = pause@{ message ->
                             if (!canCompress || compressionUseless) return@pause false
                             // 同一条回复只试一次，压缩失败后接着它写时不再重试
@@ -769,38 +871,68 @@ class ChatService(
                         },
                     )
                     finishReason = null
-                    runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
-                        when (event) {
-                            is AgentEvent.MessageUpdated -> {
-                                // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
-                                session.processingStatus.value = null
-                                session.update { it.upsertMessage(replyNodeId, event.message) }
-                                session.replyMessageId.value = event.message.id
-                                // 通知等边缘副作用由 ChatNotificationManager 消费；
-                                // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
-                                appEventBus.tryEmit(
-                                    AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
-                                )
-                                // 平时等这一轮结束才落库，中途进程崩溃或被杀时整轮的操作都没了 (#2377)。
-                                // 工具执行完是完整的一步，只在这里存，不会把生成到一半的内容写进库
-                                if (event.message.endsWithExecutedTool() &&
-                                    lastCheckpoint.elapsedNow() >= TurnCheckpointInterval
-                                ) {
-                                    lastCheckpoint = TimeSource.Monotonic.markNow()
-                                    saveTurnCheckpoint(session)
+                    // r13: 流式文本分片合并到 ~20Hz 再推给会话/界面，避免每个 SSE 分片都触发整页重组和 Markdown 重排。
+                    // 模型上下文仍在 AgentLoop 内部按全部内容累积；工具开始/结束等非文本更新立即生效，结束时一定冲刷最后一条。
+                    var pendingStreamUpdate: UIMessage? = null
+                    var lastUiUpdateAt = 0L
+                    suspend fun applyMessageUpdate(message: UIMessage) {
+                        // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
+                        session.processingStatus.value = null
+                        session.update { it.upsertMessage(replyNodeId, message) }
+                        session.replyMessageId.value = message.id
+                        // 通知等边缘副作用由 ChatNotificationManager 消费；
+                        // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
+                        appEventBus.tryEmit(
+                            AppEvent.ChatGenerationUpdate(conversationId, message, senderName)
+                        )
+                        // 平时等这一轮结束才落库，中途进程崩溃或被杀时整轮的操作都没了 (#2377)。
+                        // 工具执行完是完整的一步，只在这里存，不会把生成到一半的内容写进库
+                        if (message.endsWithExecutedTool() &&
+                            lastCheckpoint.elapsedNow() >= TurnCheckpointInterval
+                        ) {
+                            lastCheckpoint = TimeSource.Monotonic.markNow()
+                            saveTurnCheckpoint(session)
+                        }
+                    }
+                    suspend fun flushPendingStreamUpdate() {
+                        val message = pendingStreamUpdate ?: return
+                        pendingStreamUpdate = null
+                        applyMessageUpdate(message)
+                    }
+                    try {
+                        runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
+                            when (event) {
+                                is AgentEvent.MessageUpdated -> {
+                                    val isStreamingText = event.message.parts.lastOrNull().let { part ->
+                                        part is UIMessagePart.Text || part is UIMessagePart.Reasoning
+                                    }
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (!isStreamingText || lastUiUpdateAt == 0L ||
+                                        now - lastUiUpdateAt >= STREAM_UI_MIN_INTERVAL_MS
+                                    ) {
+                                        pendingStreamUpdate = null
+                                        applyMessageUpdate(event.message)
+                                        lastUiUpdateAt = now
+                                    } else {
+                                        pendingStreamUpdate = event.message
+                                    }
+                                }
+
+                                is AgentEvent.Retrying -> {
+                                    flushPendingStreamUpdate()
+                                    logRetry(event.attempt)
+                                    session.processingStatus.value = retryStatus(event.attempt)
+                                }
+
+                                is AgentEvent.Finished -> {
+                                    flushPendingStreamUpdate()
+                                    Log.i(TAG, "runTurn: finished (${event.reason})")
+                                    finishReason = event.reason
                                 }
                             }
-
-                            is AgentEvent.Retrying -> {
-                                logRetry(event.attempt)
-                                session.processingStatus.value = retryStatus(event.attempt)
-                            }
-
-                            is AgentEvent.Finished -> {
-                                Log.i(TAG, "runTurn: finished (${event.reason})")
-                                finishReason = event.reason
-                            }
                         }
+                    } finally {
+                        withContext(NonCancellable) { flushPendingStreamUpdate() }
                     }
                     if (finishReason != AgentFinishReason.Paused) break
 
@@ -809,11 +941,54 @@ class ChatService(
                     target = replyTargetOf(session.state.value, regenerateNodeId = null)
                     session.replyMessageId.value = target.continuedMessageId
                 }
+                // MOD r14: 早安简报正文生成完后，附上 TTS 语音；偶尔再附一张日常照片
+                if (finishReason == AgentFinishReason.Completed && session.pendingMorningCompanion) {
+                    session.pendingMorningCompanion = false
+                    val replyNode = lastReplyNodeId
+                    if (replyNode != null) {
+                        session.processingStatus.value = "正在准备早安语音…"
+                        try {
+                            CompanionContent.attachMorningVoice(
+                                context = context,
+                                ttsManager = ttsManager,
+                                settings = settings,
+                                filesManager = filesManager,
+                                session = session,
+                                replyNodeId = replyNode,
+                            )
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "attachMorningVoice failed", e)
+                        }
+                        session.processingStatus.value = "正在记录今天的日常…"
+                        try {
+                            CompanionContent.maybeAppendDailyPhoto(
+                                context = context,
+                                providerManager = providerManager,
+                                settings = settings,
+                                filesManager = filesManager,
+                                session = session,
+                            )
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "maybeAppendDailyPhoto failed", e)
+                        }
+                        session.processingStatus.value = null
+                    }
+                }
             } finally {
                 withContext(NonCancellable) {
+                    session.pendingMorningCompanion = false
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()
+                    // MOD r6: 一轮结束（含取消）自动销毁后台虚拟屏，不跨任务保留
+                    runCatching {
+                        org.koin.java.KoinJavaComponent.getKoin()
+                            .get<me.rerere.rikkahub.vscreen.VirtualScreenManager>().autoDestroy()
+                    }
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
                     appEventBus.emit(
                         AppEvent.ChatGenerationEnded(
@@ -1568,7 +1743,14 @@ class ChatService(
         }
         if (jobs.isEmpty()) return
         jobs.forEach { it.join() }
-        if (session.isInitialized) finishInterruptedPendingTools(session)
+        if (session.isInitialized) {
+            finishInterruptedPendingTools(session)
+            // MOD r14: 停止不等于丢掉进度；留一张带 paused_task 标记的断点卡片，用户说“继续”即可接着跑
+            runCatching {
+                withContext(kotlinx.coroutines.NonCancellable) { appendPausedCheckpoint(session) }
+            }
+                .onFailure { Log.w(TAG, "appendPausedCheckpoint failed", it) }
+        }
     }
 }
 

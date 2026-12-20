@@ -1,0 +1,223 @@
+package me.rerere.rikkahub.service
+
+import android.content.ContentUris
+import android.content.Context
+import android.provider.CalendarContract
+import android.util.Log
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.WakePrefs
+import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
+import me.rerere.rikkahub.data.ai.tools.local.ReminderPreset
+import org.koin.java.KoinJavaComponent
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.uuid.Uuid
+
+/** r11: 日历事件回查结果 */
+sealed interface CalendarEventLookup {
+    data class Found(
+        val title: String,
+        val description: String,
+        val location: String,
+        val startMillis: Long?,
+        /** r12: 全天事件（DTSTART 是 UTC 零点，按日期处理） */
+        val allDay: Boolean = false,
+    ) : CalendarEventLookup
+
+    /** 事件已从系统日历删除 */
+    data object Missing : CalendarEventLookup
+
+    /** 没有日历读权限或查询失败：用创建时的快照兜底 */
+    data object Unavailable : CalendarEventLookup
+}
+
+/**
+ * MOD r11: 定时提醒到点后让 AI 在原会话里说话。
+ * 做法：把一条 [UIMessagePart.Notice] 注入设提醒时所在的会话（走 ChatService 正常生成管线，
+ * 助手系统提示词人格自动生效）；基础通知已由 [AlarmReceiver] 先发出，这里失败只影响 AI 消息。
+ */
+object ReminderWake {
+    private const val TAG = "ReminderWake"
+
+    /** 按 eventId 读系统日历里该事件的最新内容 */
+    fun loadCalendarEvent(context: Context, eventId: Long): CalendarEventLookup {
+        return try {
+            val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+            val projection = arrayOf(
+                CalendarContract.Events.TITLE,
+                CalendarContract.Events.DESCRIPTION,
+                CalendarContract.Events.EVENT_LOCATION,
+                CalendarContract.Events.DTSTART,
+                CalendarContract.Events.ALL_DAY,
+            )
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return CalendarEventLookup.Missing
+                CalendarEventLookup.Found(
+                    title = cursor.getString(0).orEmpty(),
+                    description = cursor.getString(1).orEmpty(),
+                    location = cursor.getString(2).orEmpty(),
+                    startMillis = if (cursor.isNull(3)) null else cursor.getLong(3),
+                    allDay = !cursor.isNull(4) && cursor.getInt(4) != 0,
+                )
+            } ?: CalendarEventLookup.Unavailable
+        } catch (e: SecurityException) {
+            Log.w(TAG, "calendar read permission missing", e)
+            CalendarEventLookup.Unavailable
+        } catch (e: Exception) {
+            Log.w(TAG, "calendar lookup failed", e)
+            CalendarEventLookup.Unavailable
+        }
+    }
+
+    /**
+     * r12: 按事件当前开始时间算出伴生提醒应该响的时刻。
+     * 定时事件 = DTSTART；全天事件 = 开始日期当天早上 8 点（与创建时的规则一致）。
+     */
+    fun companionTriggerFor(found: CalendarEventLookup.Found): Long? {
+        val start = found.startMillis ?: return null
+        return if (found.allDay) {
+            val date = Instant.ofEpochMilli(start).atZone(java.time.ZoneOffset.UTC).toLocalDate()
+            date.atTime(8, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        } else {
+            start
+        }
+    }
+
+    /** 闹钟到点后调用：给原会话注入一条触发说明，让 AI 生成提醒消息 */
+    fun wake(context: Context, entry: AlarmEntry) {
+        if (!entry.aiMessage) return
+        if (!WakePrefs.aiMessageEnabled(context)) {
+            Log.i(TAG, "ai message disabled by user, alarm #${entry.id} stays plain notification")
+            return
+        }
+        val conversationId = entry.conversationId?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+            ?: run {
+                Log.w(TAG, "alarm #${entry.id} has no bound conversation, skip AI message")
+                return
+            }
+        val text = buildPrompt(context, entry) ?: return
+        val title = when {
+            entry.preset == ReminderPreset.MORNING_BRIEF -> "☀️ ${entry.label}"
+            entry.eventId != null -> "📅 ${entry.label}"
+            else -> "⏰ ${entry.label}"
+        }
+        try {
+            val chatService = KoinJavaComponent.getKoin().get<ChatService>()
+            chatService.postNotice(
+                conversationId = conversationId,
+                key = "reminder-${entry.id}-${System.currentTimeMillis()}",
+                notice = UIMessagePart.Notice(
+                    title = title,
+                    text = text,
+                    metadata = if (entry.preset == ReminderPreset.MORNING_BRIEF) {
+                        buildJsonObject { put("morning_brief", "true") }
+                    } else null,
+                ),
+                // MOD r12: 会话收件箱暂停时（上次生成出错或被停止）也要按时发出提醒
+                wakeWhenPaused = true,
+            )
+            Log.i(TAG, "wake posted for alarm #${entry.id} -> conversation $conversationId")
+        } catch (e: Exception) {
+            Log.e(TAG, "wake failed for alarm #${entry.id}", e)
+        }
+        // MOD r14: 早安简报到点后顺便排期当天 23:30 的催睡检查（每天只此一次，不轮询）
+        if (entry.preset == ReminderPreset.MORNING_BRIEF) {
+            runCatching { CompanionAlarmScheduler.sync(context) }
+                .onFailure { Log.w(TAG, "sync companion alarm failed", it) }
+        }
+    }
+
+    private fun buildPrompt(context: Context, entry: AlarmEntry): String? {
+        val now = ZonedDateTime.now()
+        val timeText = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm EEEE", Locale.CHINA))
+        return when (entry.preset) {
+            ReminderPreset.MORNING_BRIEF -> morningBriefPrompt(context, timeText)
+            else -> reminderPrompt(context, entry, timeText)
+        }
+    }
+
+    private fun morningBriefPrompt(context: Context, timeText: String): String {
+        val city = WakePrefs.weatherCity(context)
+        val cityHint = if (city.isNotBlank()) {
+            "用户的默认城市是「$city」，调用 weather 时可以不传 city（会自动使用默认城市）。"
+        } else {
+            "用户还没设置默认城市：调用 weather 时不传 city 会返回 NO_CITY；那就先从你的记忆和最近对话里判断用户所在城市，把城市名传给 weather 的 city 参数；如果实在判断不出来，就在简报里如实说明没查到天气，并提醒用户可以在「助手 → 本地工具 → 天气」里填默认城市。"
+        }
+        return buildString {
+            appendLine("【定时简报·早安】")
+            appendLine("现在是 $timeText。这不是用户发来的新消息，而是你之前和用户约定好的每日早安简报到点了。")
+            appendLine()
+            appendLine("请按下面步骤做，然后用你平时的人格（保持你设定里的说话方式）直接给用户发一条早安简报：")
+            appendLine("1. 如果 weather 工具在你的可用工具列表里，就调用它查询今天的天气。简报里需要包含：现在温度与体感、全天最高/最低温度、降水概率、风力、紫外线、日出和日落时间、今天天气概况。$cityHint 如果 weather 工具不可用、被关闭或调用报错，绝对不要猜测或编造天气数据，直接在简报里如实说这次没查到天气（并提醒用户可在「助手 → 本地工具 → 天气」里开启工具、填写默认城市）。")
+            appendLine("2. 如果 calendar_query 工具可用，就调用它查今天的日程（range=today）；有安排就顺带简短提一句，没有就不用提。如果 calendar_query 不可用或返回 NO_PERMISSION，就跳过日程部分，绝对不要编造日程。")
+            appendLine("3. 简报最后问一句用户有没有起床。")
+            appendLine("4. 这条早安简报会在你写完后由系统用选定的 TTS 音色合成语音，附在同一条消息里。所以正文要像当面说话：口语化、自然、别用 Markdown 列表或长段落，控制在 250 字以内；不要把思考过程或这段说明说出来。")
+            appendLine()
+            append("不要复述这段说明，也不要重新设置提醒。")
+        }
+    }
+
+    private fun reminderPrompt(context: Context, entry: AlarmEntry, timeText: String): String? {
+        val lines = mutableListOf<String>()
+        lines += "【定时提醒触发】"
+        lines += "现在是 $timeText。这不是用户发来的新消息，而是你之前帮用户设置的定时提醒到点了。请直接发出这条提醒本身，不要重新设置同一条提醒。"
+
+        var hasBody = false
+        if (entry.eventId != null) {
+            when (val lookup = loadCalendarEvent(context, entry.eventId)) {
+                is CalendarEventLookup.Found -> {
+                    hasBody = true
+                    lines += "关联的日历事件（刚读到的最新内容）："
+                    if (lookup.title.isNotBlank()) lines += "标题：${lookup.title}"
+                    if (lookup.description.isNotBlank()) lines += "备注：${lookup.description}"
+                    if (lookup.location.isNotBlank()) lines += "地点：${lookup.location}"
+                    lookup.startMillis?.let { start ->
+                        val startText = if (lookup.allDay) {
+                            Instant.ofEpochMilli(start).atZone(java.time.ZoneOffset.UTC).toLocalDate()
+                                .toString() + "（全天）"
+                        } else {
+                            Instant.ofEpochMilli(start).atZone(ZoneId.systemDefault())
+                                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.CHINA))
+                        }
+                        lines += "开始时间：$startText"
+                    }
+                }
+
+                CalendarEventLookup.Missing -> {
+                    // 事件在系统日历里被删掉了：不发 AI 消息
+                    Log.i(TAG, "calendar event #${entry.eventId} missing, skip AI message for alarm #${entry.id}")
+                    return null
+                }
+
+                CalendarEventLookup.Unavailable -> {
+                    val snapshot = entry.eventSnapshot
+                    if (!snapshot.isNullOrBlank()) {
+                        hasBody = true
+                        lines += "关联的日历事件（创建时的快照，读取系统日历失败）："
+                        lines += snapshot
+                    }
+                }
+            }
+        }
+
+        val note = entry.note?.trim()
+        if (!note.isNullOrEmpty() && entry.eventId == null) {
+            hasBody = true
+            lines += "用户当时的原话/事由：$note"
+        }
+
+        lines += "提醒事项：${entry.label}"
+        if (!hasBody) {
+            lines += "（没有额外备注；按提醒事项本身和你记得的用户信息来提醒。）"
+        }
+        lines += ""
+        lines += "要求：用你平时的人格，简短自然地说清楚要提醒的事（可以结合备注、原话和你记得的关于用户的信息，但不要编造）；不要复述这段说明。"
+        return lines.joinToString("\n")
+    }
+}

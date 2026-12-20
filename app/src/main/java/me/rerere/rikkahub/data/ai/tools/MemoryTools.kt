@@ -11,6 +11,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
@@ -27,6 +28,7 @@ object MemoryToolNames {
     const val APPEND = "memory_append"
     const val DELETE = "memory_delete"
     const val LIST = "memory_list"
+    const val SEARCH = "memory_search"
 
     /** 会改动记忆库的工具 */
     val WRITES = setOf(WRITE, STR_REPLACE, APPEND, DELETE)
@@ -108,9 +110,7 @@ fun buildMemoryTools(
         execute = { args ->
             val path = args.string("path")
             val content = args.string("content")
-            guarded(content) {
-                repository.writeFile(assistantId, path, content, args.string("if_version"))
-            }.toToolOutput(path)
+            repository.writeFile(assistantId, path, content, args.string("if_version")).toToolOutput(path)
         }
     ),
     Tool(
@@ -133,9 +133,8 @@ fun buildMemoryTools(
         execute = { args ->
             val path = args.string("path")
             val newStr = args.string("new_str")
-            guarded(newStr) {
-                repository.replaceInFile(assistantId, path, args.string("old_str"), newStr, args.string("if_version"))
-            }.toToolOutput(path)
+            repository.replaceInFile(assistantId, path, args.string("old_str"), newStr, args.string("if_version"))
+                .toToolOutput(path)
         }
     ),
     Tool(
@@ -155,9 +154,7 @@ fun buildMemoryTools(
             val path = args.string("path")
             val content = args.string("content")
             if (content.isBlank()) error("content must not be blank")
-            guarded(content) {
-                repository.appendToFile(assistantId, path, content, args.string("if_version"))
-            }.toToolOutput(path)
+            repository.appendToFile(assistantId, path, content, args.string("if_version")).toToolOutput(path)
         }
     ),
     Tool(
@@ -203,6 +200,66 @@ fun buildMemoryTools(
             }
         }
     ),
+    Tool(
+        name = MemoryToolNames.SEARCH,
+        description = """
+            Search memory file contents by keyword (case-insensitive substring). Returns matching files
+            with up to 5 matched lines each and their version, for follow-up reads or edits.
+            Use when the listing descriptions do not clearly point to a file.
+        """.trimIndent(),
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("query", stringSchema("Keyword to look for in file contents, titles and aliases"))
+                    put("path_prefix", stringSchema("Only search files whose path starts with this, e.g. /topics/"))
+                    put("limit", buildJsonObject {
+                        put("type", "integer")
+                        put("description", "Max files to return, default 10, max 20")
+                    })
+                },
+                required = listOf("query")
+            )
+        },
+        execute = { args ->
+            val query = args.jsonObject["query"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: error("query is required")
+            if (query.isEmpty()) error("query must not be blank")
+            val prefix = (args.jsonObject["path_prefix"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val limit = ((args.jsonObject["limit"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 10)
+                .coerceIn(1, 20)
+            val needle = query.lowercase()
+
+            val hits = repository.getFiles(assistantId)
+                .filter { it.path.startsWith(prefix) }
+                .mapNotNull { file ->
+                    val lines = file.content.lines().filter { it.lowercase().contains(needle) }
+                    val metaHit = listOf(file.title, file.description, file.aliases.joinToString(" "))
+                        .any { it.lowercase().contains(needle) }
+                    if (lines.isEmpty() && !metaHit) null else Triple(file, lines, lines.size + if (metaHit) 1 else 0)
+                }
+                .sortedWith(compareByDescending<Triple<MemoryFile, List<String>, Int>> { it.third }
+                    .thenByDescending { it.first.updatedAt })
+                .take(limit)
+
+            toolOutput {
+                put("query", query)
+                put("files", buildJsonArray {
+                    hits.forEach { (file, lines, _) ->
+                        add(buildJsonObject {
+                            put("path", file.path)
+                            put("version", file.version)
+                            put("title", file.title)
+                            put("match_count", lines.size)
+                            put("matched_lines", buildJsonArray {
+                                lines.take(5).forEach { add(JsonPrimitive(it.trim())) }
+                            })
+                        })
+                    }
+                })
+                if (hits.isEmpty()) put("note", "no matches")
+            }
+        }
+    ),
 )
 
 /** 这次工具调用成功改动的记忆文件路径；不是写工具、还没执行或写入被拒绝时返回 null */
@@ -225,14 +282,6 @@ private fun JsonElement.string(key: String): String =
 
 private fun toolOutput(builder: JsonObjectBuilder.() -> Unit): List<UIMessagePart> =
     listOf(UIMessagePart.Text(buildJsonObject(builder).toString()))
-
-private inline fun guarded(content: String, write: () -> MemoryWriteResult): MemoryWriteResult {
-    val forbidden = findForbiddenMemoryContent(content) ?: return write()
-    return MemoryWriteResult.Rejected(
-        "Refused: the content looks like it contains $forbidden, which is never stored in memory. " +
-            "Leave it out, and tell the user in one sentence that it cannot be saved."
-    )
-}
 
 // 冲突时带上最新内容和版本，模型可以在同一轮里合并后重试
 private fun MemoryWriteResult.toToolOutput(path: String): List<UIMessagePart> = toolOutput {

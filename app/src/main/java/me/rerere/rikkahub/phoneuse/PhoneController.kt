@@ -9,6 +9,35 @@ import kotlinx.coroutines.flow.asStateFlow
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.datastore.Settings
 
+/** 进度条、滑块等节点的取值范围；[type] 是 int / float / percent / unknown */
+data class PhoneRangeInfo(val type: String, val min: Float, val max: Float, val current: Float)
+
+/** 列表或网格容器本身的信息；行列数为 -1 时表示未知 */
+data class PhoneCollectionInfo(val rowCount: Int, val columnCount: Int, val hierarchical: Boolean)
+
+/** 列表或网格里某个子项的位置（都是 0 开始的索引） */
+data class PhoneCollectionItemInfo(
+    val row: Int,
+    val rowSpan: Int,
+    val column: Int,
+    val columnSpan: Int,
+    val heading: Boolean,
+)
+
+/** 屏幕上的像素点 */
+data class PhonePoint(val x: Float, val y: Float)
+
+/** 一根手指在一段手势里的轨迹；[points] 为空表示停在原地不动（只能用在后续段） */
+data class PhoneStroke(val points: List<PhonePoint>, val durationMs: Long)
+
+/** 一次派发里同时按下的手指集合；分段手势由多个按顺序派发、手指不抬起的段组成 */
+data class PhoneGestureSegment(val strokes: List<PhoneStroke>)
+
+/** 元素上可以直接执行的无障碍节点动作，比按坐标点更准 */
+enum class PhoneNodeAction {
+    CLICK, LONG_CLICK, SCROLL_FORWARD, SCROLL_BACKWARD, EXPAND, COLLAPSE, SELECT, DISMISS,
+}
+
 /** 屏幕上一个可以操作或带文字的元素，[index] 在下一次 [PhoneController.captureScreen] 之前有效，坐标是屏幕像素 */
 data class PhoneElement(
     val index: Int,
@@ -25,6 +54,23 @@ data class PhoneElement(
     val scrollable: Boolean,
     val checked: Boolean?,
     val focused: Boolean,
+    val enabled: Boolean = true,
+    val selected: Boolean = false,
+    val focusable: Boolean = false,
+    val password: Boolean = false,
+    /** 输入框类型：text / password / email / uri / multiline / number / phone / datetime */
+    val inputType: String? = null,
+    /** 输入框允许的最大字符数，没限制时为空 */
+    val maxLength: Int? = null,
+    /** 系统朗读的状态描述，比如开关的“已开启” */
+    val stateDescription: String? = null,
+    /** 输入校验错误提示 */
+    val error: String? = null,
+    val range: PhoneRangeInfo? = null,
+    val collection: PhoneCollectionInfo? = null,
+    val collectionItem: PhoneCollectionItemInfo? = null,
+    /** 节点支持的已知动作，如 click / long_click / expand / collapse / select / dismiss */
+    val actions: List<String> = emptyList(),
 )
 
 data class PhoneScreen(
@@ -42,7 +88,11 @@ data class PhoneScreen(
 
 data class PhoneApp(val packageName: String, val label: String)
 
-enum class PhoneKey { BACK, HOME, RECENTS, NOTIFICATIONS, ENTER }
+enum class PhoneKey {
+    BACK, HOME, RECENTS, NOTIFICATIONS,
+    QUICK_SETTINGS, POWER_DIALOG, LOCK_SCREEN, TAKE_SCREENSHOT, TOGGLE_SPLIT_SCREEN, ACCESSIBILITY_SHORTCUT,
+    ENTER,
+}
 
 /**
  * 操作手机的底层能力，坐标都是屏幕像素。
@@ -63,6 +113,18 @@ interface PhoneController {
 
     /** 起点和终点相同时是点击，[durationMs] 决定是轻点还是长按 */
     suspend fun gesture(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long): Boolean
+
+    /**
+     * 多指、分段手势：按顺序派发 [segments]，一段结束时手指不抬起，下一段从停下的位置继续。
+     * 每一段里的手指数量必须相同；第一段每根手指至少有一个点
+     */
+    suspend fun strokeGesture(segments: List<PhoneGestureSegment>): Boolean
+
+    /** 对最近一次 captureScreen 里编号为 [elementIndex] 的元素执行节点动作，不支持时返回 false */
+    suspend fun nodeAction(elementIndex: Int, action: PhoneNodeAction): Boolean
+
+    /** 等界面安静下来：离最近一次界面变化事件超过 [quietMs]，最多等 [timeoutMs]；安静了返回 true */
+    suspend fun awaitUiIdle(quietMs: Long, timeoutMs: Long): Boolean
 
     /** 把文字填进 [elementIndex] 指向的输入框；为空时填进当前有输入焦点的输入框 */
     suspend fun setText(elementIndex: Int?, text: String): Boolean

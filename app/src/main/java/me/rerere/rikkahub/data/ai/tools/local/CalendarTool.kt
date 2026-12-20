@@ -220,13 +220,20 @@ internal fun buildCalendarQueryTool(context: Context): Tool = Tool(
     }
 )
 
-internal fun buildCalendarCreateTool(context: Context): Tool = Tool(
+internal fun buildCalendarCreateTool(context: Context, conversationId: kotlin.uuid.Uuid? = null): Tool = Tool(
     name = "calendar_create",
     description = """
         Create a new calendar event on the user's device.
         Requires title and start time at minimum. End time defaults to 1 hour after start.
         The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
         times without an explicit offset are interpreted in this timezone.
+        Requirements for description: always write it as a note to your future self — when the event's start time arrives,
+        the assistant will be woken up in this conversation, reads this description back and reminds the user in persona.
+        So put what to remind the user about, the context/background and any deadline or details worth mentioning in description.
+        The event start time also schedules an in-app reminder that makes the assistant speak in this conversation at that moment;
+        that in-app reminder requires the "Alarms & reminders" special access (Android 12+). If it is missing,
+        the event is still created but ai_reminder_scheduled=false and ai_reminder_error=EXACT_ALARM_PERMISSION are returned,
+        and the grant page has been opened — tell the user the event is saved but you could not schedule the reminder yet.
         Requires the 'Calendar' permission; if it is not granted, an error is returned and the
         permission request is triggered automatically.
     """.trimIndent().replace("\n", " "),
@@ -240,7 +247,11 @@ internal fun buildCalendarCreateTool(context: Context): Tool = Tool(
                 })
                 put("description", buildJsonObject {
                     put("type", "string")
-                    put("description", "Event description or notes.")
+                    put(
+                        "description",
+                        "Event notes. Write it as a note to your future self: at start time the assistant is woken up, " +
+                            "reads this description back and reminds the user — include what to remind, context and deadline."
+                    )
                 })
                 put("location", buildJsonObject {
                     put("type", "string")
@@ -381,6 +392,58 @@ internal fun buildCalendarCreateTool(context: Context): Tool = Tool(
         }
 
         val eventId = ContentUris.parseId(uri)
+
+        // MOD r11: 给系统日历事件插一条到点提醒（系统日历 App 会自己弹），失败不影响创建结果
+        runCatching {
+            val reminder = ContentValues().apply {
+                put(CalendarContract.Reminders.EVENT_ID, eventId)
+                put(CalendarContract.Reminders.MINUTES, 0)
+                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+            }
+            context.contentResolver.insert(CalendarContract.Reminders.CONTENT_URI, reminder)
+        }
+
+        // MOD r11: 双写一条 App 内伴生闹钟，到点让 AI 在原会话里发言（记 eventId，到点回查事件最新内容）
+        val companionTriggerAt = if (allDay) {
+            // 全天事件：开始当天早上 8 点提醒
+            startTime.toLocalDate().atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        } else {
+            eventStartMillis
+        }
+        var companionAlarmScheduled = false
+        var companionAlarmId: Int? = null
+        var companionAlarmError: String? = null
+        if (companionTriggerAt > System.currentTimeMillis()) {
+            // r12: 伴生提醒必须精确到点；没有精确闹钟权限时不退化（不精确闹钟广播里无法可靠拉起后台生成，
+            // AI 消息会丢），改为跳过伴生闹钟并引导授权，系统日历自己的提醒仍然会响。
+            if (!hasExactAlarmPermission(context)) {
+                companionAlarmError = "EXACT_ALARM_PERMISSION"
+                openExactAlarmSettings(context)
+            } else {
+                val snapshot = buildString {
+                    append("《").append(title).append("》")
+                    if (description.isNotBlank()) append("\n备注：").append(description)
+                    if (location.isNotBlank()) append("\n地点：").append(location)
+                }
+                val companion = AlarmEntry(
+                    id = AlarmRegistry.nextId(context),
+                    triggerAt = companionTriggerAt,
+                    label = title,
+                    kind = "reminder",
+                    conversationId = conversationId?.toString(),
+                    note = description.ifBlank { null },
+                    aiMessage = true,
+                    eventId = eventId,
+                    eventSnapshot = snapshot,
+                )
+                if (scheduleAlarmEntry(context, companion)) {
+                    AlarmRegistry.add(context, companion)
+                    companionAlarmScheduled = true
+                    companionAlarmId = companion.id
+                }
+            }
+        }
+
         val payload = buildJsonObject {
             put("success", true)
             put("event_id", eventId)
@@ -389,6 +452,18 @@ internal fun buildCalendarCreateTool(context: Context): Tool = Tool(
             put("end", endTime.withNano(0).toString())
             put("all_day", allDay)
             put("location", location)
+            put("ai_reminder_scheduled", companionAlarmScheduled)
+            if (companionAlarmId != null) put("reminder_alarm_id", companionAlarmId)
+            if (companionAlarmError != null) {
+                put("ai_reminder_error", companionAlarmError)
+                put(
+                    "ai_reminder_message",
+                    "The calendar event was created and saved, but the in-app assistant reminder was NOT scheduled " +
+                        "because the \"Alarms & reminders\" special access is missing. The grant page has been opened. " +
+                        "Tell the user the event is saved, ask them to allow \"Alarms & reminders\", then they can ask " +
+                        "you to set a reminder for this event (e.g. alarm_reminder with note). Do NOT say the reminder is scheduled.",
+                )
+            }
         }
         listOf(UIMessagePart.Text(payload.toString()))
     }

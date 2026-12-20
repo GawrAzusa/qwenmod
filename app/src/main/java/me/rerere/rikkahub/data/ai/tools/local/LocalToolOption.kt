@@ -14,6 +14,10 @@ sealed class LocalToolOption {
     data object TimeInfo : LocalToolOption()
 
     @Serializable
+    @SerialName("device_info")
+    data object DeviceInfo : LocalToolOption()
+
+    @Serializable
     @SerialName("clipboard")
     data object Clipboard : LocalToolOption()
 
@@ -40,4 +44,24 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("phone_use")
     data object PhoneUse : LocalToolOption()
+
+    @Serializable
+    @SerialName("system_settings")
+    data object SystemSettings : LocalToolOption()
+
+    @Serializable
+    @SerialName("alarms")
+    data object Alarms : LocalToolOption()
+
+    @Serializable
+    @SerialName("notifications")
+    data object Notifications : LocalToolOption()
+
+    @Serializable
+    @SerialName("virtual_screen")
+    data object VirtualScreen : LocalToolOption()
+
+    @Serializable
+    @SerialName("weather")
+    data object Weather : LocalToolOption()
 }

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.utils
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.AppOpsManager
 import android.content.ContentValues
 import android.content.Context
@@ -262,5 +263,48 @@ fun Context.exportImageFile(
         Log.e(TAG, "Failed to save image file", e)
     } finally {
         outputStream?.close()
+    }
+}
+
+fun Context.canWriteSystemSettings(): Boolean = Settings.System.canWrite(this)
+
+fun Context.openWriteSettingsSettings() {
+    runCatching {
+        startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:$packageName"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+}
+
+fun Context.canScheduleExactAlarms(): Boolean =
+    if (Build.VERSION.SDK_INT >= 31) {
+        (getSystemService(Context.ALARM_SERVICE) as? AlarmManager)?.canScheduleExactAlarms() ?: false
+    } else {
+        true
+    }
+
+fun Context.openExactAlarmSettings() {
+    runCatching {
+        startActivity(
+            Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:$packageName"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+}
+
+fun Context.isNotificationListenerEnabled(): Boolean =
+    me.rerere.rikkahub.service.PhoneNotificationListener.isEnabled(this)
+
+fun Context.openNotificationListenerSettings() {
+    runCatching {
+        startActivity(
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 }

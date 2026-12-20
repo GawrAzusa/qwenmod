@@ -41,6 +41,13 @@ interface MessageNodeDAO {
     @Query("DELETE FROM message_node WHERE id = :nodeId")
     suspend fun deleteById(nodeId: String)
 
+    @Query("DELETE FROM message_node WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
+    // r13: 只有顺序变了、内容没变的节点只改 node_index 列，不重新编码消息 JSON
+    @Query("UPDATE message_node SET node_index = :nodeIndex WHERE id = :id")
+    suspend fun updateNodeIndex(id: String, nodeIndex: Int)
+
     // 消息节点数（重新生成的分支不另算）
     @Query("SELECT COUNT(*) FROM message_node")
     suspend fun countAll(): Int

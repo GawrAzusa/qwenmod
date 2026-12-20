@@ -1,8 +1,13 @@
 package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkahub.data.model.Conversation
@@ -32,15 +37,29 @@ data class QueuedNotice(
     override val id: Uuid = Uuid.random(),
     val key: String,
     val notice: UIMessagePart.Notice,
+    /**
+     * MOD r12: 定时提醒专用。收件箱处于暂停（上次生成出错或被停止）时，
+     * 带这个标记的通知仍然要单独开一轮，不能静默卡在队列里。
+     */
+    val wakeWhenPaused: Boolean = false,
 ) : InboxItem
 
 data class InboxState(
     val items: List<InboxItem> = emptyList(),
     val paused: Boolean = false,
+    /** MOD r14: 正在执行的任务收到的插话，下一步工具/模型边界生效，不属于下一轮的排队消息 */
+    val steers: List<QueuedSteer> = emptyList(),
 ) {
     val messages: List<QueuedMessage> get() = items.filterIsInstance<QueuedMessage>()
     val notices: List<QueuedNotice> get() = items.filterIsInstance<QueuedNotice>()
 }
+
+/** MOD r14: 运行中插话。会在当前任务下一步之前作为高优先级 Notice 注入，而不是等这一轮结束 */
+data class QueuedSteer(
+    override val id: Uuid = Uuid.random(),
+    val text: String,
+    val createdAt: Long = System.currentTimeMillis(),
+) : InboxItem
 
 /** 收件箱决定的下一轮 */
 sealed interface InboxTurn {
@@ -74,6 +93,69 @@ class ConversationInbox {
     private val mutableState = MutableStateFlow(InboxState())
     val state = mutableState.asStateFlow()
 
+    // MOD r14: 插话到达信号，AgentLoop 在等模型回复时订阅它并取消当前请求，立刻带着插话重来
+    private val _redirects = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val redirects: SharedFlow<Unit> = _redirects.asSharedFlow()
+
+    /** 放入一条运行中插话，并唤醒正在等待的模型请求 */
+    @Synchronized
+    fun enqueueSteer(text: String): Uuid? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+        val steer = QueuedSteer(text = clean)
+        mutableState.value = state.value.copy(steers = state.value.steers + steer)
+        // 没订阅者（模型没在请求中）时不会留下陈旧信号；下一次模型请求开始后会自己取走插话
+        _redirects.tryEmit(Unit)
+        return steer.id
+    }
+
+    @Synchronized
+    fun hasSteers(): Boolean = state.value.steers.isNotEmpty()
+
+    /** 取走所有插话并转成 Notice；标题和前缀让模型明确这是用户最新、最高优先级的指示 */
+    @Synchronized
+    fun takeSteers(): List<UIMessagePart.Notice> {
+        val steers = state.value.steers
+        if (steers.isEmpty()) return emptyList()
+        mutableState.value = state.value.copy(steers = emptyList())
+        return steers.map { steer ->
+            UIMessagePart.Notice(
+                title = "用户插话 · 最高优先级",
+                text = "用户在你执行任务途中补充了下面这句话，请立刻按它调整当前任务，" +
+                    "不要从头重走已经完成的步骤；如果用户叫停，就直接收尾并向用户交代进度。\n\n${steer.text}",
+                metadata = buildJsonObject {
+                    put("steer", "true")
+                    put("steer_id", steer.id.toString())
+                },
+            )
+        }
+    }
+
+    @Synchronized
+    fun removeSteer(id: Uuid): Boolean {
+        val current = state.value
+        if (current.steers.none { it.id == id }) return false
+        mutableState.value = current.copy(steers = current.steers.filterNot { it.id == id })
+        return true
+    }
+
+    /**
+     * MOD r14: 任务在本轮结束时没来得及取走的插话，转成普通排队消息，下一轮照常发送，绝不丢失。
+     */
+    @Synchronized
+    fun promoteSteersToQueue(): Int {
+        val current = state.value
+        if (current.steers.isEmpty()) return 0
+        val promoted = current.steers.map { steer ->
+            QueuedMessage(parts = listOf(UIMessagePart.Text(steer.text)))
+        }
+        mutableState.value = current.copy(
+            steers = emptyList(),
+            items = current.items + promoted,
+        )
+        return promoted.size
+    }
+
     @Synchronized
     fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) {
         if (parts.isEmptyInputMessage()) {
@@ -91,14 +173,16 @@ class ConversationInbox {
 
     /** 放入一条通知；同一来源已有没发出的通知时原地替换 */
     @Synchronized
-    fun post(key: String, notice: UIMessagePart.Notice) {
+    fun post(key: String, notice: UIMessagePart.Notice, wakeWhenPaused: Boolean = false) {
         val items = state.value.items
         val index = items.indexOfFirst { it is QueuedNotice && it.key == key }
         mutableState.value = state.value.copy(
             items = if (index == -1) {
-                items + QueuedNotice(key = key, notice = notice)
+                items + QueuedNotice(key = key, notice = notice, wakeWhenPaused = wakeWhenPaused)
             } else {
-                items.toMutableList().apply { set(index, (get(index) as QueuedNotice).copy(notice = notice)) }
+                items.toMutableList().apply {
+                    set(index, (get(index) as QueuedNotice).copy(notice = notice, wakeWhenPaused = wakeWhenPaused))
+                }
             },
         )
     }
@@ -118,7 +202,11 @@ class ConversationInbox {
     @Synchronized
     fun takeNext(): InboxTurn? {
         val current = state.value
-        if (current.paused) return null
+        if (current.paused) {
+            // MOD r12: 暂停挡用户输入，但不挡定时提醒通知；只放带 wakeWhenPaused 的通知单独开一轮
+            val urgentNoticeWaiting = current.notices.any { it.wakeWhenPaused }
+            return InboxTurn.Notices.takeIf { urgentNoticeWaiting }
+        }
         val head = current.messages.firstOrNull()
         if (head != null && !head.isEditing) {
             mutableState.value = current.copy(items = current.items.filterNot { it.id == head.id })
