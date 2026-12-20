@@ -171,19 +171,19 @@ class CompanionDanmakuService : Service() {
         }
     }
 
+    private val displayChangeRunnable = Runnable {
+        if (running) recreateVirtualDisplay()
+    }
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
 
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY || !running) return
-            val (w, h) = currentDisplayBounds()
-            if (w != lastDisplayWidth || h != lastDisplayHeight) {
-                Log.i(TAG, "display changed: ${lastDisplayWidth}x$lastDisplayHeight -> ${w}x$h")
-                mainHandler.post {
-                    if (running) recreateVirtualDisplay()
-                }
-            }
+            // 等系统把新方向/新尺寸落稳后再查；recreateVirtualDisplay 内部发现宽高没变会直接跳过
+            mainHandler.removeCallbacks(displayChangeRunnable)
+            mainHandler.postDelayed(displayChangeRunnable, 250)
         }
     }
 
@@ -322,7 +322,11 @@ class CompanionDanmakuService : Service() {
         RUNNING.set(true)
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, mainHandler)
         displayListenerRegistered = true
-        createCaptureResources()
+        // 首次必须先建成功再跑抽帧循环；Android 14 起一个 MediaProjection 只允许 createVirtualDisplay 一次
+        if (!createCaptureResources()) {
+            failStart("屏幕录制初始化失败，请重新开启 AI 陪看")
+            return
+        }
         startCaptureLoop()
         updateNotification()
         Log.i(
@@ -363,35 +367,68 @@ class CompanionDanmakuService : Service() {
         return dm.widthPixels to dm.heightPixels
     }
 
-    private fun createCaptureResources() {
-        val mediaProjection = projection ?: return
+    private fun createCaptureResources(): Boolean {
+        val mediaProjection = projection ?: return false
         val (width, height) = currentDisplayBounds()
-        if (width <= 0 || height <= 0) return
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        val display = mediaProjection.createVirtualDisplay(
-            "companion-capture",
-            width,
-            height,
-            resources.displayMetrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            mainHandler,
-        )
-        synchronized(captureLock) {
-            virtualDisplay?.release()
-            imageReader?.close()
-            imageReader = reader
-            virtualDisplay = display
+        if (width <= 0 || height <= 0) return false
+        val densityDpi = resources.displayMetrics.densityDpi
+        val newReader = runCatching {
+            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        }.onFailure { Log.e(TAG, "create ImageReader failed", it) }.getOrNull() ?: return false
+
+        var oldReader: ImageReader? = null
+        var adopted = false
+        try {
+            synchronized(captureLock) {
+                val existing = virtualDisplay
+                if (existing == null) {
+                    // 只在第一次创建虚拟显示；后续旋转/尺寸变化只 resize + setSurface，绝不再 createVirtualDisplay
+                    val display = mediaProjection.createVirtualDisplay(
+                        "companion-capture",
+                        width,
+                        height,
+                        densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        newReader.surface,
+                        null,
+                        mainHandler,
+                    )
+                    if (display == null) return false
+                    oldReader = imageReader
+                    imageReader = newReader
+                    virtualDisplay = display
+                    adopted = true
+                } else {
+                    existing.resize(width, height, densityDpi)
+                    oldReader = imageReader
+                    existing.surface = newReader.surface
+                    imageReader = newReader
+                    adopted = true
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "create/resize virtual display failed", e)
+        } finally {
+            if (!adopted) {
+                runCatching { newReader.close() }
+            } else {
+                oldReader?.let { runCatching { it.close() } }
+            }
         }
+        if (!adopted) return false
         lastDisplayWidth = width
         lastDisplayHeight = height
         Log.i(TAG, "virtual display ready ${width}x$height")
+        return true
     }
 
     private fun recreateVirtualDisplay() {
         if (!running || projection == null) return
-        createCaptureResources()
+        val (w, h) = currentDisplayBounds()
+        if (w == lastDisplayWidth && h == lastDisplayHeight) return
+        Log.i(TAG, "resize virtual display for new bounds ${w}x$h")
+        runCatching { createCaptureResources() }
+            .onFailure { Log.e(TAG, "resize virtual display failed", it) }
     }
 
     private fun startCaptureLoop() {
@@ -406,15 +443,19 @@ class CompanionDanmakuService : Service() {
                 val powerManager = getSystemService(PowerManager::class.java)
                 if (!powerManager.isInteractive) continue
 
-                val image = synchronized(captureLock) {
+                // 图像读取与拷贝都放在锁内，避免旋转 resize 时旧 ImageReader 在 Image 尚未关闭时被关掉
+                val frame = synchronized(captureLock) {
                     val reader = imageReader ?: return@synchronized null
-                    runCatching { reader.acquireLatestImage() }.getOrNull()
+                    val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                        ?: return@synchronized null
+                    try {
+                        runCatching { imageToBitmap(image) }
+                            .onFailure { Log.w(TAG, "image convert failed", it) }
+                            .getOrNull()
+                    } finally {
+                        runCatching { image.close() }
+                    }
                 } ?: continue
-                val frame = runCatching { imageToBitmap(image) }
-                    .onFailure { Log.w(TAG, "image convert failed", it) }
-                    .getOrNull()
-                image.close()
-                if (frame == null) continue
                 try {
                     processFrame(frame)
                 } catch (e: CancellationException) {
@@ -687,6 +728,7 @@ class CompanionDanmakuService : Service() {
     private fun releaseSession(hideOverlay: Boolean) {
         running = false
         RUNNING.set(false)
+        mainHandler.removeCallbacks(displayChangeRunnable)
         captureJob?.cancel()
         captureJob = null
         if (displayListenerRegistered) {
