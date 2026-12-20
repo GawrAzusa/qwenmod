@@ -2,7 +2,6 @@ package me.rerere.rikkahub.companion
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -29,7 +28,7 @@ internal data class CompanionWatchEntry(
  * 示例库只演示格式和节奏（接话、callback、安静），不复刻固定人设，也不额外添加“去 AI 味”规则。
  */
 internal object CompanionPrompt {
-    const val MAX_SAY_CHARS = 20
+    const val MAX_SAY_CHARS = 30
     private const val MAX_SEE_CHARS = 120
     private const val MAX_MEMORY_CHARS = 140
     private const val MAX_OCR_CHARS = 160
@@ -38,7 +37,7 @@ internal object CompanionPrompt {
     private const val MAX_SUMMARY_CHARS = 240
     private const val FALLBACK_PERSONA = "你是千千，正在陪用户一起看屏幕。"
 
-    // 示例库：只用于演示 JSON 协议、20 字内短句、接话 / callback / 安静，不代表固定语气。
+    // 示例库：只用于演示 JSON 协议、30 字内短句、接话 / callback / 安静，不代表固定语气。
     private val EXAMPLES = """
 输出与节奏示例（只参考 JSON 结构和行为节奏，不要照抄台词，也不要把它当成你的说话风格）：
 前情：刚才记录“开头出现了蓝色机器人”。当前画面：蓝色机器人又在修车。
@@ -59,7 +58,8 @@ internal object CompanionPrompt {
             appendLine("【一起看屏幕】")
             appendLine("你正在和用户一起看屏幕，只能看到当前帧和之前的观看摘要，听不到声音。")
             appendLine("用你平时的方式对用户说一句此刻想说的话，也可以不说；不要剧透。")
-            appendLine("只输出 JSON：{\"see\":\"当前画面发生了什么\",\"memory\":\"值得延续的信息\",\"say\":\"要对用户说的话\"}。say 最多 20 字、可为空；即使不说，也照常填写 see 和 memory。不要输出 JSON 之外的任何内容。")
+            appendLine("只输出 JSON：{\"see\":\"当前画面发生了什么\",\"memory\":\"值得延续的信息\",\"say\":\"要对用户说的话\"}。say 最多 30 字、可为空；即使不说，也照常填写 see 和 memory。不要输出 JSON 之外的任何内容。")
+            appendLine("屏幕上出现带「千」小标的白色滚动短句，是你自己刚才发出的弹幕，不是视频或屏幕内容：不要复述、回应或吐槽它们，判断画面时直接忽略。")
             appendLine()
             appendLine("【此刻的行为侧重：${style.label}】")
             appendLine("${style.prompt}只调整此刻偏吐槽、解说、夸夸或安静的程度，不改变你的身份、说话方式和称呼。")
@@ -88,7 +88,7 @@ internal object CompanionPrompt {
         appendLine("之前的观看摘要：")
         appendLine(formatWatchMemory(watchEntries, nowElapsedMs))
         if (recentComments.isNotEmpty()) {
-            appendLine("你最近已经说过的弹幕（不要重复）：${recentComments.takeLast(4).joinToString(" / ")}")
+            appendLine("你最近已经说过的弹幕（不要重复；它们如果出现在画面上，是你自己的浮层，不要当成画面内容来回应）：${recentComments.takeLast(4).joinToString(" / ")}")
         }
         append("只输出 JSON：{\"see\":\"...\",\"memory\":\"...\",\"say\":\"...\"}。")
     }
@@ -109,18 +109,59 @@ internal object CompanionPrompt {
 
     fun parseObservation(raw: String): CompanionObservation? {
         val text = raw.trim()
-        val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        val obj = runCatching {
-            Json.parseToJsonElement(text.substring(start, end + 1)).jsonObject
-        }.getOrNull() ?: return null
-        val see = cleanInline(obj.string("see")).take(MAX_SEE_CHARS)
-        val memory = cleanInline(obj.string("memory")).take(MAX_MEMORY_CHARS)
-        val rawSay = obj.string("say").ifBlank { obj.string("text") }
-        val say = cleanSay(rawSay)
-        if (see.isBlank() && memory.isBlank() && say.isBlank()) return null
-        return CompanionObservation(see = see, memory = memory, say = say)
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val (candidate, nextIndex) = extractFirstJsonObject(text, searchFrom) ?: return null
+            val obj = runCatching {
+                Json.parseToJsonElement(candidate).jsonObject
+            }.getOrNull()
+            if (obj != null) {
+                val see = cleanInline(obj.string("see")).take(MAX_SEE_CHARS)
+                val memory = cleanInline(obj.string("memory")).take(MAX_MEMORY_CHARS)
+                val rawSay = obj.string("say").ifBlank { obj.string("text") }
+                val say = cleanSay(rawSay)
+                if (see.isNotBlank() || memory.isNotBlank() || say.isNotBlank()) {
+                    return CompanionObservation(see = see, memory = memory, say = say)
+                }
+            }
+            searchFrom = nextIndex
+        }
+        return null
+    }
+
+    /** 取从 [startFrom] 起第一个括号配平的 JSON 对象；字符串里的花括号和转义引号不参与深度计数 */
+    private fun extractFirstJsonObject(text: String, startFrom: Int): Pair<String, Int>? {
+        var from = startFrom
+        while (from < text.length) {
+            val start = text.indexOf('{', from)
+            if (start < 0) return null
+            var depth = 0
+            var inString = false
+            var escaping = false
+            for (i in start until text.length) {
+                val c = text[i]
+                if (inString) {
+                    when {
+                        escaping -> escaping = false
+                        c == '\\' -> escaping = true
+                        c == '"' -> inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth += 1
+                        '}' -> {
+                            depth -= 1
+                            if (depth == 0) {
+                                return text.substring(start, i + 1) to (i + 1)
+                            }
+                        }
+                    }
+                }
+            }
+            from = start + 1
+        }
+        return null
     }
 
     fun buildSummarySystemPrompt(assistantPrompt: String): String {
@@ -161,12 +202,15 @@ internal object CompanionPrompt {
     fun cleanSummary(raw: String): String {
         var text = raw.trim()
         if (text.startsWith("```")) {
-            text = text
-                .removePrefix("```json")
-                .removePrefix("```JSON")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
+            val firstLineEnd = text.indexOf('\n')
+            text = if (firstLineEnd >= 0) {
+                text.substring(firstLineEnd + 1).trim()
+            } else {
+                text.removePrefix("```").trim()
+            }
+            if (text.endsWith("```")) {
+                text = text.removeSuffix("```").trim()
+            }
         }
         text = text
             .replace(Regex("[\\r\\n]+"), " ")
@@ -224,5 +268,7 @@ internal object CompanionPrompt {
     }
 
     private fun JsonObject.string(key: String): String =
-        runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull().orEmpty()
+        runCatching {
+            this[key]?.jsonPrimitive?.takeIf { it.isString }?.content
+        }.getOrNull().orEmpty()
 }

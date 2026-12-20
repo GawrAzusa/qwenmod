@@ -6,19 +6,19 @@ import android.content.Context
 enum class CompanionDanmakuStyle(val label: String, val prompt: String) {
     ROAST(
         label = "陪看吐槽",
-        prompt = "像朋友一起看视频时的轻松吐槽：短、口语、有点俏皮，不刻薄，不硬找茬。"
+        prompt = "轻松吐槽为主：对画面里的点说一句简短、有点俏皮的看法，不刻薄，不硬找茬。"
     ),
     EXPLAIN(
         label = "解说",
-        prompt = "像懂行的朋友做一句简短说明或科普：说清画面里是什么、梗在哪、发生了什么，别长篇大论。"
+        prompt = "简短解说为主：一句话说清画面里是什么、梗在哪或发生了什么，别长篇大论。"
     ),
     PRAISE(
         label = "夸夸",
-        prompt = "夸画面、角色、动作或审美，真诚简短，不油腻。"
+        prompt = "真诚夸赞为主：简短夸画面、角色、动作或审美，不油腻。"
     ),
     QUIET(
         label = "安静陪伴",
-        prompt = "克制、轻声的陪伴感，只对明显变化或亮点轻轻说一句，不打扰。"
+        prompt = "安静陪伴为主：克制、轻声，只对明显变化或亮点轻轻说一句，不打扰。"
     ),
 }
 

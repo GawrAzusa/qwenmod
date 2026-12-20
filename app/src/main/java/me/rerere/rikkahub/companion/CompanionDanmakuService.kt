@@ -75,7 +75,7 @@ import kotlin.math.max
  * MOD r16: AI 陪看弹幕前台服务。
  *
  * 流程：MediaProjection 系统内录每 3 秒抽一帧 → 裁掉顶部弹幕区后跑 ML Kit 中文 OCR →
- * 关键帧 + OCR 文字交给当前会话的视觉模型生成一条 20 字内短弹幕 → 全屏透明弹幕层滚过。
+ * 关键帧 + OCR 文字交给当前会话的视觉模型生成一条 30 字内短弹幕 → 全屏透明弹幕层滚过。
  * 不再识别语音；OCR 只是附加信息，是否调用视觉模型由画面变化和密度决定，不以 OCR 是否为空为前提。
  */
 class CompanionDanmakuService : Service() {
@@ -136,6 +136,7 @@ class CompanionDanmakuService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captureLock = Any()
+    private val stateLock = Any()
     private val settingsStore: SettingsStore by inject()
     private val providerManager: ProviderManager by inject()
     private val usageRecorder: UsageRecorder by inject()
@@ -160,8 +161,10 @@ class CompanionDanmakuService : Service() {
     private var sessionToken = 0
 
     private var config = CompanionDanmakuConfig()
+    @Volatile
     private var lastAttemptAt = 0L
     private var lastCommentAt = 0L
+    @Volatile
     private var previousThumb: IntArray? = null
     private var lastDisplayWidth = 0
     private var lastDisplayHeight = 0
@@ -270,9 +273,11 @@ class CompanionDanmakuService : Service() {
         lastAttemptAt = 0L
         lastCommentAt = 0L
         previousThumb = null
-        recentComments.clear()
-        recentOcr.clear()
-        watchEntries.clear()
+        synchronized(stateLock) {
+            recentComments.clear()
+            recentOcr.clear()
+            watchEntries.clear()
+        }
         sessionStartedAtElapsed = SystemClock.uptimeMillis()
 
         val notification = buildNotification()
@@ -450,12 +455,13 @@ class CompanionDanmakuService : Service() {
 
     private fun startCaptureLoop() {
         captureJob?.cancel()
+        val token = sessionToken
         captureJob = serviceScope.launch(Dispatchers.Default) {
             var first = true
-            while (isActive && running) {
+            while (isActive && running && token == sessionToken) {
                 delay(if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
                 first = false
-                if (!running) break
+                if (!running || token != sessionToken) break
                 if (paused) continue
                 val powerManager = getSystemService(PowerManager::class.java)
                 if (!powerManager.isInteractive) continue
@@ -474,7 +480,7 @@ class CompanionDanmakuService : Service() {
                     }
                 } ?: continue
                 try {
-                    processFrame(frame)
+                    processFrame(frame, token)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -502,7 +508,8 @@ class CompanionDanmakuService : Service() {
         return cropped
     }
 
-    private suspend fun processFrame(frame: Bitmap) {
+    private suspend fun processFrame(frame: Bitmap, token: Int) {
+        if (!running || token != sessionToken) return
         val thumb = makeThumbLuma(frame)
         val diff = computeDiff(thumb)
         val now = SystemClock.uptimeMillis()
@@ -517,69 +524,111 @@ class CompanionDanmakuService : Service() {
                 "since=${if (lastAttemptAt == 0L) "first" else sinceLast.toString()} due=$due"
         )
         if (!due) return
+        if (!running || token != sessionToken) return
 
         lastAttemptAt = now
 
-        val ocrText = runCatching { ocrFrame(frame) }
-            .onFailure { Log.w(TAG, "ocr failed", it) }
-            .getOrDefault("")
+        val ocrText = try {
+            ocrFrame(frame)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "ocr failed", e)
+            ""
+        }
+        if (!running || token != sessionToken) return
         val ocrSnippet = ocrText.take(300)
         if (ocrSnippet.isNotBlank()) {
-            if (recentOcr.lastOrNull() != ocrSnippet) {
-                recentOcr.addLast(ocrSnippet)
-                while (recentOcr.size > 3) recentOcr.removeFirst()
+            synchronized(stateLock) {
+                if (token == sessionToken && running && recentOcr.lastOrNull() != ocrSnippet) {
+                    recentOcr.addLast(ocrSnippet)
+                    while (recentOcr.size > 3) recentOcr.removeFirst()
+                }
             }
         }
         Log.i(TAG, "ocr chars=${ocrText.length} text=${ocrText.take(80).replace('\n', ' ')}")
 
-        val observation = requestObservation(frame, ocrText)
+        val observation = requestObservation(frame, ocrText, token)
+        if (!running || token != sessionToken) return
         if (observation == null) {
             val fallbackSee = ocrSnippet.take(80)
             if (fallbackSee.isNotBlank()) {
-                rememberObservation(
-                    CompanionWatchEntry(
-                        atElapsedMs = SystemClock.uptimeMillis(),
-                        see = fallbackSee,
-                        memory = "",
-                        said = "",
-                        ocrSnippet = ocrSnippet.take(160),
-                    )
-                )
+                synchronized(stateLock) {
+                    if (token == sessionToken && running) {
+                        rememberObservationLocked(
+                            CompanionWatchEntry(
+                                atElapsedMs = SystemClock.uptimeMillis(),
+                                see = fallbackSee,
+                                memory = "",
+                                said = "",
+                                ocrSnippet = ocrSnippet.take(160),
+                            )
+                        )
+                    }
+                }
             }
             Log.w(TAG, "no usable companion observation")
             return
         }
         val observedAt = SystemClock.uptimeMillis()
         val say = observation.say.take(CompanionPrompt.MAX_SAY_CHARS).trim()
-        val duplicate = say.isNotBlank() && recentComments.takeLast(4).any { it == say }
-        val accepted = say.takeIf { it.isNotBlank() && !duplicate }
-        rememberObservation(
-            CompanionWatchEntry(
-                atElapsedMs = observedAt,
-                see = observation.see,
-                memory = observation.memory,
-                said = accepted.orEmpty(),
-                ocrSnippet = ocrText.take(160),
-            )
-        )
-        if (accepted == null) {
-            if (say.isNotBlank() && duplicate) {
+        var accepted: String? = null
+        var shouldLogDuplicate = false
+        var shouldLogQuiet = false
+        synchronized(stateLock) {
+            if (token == sessionToken && running) {
+                val duplicate = say.isNotBlank() && recentComments.takeLast(4).any { it == say }
+                val chosen = say.takeIf { it.isNotBlank() && !duplicate }
+                accepted = chosen
+                rememberObservationLocked(
+                    CompanionWatchEntry(
+                        atElapsedMs = observedAt,
+                        see = observation.see,
+                        memory = observation.memory,
+                        said = chosen.orEmpty(),
+                        ocrSnippet = ocrText.take(160),
+                    )
+                )
+                if (chosen != null) {
+                    recentComments.addLast(chosen)
+                    while (recentComments.size > 8) recentComments.removeFirst()
+                    lastCommentAt = SystemClock.uptimeMillis()
+                } else if (say.isNotBlank()) {
+                    shouldLogDuplicate = true
+                } else {
+                    shouldLogQuiet = true
+                }
+            }
+        }
+        val shown = accepted
+        if (shown == null) {
+            if (shouldLogDuplicate) {
                 Log.i(TAG, "skip duplicate danmaku: $say")
-            } else {
+            } else if (shouldLogQuiet) {
                 Log.i(TAG, "quiet moment see=${observation.see.take(50)} memory=${observation.memory.take(50)}")
             }
             return
         }
-        recentComments.addLast(accepted)
-        while (recentComments.size > 8) recentComments.removeFirst()
-        lastCommentAt = SystemClock.uptimeMillis()
-        Log.i(TAG, "danmaku: $accepted")
+        Log.i(TAG, "danmaku: $shown")
         withContext(Dispatchers.Main) {
-            overlay?.addDanmaku(accepted)
+            // 停止后立刻重开时，旧抽取协程不能把迟到的弹幕画到新会话的悬浮层上
+            if (running && token == sessionToken && !paused) {
+                overlay?.addDanmaku(shown)
+            }
         }
     }
 
-    private fun rememberObservation(entry: CompanionWatchEntry) {
+    private fun rememberObservationLocked(entry: CompanionWatchEntry) {
+        val last = watchEntries.lastOrNull()
+        if (
+            last != null &&
+            last.see == entry.see &&
+            last.memory == entry.memory &&
+            last.said == entry.said
+        ) {
+            // 连续相同观察（例如模型失败时重复 OCR 兜底）只保留最新时间，避免滚动记忆被重复项挤满
+            watchEntries.removeLast()
+        }
         watchEntries.addLast(entry)
         val cutoff = entry.atElapsedMs - WATCH_MEMORY_WINDOW_MS
         while (
@@ -625,11 +674,39 @@ class CompanionDanmakuService : Service() {
             val result = withContext(Dispatchers.Main) {
                 textRecognizer.process(input).awaitTask()
             }
-            return result.text.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
+            val filtered = filterOwnDanmakuFromOcr(result.text)
+            return filtered.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
         } finally {
             if (!crop.isRecycled) crop.recycle()
         }
     }
+
+    /**
+     * MOD r17.1: 弹幕层用 FLAG_SECURE 避免进入采集；这里再做一层 OCR 兜底，
+     * 丢掉与最近自己发出的弹幕相同或包含自己弹幕的识别行，防止模型吐槽自己的话。
+     */
+    private fun filterOwnDanmakuFromOcr(rawText: String): String {
+        if (rawText.isBlank()) return rawText
+        val ownComments = synchronized(stateLock) {
+            recentComments.takeLast(8).toList()
+        }.map { normalizeForMatch(it) }
+            .filter { it.length >= 2 }
+            .distinct()
+        if (ownComments.isEmpty()) return rawText
+        return rawText.lineSequence().filterNot { line ->
+            val normalized = normalizeForMatch(line)
+            if (normalized.isEmpty()) return@filterNot false
+            val withoutBadge = normalized.removePrefix("千")
+            ownComments.any { own ->
+                withoutBadge == own ||
+                    normalized == own ||
+                    (normalized.length <= own.length + 8 && normalized.contains(own))
+            }
+        }.joinToString("\n")
+    }
+
+    private fun normalizeForMatch(text: String): String =
+        text.replace(Regex("[\\s\\p{Punct}，。！？、；：“”‘’（）()《》【】…—·~]+"), "")
 
     private fun cropForOcr(frame: Bitmap): Bitmap? {
         val left = (frame.width * 0.02f).toInt()
@@ -653,9 +730,18 @@ class CompanionDanmakuService : Service() {
         return scaled
     }
 
-    private suspend fun requestObservation(frame: Bitmap, ocrText: String): CompanionObservation? {
-        val settings = runCatching { settingsStore.awaitLoaded() }.getOrNull()
-            ?: settingsStore.settingsFlow.value
+    private suspend fun requestObservation(
+        frame: Bitmap,
+        ocrText: String,
+        token: Int,
+    ): CompanionObservation? {
+        val settings = try {
+            settingsStore.awaitLoaded()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            settingsStore.settingsFlow.value
+        }
         val model = settings.getCurrentChatModel()
         if (model == null) {
             Log.w(TAG, "no chat model available")
@@ -677,12 +763,26 @@ class CompanionDanmakuService : Service() {
         val currentConfig = config
         // MOD r17: 人格只取当前助手 systemPrompt 原文，任务与示例库由 CompanionPrompt 拼在后面
         val assistantPrompt = settings.getCurrentAssistant().systemPrompt
+        var previousOcr = emptyList<String>()
+        var watchSnapshot = emptyList<CompanionWatchEntry>()
+        var commentSnapshot = emptyList<String>()
+        val sessionStillActive = synchronized(stateLock) {
+            if (token != sessionToken || !running) {
+                false
+            } else {
+                previousOcr = if (ocrText.isNotBlank()) recentOcr.dropLast(1) else recentOcr.toList()
+                watchSnapshot = watchEntries.toList()
+                commentSnapshot = recentComments.toList()
+                true
+            }
+        }
+        if (!sessionStillActive) return null
         val userText = CompanionPrompt.buildUserPrompt(
             style = currentConfig.style,
             ocrText = ocrText,
-            previousOcr = if (ocrText.isNotBlank()) recentOcr.dropLast(1) else recentOcr.toList(),
-            watchEntries = watchEntries.toList(),
-            recentComments = recentComments.toList(),
+            previousOcr = previousOcr,
+            watchEntries = watchSnapshot,
+            recentComments = commentSnapshot,
             nowElapsedMs = SystemClock.uptimeMillis(),
         )
         val messages = listOf(
@@ -840,14 +940,15 @@ class CompanionDanmakuService : Service() {
             stopSelfCleanly()
             return
         }
-        val entries = watchEntries.toList()
-        val comments = recentComments.toList()
         val startElapsed = sessionStartedAtElapsed
         val endElapsed = SystemClock.uptimeMillis()
         val token = sessionToken
-        Log.i(TAG, "stop with summary reason=$reason entries=${entries.size} comments=${comments.size}")
         stopping = true
         releaseSession(hideOverlay = true)
+        val (entries, comments) = synchronized(stateLock) {
+            watchEntries.toList() to recentComments.toList()
+        }
+        Log.i(TAG, "stop with summary reason=$reason entries=${entries.size} comments=${comments.size}")
         if (entries.isEmpty()) {
             finishStop(token)
             return

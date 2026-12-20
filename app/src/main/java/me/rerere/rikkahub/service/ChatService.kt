@@ -546,10 +546,7 @@ class ChatService(
         if (text.isBlank()) return
         withLoadedSession(conversationId) { session ->
             session.update { conversation ->
-                val summary = UIMessage(
-                    role = MessageRole.ASSISTANT,
-                    parts = listOf(UIMessagePart.Text(text)),
-                )
+                val summary = UIMessage.assistant(text).let { it.copy(finishedAt = it.createdAt) }
                 conversation.copy(
                     title = conversation.title.ifBlank { title },
                     messageNodes = conversation.messageNodes + summary.toMessageNode(),
