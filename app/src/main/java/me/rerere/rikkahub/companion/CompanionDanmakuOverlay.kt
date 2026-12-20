@@ -68,18 +68,6 @@ class CompanionDanmakuOverlay(context: Context) {
         if (Looper.myLooper() == Looper.getMainLooper()) current.clear() else current.post { current.clear() }
     }
 
-    /**
-     * MOD r17.2: 抽帧发给视觉模型前临时隐藏弹幕层，避免模型看到并吐槽自己的弹幕。
-     * 不能用 FLAG_SECURE（真机上会让 MediaProjection 整屏采集成黑屏）。
-     */
-    fun setVisible(visible: Boolean) {
-        val current = view ?: return
-        val action = {
-            current.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) action() else current.post(action)
-    }
-
     fun hide() {
         val current = view ?: return
         view = null

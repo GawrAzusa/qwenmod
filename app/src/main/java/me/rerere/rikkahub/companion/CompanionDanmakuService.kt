@@ -40,7 +40,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -549,16 +548,7 @@ class CompanionDanmakuService : Service() {
         }
         Log.i(TAG, "ocr chars=${ocrText.length} text=${ocrText.take(80).replace('\n', ' ')}")
 
-        val cleanFrame = if (!paused) captureFrameWithoutOverlay(token) else null
-        if (!running || token != sessionToken) {
-            if (cleanFrame != null && !cleanFrame.isRecycled) cleanFrame.recycle()
-            return
-        }
-        val observation = try {
-            requestObservation(cleanFrame ?: frame, ocrText, token)
-        } finally {
-            if (cleanFrame != null && !cleanFrame.isRecycled) cleanFrame.recycle()
-        }
+        val observation = requestObservation(frame, ocrText, token)
         if (!running || token != sessionToken) return
         if (observation == null) {
             val fallbackSee = ocrSnippet.take(80)
@@ -628,49 +618,6 @@ class CompanionDanmakuService : Service() {
         }
     }
 
-    /**
-     * MOD r17.2: 发视觉模型前临时隐藏弹幕层约 100ms 并取一帧干净画面，取完立即恢复。
-     * 之前给弹幕层加 FLAG_SECURE 在真机上会让整个 MediaProjection 采集变成黑屏，已改回此方案。
-     */
-    private suspend fun captureFrameWithoutOverlay(token: Int): Bitmap? {
-        if (!running || token != sessionToken) return null
-        val hasOverlay = withContext(Dispatchers.Main) {
-            val current = overlay
-            if (current != null) {
-                current.setVisible(false)
-                true
-            } else {
-                false
-            }
-        }
-        if (!hasOverlay) return null
-        return try {
-            // 等 SurfaceFlinger 组合出隐藏弹幕层后的新帧；先丢掉隐藏前已缓存的旧帧
-            delay(45)
-            synchronized(captureLock) {
-                imageReader?.acquireLatestImage()?.let { runCatching { it.close() } }
-            }
-            delay(55)
-            synchronized(captureLock) {
-                if (!running || token != sessionToken) return@synchronized null
-                val reader = imageReader ?: return@synchronized null
-                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                    ?: return@synchronized null
-                try {
-                    runCatching { imageToBitmap(image) }
-                        .onFailure { Log.w(TAG, "clean frame convert failed", it) }
-                        .getOrNull()
-                } finally {
-                    runCatching { image.close() }
-                }
-            }
-        } finally {
-            withContext(NonCancellable + Dispatchers.Main) {
-                overlay?.setVisible(true)
-            }
-        }
-    }
-
     private fun rememberObservationLocked(entry: CompanionWatchEntry) {
         val last = watchEntries.lastOrNull()
         if (
@@ -735,7 +682,7 @@ class CompanionDanmakuService : Service() {
     }
 
     /**
-     * MOD r17.1: 视觉帧抽图前会临时隐藏弹幕层；这里再做一层 OCR 兜底，
+     * MOD r17.1: 弹幕层不隐藏也不加 FLAG_SECURE（避免黑屏/闪烁），靠提示词 + 这里 OCR 过滤兜底，
      * 丢掉与最近自己发出的弹幕相同或包含自己弹幕的识别行，防止模型吐槽自己的话。
      */
     private fun filterOwnDanmakuFromOcr(rawText: String): String {
