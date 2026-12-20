@@ -192,7 +192,12 @@ class CompanionDanmakuService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        // OCR 只是视觉模型的附加信息：即使 ML Kit 初始化异常也降级为纯视觉，不让服务在 onCreate 崩溃
+        recognizer = runCatching {
+            TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        }.onFailure {
+            Log.e(TAG, "ml kit init failed, fallback to vision only", it)
+        }.getOrNull()
         overlay = CompanionDanmakuOverlay(this)
     }
 

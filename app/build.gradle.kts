@@ -83,6 +83,8 @@ android {
                 // MOD 3.4.3: 虚拟屏/Shizuku 反射路径保活（AGP9 新 DSL，替代 proguardFiles）
                 keepRules {
                     files.add(project.file("vscreen-keep.pro"))
+                    // MOD r16.1: ML Kit ComponentRegistrar 反射实例化保活
+                    files.add(project.file("mlkit-keep.pro"))
                 }
             }
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
