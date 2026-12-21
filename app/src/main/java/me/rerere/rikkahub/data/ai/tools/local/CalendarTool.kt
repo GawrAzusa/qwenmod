@@ -478,6 +478,7 @@ private data class ExistingCalendarEvent(
     val dtStart: Long,
     val dtEnd: Long,
     val allDay: Boolean,
+    val rrule: String?,
 )
 
 private fun loadCalendarEvent(context: Context, eventId: Long): ExistingCalendarEvent? {
@@ -489,6 +490,7 @@ private fun loadCalendarEvent(context: Context, eventId: Long): ExistingCalendar
         CalendarContract.Events.DTSTART,
         CalendarContract.Events.DTEND,
         CalendarContract.Events.ALL_DAY,
+        CalendarContract.Events.RRULE,
     )
     context.contentResolver.query(
         CalendarContract.Events.CONTENT_URI,
@@ -506,6 +508,7 @@ private fun loadCalendarEvent(context: Context, eventId: Long): ExistingCalendar
                 dtStart = cursor.getLong(4),
                 dtEnd = if (cursor.isNull(5)) 0L else cursor.getLong(5),
                 allDay = cursor.getInt(6) == 1,
+                rrule = if (cursor.isNull(7)) null else cursor.getString(7),
             )
         }
     }
@@ -582,6 +585,7 @@ internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
         Update an existing calendar event on the user's device. Get event_id from calendar_query first.
         Only fields provided are changed; omitted fields keep their current values. If start changes and end is omitted,
         the original duration is preserved (all-day events stay all-day unless all_day=false is given).
+        Recurring events: only title/description/location can be updated; changing time or all_day is rejected to avoid corrupting the series.
         The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
         times without an explicit offset are interpreted in this timezone.
         If the event has a companion in-app AI reminder, it is rescheduled to the new start time automatically.
@@ -639,61 +643,83 @@ internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
         val allDayParam = params["all_day"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
         val newAllDay = allDayParam ?: existing.allDay
         val zone = ZoneId.systemDefault()
+        val timeChangeRequested = startRaw != null || endRaw != null ||
+            (allDayParam != null && allDayParam != existing.allDay)
 
-        val startTime: ZonedDateTime
-        val endTime: ZonedDateTime
-        try {
-            startTime = if (startRaw != null) parseCalendarTime(startRaw, zone) else if (existing.allDay) {
-                Instant.ofEpochMilli(existing.dtStart).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
-            } else {
-                Instant.ofEpochMilli(existing.dtStart).atZone(zone)
-            }
-            val existingEnd = if (existing.dtEnd > 0) existing.dtEnd else existing.dtStart + 3_600_000L
-            endTime = when {
-                endRaw != null -> parseCalendarTime(endRaw, zone)
-                startRaw != null && newAllDay -> startTime.toLocalDate().plusDays(1).atStartOfDay(zone)
-                startRaw != null -> startTime.plusNanos((existingEnd - existing.dtStart).coerceAtLeast(60_000L) * 1_000_000L)
-                existing.allDay -> Instant.ofEpochMilli(existingEnd).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
-                else -> Instant.ofEpochMilli(existingEnd).atZone(zone)
-            }
-        } catch (e: Exception) {
+        // r21: 重复事件的时间修改涉及 DURATION/RRULE 兼容问题，直接拒绝，避免破坏系列或写入失败
+        if (!existing.rrule.isNullOrBlank() && timeChangeRequested) {
             return@Tool listOf(UIMessagePart.Text(buildJsonObject {
-                put("error", "INVALID_TIME")
-                put("message", e.message ?: "Invalid time format.")
+                put("error", "RECURRING_EVENT_TIME_UNSUPPORTED")
+                put(
+                    "message",
+                    "This is a recurring event. Changing its time or all_day is not supported by calendar_update; " +
+                        "only title, description and location can be updated. Tell the user to change the time in the calendar app, " +
+                        "or update only text fields."
+                )
             }.toString()))
-        }
-
-        val eventStartMillis: Long
-        val eventEndMillis: Long
-        val eventTimeZone: String
-        if (newAllDay) {
-            val startDate = startTime.toLocalDate()
-            var endDate = endTime.toLocalDate()
-            if (!endDate.isAfter(startDate)) endDate = startDate.plusDays(1)
-            eventStartMillis = startDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-            eventEndMillis = endDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-            eventTimeZone = "UTC"
-        } else {
-            if (!startTime.isBefore(endTime)) {
-                return@Tool listOf(UIMessagePart.Text(buildJsonObject {
-                    put("error", "INVALID_RANGE")
-                    put("message", "end must be later than start.")
-                }.toString()))
-            }
-            eventStartMillis = startTime.toInstant().toEpochMilli()
-            eventEndMillis = endTime.toInstant().toEpochMilli()
-            eventTimeZone = zone.id
         }
 
         val values = ContentValues().apply {
             put(CalendarContract.Events.TITLE, title)
             put(CalendarContract.Events.DESCRIPTION, description)
             put(CalendarContract.Events.EVENT_LOCATION, location)
-            put(CalendarContract.Events.DTSTART, eventStartMillis)
-            put(CalendarContract.Events.DTEND, eventEndMillis)
-            put(CalendarContract.Events.EVENT_TIMEZONE, eventTimeZone)
-            put(CalendarContract.Events.ALL_DAY, if (newAllDay) 1 else 0)
         }
+        val eventStartMillis: Long
+        val eventEndMillis: Long
+        val finalAllDay = newAllDay
+
+        if (timeChangeRequested) {
+            val startTime: ZonedDateTime
+            val endTime: ZonedDateTime
+            try {
+                startTime = if (startRaw != null) parseCalendarTime(startRaw, zone) else if (existing.allDay) {
+                    Instant.ofEpochMilli(existing.dtStart).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
+                } else {
+                    Instant.ofEpochMilli(existing.dtStart).atZone(zone)
+                }
+                val existingEnd = if (existing.dtEnd > 0) existing.dtEnd else existing.dtStart + 3_600_000L
+                endTime = when {
+                    endRaw != null -> parseCalendarTime(endRaw, zone)
+                    startRaw != null && newAllDay -> startTime.toLocalDate().plusDays(1).atStartOfDay(zone)
+                    startRaw != null -> startTime.plusNanos((existingEnd - existing.dtStart).coerceAtLeast(60_000L) * 1_000_000L)
+                    existing.allDay -> Instant.ofEpochMilli(existingEnd).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
+                    else -> Instant.ofEpochMilli(existingEnd).atZone(zone)
+                }
+            } catch (e: Exception) {
+                return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                    put("error", "INVALID_TIME")
+                    put("message", e.message ?: "Invalid time format.")
+                }.toString()))
+            }
+
+            if (newAllDay) {
+                val startDate = startTime.toLocalDate()
+                var endDate = endTime.toLocalDate()
+                if (!endDate.isAfter(startDate)) endDate = startDate.plusDays(1)
+                eventStartMillis = startDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                eventEndMillis = endDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                values.put(CalendarContract.Events.EVENT_TIMEZONE, "UTC")
+            } else {
+                if (!startTime.isBefore(endTime)) {
+                    return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                        put("error", "INVALID_RANGE")
+                        put("message", "end must be later than start.")
+                    }.toString()))
+                }
+                eventStartMillis = startTime.toInstant().toEpochMilli()
+                eventEndMillis = endTime.toInstant().toEpochMilli()
+                values.put(CalendarContract.Events.EVENT_TIMEZONE, zone.id)
+            }
+            values.put(CalendarContract.Events.DTSTART, eventStartMillis)
+            values.put(CalendarContract.Events.DTEND, eventEndMillis)
+            values.putNull(CalendarContract.Events.DURATION)
+            values.put(CalendarContract.Events.ALL_DAY, if (newAllDay) 1 else 0)
+        } else {
+            // 只改标题/备注/地点时不重写时间字段，避免同步日历或特殊事件的时间被改坏
+            eventStartMillis = existing.dtStart
+            eventEndMillis = if (existing.dtEnd > 0) existing.dtEnd else existing.dtStart + 3_600_000L
+        }
+
         val rows = runCatching {
             context.contentResolver.update(
                 CalendarContract.Events.CONTENT_URI,
@@ -714,8 +740,9 @@ internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
             }.toString()))
         }
 
-        val triggerAt = if (newAllDay) {
-            startTime.toLocalDate().atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        val triggerAt = if (finalAllDay) {
+            Instant.ofEpochMilli(eventStartMillis).atZone(ZoneOffset.UTC).toLocalDate()
+                .atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
         } else {
             eventStartMillis
         }
@@ -726,9 +753,14 @@ internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
             put("title", title)
             put("description", description)
             put("location", location)
-            put("start", startTime.withNano(0).toString())
-            put("end", endTime.withNano(0).toString())
-            put("all_day", newAllDay)
+            if (finalAllDay) {
+                put("start", Instant.ofEpochMilli(eventStartMillis).atZone(ZoneOffset.UTC).toLocalDate().toString())
+                put("end", Instant.ofEpochMilli(eventEndMillis).atZone(ZoneOffset.UTC).toLocalDate().toString())
+            } else {
+                put("start", Instant.ofEpochMilli(eventStartMillis).atZone(zone).withNano(0).toString())
+                put("end", Instant.ofEpochMilli(eventEndMillis).atZone(zone).withNano(0).toString())
+            }
+            put("all_day", finalAllDay)
             put("companion_alarms", companion)
         }
         listOf(UIMessagePart.Text(payload.toString()))

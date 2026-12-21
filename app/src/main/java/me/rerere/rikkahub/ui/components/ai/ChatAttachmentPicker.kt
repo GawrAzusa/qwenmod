@@ -160,8 +160,13 @@ internal fun rememberChatAttachmentPickerActions(
         } else {
             val askedBefore = mediaPrefs.getBoolean("asked", false)
             val activity = context.getComponentActivity()
-            val canRequestAgain =
-                activity?.shouldShowRequestPermissionRationale(mediaPermissions.first()) ?: true
+            // r21: 逐项检查缺失权限的 rationale，避免“只授了图片、没授视频”时被误判成永久拒绝
+            val missingPermissions = mediaPermissions.filter {
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            }
+            val canRequestAgain = missingPermissions.any {
+                activity?.shouldShowRequestPermissionRationale(it) ?: true
+            }
             if (askedBefore && !hasPartialMediaAccess() && !canRequestAgain) {
                 // 已被永久拒绝：带用户去应用详情页开启完整照片/视频权限
                 toaster.show(
@@ -232,19 +237,27 @@ internal fun rememberChatAttachmentPickerActions(
             onConfirm = { selectedUris ->
                 galleryPickerKind = null
                 if (selectedUris.isNotEmpty()) {
-                    when (kind) {
-                        GalleryKind.IMAGE -> {
-                            if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
-                                launchImageCrop(selectedUris.first())
+                    if (kind == GalleryKind.IMAGE && !setting.displaySetting.skipCropImage && selectedUris.size == 1) {
+                        launchImageCrop(selectedUris.first())
+                    } else {
+                        // r21: 图片/视频复制到应用目录放到 IO 线程，避免多选大文件时卡住主线程
+                        scope.launch {
+                            val copied = withContext(Dispatchers.IO) {
+                                filesManager.createChatFilesByContents(selectedUris)
+                            }
+                            if (copied.isEmpty()) {
+                                toaster.show(
+                                    resources.getString(R.string.chat_input_attachment_read_failed),
+                                    type = ToastType.Error
+                                )
                             } else {
-                                inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
+                                if (kind == GalleryKind.IMAGE) {
+                                    inputState.addImages(copied)
+                                } else {
+                                    inputState.addVideos(copied)
+                                }
                                 onAttachmentAdded()
                             }
-                        }
-
-                        GalleryKind.VIDEO -> {
-                            inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
-                            onAttachmentAdded()
                         }
                     }
                 }

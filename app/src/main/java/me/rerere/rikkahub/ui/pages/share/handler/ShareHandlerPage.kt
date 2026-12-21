@@ -27,6 +27,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -43,7 +45,6 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Files02
-import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
@@ -200,6 +201,7 @@ fun ShareHandlerPage(text: String, files: List<String> = emptyList()) {
     val navController = LocalNavController.current
     val context = LocalContext.current
     val sharedFiles = remember(files) { files.map { resolveSharedFile(context, it) } }
+    var navigating by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -248,15 +250,19 @@ fun ShareHandlerPage(text: String, files: List<String> = emptyList()) {
             items(settings.assistants) { assistant ->
                 Surface(
                     onClick = {
-                        scope.launch {
-                            vm.updateAssistant(assistant.id)
-                            navigateToChatPage(
-                                navigator = navController,
-                                initText = vm.shareText.takeIf { it.isNotBlank() }?.base64Encode(),
-                                initFiles = files.map { it.toUri() }
-                            )
+                        if (!navigating) {
+                            navigating = true
+                            scope.launch {
+                                vm.updateAssistant(assistant.id)
+                                navigateToChatPage(
+                                    navigator = navController,
+                                    initText = vm.shareText.takeIf { it.isNotBlank() }?.base64Encode(),
+                                    initFiles = files.map { it.toUri() }
+                                )
+                            }
                         }
                     },
+                    enabled = !navigating,
                     tonalElevation = 4.dp,
                     shape = MaterialTheme.shapes.medium
                 ) {

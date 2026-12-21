@@ -191,15 +191,22 @@ class ChatVM(
                     type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = localFile.toString()))
                     type?.startsWith("video/") == true -> add(UIMessagePart.Video(url = localFile.toString()))
                     type?.startsWith("audio/") == true -> add(UIMessagePart.Audio(url = localFile.toString()))
-                    else -> add(
-                        UIMessagePart.Document(
-                            url = localFile.toString(),
-                            fileName = filesManager.getFileNameFromUri(uri)
-                                ?: localFile.lastPathSegment
-                                ?: "file",
-                            mime = type ?: "application/octet-stream",
-                        )
-                    )
+                    else -> {
+                        val fileName = filesManager.getFileNameFromUri(uri)
+                            ?: localFile.lastPathSegment
+                            ?: "file"
+                        val mime = type ?: "application/octet-stream"
+                        // r21: 与文件选择器保持一致，只把可解析的文档类型作为文本附件发给模型
+                        if (me.rerere.rikkahub.utils.isAllowedFileType(fileName, mime)) {
+                            add(
+                                UIMessagePart.Document(
+                                    url = localFile.toString(),
+                                    fileName = fileName,
+                                    mime = mime,
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }

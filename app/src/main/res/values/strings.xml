@@ -2122,4 +2122,5 @@
   <string name="assistant_page_local_tools_media_control_permission_required">Grant "Notification access" to read current playback info; playback controls still work via system media keys</string>
   <string name="assistant_page_local_tools_file_search_title">Files &amp; Gallery Search</string>
   <string name="assistant_page_local_tools_file_search_desc">Let the AI search photos, videos and files by keyword, album or date (needs Photos and videos permission; full file search needs All files access)</string>
+  <string name="chat_input_attachment_read_failed">Failed to read the selected files. Please try again.</string>
 </resources>

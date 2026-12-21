@@ -9,7 +9,8 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.app.NotificationManager
 import android.os.Environment
-import android.view.WindowManager
+import android.hardware.display.DisplayManager
+import android.view.Display
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
@@ -104,13 +105,10 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
             "orientation",
             if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) "landscape" else "portrait"
         )
+        // r21: application context 的 display may be unavailable/throw; read from DisplayManager default display instead
         val refreshRate = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                context.display?.refreshRate
-            } else {
-                @Suppress("DEPRECATION")
-                (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.refreshRate
-            }
+            (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate
         }.getOrNull()
         refreshRate?.let { put("refresh_rate_hz", it) }
         runCatching {
@@ -137,7 +135,7 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
 
     put("dnd", buildJsonObject {
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        val filter = notificationManager?.currentInterruptionFilter
+        val filter = runCatching { notificationManager?.currentInterruptionFilter }.getOrNull()
         put("enabled", filter != null && filter != NotificationManager.INTERRUPTION_FILTER_ALL)
         put("mode", interruptionFilterName(filter))
     })

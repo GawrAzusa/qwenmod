@@ -302,9 +302,13 @@ private fun queryMediaCollection(
         MediaStore.MediaColumns.SIZE,
         MediaStore.MediaColumns.DATE_ADDED,
     )
+    // r21: MediaStore.Files 集合（action=files）不保证支持 BUCKET_* 列，仅媒体集合使用
+    val includeBucket = isQ && !excludeMedia
     if (isQ) {
-        projection.add(MediaStore.MediaColumns.BUCKET_ID)
-        projection.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+        if (includeBucket) {
+            projection.add(MediaStore.MediaColumns.BUCKET_ID)
+            projection.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+        }
         projection.add(MediaStore.MediaColumns.RELATIVE_PATH)
     } else {
         @Suppress("DEPRECATION")
@@ -319,11 +323,14 @@ private fun queryMediaCollection(
         selectionArgs.add("%$it%")
     }
     album?.let {
-        if (isQ) {
+        if (includeBucket) {
             selections.add(
                 "(${MediaStore.MediaColumns.BUCKET_DISPLAY_NAME} LIKE ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)"
             )
             selectionArgs.add("%$it%")
+            selectionArgs.add("%$it%")
+        } else if (isQ) {
+            selections.add("${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?")
             selectionArgs.add("%$it%")
         } else {
             @Suppress("DEPRECATION")
@@ -332,13 +339,13 @@ private fun queryMediaCollection(
         }
     }
     sinceMs?.let {
-        selections.add("${MediaStore.MediaColumns.DATE_ADDED} >= ?")
-        selectionArgs.add((it / 1000L).toString())
+        // r21: DATE_ADDED 是秒，统一换算到毫秒比较，避免直到秒边界时误排除
+        selections.add("${MediaStore.MediaColumns.DATE_ADDED} * 1000 >= ?")
+        selectionArgs.add(it.toString())
     }
     untilMs?.let {
-        // DATE_ADDED 单位是秒
-        selections.add("${MediaStore.MediaColumns.DATE_ADDED} < ?")
-        selectionArgs.add((it / 1000L).toString())
+        selections.add("${MediaStore.MediaColumns.DATE_ADDED} * 1000 <= ?")
+        selectionArgs.add(it.toString())
     }
     if (excludeMedia) {
         selections.add(
@@ -368,7 +375,7 @@ private fun queryMediaCollection(
         val mimeIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
         val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
         val dateIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
-        val bucketNameIndex = if (isQ) cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME) else -1
+        val bucketNameIndex = if (includeBucket) cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME) else -1
         val relativeIndex = if (isQ) cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
         val dataIndex = if (!isQ) {
             @Suppress("DEPRECATION")
@@ -421,7 +428,8 @@ private fun queryMediaCollection(
 
 private fun parseSearchTime(raw: String, isEnd: Boolean, zone: ZoneId): Long {
     val text = raw.trim()
-    text.toLongOrNull()?.let { return if (isEnd) it + 999L else it }
+    // r21: epoch 毫秒按原值参与时间比较（不再对 until 额外 +999ms 再被截断到秒）
+    text.toLongOrNull()?.let { return it }
     runCatching { return OffsetDateTime.parse(text).toInstant().toEpochMilli() }
     runCatching { return Instant.parse(text).toEpochMilli() }
     runCatching { return LocalDateTime.parse(text).atZone(zone).toInstant().toEpochMilli() }

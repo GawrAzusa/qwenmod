@@ -2124,4 +2124,5 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_page_local_tools_media_control_permission_required">授予“通知使用权”后才能读取当前播放信息；播控仍可用系统媒体按键</string>
   <string name="assistant_page_local_tools_file_search_title">文件与相册检索</string>
   <string name="assistant_page_local_tools_file_search_desc">让 AI 按关键词、相册或时间搜索本机照片、视频和文件（需照片和视频权限；搜全盘文件需“所有文件访问”权限）</string>
+  <string name="chat_input_attachment_read_failed">读取所选文件失败，请重试</string>
 </resources>

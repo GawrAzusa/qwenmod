@@ -110,13 +110,17 @@ internal fun buildMediaControlTool(context: Context): Tool = Tool(
                     val controller = pickActiveController(context)
                     if (controller == null) {
                         errorJson("NO_ACTIVE_SESSION: no media session is active, cannot seek")
+                    } else if ((controller.playbackState?.actions ?: 0L) and PlaybackState.ACTION_SEEK_TO == 0L) {
+                        errorJson("SEEK_NOT_SUPPORTED: the active media session does not support seeking")
                     } else {
-                        runCatching { controller.transportControls.seekTo(position) }.fold(
+                        val duration = controller.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                        val target = if (duration > 0) position.coerceAtMost(duration) else position
+                        runCatching { controller.transportControls.seekTo(target) }.fold(
                             onSuccess = {
                                 buildJsonObject {
                                     put("success", true)
                                     put("action", action)
-                                    put("position_ms", position)
+                                    put("position_ms", target)
                                     put("mechanism", "media_session")
                                     put("package", controller.packageName)
                                     put("app", appLabel(context, controller.packageName))
@@ -137,15 +141,29 @@ internal fun buildMediaControlTool(context: Context): Tool = Tool(
 private fun mediaSessionManager(context: Context): MediaSessionManager? =
     context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
 
-private fun activeControllers(context: Context): List<MediaController> {
-    if (!PhoneNotificationListener.isEnabled(context)) return emptyList()
-    val manager = mediaSessionManager(context) ?: return emptyList()
+private data class ActiveSessions(
+    val controllers: List<MediaController> = emptyList(),
+    val error: String? = null,
+)
+
+private fun activeControllers(context: Context): ActiveSessions {
+    if (!PhoneNotificationListener.isEnabled(context)) {
+        return ActiveSessions(error = "NO_PERMISSION")
+    }
+    val manager = mediaSessionManager(context)
+        ?: return ActiveSessions(error = "MEDIA_SESSION_SERVICE_UNAVAILABLE")
     val listenerComponent = ComponentName(context, PhoneNotificationListener::class.java)
-    return runCatching { manager.getActiveSessions(listenerComponent) }.getOrDefault(emptyList())
+    return runCatching {
+        ActiveSessions(controllers = manager.getActiveSessions(listenerComponent))
+    }.getOrElse { error ->
+        ActiveSessions(error = "${error.javaClass.simpleName}: ${error.message ?: "getActiveSessions failed"}")
+    }
 }
 
-private fun pickActiveController(context: Context): MediaController? {
-    val controllers = activeControllers(context)
+private fun pickActiveController(context: Context): MediaController? =
+    pickActive(activeControllers(context).controllers)
+
+private fun pickActive(controllers: List<MediaController>): MediaController? {
     if (controllers.isEmpty()) return null
     val statePriority = mapOf(
         PlaybackState.STATE_PLAYING to 0,
@@ -159,19 +177,14 @@ private fun pickActiveController(context: Context): MediaController? {
 }
 
 private fun mediaStatus(context: Context): JsonObject {
-    if (!PhoneNotificationListener.isEnabled(context)) {
-        return buildJsonObject {
-            put("error", "NO_PERMISSION")
-            put(
-                "message",
-                "Media status needs the special access \"Notification access\". " +
-                    "Ask the user to enable Notification access for this app in system settings, then retry."
-            )
-        }
-    }
-    val controller = pickActiveController(context)
+    if (!PhoneNotificationListener.isEnabled(context)) return noNotificationPermission()
+    val sessions = activeControllers(context)
+    if (sessions.error == "NO_PERMISSION") return noNotificationPermission()
+    if (sessions.error != null) return sessionAccessError(sessions.error)
+    val controller = pickActive(sessions.controllers)
         ?: return buildJsonObject {
             put("has_active_session", false)
+            put("listener_connected", PhoneNotificationListener.isConnected())
             put("message", "No active media session found. Start playback in a music/video app first.")
         }
     return buildJsonObject {
@@ -181,19 +194,13 @@ private fun mediaStatus(context: Context): JsonObject {
 }
 
 private fun mediaSessionList(context: Context): JsonObject {
-    if (!PhoneNotificationListener.isEnabled(context)) {
-        return buildJsonObject {
-            put("error", "NO_PERMISSION")
-            put(
-                "message",
-                "Listing media sessions needs the special access \"Notification access\". " +
-                    "Ask the user to enable Notification access for this app in system settings, then retry."
-            )
-        }
-    }
-    val controllers = activeControllers(context)
+    if (!PhoneNotificationListener.isEnabled(context)) return noNotificationPermission()
+    val sessions = activeControllers(context)
+    if (sessions.error != null) return sessionAccessError(sessions.error)
+    val controllers = sessions.controllers
     return buildJsonObject {
         put("count", controllers.size)
+        put("listener_connected", PhoneNotificationListener.isConnected())
         put("sessions", buildJsonArray {
             controllers.forEach { controller ->
                 add(buildJsonObject {
@@ -202,6 +209,26 @@ private fun mediaSessionList(context: Context): JsonObject {
             }
         })
     }
+}
+
+private fun noNotificationPermission(): JsonObject = buildJsonObject {
+    put("error", "NO_PERMISSION")
+    put(
+        "message",
+        "Media status needs the special access \"Notification access\". " +
+            "Ask the user to enable Notification access for this app in system settings, then retry."
+    )
+}
+
+private fun sessionAccessError(detail: String): JsonObject = buildJsonObject {
+    put("error", "SESSION_ACCESS_FAILED")
+    put("listener_connected", PhoneNotificationListener.isConnected())
+    put("detail", detail)
+    put(
+        "message",
+        "Notification access appears granted but active media sessions could not be read. " +
+            "Ask the user to toggle Notification access for this app off and on (or reopen the app), then retry."
+    )
 }
 
 private fun kotlinx.serialization.json.JsonObjectBuilder.putSessionFields(
@@ -215,17 +242,18 @@ private fun kotlinx.serialization.json.JsonObjectBuilder.putSessionFields(
     put("app", appLabel(context, packageName))
     put("state", playbackStateName(state?.state))
     put("playing", state?.state == PlaybackState.STATE_PLAYING)
-    put("position_ms", currentPositionMs(state))
-    put("speed", state?.playbackSpeed ?: 0f)
-    put("title", metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty())
-    put(
-        "artist",
-        metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
-            ?: ""
-    )
-    put("album", metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty())
     val duration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+    val rawPosition = currentPositionMs(state)
+    put("position_ms", if (duration > 0) rawPosition.coerceAtMost(duration) else rawPosition)
+    put("speed", state?.playbackSpeed ?: 0f)
+    val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+        ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE).orEmpty()
+    val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+        ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
+        ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE).orEmpty()
+    put("title", title)
+    put("artist", artist)
+    put("album", metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty())
     put("duration_ms", duration)
     val actions = state?.actions ?: 0L
     put("can_play", actions and PlaybackState.ACTION_PLAY != 0L)
