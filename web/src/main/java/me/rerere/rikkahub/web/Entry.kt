@@ -26,7 +26,10 @@ import io.ktor.server.sse.SSE
 private const val WEB_CSP =
     "default-src 'self'; " +
         // esm.sh 是 Mermaid 预览 iframe 的唯一外部依赖（沙箱内不透明来源，无同源权限）
-        "script-src 'self' https://esm.sh; " +
+        // MOD r25.4：React Router SPA 的 index.html 自带 3 段内联引导脚本（__reactRouterContext /
+        // 模块 import），r25 的 script-src 'self' 把它们全拦了，页面一直停在 HydrateFallback 三个点。
+        // 必须放行 'unsafe-inline'；其余仍只允许自身与 esm.sh。
+        "script-src 'self' 'unsafe-inline' https://esm.sh; " +
         "style-src 'self' 'unsafe-inline'; " +
         "img-src 'self' data: blob: https:; " +
         "media-src 'self' blob: data:; " +

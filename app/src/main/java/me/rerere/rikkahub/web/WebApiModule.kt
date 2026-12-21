@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.web
 
 import android.content.Context
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -16,6 +17,7 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
@@ -113,15 +115,22 @@ fun Application.configureWebApi(
                     AuthenticationFailedCause.InvalidCredentials
                 }
                 authContext.challenge(WEB_AUTH_PROVIDER, cause) { challenge, call ->
+                    // MOD r25.4：SSE 请求带 Accept: text/event-stream，原来用 call.respond(ErrorResponse)
+                    // 会被 ContentNegotiation 判成 406 空包（前端以为是普通错误继续重连）。这里直接写
+                    // JSON 文本并显式给状态码，未认证的 SSE 也稳定返回 401/403 + JSON 体。
                     if (currentPassword.isBlank()) {
-                        call.respond(
-                            HttpStatusCode.Forbidden,
-                            ErrorResponse("Access password is not configured", HttpStatusCode.Forbidden.value)
+                        val message = "Access password is not configured"
+                        call.respondText(
+                            text = """{"error":"$message","code":${HttpStatusCode.Forbidden.value}}""",
+                            contentType = ContentType.Application.Json,
+                            status = HttpStatusCode.Forbidden
                         )
                     } else {
-                        call.respond(
-                            HttpStatusCode.Unauthorized,
-                            ErrorResponse("Unauthorized", HttpStatusCode.Unauthorized.value)
+                        val message = "Unauthorized"
+                        call.respondText(
+                            text = """{"error":"$message","code":${HttpStatusCode.Unauthorized.value}}""",
+                            contentType = ContentType.Application.Json,
+                            status = HttpStatusCode.Unauthorized
                         )
                     }
                     challenge.complete()

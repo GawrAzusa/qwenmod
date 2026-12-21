@@ -88,7 +88,10 @@ function startConnection() {
         }
         // Reconnect on unexpected drop while listeners remain; skip intentional aborts.
         // 401 表示需要重新登录：等用户登录（页面 reload）后再连，不再自动重试。
-        const authFailed = lastErrorCode === 401;
+        // 401/403 表示需要重新登录（403 = 服务端开了认证但没设密码）；406 是旧版服务端在
+        // SSE 请求上认证失败时被内容协商吞掉状态码的写法。都等用户登录（页面 reload）后再连。
+        const authFailed =
+          lastErrorCode === 401 || lastErrorCode === 403 || lastErrorCode === 406;
         if (!controller.signal.aborted && hasListeners() && !authFailed) {
           scheduleReconnect();
         }
