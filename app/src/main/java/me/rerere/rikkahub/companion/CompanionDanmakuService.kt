@@ -9,7 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -69,6 +72,8 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 
 /**
@@ -519,6 +524,8 @@ class CompanionDanmakuService : Service() {
                     }
                 } ?: continue
                 try {
+                    // MOD r18.1: 全屏采集下自身弹幕会进画面，送 OCR/视觉模型前按弹幕层坐标抹掉
+                    maskOwnDanmaku(frame)
                     processFrame(frame, token)
                 } catch (e: CancellationException) {
                     throw e
@@ -542,9 +549,48 @@ class CompanionDanmakuService : Service() {
         buffer.rewind()
         bmp.copyPixelsFromBuffer(buffer)
         if (bmpWidth == image.width) return bmp
-        val cropped = Bitmap.createBitmap(bmp, 0, 0, image.width, image.height)
+        val cropped = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+        Canvas(cropped).drawBitmap(bmp, 0f, 0f, null)
         bmp.recycle()
         return cropped
+    }
+
+    /**
+     * MOD r18.1: 不隐藏弹幕层、不加 FLAG_SECURE（避免黑屏/闪烁），而是在抽帧后根据弹幕层快照，
+     * 把当前自己的弹幕包围框用上下相邻行的颜色做垂直渐变覆盖，彻底抹掉文字；
+     * 送 OCR / 变化检测 / 视觉模型的都是无自身弹幕的帧，适用于 OEM 不提供单应用共享的设备。
+     */
+    private fun maskOwnDanmaku(frame: Bitmap) {
+        val snapshot = overlay?.snapshotMaskSnapshot() ?: return
+        if (snapshot.rects.isEmpty()) return
+        if (snapshot.viewWidth <= 0 || snapshot.viewHeight <= 0) return
+        if (!frame.isMutable || frame.width <= 0 || frame.height <= 0) return
+        // 弹幕层窗口与采集帧都是物理屏幕像素坐标，1:1 映射并叠加窗口在屏幕上的原点，避免比例缩放错位
+        val originX = snapshot.originX
+        val originY = snapshot.originY
+        val canvas = Canvas(frame)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        for (rect in snapshot.rects) {
+            val left = floor(rect.left + originX).toInt().coerceIn(0, frame.width - 1)
+            val top = floor(rect.top + originY).toInt().coerceIn(0, frame.height - 1)
+            val right = ceil(rect.right + originX).toInt().coerceIn(left + 1, frame.width)
+            val bottom = ceil(rect.bottom + originY).toInt().coerceIn(top + 1, frame.height)
+            val cols = right - left
+            if (cols <= 0 || bottom <= top) continue
+            val topSrcY = (top - 1).coerceAtLeast(0)
+            val bottomSrcY = bottom.coerceAtMost(frame.height - 1)
+            val pixels = IntArray(cols * 2)
+            frame.getPixels(pixels, 0, cols, left, topSrcY, cols, 1)
+            frame.getPixels(pixels, cols, cols, left, bottomSrcY, cols, 1)
+            val strip = Bitmap.createBitmap(pixels, cols, 2, Bitmap.Config.ARGB_8888)
+            canvas.drawBitmap(
+                strip,
+                null,
+                RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat()),
+                paint,
+            )
+            strip.recycle()
+        }
     }
 
     private suspend fun processFrame(frame: Bitmap, token: Int) {

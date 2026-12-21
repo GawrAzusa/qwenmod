@@ -5,17 +5,30 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 private const val TAG = "CompanionOverlay"
+
+/** MOD r18.1: 弹幕层当前可见弹幕的屏幕坐标快照，用于抽帧后把自身弹幕从模型输入里抹掉 */
+data class DanmakuMaskSnapshot(
+    val viewWidth: Int,
+    val viewHeight: Int,
+    val originX: Int,
+    val originY: Int,
+    val rects: List<RectF>,
+)
 
 /**
  * MOD r16: 全屏透明弹幕层。
@@ -24,6 +37,8 @@ private const val TAG = "CompanionOverlay"
 class CompanionDanmakuOverlay(context: Context) {
     private val appContext = context.applicationContext
     private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var view: DanmakuView? = null
 
     fun show(): Boolean {
@@ -66,6 +81,30 @@ class CompanionDanmakuOverlay(context: Context) {
     fun clear() {
         val current = view ?: return
         if (Looper.myLooper() == Looper.getMainLooper()) current.clear() else current.post { current.clear() }
+    }
+
+    /**
+     * MOD r18.1: 取当前所有可见弹幕的精确包围框（主线程计算，最多等 150ms）。
+     * 抽帧后按快照把模型输入里的自身弹幕抹掉，彻底避免模型识别/吐槽自己的弹幕，不依赖系统单应用采集。
+     */
+    fun snapshotMaskSnapshot(): DanmakuMaskSnapshot? {
+        val current = view ?: return null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return current.snapshotMaskSnapshot()
+        }
+        val latch = CountDownLatch(1)
+        var result: DanmakuMaskSnapshot? = null
+        val posted = mainHandler.post {
+            result = current.snapshotMaskSnapshot()
+            latch.countDown()
+        }
+        if (!posted) return null
+        return try {
+            if (latch.await(150, TimeUnit.MILLISECONDS)) result else null
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        }
     }
 
     fun hide() {
@@ -178,6 +217,40 @@ private class DanmakuView(context: Context) : View(context) {
     fun clear() {
         items.clear()
         invalidate()
+    }
+
+    fun snapshotMaskSnapshot(): DanmakuMaskSnapshot? {
+        val viewWidth = width
+        val viewHeight = height
+        if (viewWidth <= 0 || viewHeight <= 0) return null
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        if (items.isEmpty()) {
+            return DanmakuMaskSnapshot(viewWidth, viewHeight, location[0], location[1], emptyList())
+        }
+        val now = SystemClock.uptimeMillis()
+        val w = viewWidth.toFloat()
+        val h = viewHeight.toFloat()
+        val bandTop = h * 0.12f
+        val bandBottom = h * 0.45f
+        val laneHeight = ((bandBottom - bandTop).coerceAtLeast(1f)) / LANE_COUNT
+        val pad = 4f * density
+        val topExtent = max(badgeHeight / 2f, -mainPaint.ascent()) + strokePaint.strokeWidth + pad
+        val bottomExtent = max(badgeHeight / 2f, mainPaint.descent()) + strokePaint.strokeWidth + pad
+        val rects = ArrayList<RectF>(items.size)
+        for (item in items) {
+            val x = w - item.speedPxPerSec * (now - item.startMs) / 1000f
+            if (x + item.totalWidth < 0f || x > w) continue
+            val centerY = bandTop + item.lane * laneHeight + laneHeight / 2f
+            val left = (x - pad).coerceAtLeast(0f)
+            val right = (x + item.totalWidth + pad).coerceAtMost(w)
+            val top = (centerY - topExtent).coerceAtLeast(0f)
+            val bottom = (centerY + bottomExtent).coerceAtMost(h)
+            if (right > left && bottom > top) {
+                rects.add(RectF(left, top, right, bottom))
+            }
+        }
+        return DanmakuMaskSnapshot(viewWidth, viewHeight, location[0], location[1], rects)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

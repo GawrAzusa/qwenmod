@@ -2,10 +2,8 @@ package me.rerere.rikkahub.companion
 
 import android.app.Activity
 import android.content.Intent
-import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -80,18 +78,9 @@ class CompanionDanmakuPermissionActivity : ComponentActivity() {
                 return@launch
             }
             val projectionManager = getSystemService(MediaProjectionManager::class.java)
-            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                // MOD r17.4: Android 14+ 显式请求“单个应用 / 整个屏幕”可选授权，推荐选单个视频 App，悬浮弹幕层不会进入采集
-                Toast.makeText(
-                    this@CompanionDanmakuPermissionActivity,
-                    getString(R.string.companion_danmaku_choose_single_app),
-                    Toast.LENGTH_LONG,
-                ).show()
-                projectionManager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
-            } else {
-                projectionManager.createScreenCaptureIntent()
-            }
-            captureLauncher.launch(captureIntent)
+            // MOD r18.1: 实测部分真机/OEM 不提供“单个应用”选项（仍整屏采集且不出选择框），
+            // 统一用标准整屏授权；自身弹幕改由抽帧后局部遮罩解决，不再依赖单应用共享。
+            captureLauncher.launch(projectionManager.createScreenCaptureIntent())
         }
     }
 }
