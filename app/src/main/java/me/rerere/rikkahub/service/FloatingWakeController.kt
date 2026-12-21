@@ -85,8 +85,11 @@ internal object FloatingWakePrefs {
     }
 }
 
+fun isShizukuServiceAlive(): Boolean =
+    runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
 fun isShizukuWakeReady(): Boolean {
-    val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    val binderAlive = isShizukuServiceAlive()
     if (!binderAlive) return false
     return runCatching {
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -96,7 +99,7 @@ fun isShizukuWakeReady(): Boolean {
 /** 在设置页开启组合键时调用：Shizuku 已运行但未授权时弹出授权框。 */
 fun requestShizukuWakePermission(): Boolean {
     if (isShizukuWakeReady()) return true
-    val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    val binderAlive = isShizukuServiceAlive()
     if (binderAlive) {
         runCatching { Shizuku.requestPermission(SHIZUKU_WAKE_REQUEST_CODE) }
     }

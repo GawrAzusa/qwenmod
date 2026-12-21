@@ -182,9 +182,13 @@ class ChatFloatingWindows(
         compose {
             WindowContent { state ->
                 val conversationId = state.conversationId
+                val window by tracker.window.collectAsStateWithLifecycle(
+                    minActiveState = Lifecycle.State.RESUMED
+                )
                 ChatFloatingPanel(
                     state = state,
                     maxHeight = rememberPanelMaxHeight(),
+                    autoFocusRequestId = window?.focusRequestId ?: 0L,
                     onCollapse = tracker::collapse,
                     onDismiss = tracker::dismiss,
                     onOpenConversation = { openConversation(conversationId) },
@@ -204,9 +208,13 @@ class ChatFloatingWindows(
             permission(FxPermissionStrategy.skip())
             layoutParams {
                 // 面板里有输入框，窗口要能获得焦点才能弹键盘；收起时窗口是 GONE，不会抢走其他应用的焦点
-                it.flags = it.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                it.flags = it.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv() and
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM.inv()
                 // wrap_content 的窗口会先按对话框宽度（约 320dp）测量，面板会被压窄
                 it.width = WindowManager.LayoutParams.MATCH_PARENT
+                // 键盘弹出时由系统调整可用区域；是否真正弹出输入法由打开来源决定
+                it.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
             }
             onBackPressed {
                 tracker.collapse()

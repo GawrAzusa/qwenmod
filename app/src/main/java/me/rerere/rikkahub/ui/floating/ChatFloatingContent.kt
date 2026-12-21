@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.floating
 
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.infiniteRepeatable
@@ -50,11 +51,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.shadow.DropShadowPainter
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -213,6 +218,7 @@ fun ChatFloatingPanel(
     onStop: () -> Unit,
     onSend: (String) -> Unit,
     onResumeQueue: () -> Unit,
+    autoFocusRequestId: Long = 0L,
 ) {
     // 窗口和屏幕一样宽，大屏上限制宽度并居中
     Box(modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight), contentAlignment = Alignment.TopCenter) {
@@ -267,6 +273,7 @@ fun ChatFloatingPanel(
                     generating = state.generating,
                     onSend = onSend,
                     onStop = onStop,
+                    autoFocusRequestId = autoFocusRequestId,
                 )
             }
         }
@@ -434,9 +441,29 @@ private fun ReplyBar(
     generating: Boolean,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
+    autoFocusRequestId: Long,
 ) {
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+    val view = LocalView.current
+    val inputMethodManager = remember(view) {
+        view.context.getSystemService(InputMethodManager::class.java)
+    }
     var text by rememberSaveable(conversationId) { mutableStateOf("") }
+
+    // MOD r18.7: 主动唤起的小窗展开后自动聚焦输入框并拉起输入法
+    LaunchedEffect(autoFocusRequestId, conversationId) {
+        if (autoFocusRequestId == 0L) return@LaunchedEffect
+        // 等悬浮窗获得焦点、Text 完成首帧布局后再请求焦点和输入法
+        delay(150)
+        runCatching { focusRequester.requestFocus() }
+        delay(120)
+        keyboardController?.show()
+        if (view.hasFocus()) {
+            inputMethodManager?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
 
     fun send() {
         val content = text.trim()
@@ -453,7 +480,9 @@ private fun ReplyBar(
         TextField(
             value = text,
             onValueChange = { text = it },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .focusRequester(focusRequester),
             // 生成中发送的消息会排队，等这一轮结束后再发
             placeholder = {
                 Text(

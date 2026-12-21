@@ -9,6 +9,7 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.fadeIn
@@ -123,6 +124,7 @@ import me.rerere.rikkahub.ui.pages.home.ProfilePage
 import me.rerere.rikkahub.ui.pages.setting.SettingAboutPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesThemePage
+import me.rerere.rikkahub.ui.pages.setting.SettingPermissionCheckPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNotificationPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesGeneralPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNetworkPage
@@ -149,6 +151,7 @@ import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.missingStartupRuntimePermissions
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
@@ -171,6 +174,10 @@ class RouteActivity : ComponentActivity() {
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
     private val mediaCreationRepository by inject<MediaCreationRepository>()
+    // MOD r18.7: 启动时一次性申请缺失的普通运行时权限；特殊权限由设置→通用设置→权限检查引导
+    private val startupPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
     private var navStack: MutableList<NavKey>? = null
     private val pendingIntents = ArrayDeque<Intent>()
 
@@ -230,6 +237,12 @@ class RouteActivity : ComponentActivity() {
                         .build()
                 }
                 AppRoutes()
+            }
+        }
+        if (savedInstanceState == null) {
+            val missingPermissions = missingStartupRuntimePermissions()
+            if (missingPermissions.isNotEmpty()) {
+                startupPermissionLauncher.launch(missingPermissions)
             }
         }
     }
@@ -528,6 +541,10 @@ class RouteActivity : ComponentActivity() {
                                 SettingPreferencesGeneralPage()
                             }
 
+                            entry<Screen.SettingPreferencesPermissionCheck> {
+                                SettingPermissionCheckPage()
+                            }
+
                             entry<Screen.SettingPreferencesUI> {
                                 SettingPreferencesUIPage()
                             }
@@ -807,6 +824,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingPreferencesGeneral : Screen
+
+    @Serializable
+    data object SettingPreferencesPermissionCheck : Screen
 
     @Serializable
     data object SettingPreferencesUI : Screen
