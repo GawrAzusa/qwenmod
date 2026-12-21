@@ -80,7 +80,8 @@ class LocalTools(
     }
 
     // MOD r18.5: Shizuku ADB shell（默认关闭，只有助手本地工具里显式开启才会提供）
-    val shizukuShellTool by lazy { buildShizukuShellTool() }
+    // MOD r18.9: 改为 shell-uid UserService 执行（弃用会挂死的 Shizuku.newProcess 反射）
+    val shizukuShellTool by lazy { buildShizukuShellTool(context) }
 
     fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
         val tools = mutableListOf<Tool>()
