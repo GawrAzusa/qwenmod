@@ -8,6 +8,8 @@ import android.provider.MediaStore
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -149,22 +149,24 @@ internal fun LocalGalleryPickerDialog(
                 }
 
                 if (albums.isNotEmpty()) {
-                    // r21: 三排相册胶囊改为自适应内容宽度（不再统一拉宽），间距收紧；超长名称才截断，相册区横向滑动
+                    // r23: 按行而不是按列分组，每行胶囊只占自身内容宽度，不再被同列最长名称撑出空白；三排共用一个横向滚动
                     val allLabel = "${stringResource(R.string.gallery_picker_album_all)} ${allItems.orEmpty().size}"
                     val entries: List<Pair<String?, String>> = buildList {
                         add(null to allLabel)
                         albums.forEach { add(it.id to "${it.name} ${it.count}") }
                     }
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    val perRow = (entries.size + 2) / 3
+                    val rows = entries.chunked(perRow.coerceAtLeast(1))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        rowItems(entries.chunked(3), key = { chunk -> chunk.first().first ?: "__all__" }) { chunk ->
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                chunk.forEach { (albumId, label) ->
+                        rows.forEach { row ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                row.forEach { (albumId, label) ->
                                     FilterChip(
                                         selected = selectedAlbumId == albumId,
                                         onClick = { selectedAlbumId = albumId },
