@@ -79,6 +79,9 @@ class LocalTools(
         )
     }
 
+    // MOD r18.5: Shizuku ADB shell（默认关闭，只有助手本地工具里显式开启才会提供）
+    val shizukuShellTool by lazy { buildShizukuShellTool() }
+
     fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
@@ -123,6 +126,9 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.VirtualScreen)) {
             tools.add(virtualScreenTool)
+        }
+        if (options.contains(LocalToolOption.ShizukuShell)) {
+            tools.add(shizukuShellTool)
         }
         // 不支持的渠道和系统版本上，之前在别处开过（比如导入的备份）也不提供
         if (options.contains(LocalToolOption.PhoneUse) && PhoneUseManager.isSupported) {

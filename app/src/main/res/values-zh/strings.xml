@@ -94,6 +94,8 @@
   <string name="assistant_page_local_tools_virtual_screen_desc">AI 在隐形副屏上操作应用，你主屏正常使用不受影响（需 Shizuku 已激活并授权）</string>
   <string name="assistant_page_local_tools_virtual_screen_auto_destroy_title">轮结束自动销毁虚拟屏</string>
   <string name="assistant_page_local_tools_virtual_screen_auto_destroy_desc">关闭后轮结束保留虚拟屏与预览窗，可在预览窗继续查看/操作；下次创建任务时自动重建</string>
+  <string name="assistant_page_local_tools_shizuku_shell_title">Shizuku 命令行（ADB Shell）</string>
+  <string name="assistant_page_local_tools_shizuku_shell_desc">以 shell 身份执行 ADB 命令（需 Shizuku 已激活并授权；默认关闭，单次最多 30 秒、输出有上限，高危命令需确认）</string>
   <string name="assistant_page_local_tools_weather_title">天气</string>
   <string name="assistant_page_local_tools_weather_desc">让 AI 查询今天的天气、日出日落与天气预报（Open-Meteo）</string>
   <string name="assistant_page_local_tools_weather_city_label">默认城市</string>
@@ -247,6 +249,9 @@
   <string name="chat_input_placeholder">输入消息与AI聊天</string>
   <string name="chat_input_unsupported_file_type">不支持的文件类型：%s</string>
   <string name="chat_input_file_read_failed">文件读取失败：%s</string>
+  <string name="chat_input_media_permission_partial">当前仅允许访问所选照片，相册可能显示不全；可再次点选图片并在弹窗选“允许访问所有照片”，或到系统设置 → 应用权限 → 照片和视频中开启</string>
+  <string name="chat_input_media_permission_denied">未授予照片/视频访问权限，选择器只显示部分相册；可在系统设置 → 应用权限 → 照片和视频中允许访问</string>
+  <string name="chat_input_media_permission_open_settings">请在系统设置中允许访问所有照片和视频，返回后重新点选图片</string>
   <string name="chat_message_add_favorite">添加收藏</string>
   <string name="chat_message_remove_favorite">取消收藏</string>
   <string name="chat_message_tool_approve">批准</string>

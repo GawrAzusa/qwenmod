@@ -48,6 +48,10 @@ internal fun buildVirtualScreenTool(
         The local-tools settings page has an "auto-destroy at turn end" switch: when off, the screen
         and preview stay alive after the turn so the user can keep viewing/operating in the preview;
         create() always rebuilds (destroying the previous screen first).
+        r18.5 self-check: after tap/tap_node/swipe, the next screenshot has the last action drawn on the
+        returned image only (magenta cross/circle, swipe arrow, or node rectangle + label) and the
+        overlay is consumed by that screenshot, so call screenshot right after acting to verify the
+        tap/swipe actually landed where you intended before continuing.
         create defaults (width/height/dpi omitted) match the MAIN display metrics, so moving tasks
         back to the main screen does not trigger app configuration-change restarts.
     """.trimIndent().replace("\n", " "),
@@ -130,13 +134,17 @@ internal fun buildVirtualScreenTool(
                 }
 
                 "screenshot" -> {
-                    val (png, size) = manager.screenshot()
+                    val shot = manager.screenshot()
+                    val note = buildString {
+                        append("Virtual screen screenshot, ${shot.width}x${shot.height} pixels. ")
+                        append("Use these pixel coordinates for tap/swipe (origin top-left).")
+                        shot.actionSummary?.let {
+                            append(" Last action overlay: $it (magenta mark drawn only on this returned screenshot; verify it matches the target and not the real screen).")
+                        }
+                    }
                     listOf(
-                        UIMessagePart.Image(url = saveScreenshot(png)),
-                        UIMessagePart.Text(
-                            "Virtual screen screenshot, ${size.first}x${size.second} pixels. " +
-                                "Use these pixel coordinates for tap/swipe (origin top-left)."
-                        ),
+                        UIMessagePart.Image(url = saveScreenshot(shot.png)),
+                        UIMessagePart.Text(note),
                     )
                 }
 

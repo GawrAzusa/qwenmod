@@ -64,4 +64,9 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("weather")
     data object Weather : LocalToolOption()
+
+    // MOD r18.5: 基于 Shizuku 的 ADB shell（默认不在任何助手的 localTools 中，即默认关闭）
+    @Serializable
+    @SerialName("shizuku_shell")
+    data object ShizukuShell : LocalToolOption()
 }

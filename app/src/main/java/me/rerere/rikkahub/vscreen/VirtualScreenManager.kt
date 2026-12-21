@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.media.Image
@@ -50,6 +52,8 @@ private const val IDLE_FRAME_INTERVAL_MS = 1000L
 private const val PREVIEW_SHORT_SIDE = 360
 private const val MSG_FRAME = 1
 private const val PREVIEW_BUFFER_COUNT = 3
+// MOD r18.5: 上一次输入动作的截图回显有效期（毫秒）；本次截图后清除，避免旧标记误导模型
+private const val ACTION_MARK_TTL_MS = 15_000L
 
 data class VirtualScreenState(
     val installed: Boolean = false,
@@ -70,6 +74,27 @@ data class VirtualScreenSession(
 data class VirtualScreenFrame(
     val bitmap: Bitmap,
     val seq: Long,
+)
+
+/** MOD r18.5: 虚拟屏截图结果，附带绘制在返回副本上的最近动作回显文字 */
+data class VirtualScreenShot(
+    val png: ByteArray,
+    val width: Int,
+    val height: Int,
+    val actionSummary: String? = null,
+)
+
+/** MOD r18.5: 最近一次点按/滑动/节点操作（逻辑屏幕坐标），仅用于给模型的截图副本上画标记 */
+private data class ScreenActionMark(
+    val kind: String,
+    val x1: Int,
+    val y1: Int,
+    val x2: Int,
+    val y2: Int,
+    val label: String,
+    val at: Long,
+    val rotation: Int,
+    val nodeBounds: IntArray? = null,
 )
 
 /** r15: 副屏读树返回的扁平节点（i 为模型点按用的索引） */
@@ -181,6 +206,9 @@ class VirtualScreenManager(private val context: Context) {
     private var currentRotation = 0
     @Volatile
     private var lastInspect: VirtualScreenTree? = null
+    // MOD r18.5: 最近一次输入动作，下一次截图时画在返回给模型的副本上供其自查位置
+    @Volatile
+    private var lastActionMark: ScreenActionMark? = null
     private val json = Json { ignoreUnknownKeys = true }
 
     private val connection = object : ServiceConnection {
@@ -521,6 +549,7 @@ class VirtualScreenManager(private val context: Context) {
         retryUntil = 0L
         currentRotation = 0
         lastInspect = null
+        lastActionMark = null
         synchronized(frameLock) {
             fullFrame = null
             spareFrame = null
@@ -532,7 +561,7 @@ class VirtualScreenManager(private val context: Context) {
     }
 
     /** Latest full-res frame as PNG; waits for the first frame after creation/launch. */
-    suspend fun screenshot(): Pair<ByteArray, Pair<Int, Int>> = opMutex.withLock {
+    suspend fun screenshot(): VirtualScreenShot = opMutex.withLock {
         val s = session ?: error("No virtual screen session. Call create first.")
         runCatching { binder?.pokeDisplay(s.displayId) }
         val requestAt = SystemClock.uptimeMillis()
@@ -610,15 +639,32 @@ class VirtualScreenManager(private val context: Context) {
                 }.getOrDefault(b)
             }
             try {
-                val out = ByteArrayOutputStream()
-                upright.compress(Bitmap.CompressFormat.PNG, 100, out)
                 val size = if (upright !== b) {
                     val (lw, lh) = logicalSize(s, rotation)
                     lw to lh
                 } else {
                     s.width to s.height
                 }
-                out.toByteArray() to size
+                // r18.5: 只画在这张返回给模型的副本上，不动 fullFrame / 悬浮预览 / 陪看
+                val pendingMark = lastActionMark
+                val mark = pendingMark?.takeIf {
+                    val now = SystemClock.uptimeMillis()
+                    it.rotation == rotation && now - it.at <= ACTION_MARK_TTL_MS
+                }
+                val drawnSummary = mark?.let {
+                    runCatching { drawActionMark(upright, it) }.getOrNull()
+                }
+                val out = ByteArrayOutputStream()
+                upright.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val bytes = out.toByteArray()
+                // 一次截图消费掉旧动作（过期/旋转不一致的也清掉，避免之后误画）
+                if (pendingMark != null && lastActionMark === pendingMark) lastActionMark = null
+                VirtualScreenShot(
+                    png = bytes,
+                    width = size.first,
+                    height = size.second,
+                    actionSummary = drawnSummary,
+                )
             } finally {
                 if (upright !== b) upright.recycle()
             }
@@ -643,8 +689,140 @@ class VirtualScreenManager(private val context: Context) {
         val node = tree?.nodes?.firstOrNull { it.index == index }
             ?: return false to "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values."
         val ok = tap(node.cx, node.cy)
+        if (ok) {
+            lastActionMark = ScreenActionMark(
+                kind = "node",
+                x1 = node.cx,
+                y1 = node.cy,
+                x2 = node.cx,
+                y2 = node.cy,
+                label = "tap_node #$index (${node.cx}, ${node.cy}) \"${node.label().take(16)}\"",
+                at = SystemClock.uptimeMillis(),
+                rotation = currentRotation,
+                nodeBounds = intArrayOf(node.left, node.top, node.right, node.bottom),
+            )
+        }
         return ok to if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
         else "tap injection failed for node #$index"
+    }
+
+    /** r18.5: 在截图副本上画出最近动作的十字/圆圈、滑动箭头/节点框和文字标签 */
+    private fun drawActionMark(bitmap: Bitmap, mark: ScreenActionMark): String? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 2 || h <= 2) return null
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val canvas = Canvas(bitmap)
+        val strokePx = 3f * density
+        val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = strokePx + 4f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 45, 85)
+            style = Paint.Style.STROKE
+            strokeWidth = strokePx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(60, 255, 45, 85)
+            style = Paint.Style.FILL
+        }
+        fun fx(v: Int) = v.toFloat().coerceIn(0f, w.toFloat())
+        fun fy(v: Int) = v.toFloat().coerceIn(0f, h.toFloat())
+        val x1 = fx(mark.x1)
+        val y1 = fy(mark.y1)
+        if (mark.kind == "swipe") {
+            val x2 = fx(mark.x2)
+            val y2 = fy(mark.y2)
+            canvas.drawLine(x1, y1, x2, y2, halo)
+            canvas.drawLine(x1, y1, x2, y2, stroke)
+            val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(255, 45, 85)
+                style = Paint.Style.FILL
+            }
+            val r = 11f * density
+            for ((px, py) in listOf(x1 to y1, x2 to y2)) {
+                canvas.drawCircle(px, py, r + 3f * density, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    style = Paint.Style.FILL
+                })
+                canvas.drawCircle(px, py, r, dot)
+            }
+            // 终点画一个简单的箭头
+            val dx = x2 - x1
+            val dy = y2 - y1
+            val len = kotlin.math.sqrt(dx * dx + dy * dy)
+            if (len > 1f) {
+                val ux = dx / len
+                val uy = dy / len
+                val arrow = 20f * density
+                val wing = 12f * density
+                val ax = x2 - ux * arrow
+                val ay = y2 - uy * arrow
+                val lx = ax - uy * wing
+                val ly = ay + ux * wing
+                val rx = ax + uy * wing
+                val ry = ay - ux * wing
+                canvas.drawLine(x2, y2, lx, ly, halo)
+                canvas.drawLine(x2, y2, rx, ry, halo)
+                canvas.drawLine(x2, y2, lx, ly, stroke)
+                canvas.drawLine(x2, y2, rx, ry, stroke)
+            }
+        } else {
+            mark.nodeBounds?.let { b ->
+                val left = fx(b.getOrElse(0) { 0 })
+                val top = fy(b.getOrElse(1) { 0 })
+                val right = fx(b.getOrElse(2) { 0 })
+                val bottom = fy(b.getOrElse(3) { 0 })
+                if (right > left + 1f && bottom > top + 1f) {
+                    val rect = RectF(left, top, right, bottom)
+                    canvas.drawRect(rect, fill)
+                    canvas.drawRect(rect, halo)
+                    canvas.drawRect(rect, stroke)
+                }
+            }
+            val r = 20f * density
+            val arm = 34f * density
+            canvas.drawCircle(x1, y1, r, halo)
+            canvas.drawCircle(x1, y1, r, stroke)
+            canvas.drawLine((x1 - arm).coerceAtLeast(0f), y1, (x1 + arm).coerceAtMost(w.toFloat()), y1, halo)
+            canvas.drawLine(x1, (y1 - arm).coerceAtLeast(0f), x1, (y1 + arm).coerceAtMost(h.toFloat()), halo)
+            canvas.drawLine((x1 - arm).coerceAtLeast(0f), y1, (x1 + arm).coerceAtMost(w.toFloat()), y1, stroke)
+            canvas.drawLine(x1, (y1 - arm).coerceAtLeast(0f), x1, (y1 + arm).coerceAtMost(h.toFloat()), stroke)
+            canvas.drawCircle(x1, y1, 4f * density, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(255, 45, 85)
+                style = Paint.Style.FILL
+            })
+        }
+        val label = mark.label.take(40)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 13f * density
+            isFakeBoldText = true
+        }
+        val maxTextWidth = (w - 16f * density).coerceAtLeast(24f)
+        val measured = textPaint.measureText(label)
+        if (measured > maxTextWidth) {
+            textPaint.textSize = (textPaint.textSize * maxTextWidth / measured).coerceAtLeast(8f * density)
+        }
+        val fm = textPaint.fontMetrics
+        val padH = 8f * density
+        val padV = 5f * density
+        val boxW = textPaint.measureText(label) + padH * 2
+        val boxH = (fm.descent - fm.ascent) + padV * 2
+        val bx = (x1 - boxW / 2).coerceIn(2f * density, (w - boxW - 2f * density).coerceAtLeast(2f * density))
+        var by = y1 - 22f * density - boxH
+        if (by < 2f * density) by = y1 + 22f * density
+        by = by.coerceIn(2f * density, (h - boxH - 2f * density).coerceAtLeast(2f * density))
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(230, 20, 20, 20) }
+        canvas.drawRoundRect(bx, by, bx + boxW, by + boxH, 6f * density, 6f * density, bg)
+        canvas.drawText(label, bx + padH, by + padV - fm.ascent, textPaint)
+        return mark.label
     }
 
     private fun parseTree(raw: String, s: VirtualScreenSession): VirtualScreenTree {
@@ -736,7 +914,19 @@ class VirtualScreenManager(private val context: Context) {
 
     suspend fun tap(x: Int, y: Int): Boolean = opMutex.withLock {
         val ok = requireBinder().injectTap(requireSession().displayId, x, y)
-        if (ok) markInput()
+        if (ok) {
+            lastActionMark = ScreenActionMark(
+                kind = "tap",
+                x1 = x,
+                y1 = y,
+                x2 = x,
+                y2 = y,
+                label = "tap ($x, $y)",
+                at = SystemClock.uptimeMillis(),
+                rotation = currentRotation,
+            )
+            markInput()
+        }
         ok
     }
 
@@ -747,7 +937,19 @@ class VirtualScreenManager(private val context: Context) {
         val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
         val times = LongArray(steps + 1) { ms * it / steps }
         val ok = requireBinder().injectStroke(requireSession().displayId, xs, ys, times)
-        if (ok) markInput()
+        if (ok) {
+            lastActionMark = ScreenActionMark(
+                kind = "swipe",
+                x1 = x1,
+                y1 = y1,
+                x2 = x2,
+                y2 = y2,
+                label = "swipe ($x1, $y1) -> ($x2, $y2)",
+                at = SystemClock.uptimeMillis(),
+                rotation = currentRotation,
+            )
+            markInput()
+        }
         ok
     }
 

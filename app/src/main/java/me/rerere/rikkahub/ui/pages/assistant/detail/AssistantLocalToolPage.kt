@@ -38,6 +38,7 @@ import me.rerere.hugeicons.stroke.ChartLineData01
 import me.rerere.hugeicons.stroke.ClipboardPaste
 import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Cloud
+import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.JavaScript
 import me.rerere.hugeicons.stroke.Layers01
@@ -401,6 +402,13 @@ private fun AssistantLocalToolContent(
                 icon = HugeIcons.Layers01,
                 title = R.string.assistant_page_local_tools_virtual_screen_title,
                 description = R.string.assistant_page_local_tools_virtual_screen_desc,
+            )
+            // r18.5: Shizuku ADB shell（默认关闭，开启后工具首次调用会触发 Shizuku 授权）
+            toolItem(
+                option = LocalToolOption.ShizukuShell,
+                icon = HugeIcons.ComputerTerminal01,
+                title = R.string.assistant_page_local_tools_shizuku_shell_title,
+                description = R.string.assistant_page_local_tools_shizuku_shell_desc,
             )
             switchItem(
                 checked = vsAutoDestroy,

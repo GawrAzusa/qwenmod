@@ -94,6 +94,8 @@
   <string name="assistant_page_local_tools_virtual_screen_desc">AI operates apps on an invisible secondary display while you keep using the main screen (requires activated Shizuku with permission)</string>
   <string name="assistant_page_local_tools_virtual_screen_auto_destroy_title">Auto-destroy virtual screen at turn end</string>
   <string name="assistant_page_local_tools_virtual_screen_auto_destroy_desc">When off, the virtual screen and preview window stay after the turn so you can keep viewing/operating in the preview; the next task creation rebuilds it</string>
+  <string name="assistant_page_local_tools_shizuku_shell_title">Shizuku ADB Shell</string>
+  <string name="assistant_page_local_tools_shizuku_shell_desc">Run ADB shell commands as the Shizuku shell user (requires activated Shizuku with permission; off by default, 30s timeout, output capped, high-risk commands need confirmation)</string>
   <string name="assistant_page_local_tools_weather_title">Weather</string>
   <string name="assistant_page_local_tools_weather_desc">Let the AI query today\'s weather, sunrise/sunset and forecast (Open-Meteo)</string>
   <string name="assistant_page_local_tools_weather_city_label">Default city</string>
@@ -247,6 +249,9 @@
   <string name="chat_input_placeholder">Chat with AI</string>
   <string name="chat_input_unsupported_file_type">Unsupported file type: %s</string>
   <string name="chat_input_file_read_failed">Failed to read file: %s</string>
+  <string name="chat_input_media_permission_partial">Only selected photos are accessible, so some albums may be hidden. Tap the image button again and choose "Allow all photos" in the dialog, or enable Photos and videos in System Settings → App permissions</string>
+  <string name="chat_input_media_permission_denied">Photo/video access is not granted, so the picker may show only some albums. Enable Photos and videos in System Settings → App permissions</string>
+  <string name="chat_input_media_permission_open_settings">Allow access to all photos and videos in System Settings, then come back and pick again</string>
   <string name="chat_message_add_favorite">Add Favorite</string>
   <string name="chat_message_remove_favorite">Remove Favorite</string>
   <string name="chat_message_tool_approve">Approve</string>
