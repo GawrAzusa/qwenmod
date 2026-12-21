@@ -56,7 +56,10 @@ private val neverAllowedPatterns = listOf(
 /**
  * MOD r25 (P0-C)：只有这些「看一眼」的命令不需要用户点确认。
  * 判定是白名单式的：只要有一段命令不在白名单里，或者出现了任何能把语义藏起来的东西
- * （`sh -c` 里套别的、`$(...)`、反引号、写文件的重定向、find -exec/-delete），就一律要用户确认。
+ * （`$(...)`、反引号、写文件的重定向、find -exec/-delete），就一律要用户确认。
+ * MOD r25.2：按真机日志补齐模型常写的只读写法——引号内不再误切管道、
+ * `sh -c "…"` 可以出现在任意一段、`awk`/`sed` 的只读子集、`cmd package list/path/dump …`、
+ * 以及对 `/data/local/tmp` 下临时文件的读写重定向。原则不变：能确定无害才放行。
  */
 private val READ_ONLY_SHELL_COMMANDS = setOf(
     "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
@@ -72,12 +75,20 @@ private val READ_ONLY_SHELL_COMMANDS = setOf(
 private val READ_ONLY_SUBCOMMANDS = mapOf(
     "settings" to setOf("get", "list"),
     "pm" to setOf("list", "path", "dump"),
-    "cmd" to setOf("list", "get", "-l"),
     "wm" to setOf("size", "density"),
     "content" to setOf("query"),
 )
 
+/** `cmd package …` 里只读的二级子命令（`cmd package list packages` 等）。 */
+private val CMD_PACKAGE_READ_ONLY = setOf(
+    "list", "path", "dump", "resolve-activity", "query-activities",
+    "query-services", "query-receivers", "query-providers", "has-feature",
+)
+
+private val CMD_READ_ONLY_FIRST = setOf("list", "get", "-l")
+
 private val SHELL_WRAPPERS = setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
+private val SHELL_BINARIES = setOf("sh", "bash", "ash", "mksh")
 
 /** 整个命令就是一条 `sh -c "…"` / `sh -c '…'`（模型常见写法）时，剥出内部命令继续判定。 */
 private val SH_C_WRAPPER =
@@ -86,7 +97,85 @@ private val SH_C_WRAPPER =
 /** 只往 /dev/null 丢或者描述符互转的重定向：不改动任何文件，可以从只读判定里剔除。 */
 private val HARMLESS_REDIRECT = Regex("""\s*(?:[012&]?>>?\s*/dev/null|[012]?>&[012])""")
 
+/** 临时文件只在 /data/local/tmp 下放行（shell uid 的公共草稿目录，动不了系统）。 */
+private val SCRATCH_REDIRECT = Regex("""\s*(?:[012]?>>?|<)\s*(/data/local/tmp/[A-Za-z0-9._/-]+)""")
+private val SCRATCH_PATH = Regex("""^/data/local/tmp/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$""")
+
 private val TOKEN_REGEX = Regex("""'[^']*'|"[^"]*"|\S+""")
+
+/** 剔除无害重定向；只放行读写 /data/local/tmp 下临时文件的重定向，其余原样保留（后续会被 `>`/`<` 检查拦下）。 */
+private fun cleanRedirects(input: String): String {
+    var s = input.replace(HARMLESS_REDIRECT, " ")
+    s = SCRATCH_REDIRECT.replace(s) { m ->
+        val path = m.groupValues[1]
+        val safe = SCRATCH_PATH.matches(path) && path.split('/').none { it == ".." || it == "." }
+        if (safe) " " else m.value
+    }
+    return s
+}
+
+/** 引号外面是否出现指定字符（引号里的 `>`/`<` 只是数据，例如 `awk 'NR>1 …'`、`grep 'a>b'`）。 */
+private fun hasUnquotedAny(input: String, chars: String): Boolean {
+    var quote: Char? = null
+    var i = 0
+    while (i < input.length) {
+        val c = input[i]
+        if (quote != null) {
+            if (c == '\\' && quote == '"') {
+                i += 2
+                continue
+            }
+            if (c == quote) quote = null
+        } else if (c == '\'' || c == '"') {
+            quote = c
+        } else if (c == '\\') {
+            i += 2
+            continue
+        } else if (chars.indexOf(c) >= 0) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+/** 按 `;` `&` `|` 换行 切段，但不切引号里面的（`grep -E "a|b"`、`sed 's|a|b|'` 保持一整段）。 */
+private fun splitShellSegments(input: String): List<String> {
+    val out = ArrayList<String>()
+    val sb = StringBuilder()
+    var quote: Char? = null
+    var i = 0
+    while (i < input.length) {
+        val c = input[i]
+        if (quote != null) {
+            sb.append(c)
+            if (c == '\\' && quote == '"' && i + 1 < input.length) {
+                i++
+                sb.append(input[i])
+            } else if (c == quote) {
+                quote = null
+            }
+        } else when {
+            c == '\'' || c == '"' -> {
+                quote = c
+                sb.append(c)
+            }
+            c == '\\' && i + 1 < input.length -> {
+                sb.append(c)
+                i++
+                sb.append(input[i])
+            }
+            c == ';' || c == '&' || c == '|' || c == '\n' -> {
+                out.add(sb.toString())
+                sb.setLength(0)
+            }
+            else -> sb.append(c)
+        }
+        i++
+    }
+    out.add(sb.toString())
+    return out
+}
 
 /**
  * 只读判定。返回 true 表示「不需要用户确认」，返回 false 表示「必须由用户点确认」。
@@ -100,30 +189,49 @@ private fun isReadOnlyShellCommand(command: String): Boolean {
         return isReadOnlyShellCommand(match.groupValues[2])
     }
     // 能把真实语义藏起来的东西，一律不算只读
-    if (trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains("<(")) return false
-    val cleaned = trimmed.replace(HARMLESS_REDIRECT, " ")
-    if (cleaned.contains('>') || cleaned.contains('<')) return false
-    val segments = cleaned.split(';', '\n', '&', '|')
-    if (segments.isEmpty()) return false
-    for (raw in segments) {
+    if (trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains("<(") || trimmed.contains(">(")) return false
+    val cleaned = cleanRedirects(trimmed)
+    if (hasUnquotedAny(cleaned, "<>")) return false
+    var sawAny = false
+    for (raw in splitShellSegments(cleaned)) {
         val segment = raw.trim().removePrefix("!").trim()
         if (segment.isEmpty()) continue
         val tokens = TOKEN_REGEX.findAll(segment).map { it.value.trim('\'', '"') }.filter { it.isNotEmpty() }.toList()
         if (tokens.isEmpty()) continue
+        sawAny = true
         if (!isReadOnlyTokens(tokens)) return false
     }
-    return true
+    return sawAny
 }
 
 private fun isReadOnlyTokens(tokens: List<String>): Boolean {
     if (tokens.isEmpty()) return false
     val base = tokens.first().substringAfterLast('/').lowercase()
     val args = tokens.drop(1)
+    // `sh -c "pm list packages"` 出现在管道/多段里（前面可能已经剥掉重定向）：递归看内部
+    if (base in SHELL_BINARIES) {
+        return args.size == 2 && args[0] == "-c" && isReadOnlyShellCommand(args[1])
+    }
     if (base in SHELL_WRAPPERS) return false
     // timeout 只决定最多跑多久，真正干活的还是后面那条命令
     if (base == "timeout") {
-        val rest = args.dropWhile { it.startsWith("-") }.drop(1)
+        var i = 0
+        while (i < args.size && args[i].startsWith("-")) {
+            i += if (args[i] == "-k" || args[i] == "-s" || args[i] == "--signal" || args[i] == "--kill-after") 2 else 1
+        }
+        if (i >= args.size) return false
+        val rest = args.drop(i + 1)
         return rest.isNotEmpty() && isReadOnlyTokens(rest)
+    }
+    if (base == "awk" || base == "gawk" || base == "mawk") return isSafeAwkArgs(args)
+    if (base == "sed") return isSafeSedArgs(args)
+    if (base == "cmd") {
+        val first = args.firstOrNull()?.lowercase()
+        return when {
+            first in CMD_READ_ONLY_FIRST -> true
+            first == "package" -> args.getOrNull(1)?.lowercase() in CMD_PACKAGE_READ_ONLY
+            else -> false
+        }
     }
     val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
     if (readOnlySub != null) return args.firstOrNull()?.lowercase() in readOnlySub
@@ -146,6 +254,185 @@ private fun isReadOnlyTokens(tokens: List<String>): Boolean {
         "logcat" -> args.none { it == "-c" || it.startsWith("-G") || it.startsWith("-f") }
         else -> true
     }
+}
+
+/**
+ * awk：只放行不带 -f / --file（避免从文件加载任意程序）且程序里没有
+ * 管道/输出重定向/system()/getline/@load 的纯计算写法。
+ * 输出重定向只可能出现在 print/printf 语句里，所以按语句看：含 print 又含 `>` 就拒绝。
+ */
+private fun isSafeAwkArgs(args: List<String>): Boolean {
+    var program: String? = null
+    var i = 0
+    while (i < args.size) {
+        val a = args[i]
+        when {
+            a == "-F" || a == "-v" -> {
+                if (i + 1 >= args.size) return false
+                i += 2
+            }
+            a.startsWith("-F") && a.length > 2 -> i++
+            a.startsWith("-v") && a.length > 2 -> i++
+            a == "--" -> {
+                i++
+                if (program == null && i < args.size) {
+                    program = args[i]
+                    i++
+                }
+                break
+            }
+            a.startsWith("-") && a.length > 1 -> return false
+            program == null -> {
+                program = a
+                i++
+            }
+            else -> i++ // 后面的都是输入文件，只读
+        }
+    }
+    return program != null && isSafeAwkProgram(program)
+}
+
+private fun isSafeAwkProgram(program: String): Boolean {
+    if (program.isBlank()) return false
+    if ('|' in program) return false
+    val lower = program.lowercase()
+    if ("system" in lower || "getline" in lower || "@load" in lower || "@include" in lower) return false
+    for (stmt in program.split(';', '\n', '{', '}')) {
+        val s = stmt.trim()
+        if (s.isEmpty()) continue
+        val l = s.lowercase()
+        if ('>' in s && ("print" in l || "printf" in l)) return false
+    }
+    return true
+}
+
+/** sed：只放行 -n/-E/-r/-s/-e，脚本只允许 s/y/p/d/q/=/l/n/N 这类不改文件的命令。 */
+private fun isSafeSedArgs(args: List<String>): Boolean {
+    var scriptGiven = false
+    var i = 0
+    while (i < args.size) {
+        val a = args[i]
+        when {
+            a == "-e" || a == "--expression" -> {
+                val s = args.getOrNull(i + 1) ?: return false
+                if (!isSafeSedScript(s)) return false
+                scriptGiven = true
+                i += 2
+            }
+            a.startsWith("--expression=") -> {
+                if (!isSafeSedScript(a.substringAfter("="))) return false
+                scriptGiven = true
+                i++
+            }
+            a.startsWith("-e") && a.length > 2 -> {
+                if (!isSafeSedScript(a.substring(2))) return false
+                scriptGiven = true
+                i++
+            }
+            a == "--" -> i++
+            a.startsWith("-") && a.length > 1 -> {
+                // 组合短选项只允许 n/E/r/s（-i 原地改写、-f 载脚本、-z 等一律不放行）
+                if (a.startsWith("--") || !a.substring(1).all { it == 'n' || it == 'E' || it == 'r' || it == 's' }) return false
+                i++
+            }
+            !scriptGiven -> {
+                if (!isSafeSedScript(a)) return false
+                scriptGiven = true
+                i++
+            }
+            else -> i++ // 输入文件，只读
+        }
+    }
+    return scriptGiven
+}
+
+/** 跳过 sed 的地址前缀（行号 / `$` / `/regex/` / `\c regex c`），没有地址时返回原位置。 */
+private fun skipSedAddress(s: String, start: Int): Int {
+    val n = s.length
+    if (start >= n) return start
+    return when {
+        s[start] == '$' -> start + 1
+        s[start].isDigit() -> {
+            var i = start
+            while (i < n && s[i].isDigit()) i++
+            i
+        }
+        s[start] == '/' -> skipSedDelimited(s, start + 1, '/')
+        s[start] == '\\' && start + 1 < n && s[start + 1] != '\n' ->
+            skipSedDelimited(s, start + 2, s[start + 1])
+        else -> start
+    }
+}
+
+/** 从 [start] 开始跳到未转义的 `delim` 之后；找不到返回 -1。 */
+private fun skipSedDelimited(s: String, start: Int, delim: Char): Int {
+    var i = start
+    while (i < s.length) {
+        val c = s[i]
+        if (c == '\\') {
+            i += 2
+            continue
+        }
+        if (c == delim) return i + 1
+        if (c == '\n') return -1
+        i++
+    }
+    return -1
+}
+
+private fun isSafeSedScript(script: String): Boolean {
+    if (script.isBlank()) return false
+    val n = script.length
+    var i = 0
+    while (i < n) {
+        while (i < n && (script[i].isWhitespace() || script[i] == ';' || script[i] == '{' || script[i] == '}')) i++
+        if (i >= n) break
+        if (script[i] == '#') {
+            while (i < n && script[i] != '\n') i++
+            continue
+        }
+        // 最多两个地址：1,10p / /foo/d / 2,/bar/p
+        var addrCount = 0
+        while (addrCount < 2) {
+            val next = skipSedAddress(script, i)
+            if (next == i) break
+            i = next
+            addrCount++
+            if (i < n && script[i] == ',') {
+                i++
+                continue
+            }
+            break
+        }
+        if (i >= n) return false
+        when (script[i]) {
+            // s 替换 / y 字符映射：三段定界符包住的内容，s 后只允许 g/p/i/I/m/数字 这些标志（w/e 拒绝）
+            's', 'y' -> {
+                val op = script[i]
+                val delim = script.getOrNull(i + 1) ?: return false
+                if (delim == '\\' || delim == '\n' || delim.isLetterOrDigit() || delim == ' ') return false
+                val afterPattern = skipSedDelimited(script, i + 2, delim)
+                if (afterPattern < 0) return false
+                val afterReplacement = skipSedDelimited(script, afterPattern, delim)
+                if (afterReplacement < 0) return false
+                i = afterReplacement
+                if (op == 's') {
+                    while (i < n && !script[i].isWhitespace() && script[i] != ';' && script[i] != '}' && script[i] != '\n') {
+                        if (script[i] !in "gpiImM0123456789") return false
+                        i++
+                    }
+                }
+            }
+            // 只动模式空间/输出到 stdout 的命令：不写文件、不执行命令
+            'p', 'd', 'P', 'D', 'n', 'N', '=', 'q', 'Q', 'l', 'L' -> {
+                i++
+                while (i < n && (script[i].isDigit() || script[i] == ' ' || script[i] == '\t')) i++
+            }
+            // r/R/w/W/e/b/t/: 等一律不放行（会读/写文件、执行命令或跳转出可验证范围）
+            else -> return false
+        }
+    }
+    return true
 }
 
 /**
@@ -221,7 +508,10 @@ internal fun buildShizukuShellTool(context: Context): Tool {
         name = "shizuku_shell",
         description = """
             Run a shell command as the Shizuku shell user (uid 2000, same privilege as adb shell); the command
-            is executed directly by sh, so do NOT wrap it in another `sh -c`.
+            is executed directly by sh, so do NOT wrap it in another `sh -c`. Plain read-only pipelines (ls/cat/
+            head/tail/wc/grep/sort/uniq/cut/tr/sed/awk/getprop/dumpsys/logcat/df/du/ps/id …), `sh -c "…"` wrappers
+            and redirects to/from /data/local/tmp scratch files are auto-approved without asking the user.
+            for-loops, $(...), and redirects to any other path will pop the confirmation card.
             Requires Shizuku service running and permission granted; if not granted the first call requests
             Shizuku permission and asks the user to allow it, then retry.
             IMPORTANT: every command that is not a plain read-only query triggers an in-app confirmation card
