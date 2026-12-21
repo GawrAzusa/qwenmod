@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,6 +22,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -43,6 +45,7 @@ import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
 import me.rerere.rikkahub.service.AssistantRoleState
+import me.rerere.rikkahub.service.FloatingWakePrefs
 import me.rerere.rikkahub.service.assistantRoleState
 import me.rerere.rikkahub.service.isShizukuServiceAlive
 import me.rerere.rikkahub.service.isShizukuWakeReady
@@ -116,11 +119,15 @@ fun SettingPermissionCheckPage() {
     }
     var specialStates by remember { mutableStateOf(SpecialPermissionStates.load(context)) }
     var assistantRole by remember { mutableStateOf(assistantRoleState(context)) }
+    var useSystemAssistant by remember {
+        mutableStateOf(FloatingWakePrefs.isSystemAssistantEnabled(context))
+    }
 
     fun refresh() {
         runtimeStates = groups.associate { it.key to context.runtimePermissionState(it) }
         specialStates = SpecialPermissionStates.load(context)
         assistantRole = assistantRoleState(context)
+        useSystemAssistant = FloatingWakePrefs.isSystemAssistantEnabled(context)
     }
 
     // 从系统设置页返回后自动刷新
@@ -208,7 +215,9 @@ fun SettingPermissionCheckPage() {
     val totalReady = runtimeReady + specialReady
     val total = groups.size + specialRows.size
 
-    val assistantOnClick: (() -> Unit)? = when (assistantRole) {
+    val assistantOnClick: (() -> Unit)? = if (!useSystemAssistant) {
+        null
+    } else when (assistantRole) {
         AssistantRoleState.AVAILABLE -> {
             { requestDefaultAssistantRole(context) }
         }
@@ -340,19 +349,40 @@ fun SettingPermissionCheckPage() {
                         onClick = assistantOnClick,
                         headlineContent = { Text(stringResource(R.string.permission_check_assistant)) },
                         supportingContent = {
-                            Text(
-                                stringResource(R.string.permission_check_assistant_desc) + "\n" + stringResource(
-                                    when (assistantRole) {
-                                        AssistantRoleState.HELD -> R.string.permission_check_role_held
-                                        AssistantRoleState.AVAILABLE -> R.string.permission_check_role_available
-                                        AssistantRoleState.UNSUPPORTED -> R.string.permission_check_role_unsupported
-                                    }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    stringResource(
+                                        if (useSystemAssistant) {
+                                            R.string.permission_check_assistant_desc
+                                        } else {
+                                            R.string.permission_check_assistant_desc_disabled
+                                        }
+                                    )
                                 )
+                                if (useSystemAssistant) {
+                                    Text(
+                                        stringResource(R.string.permission_check_role_status_prefix) + stringResource(
+                                            when (assistantRole) {
+                                                AssistantRoleState.HELD -> R.string.permission_check_role_held
+                                                AssistantRoleState.AVAILABLE -> R.string.permission_check_role_available
+                                                AssistantRoleState.UNSUPPORTED -> R.string.permission_check_role_unsupported
+                                            }
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = useSystemAssistant,
+                                onCheckedChange = { checked ->
+                                    useSystemAssistant = checked
+                                    FloatingWakePrefs.setSystemAssistantEnabled(context, checked)
+                                },
                             )
                         },
-                        trailingContent = if (assistantOnClick != null) {
-                            { Icon(HugeIcons.ArrowRight01, contentDescription = null) }
-                        } else null,
                     )
                 }
             }

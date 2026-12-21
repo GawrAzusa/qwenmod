@@ -2064,7 +2064,7 @@
   <string name="permission_check_refresh">Refresh</string>
   <string name="permission_check_section_runtime">Runtime permissions</string>
   <string name="permission_check_section_special">Special access</string>
-  <string name="permission_check_section_role">Optional role</string>
+  <string name="permission_check_section_role">Permissions requiring manual setup</string>
   <string name="permission_check_granted">Granted</string>
   <string name="permission_check_denied">Not granted</string>
   <string name="permission_check_partial">Partially granted (tap again to request all photos and videos)</string>
@@ -2099,8 +2099,10 @@
   <string name="permission_check_special_all_files_desc">Mount shared storage directories for workspaces</string>
   <string name="permission_check_special_shizuku">Shizuku authorization</string>
   <string name="permission_check_special_shizuku_desc">Virtual display, ADB shell, and shortcut key listening; accessibility is the fallback when not authorized</string>
-  <string name="permission_check_assistant">Default digital assistant (hold Power)</string>
-  <string name="permission_check_assistant_desc">Set this app as the default digital assistant and choose “Digital assistant” under the system “Press and hold power button” setting to open the floating window with a long press. The volume shortcut still works if unsupported.</string>
+  <string name="permission_check_assistant">Default digital assistant (system trigger)</string>
+  <string name="permission_check_assistant_desc">Setup guide: open your phone\'s system settings and search for “digital assistant”, “default digital assistant”, “AI”, “assistant”, or “voice assistant”, then set this app as the default digital assistant. Some phones do not trigger the assistant by long-pressing Power; it may be a long-press on Home, a side key, a gesture, or a headset button. Use whatever entry your phone provides.</string>
+  <string name="permission_check_assistant_desc_disabled">System digital assistant triggering is off; only the Volume Up + Volume Down shortcut is used. To enable it, turn on USB debugging or wireless debugging (ADB) in Developer options, start and authorize Shizuku, then turn this switch back on.</string>
+  <string name="permission_check_role_status_prefix">Status: </string>
   <string name="permission_check_role_held">Set as default</string>
   <string name="permission_check_role_available">Available (tap to set as default)</string>
   <string name="permission_check_role_unsupported">Role not supported by this system</string>

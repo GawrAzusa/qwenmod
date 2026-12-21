@@ -35,7 +35,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         runCatching {
-            KoinJavaComponent.getKoin().get<FloatingWakeController>().trigger()
+            KoinJavaComponent.getKoin().get<FloatingWakeController>().triggerFromAssistant()
         }.onFailure {
             Log.w(VOICE_TAG, "trigger floating wake from assistant failed", it)
         }

@@ -49,6 +49,7 @@ private const val VOLUME_EVENT_SCRIPT =
 internal object FloatingWakePrefs {
     private const val PREFS = "floating_wake_prefs"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_USE_SYSTEM_ASSISTANT = "use_system_assistant"
     private const val KEY_CUSTOM_CONVERSATION = "custom_conversation_id"
     private const val KEY_AUTO_CONVERSATION_PREFIX = "auto_conversation_"
 
@@ -60,6 +61,14 @@ internal object FloatingWakePrefs {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+    }
+
+    /** r18.8: 是否响应系统默认数字助理入口；关闭后只走音量加 + 音量减 */
+    fun isSystemAssistantEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_USE_SYSTEM_ASSISTANT, true)
+
+    fun setSystemAssistantEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_USE_SYSTEM_ASSISTANT, enabled).apply()
     }
 
     /** 用户在设置里指定的任意已有对话；null 表示使用按助手固定的默认「小窗模式」对话 */
@@ -254,6 +263,12 @@ class FloatingWakeController(
             KeyEvent.KEYCODE_VOLUME_DOWN
         }
         VolumeChordWatcher.onKey(code, match.groupValues[2] == "DOWN")
+    }
+
+    /** r18.8: 系统数字助理入口触发；用户手动关闭“使用系统数字助理”后直接忽略 */
+    fun triggerFromAssistant() {
+        if (!FloatingWakePrefs.isSystemAssistantEnabled(context)) return
+        trigger()
     }
 
     fun trigger() {

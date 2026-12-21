@@ -2066,7 +2066,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="permission_check_refresh">刷新</string>
   <string name="permission_check_section_runtime">普通运行时权限</string>
   <string name="permission_check_section_special">特殊访问权限</string>
-  <string name="permission_check_section_role">可选角色</string>
+  <string name="permission_check_section_role">需手动设置的权限</string>
   <string name="permission_check_granted">已授权</string>
   <string name="permission_check_denied">未授权</string>
   <string name="permission_check_partial">部分授权（再次点击可申请全部照片和视频）</string>
@@ -2101,8 +2101,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="permission_check_special_all_files_desc">工作区挂载共享存储目录</string>
   <string name="permission_check_special_shizuku">Shizuku 授权</string>
   <string name="permission_check_special_shizuku_desc">虚拟屏、ADB Shell 与组合键监听；未授权时组合键由无障碍兜底</string>
-  <string name="permission_check_assistant">默认数字助理（长按电源键）</string>
-  <string name="permission_check_assistant_desc">设为默认数字助理并在系统「按住电源按钮」中选择「数字助理」后，长按电源键唤起悬浮小窗；系统不支持时仍可用音量组合键</string>
+  <string name="permission_check_assistant">默认数字助理（系统唤起）</string>
+  <string name="permission_check_assistant_desc">开启引导：进入手机系统设置，在搜索框搜「数字助理」「默认数字助理」「AI」「助手」「语音助手」等关键词，将本应用设为默认数字助理。部分手机不是长按电源键触发，可能是长按 Home、侧边键、手势或耳机键，按你的机型实际入口设置即可。</string>
+  <string name="permission_check_assistant_desc_disabled">已关闭系统数字助理唤起，当前只用音量加 + 音量减组合键。如需启用，请先在开发者选项开启 USB 调试或无线调试（ADB），启动并授权 Shizuku 后再打开此开关。</string>
+  <string name="permission_check_role_status_prefix">当前状态：</string>
   <string name="permission_check_role_held">已设为默认</string>
   <string name="permission_check_role_available">可设置（点击设为默认）</string>
   <string name="permission_check_role_unsupported">系统不支持该角色</string>
