@@ -34,11 +34,13 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -157,29 +159,32 @@ internal fun LocalGalleryPickerDialog(
                     }
                     val perRow = (entries.size + 2) / 3
                     val rows = entries.chunked(perRow.coerceAtLeast(1))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        rows.forEach { row ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                row.forEach { (albumId, label) ->
-                                    FilterChip(
-                                        selected = selectedAlbumId == albumId,
-                                        onClick = { selectedAlbumId = albumId },
-                                        modifier = Modifier.widthIn(max = 120.dp),
-                                        label = {
-                                            Text(
-                                                text = label,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                style = MaterialTheme.typography.labelMedium,
-                                            )
-                                        },
-                                    )
+                    // r24: FilterChip 默认带 48dp 最小触控热区，视觉只有 32dp 高，行间距会被额外撑开 16dp；这里只在相册区关掉最小触控尺寸
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            rows.forEach { row ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    row.forEach { (albumId, label) ->
+                                        FilterChip(
+                                            selected = selectedAlbumId == albumId,
+                                            onClick = { selectedAlbumId = albumId },
+                                            modifier = Modifier.widthIn(max = 120.dp),
+                                            label = {
+                                                Text(
+                                                    text = label,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
