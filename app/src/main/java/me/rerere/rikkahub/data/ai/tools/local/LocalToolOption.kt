@@ -69,4 +69,14 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("shizuku_shell")
     data object ShizukuShell : LocalToolOption()
+
+    // MOD r20: 媒体控制（读取 MediaSession / 媒体按键）
+    @Serializable
+    @SerialName("media_control")
+    data object MediaControl : LocalToolOption()
+
+    // MOD r20: 文件与相册检索（MediaStore 图片/视频/文件）
+    @Serializable
+    @SerialName("file_search")
+    data object FileSearch : LocalToolOption()
 }

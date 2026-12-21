@@ -469,6 +469,337 @@ internal fun buildCalendarCreateTool(context: Context, conversationId: kotlin.uu
     }
 )
 
+// MOD r20: 日历事件读取（修改/删除前取原值），只在本地工具内部使用
+private data class ExistingCalendarEvent(
+    val id: Long,
+    val title: String,
+    val description: String,
+    val location: String,
+    val dtStart: Long,
+    val dtEnd: Long,
+    val allDay: Boolean,
+)
+
+private fun loadCalendarEvent(context: Context, eventId: Long): ExistingCalendarEvent? {
+    val projection = arrayOf(
+        CalendarContract.Events._ID,
+        CalendarContract.Events.TITLE,
+        CalendarContract.Events.DESCRIPTION,
+        CalendarContract.Events.EVENT_LOCATION,
+        CalendarContract.Events.DTSTART,
+        CalendarContract.Events.DTEND,
+        CalendarContract.Events.ALL_DAY,
+    )
+    context.contentResolver.query(
+        CalendarContract.Events.CONTENT_URI,
+        projection,
+        "${CalendarContract.Events._ID} = ?",
+        arrayOf(eventId.toString()),
+        null,
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            return ExistingCalendarEvent(
+                id = cursor.getLong(0),
+                title = cursor.getString(1) ?: "",
+                description = cursor.getString(2) ?: "",
+                location = cursor.getString(3) ?: "",
+                dtStart = cursor.getLong(4),
+                dtEnd = if (cursor.isNull(5)) 0L else cursor.getLong(5),
+                allDay = cursor.getInt(6) == 1,
+            )
+        }
+    }
+    return null
+}
+
+private fun calendarSnapshot(title: String, description: String, location: String): String = buildString {
+    append("《").append(title).append("》")
+    if (description.isNotBlank()) append("\n备注：").append(description)
+    if (location.isNotBlank()) append("\n地点：").append(location)
+}
+
+private fun cancelCompanionAlarmsForEvent(context: Context, eventId: Long): Int {
+    val linked = AlarmRegistry.load(context).filter { it.eventId == eventId }
+    linked.forEach { entry ->
+        cancelAlarmEntry(context, entry)
+        AlarmRegistry.remove(context, entry.id)
+    }
+    return linked.size
+}
+
+private fun rescheduleCompanionAlarmsForEvent(
+    context: Context,
+    eventId: Long,
+    title: String,
+    description: String,
+    location: String,
+    triggerAt: Long,
+): kotlinx.serialization.json.JsonObject {
+    val linked = AlarmRegistry.load(context).filter { it.eventId == eventId }
+    linked.forEach { entry ->
+        cancelAlarmEntry(context, entry)
+        AlarmRegistry.remove(context, entry.id)
+    }
+    var rescheduled = 0
+    var error: String? = null
+    if (linked.isNotEmpty() && triggerAt > System.currentTimeMillis()) {
+        if (!hasExactAlarmPermission(context)) {
+            error = "EXACT_ALARM_PERMISSION"
+            openExactAlarmSettings(context)
+        } else {
+            val snapshot = calendarSnapshot(title, description, location)
+            linked.forEach { old ->
+                val updated = old.copy(
+                    id = AlarmRegistry.nextId(context),
+                    triggerAt = triggerAt,
+                    label = title,
+                    eventSnapshot = snapshot,
+                )
+                if (scheduleAlarmEntry(context, updated)) {
+                    AlarmRegistry.add(context, updated)
+                    rescheduled++
+                }
+            }
+        }
+    }
+    return buildJsonObject {
+        put("found", linked.size)
+        put("rescheduled", rescheduled)
+        if (error != null) {
+            put("error", error)
+            put(
+                "message",
+                "The event was updated, but the in-app assistant reminder could NOT be rescheduled because " +
+                    "\"Alarms & reminders\" special access is missing. The grant page has been opened. Tell the user."
+            )
+        }
+    }
+}
+
+internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
+    name = "calendar_update",
+    description = """
+        Update an existing calendar event on the user's device. Get event_id from calendar_query first.
+        Only fields provided are changed; omitted fields keep their current values. If start changes and end is omitted,
+        the original duration is preserved (all-day events stay all-day unless all_day=false is given).
+        The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
+        times without an explicit offset are interpreted in this timezone.
+        If the event has a companion in-app AI reminder, it is rescheduled to the new start time automatically.
+        Requires the 'Calendar' permission.
+    """.trimIndent().replace("\n", " "),
+    needsApproval = { true },
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("event_id", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "ID of the calendar event to update (from calendar_query).")
+                })
+                put("title", buildJsonObject { put("type", "string") })
+                put("description", buildJsonObject { put("type", "string") })
+                put("location", buildJsonObject { put("type", "string") })
+                put("start", buildJsonObject {
+                    put("type", "string")
+                    put("description", "New start time: 'yyyy-MM-dd', 'yyyy-MM-ddTHH:mm:ss', ISO-8601 with offset, or epoch milliseconds.")
+                })
+                put("end", buildJsonObject {
+                    put("type", "string")
+                    put("description", "New end time, same formats as start.")
+                })
+                put("all_day", buildJsonObject { put("type", "boolean") })
+            },
+            required = listOf("event_id")
+        )
+    },
+    execute = { args ->
+        if (!hasCalendarWritePermission(context)) {
+            val payload = buildJsonObject {
+                put("error", "NO_PERMISSION")
+                put("message", "Calendar write permission is not granted. Ask the user to enable calendar permission.")
+            }
+            return@Tool listOf(UIMessagePart.Text(payload.toString()))
+        }
+        val params = args.jsonObject
+        val eventId = params["event_id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "MISSING_REQUIRED")
+                put("message", "event_id is required.")
+            }.toString()))
+        val existing = loadCalendarEvent(context, eventId)
+            ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "EVENT_NOT_FOUND")
+                put("message", "No calendar event with id $eventId. Use calendar_query to find the event id.")
+            }.toString()))
+
+        val title = params["title"]?.jsonPrimitive?.contentOrNull ?: existing.title
+        val description = params["description"]?.jsonPrimitive?.contentOrNull ?: existing.description
+        val location = params["location"]?.jsonPrimitive?.contentOrNull ?: existing.location
+        val startRaw = params["start"]?.jsonPrimitive?.contentOrNull
+        val endRaw = params["end"]?.jsonPrimitive?.contentOrNull
+        val allDayParam = params["all_day"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        val newAllDay = allDayParam ?: existing.allDay
+        val zone = ZoneId.systemDefault()
+
+        val startTime: ZonedDateTime
+        val endTime: ZonedDateTime
+        try {
+            startTime = if (startRaw != null) parseCalendarTime(startRaw, zone) else if (existing.allDay) {
+                Instant.ofEpochMilli(existing.dtStart).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
+            } else {
+                Instant.ofEpochMilli(existing.dtStart).atZone(zone)
+            }
+            val existingEnd = if (existing.dtEnd > 0) existing.dtEnd else existing.dtStart + 3_600_000L
+            endTime = when {
+                endRaw != null -> parseCalendarTime(endRaw, zone)
+                startRaw != null && newAllDay -> startTime.toLocalDate().plusDays(1).atStartOfDay(zone)
+                startRaw != null -> startTime.plusNanos((existingEnd - existing.dtStart).coerceAtLeast(60_000L) * 1_000_000L)
+                existing.allDay -> Instant.ofEpochMilli(existingEnd).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone)
+                else -> Instant.ofEpochMilli(existingEnd).atZone(zone)
+            }
+        } catch (e: Exception) {
+            return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "INVALID_TIME")
+                put("message", e.message ?: "Invalid time format.")
+            }.toString()))
+        }
+
+        val eventStartMillis: Long
+        val eventEndMillis: Long
+        val eventTimeZone: String
+        if (newAllDay) {
+            val startDate = startTime.toLocalDate()
+            var endDate = endTime.toLocalDate()
+            if (!endDate.isAfter(startDate)) endDate = startDate.plusDays(1)
+            eventStartMillis = startDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            eventEndMillis = endDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            eventTimeZone = "UTC"
+        } else {
+            if (!startTime.isBefore(endTime)) {
+                return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                    put("error", "INVALID_RANGE")
+                    put("message", "end must be later than start.")
+                }.toString()))
+            }
+            eventStartMillis = startTime.toInstant().toEpochMilli()
+            eventEndMillis = endTime.toInstant().toEpochMilli()
+            eventTimeZone = zone.id
+        }
+
+        val values = ContentValues().apply {
+            put(CalendarContract.Events.TITLE, title)
+            put(CalendarContract.Events.DESCRIPTION, description)
+            put(CalendarContract.Events.EVENT_LOCATION, location)
+            put(CalendarContract.Events.DTSTART, eventStartMillis)
+            put(CalendarContract.Events.DTEND, eventEndMillis)
+            put(CalendarContract.Events.EVENT_TIMEZONE, eventTimeZone)
+            put(CalendarContract.Events.ALL_DAY, if (newAllDay) 1 else 0)
+        }
+        val rows = runCatching {
+            context.contentResolver.update(
+                CalendarContract.Events.CONTENT_URI,
+                values,
+                "${CalendarContract.Events._ID} = ?",
+                arrayOf(eventId.toString()),
+            )
+        }.getOrElse { error ->
+            return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "UPDATE_FAILED")
+                put("message", error.message ?: "Failed to update calendar event.")
+            }.toString()))
+        }
+        if (rows == 0) {
+            return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "UPDATE_FAILED")
+                put("message", "No rows updated; the event may be read-only or no longer exists.")
+            }.toString()))
+        }
+
+        val triggerAt = if (newAllDay) {
+            startTime.toLocalDate().atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        } else {
+            eventStartMillis
+        }
+        val companion = rescheduleCompanionAlarmsForEvent(context, eventId, title, description, location, triggerAt)
+        val payload = buildJsonObject {
+            put("success", true)
+            put("event_id", eventId)
+            put("title", title)
+            put("description", description)
+            put("location", location)
+            put("start", startTime.withNano(0).toString())
+            put("end", endTime.withNano(0).toString())
+            put("all_day", newAllDay)
+            put("companion_alarms", companion)
+        }
+        listOf(UIMessagePart.Text(payload.toString()))
+    }
+)
+
+internal fun buildCalendarDeleteTool(context: Context): Tool = Tool(
+    name = "calendar_delete",
+    description = """
+        Delete a calendar event (or the whole series for a recurring event) by event_id.
+        Get event_id from calendar_query first. Also cancels any companion in-app AI reminder linked to this event.
+        Requires the 'Calendar' permission.
+    """.trimIndent().replace("\n", " "),
+    needsApproval = { true },
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("event_id", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "ID of the calendar event to delete (from calendar_query).")
+                })
+            },
+            required = listOf("event_id")
+        )
+    },
+    execute = { args ->
+        if (!hasCalendarWritePermission(context)) {
+            val payload = buildJsonObject {
+                put("error", "NO_PERMISSION")
+                put("message", "Calendar write permission is not granted. Ask the user to enable calendar permission.")
+            }
+            return@Tool listOf(UIMessagePart.Text(payload.toString()))
+        }
+        val eventId = args.jsonObject["event_id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "MISSING_REQUIRED")
+                put("message", "event_id is required.")
+            }.toString()))
+        val existing = loadCalendarEvent(context, eventId)
+            ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "EVENT_NOT_FOUND")
+                put("message", "No calendar event with id $eventId. Use calendar_query to find the event id.")
+            }.toString()))
+        val rows = runCatching {
+            context.contentResolver.delete(
+                CalendarContract.Events.CONTENT_URI,
+                "${CalendarContract.Events._ID} = ?",
+                arrayOf(eventId.toString()),
+            )
+        }.getOrElse { error ->
+            return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "DELETE_FAILED")
+                put("message", error.message ?: "Failed to delete calendar event.")
+            }.toString()))
+        }
+        if (rows == 0) {
+            return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "DELETE_FAILED")
+                put("message", "No rows deleted; the event may be read-only or no longer exists.")
+            }.toString()))
+        }
+        val cancelledCompanions = cancelCompanionAlarmsForEvent(context, eventId)
+        val payload = buildJsonObject {
+            put("success", true)
+            put("event_id", eventId)
+            put("deleted_title", existing.title)
+            put("cancelled_companion_alarms", cancelledCompanions)
+        }
+        listOf(UIMessagePart.Text(payload.toString()))
+    }
+)
 private fun hasCalendarReadPermission(context: Context): Boolean =
     ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
 

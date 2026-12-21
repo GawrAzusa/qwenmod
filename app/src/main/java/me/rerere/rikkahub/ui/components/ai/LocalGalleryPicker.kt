@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -148,36 +150,39 @@ internal fun LocalGalleryPickerDialog(
                 }
 
                 if (albums.isNotEmpty()) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        item(key = "__all__") {
-                            FilterChip(
-                                selected = selectedAlbumId == null,
-                                onClick = { selectedAlbumId = null },
-                                label = {
-                                    Text(
-                                        text = "${stringResource(R.string.gallery_picker_album_all)} ${allItems.orEmpty().size}",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
+                    // r20: 相册胶囊改为三排网格 + 相册区横向滑动，一屏可见约 9 个相册
+                    val allLabel = "${stringResource(R.string.gallery_picker_album_all)} ${allItems.orEmpty().size}"
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val chipWidth = ((maxWidth - 24.dp - 16.dp - 16.dp) / 3).coerceAtLeast(84.dp)
+                        val entries: List<Pair<String?, String>> = buildList {
+                            add(null to allLabel)
+                            albums.forEach { add(it.id to "${it.name} ${it.count}") }
                         }
-                        rowItems(albums, key = { it.id }) { album ->
-                            FilterChip(
-                                selected = selectedAlbumId == album.id,
-                                onClick = { selectedAlbumId = album.id },
-                                label = {
-                                    Text(
-                                        text = "${album.name} ${album.count}",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            rowItems(entries.chunked(3), key = { chunk -> chunk.first().first ?: "__all__" }) { chunk ->
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    chunk.forEach { (albumId, label) ->
+                                        FilterChip(
+                                            selected = selectedAlbumId == albumId,
+                                            onClick = { selectedAlbumId = albumId },
+                                            modifier = Modifier.width(chipWidth),
+                                            label = {
+                                                Text(
+                                                    text = label,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

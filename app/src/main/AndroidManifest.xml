@@ -93,12 +93,20 @@
 
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- MOD r20: 系统分享入口，支持文字、图片、视频、音频与各类文件（单文件与多文件） -->
       <intent-filter>
         <action android:name="android.intent.action.SEND" />
 
         <category android:name="android.intent.category.DEFAULT" />
 
-        <data android:mimeType="text/plain" />
+        <data android:mimeType="*/*" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.SEND_MULTIPLE" />
+
+        <category android:name="android.intent.category.DEFAULT" />
+
+        <data android:mimeType="*/*" />
       </intent-filter>
       <intent-filter>
         <action android:name="android.intent.action.PROCESS_TEXT" />

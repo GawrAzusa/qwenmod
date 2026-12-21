@@ -83,6 +83,11 @@ class LocalTools(
     // MOD r18.9: 改为 shell-uid UserService 执行（弃用会挂死的 Shizuku.newProcess 反射）
     val shizukuShellTool by lazy { buildShizukuShellTool(context) }
 
+    // MOD r20: 媒体控制与文件/相册检索
+    val mediaControlTool by lazy { buildMediaControlTool(context) }
+
+    val fileSearchTool by lazy { buildFileSearchTool(context) }
+
     fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
@@ -109,6 +114,9 @@ class LocalTools(
         if (options.contains(LocalToolOption.Calendar)) {
             tools.add(calendarQueryTool)
             tools.add(buildCalendarCreateTool(context, conversationId))
+            // MOD r20: 日历增强——修改 / 删除事件
+            tools.add(buildCalendarUpdateTool(context))
+            tools.add(buildCalendarDeleteTool(context))
         }
         if (options.contains(LocalToolOption.ChartDisplay)) {
             tools.add(chartDisplayTool)
@@ -121,6 +129,13 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.Notifications)) {
             tools.add(notificationTool)
+        }
+        // MOD r20: 媒体控制与文件/相册检索
+        if (options.contains(LocalToolOption.MediaControl)) {
+            tools.add(mediaControlTool)
+        }
+        if (options.contains(LocalToolOption.FileSearch)) {
+            tools.add(fileSearchTool)
         }
         if (options.contains(LocalToolOption.Weather)) {
             tools.add(weatherTool)

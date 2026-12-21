@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.assistant.detail
 
 import android.Manifest
+import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -40,9 +41,11 @@ import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Cloud
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
+import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.JavaScript
 import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.MessageQuestion
+import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.SmartPhone01
@@ -153,6 +156,8 @@ private fun AssistantLocalToolContent(
         stringResource(R.string.assistant_page_local_tools_alarms_permission_required)
     val notificationsPermissionText =
         stringResource(R.string.assistant_page_local_tools_notifications_permission_required)
+    val mediaControlPermissionText =
+        stringResource(R.string.assistant_page_local_tools_media_control_permission_required)
 
     val calendarPermissionState = rememberPermissionState(
         permissions = setOf(
@@ -171,6 +176,43 @@ private fun AssistantLocalToolContent(
         )
     )
     PermissionManager(permissionState = calendarPermissionState)
+
+    // MOD r20: 文件与相册检索需要照片/视频运行时权限（Android 14+ 含部分访问权限）
+    val fileSearchPermissions = remember {
+        buildSet {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(PermissionInfo(
+                    permission = Manifest.permission.READ_MEDIA_IMAGES,
+                    displayName = { Text(stringResource(R.string.permission_check_media)) },
+                    usage = { Text(stringResource(R.string.permission_check_media)) },
+                    required = true
+                ))
+                add(PermissionInfo(
+                    permission = Manifest.permission.READ_MEDIA_VIDEO,
+                    displayName = { Text(stringResource(R.string.permission_check_media)) },
+                    usage = { Text(stringResource(R.string.permission_check_media)) },
+                    required = true
+                ))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    add(PermissionInfo(
+                        permission = Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                        displayName = { Text(stringResource(R.string.permission_check_media)) },
+                        usage = { Text(stringResource(R.string.permission_check_media)) },
+                        required = true
+                    ))
+                }
+            } else {
+                add(PermissionInfo(
+                    permission = Manifest.permission.READ_EXTERNAL_STORAGE,
+                    displayName = { Text(stringResource(R.string.permission_check_media)) },
+                    usage = { Text(stringResource(R.string.permission_check_media)) },
+                    required = true
+                ))
+            }
+        }
+    }
+    val fileSearchPermissionState = rememberPermissionState(permissions = fileSearchPermissions)
+    PermissionManager(permissionState = fileSearchPermissionState)
 
     fun toggleLocalTool(option: LocalToolOption, enabled: Boolean) {
         // 没有悬浮窗就看不到 AI 在做什么、也不方便随时停下，先去把它打开，这次不开启工具
@@ -209,6 +251,14 @@ private fun AssistantLocalToolContent(
         if (enabled && option == LocalToolOption.Notifications && !context.isNotificationListenerEnabled()) {
             toaster.show(message = notificationsPermissionText, type = ToastType.Warning)
             context.openNotificationListenerSettings()
+        }
+        // MOD r20: 媒体控制读取当前播放需要通知使用权；文件检索开启时申请照片/视频权限
+        if (enabled && option == LocalToolOption.MediaControl && !context.isNotificationListenerEnabled()) {
+            toaster.show(message = mediaControlPermissionText, type = ToastType.Warning)
+            context.openNotificationListenerSettings()
+        }
+        if (enabled && option == LocalToolOption.FileSearch && !fileSearchPermissionState.allPermissionsGranted) {
+            fileSearchPermissionState.requestPermissions()
         }
         val newLocalTools = if (enabled) {
             assistant.localTools + option
@@ -321,6 +371,13 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_calendar_title,
                 description = R.string.assistant_page_local_tools_calendar_desc,
             )
+            // MOD r20: 文件与相册检索（MediaStore 图片/视频/文件）
+            toolItem(
+                option = LocalToolOption.FileSearch,
+                icon = HugeIcons.Files02,
+                title = R.string.assistant_page_local_tools_file_search_title,
+                description = R.string.assistant_page_local_tools_file_search_desc,
+            )
             // r11: 天气工具 + 默认城市（早安简报和手动问天气都用它）
             toolItem(
                 option = LocalToolOption.Weather,
@@ -396,6 +453,13 @@ private fun AssistantLocalToolContent(
                 icon = HugeIcons.Notification01,
                 title = R.string.assistant_page_local_tools_notifications_title,
                 description = R.string.assistant_page_local_tools_notifications_desc,
+            )
+            // MOD r20: 媒体控制（MediaSession 状态 + 播放/暂停/切歌/进度）
+            toolItem(
+                option = LocalToolOption.MediaControl,
+                icon = HugeIcons.MusicNote03,
+                title = R.string.assistant_page_local_tools_media_control_title,
+                description = R.string.assistant_page_local_tools_media_control_desc,
             )
             toolItem(
                 option = LocalToolOption.VirtualScreen,

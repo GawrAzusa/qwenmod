@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.media.AudioManager
+import android.app.NotificationManager
+import android.os.Environment
+import android.view.WindowManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
@@ -20,16 +24,19 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import java.net.NetworkInterface
 import java.util.Locale
 import java.util.TimeZone
 
 internal fun buildDeviceInfoTool(context: Context): Tool = Tool(
     name = "get_device_info",
     description = """
-        Get the current device and system status: battery (level, charging, plug, temperature, saver mode),
-        screen (on, locked, brightness), network (Wi-Fi/cellular/ethernet, validated, metered, airplane mode),
-        device model and Android version, memory and storage usage, uptime.
-        Use this when the user asks about battery, network, screen or device status.
+        Get the current device and system status snapshot: battery (level, charging, plug, temperature, health, saver mode),
+        screen (on, locked, brightness, auto brightness, refresh rate, timeout, orientation),
+        network (Wi-Fi/cellular/ethernet/VPN, connected, validated, metered, airplane mode, IP addresses),
+        audio (music/ring/alarm volume, ringer mode, music playing), Do Not Disturb mode,
+        device model and Android version, memory and storage usage (internal and shared storage), uptime.
+        Use this when the user asks about battery, network, screen, volume, DND or overall device status.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -68,6 +75,12 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
             ?.takeIf { it > 0 }
             ?.let { put("voltage_mv", it) }
         put("saver_mode", powerManager?.isPowerSaveMode ?: false)
+        batteryIntent?.getIntExtra(BatteryManager.EXTRA_HEALTH, -1)
+            ?.takeIf { it >= 0 }
+            ?.let { put("health", batteryHealthName(it)) }
+        batteryIntent?.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { put("technology", it) }
     })
 
     put("screen", buildJsonObject {
@@ -91,6 +104,42 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
             "orientation",
             if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) "landscape" else "portrait"
         )
+        val refreshRate = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.refreshRate
+            }
+        }.getOrNull()
+        refreshRate?.let { put("refresh_rate_hz", it) }
+        runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT)
+        }.getOrNull()?.let { put("screen_off_timeout_ms", it) }
+        runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+        }.getOrNull()?.let { put("auto_rotate", it == 1) }
+    })
+
+    put("audio", buildJsonObject {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null) {
+            put("music_volume", audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
+            put("music_volume_max", audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            put("ring_volume", audioManager.getStreamVolume(AudioManager.STREAM_RING))
+            put("ring_volume_max", audioManager.getStreamMaxVolume(AudioManager.STREAM_RING))
+            put("alarm_volume", audioManager.getStreamVolume(AudioManager.STREAM_ALARM))
+            put("alarm_volume_max", audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM))
+            put("ringer_mode", ringerModeName(audioManager.ringerMode))
+            put("music_active", audioManager.isMusicActive)
+        }
+    })
+
+    put("dnd", buildJsonObject {
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val filter = notificationManager?.currentInterruptionFilter
+        put("enabled", filter != null && filter != NotificationManager.INTERRUPTION_FILTER_ALL)
+        put("mode", interruptionFilterName(filter))
     })
 
     val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -117,6 +166,16 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
             Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0)
         }.getOrDefault(0)
         put("airplane_mode", airplaneMode == 1)
+        val addresses = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { runCatching { it.isUp && !it.isLoopback }.getOrDefault(false) }
+                .flatMap { networkInterface ->
+                    networkInterface.inetAddresses.toList()
+                        .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress }
+                        .map { "${it.hostAddress} (${networkInterface.name})" }
+                }
+        }.getOrDefault(emptyList())
+        put("ip_addresses", kotlinx.serialization.json.JsonArray(addresses.map { kotlinx.serialization.json.JsonPrimitive(it) }))
     })
 
     put("device", buildJsonObject {
@@ -126,6 +185,7 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
         put("sdk_int", Build.VERSION.SDK_INT)
         put("locale", Locale.getDefault().toLanguageTag())
         put("timezone", TimeZone.getDefault().id)
+        put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
     })
 
     val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -146,7 +206,29 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
         })
     }
 
+    runCatching { StatFs(Environment.getExternalStorageDirectory().absolutePath) }.getOrNull()?.let { statFs ->
+        put("shared_storage", buildJsonObject {
+            put("total_mb", statFs.totalBytes / (1024 * 1024))
+            put("available_mb", statFs.availableBytes / (1024 * 1024))
+        })
+    }
+
     put("uptime_seconds", SystemClock.elapsedRealtime() / 1000)
+}
+
+private fun ringerModeName(mode: Int): String = when (mode) {
+    AudioManager.RINGER_MODE_SILENT -> "silent"
+    AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+    AudioManager.RINGER_MODE_NORMAL -> "normal"
+    else -> "unknown"
+}
+
+private fun interruptionFilterName(filter: Int?): String = when (filter) {
+    NotificationManager.INTERRUPTION_FILTER_ALL -> "off"
+    NotificationManager.INTERRUPTION_FILTER_PRIORITY -> "priority"
+    NotificationManager.INTERRUPTION_FILTER_NONE -> "total_silence"
+    NotificationManager.INTERRUPTION_FILTER_ALARMS -> "alarms_only"
+    else -> "unknown"
 }
 
 private fun batteryStatusName(status: Int): String = when (status) {
@@ -154,6 +236,16 @@ private fun batteryStatusName(status: Int): String = when (status) {
     BatteryManager.BATTERY_STATUS_DISCHARGING -> "discharging"
     BatteryManager.BATTERY_STATUS_FULL -> "full"
     BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "not_charging"
+    else -> "unknown"
+}
+
+private fun batteryHealthName(health: Int): String = when (health) {
+    BatteryManager.BATTERY_HEALTH_GOOD -> "good"
+    BatteryManager.BATTERY_HEALTH_OVERHEAT -> "overheat"
+    BatteryManager.BATTERY_HEALTH_DEAD -> "dead"
+    BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> "over_voltage"
+    BatteryManager.BATTERY_HEALTH_COLD -> "cold"
+    BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> "failure"
     else -> "unknown"
 }
 

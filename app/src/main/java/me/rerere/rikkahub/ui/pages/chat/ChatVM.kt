@@ -182,15 +182,24 @@ class ChatVM(
     }
 
     private fun createIncomingParts(files: List<Uri>): List<UIMessagePart> {
-        val localFiles = filesManager.createChatFilesByContents(files)
-        val contentTypes = files.mapNotNull { file -> filesManager.getFileMimeType(file) }
+        // MOD r20: 分享进来的文件逐个复制，支持图片/视频/音频，其余作为文档附件（含原始文件名与 MIME）
         return buildList {
-            localFiles.forEachIndexed { index, file ->
-                val type = contentTypes.getOrNull(index)
+            files.forEach { uri ->
+                val localFile = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull() ?: return@forEach
+                val type = filesManager.getFileMimeType(uri) ?: filesManager.getFileMimeType(localFile)
                 when {
-                    type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = file.toString()))
-                    type?.startsWith("video/") == true -> add(UIMessagePart.Video(url = file.toString()))
-                    type?.startsWith("audio/") == true -> add(UIMessagePart.Audio(url = file.toString()))
+                    type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = localFile.toString()))
+                    type?.startsWith("video/") == true -> add(UIMessagePart.Video(url = localFile.toString()))
+                    type?.startsWith("audio/") == true -> add(UIMessagePart.Audio(url = localFile.toString()))
+                    else -> add(
+                        UIMessagePart.Document(
+                            url = localFile.toString(),
+                            fileName = filesManager.getFileNameFromUri(uri)
+                                ?: localFile.lastPathSegment
+                                ?: "file",
+                            mime = type ?: "application/octet-stream",
+                        )
+                    )
                 }
             }
         }

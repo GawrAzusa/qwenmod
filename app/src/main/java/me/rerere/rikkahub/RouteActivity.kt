@@ -271,9 +271,9 @@ class RouteActivity : ComponentActivity() {
                 openNewMediaCreation(backStack)
                 null
             }
-            Intent.ACTION_SEND -> Screen.ShareHandler(
-                text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty(),
-                streamUri = intent.getStringExtra(Intent.EXTRA_STREAM),
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> Screen.ShareHandler(
+                text = intent.sharedText(),
+                files = extractSharedFiles(intent),
             )
             Intent.ACTION_PROCESS_TEXT -> Screen.ShareHandler(
                 text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
@@ -296,6 +296,48 @@ class RouteActivity : ComponentActivity() {
         }
     }
 
+    // MOD r20: 系统分享可带单个或多个文件（ACTION_SEND / ACTION_SEND_MULTIPLE），从 EXTRA_STREAM / ClipData 取 Uri
+    private fun Intent.sharedText(): String {
+        val text = getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (!text.isNullOrBlank()) return text
+        val html = getStringExtra(Intent.EXTRA_HTML_TEXT)
+        if (!html.isNullOrBlank()) return html
+        return getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
+    }
+
+    private fun extractSharedFiles(intent: Intent): List<String> {
+        val uris = mutableListOf<android.net.Uri>()
+        val multiple = intent.action == Intent.ACTION_SEND_MULTIPLE
+        val raw: List<android.net.Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (multiple) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java).orEmpty()
+            } else {
+                listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java))
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (multiple) {
+                intent.getParcelableArrayListExtra<android.net.Uri>(Intent.EXTRA_STREAM).orEmpty()
+            } else {
+                listOfNotNull(intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM))
+            }
+        }
+        uris.addAll(raw)
+        if (uris.isEmpty()) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+        }
+        if (uris.isEmpty()) {
+            intent.getStringExtra(Intent.EXTRA_STREAM)?.takeIf { it.isNotBlank() }?.let { value ->
+                runCatching { android.net.Uri.parse(value) }.getOrNull()?.let { uris.add(it) }
+            }
+        }
+        return uris.map { it.toString() }.distinct()
+    }
     // 快捷方式没有指定会话，打开一个空会话
     private fun openNewMediaCreation(backStack: MutableList<NavKey>) {
         lifecycleScope.launch {
@@ -436,7 +478,7 @@ class RouteActivity : ComponentActivity() {
                             entry<Screen.ShareHandler> { key ->
                                 ShareHandlerPage(
                                     text = key.text,
-                                    image = key.streamUri
+                                    files = key.files
                                 )
                             }
 
@@ -750,7 +792,7 @@ sealed interface Screen : NavKey {
     ) : Screen
 
     @Serializable
-    data class ShareHandler(val text: String, val streamUri: String? = null) : Screen
+    data class ShareHandler(val text: String, val files: List<String> = emptyList()) : Screen
 
     @Serializable
     data object History : Screen

@@ -80,8 +80,8 @@
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScript Engine</string>
   <string name="assistant_page_local_tools_time_info_desc">Get current date, weekday, time, and timezone info from the device</string>
   <string name="assistant_page_local_tools_time_info_title">Time Info</string>
-  <string name="assistant_page_local_tools_device_info_desc">Let the AI read device status such as battery, network and screen</string>
-  <string name="assistant_page_local_tools_device_info_title">Device Info</string>
+  <string name="assistant_page_local_tools_device_info_desc">Let the AI read battery, network, screen, volume, Do Not Disturb, IP and other system status</string>
+  <string name="assistant_page_local_tools_device_info_title">Device Info &amp; System Status</string>
   <string name="assistant_page_local_tools_system_settings_title">System Settings</string>
   <string name="assistant_page_local_tools_system_settings_desc">Let the AI read and change brightness, screen timeout, font size and media volume</string>
   <string name="assistant_page_local_tools_system_settings_permission_required">Grant "Modify system settings" to use this tool</string>
@@ -1299,7 +1299,7 @@
   <string name="chat_message_tool_screen_time">Read screen time</string>
   <string name="tool_ui_screen_time_total">Total screen time</string>
   <string name="assistant_page_local_tools_calendar_title">Calendar</string>
-  <string name="assistant_page_local_tools_calendar_desc">Let the AI query and create calendar events</string>
+  <string name="assistant_page_local_tools_calendar_desc">Let the AI query, create, update and delete calendar events</string>
   <string name="chat_message_tool_calendar_query">Query calendar events</string>
   <string name="chat_message_tool_calendar_create">Create event: %1$s</string>
   <string name="chat_page_move_to_folder">Move to Folder</string>
@@ -2116,4 +2116,10 @@
   <string name="gallery_picker_browse_files">Browse files</string>
   <string name="gallery_picker_clear">Clear</string>
   <string name="gallery_picker_done">Done</string>
-  <string name="gallery_picker_done_count">Done (%1$d)</string></resources>
+  <string name="gallery_picker_done_count">Done (%1$d)</string>
+  <string name="assistant_page_local_tools_media_control_title">Media Control</string>
+  <string name="assistant_page_local_tools_media_control_desc">Let the AI inspect the current playback and control play, pause, previous/next, stop and seek (reading status needs Notification access)</string>
+  <string name="assistant_page_local_tools_media_control_permission_required">Grant "Notification access" to read current playback info; playback controls still work via system media keys</string>
+  <string name="assistant_page_local_tools_file_search_title">Files &amp; Gallery Search</string>
+  <string name="assistant_page_local_tools_file_search_desc">Let the AI search photos, videos and files by keyword, album or date (needs Photos and videos permission; full file search needs All files access)</string>
+</resources>
