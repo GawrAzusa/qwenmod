@@ -249,8 +249,8 @@
   <string name="chat_input_placeholder">Chat with AI</string>
   <string name="chat_input_unsupported_file_type">Unsupported file type: %s</string>
   <string name="chat_input_file_read_failed">Failed to read file: %s</string>
-  <string name="chat_input_media_permission_partial">Only selected photos are accessible, so some albums may be hidden. Tap the image button again and choose "Allow all photos" in the dialog, or enable Photos and videos in System Settings → App permissions</string>
-  <string name="chat_input_media_permission_denied">Photo/video access is not granted, so the picker may show only some albums. Enable Photos and videos in System Settings → App permissions</string>
+  <string name="chat_input_media_permission_partial">Only the selected photos are accessible, so the in-app gallery can only show granted items. Go to System Settings → Apps → this app → Permissions → Photos and videos and choose "Allow all photos"</string>
+  <string name="chat_input_media_permission_denied">Photo/video access is not granted, so albums cannot be shown. Enable Photos and videos in System Settings → Apps → this app → Permissions</string>
   <string name="chat_input_media_permission_open_settings">Allow access to all photos and videos in System Settings, then come back and pick again</string>
   <string name="chat_message_add_favorite">Add Favorite</string>
   <string name="chat_message_remove_favorite">Remove Favorite</string>
@@ -2107,4 +2107,13 @@
   <string name="permission_check_role_available">Available (tap to set as default)</string>
   <string name="permission_check_role_unsupported">Role not supported by this system</string>
   <string name="permission_check_shizuku_not_running">Install and start Shizuku first, then return to grant access</string>
-</resources>
+  <string name="gallery_picker_title_image">Select images</string>
+  <string name="gallery_picker_title_video">Select videos</string>
+  <string name="gallery_picker_album_all">All</string>
+  <string name="gallery_picker_other_album">Other</string>
+  <string name="gallery_picker_empty_image">No images to show yet</string>
+  <string name="gallery_picker_empty_video">No videos to show yet</string>
+  <string name="gallery_picker_browse_files">Browse files</string>
+  <string name="gallery_picker_clear">Clear</string>
+  <string name="gallery_picker_done">Done</string>
+  <string name="gallery_picker_done_count">Done (%1$d)</string></resources>

@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -105,37 +104,16 @@ internal fun rememberChatAttachmentPickerActions(
         }
     }
 
+    // MOD r19: 图片/视频改用应用内相册选择页（自建相册列表），不再走系统照片选择器的相册页
     val launchImageCrop = useCropLauncher(
         onCroppedImageReady = { croppedUri ->
             inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
             onAttachmentAdded()
         },
     )
-    val imagePickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                Log.d("ImagePickButton", "Selected URIs: $selectedUris")
-                if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
-                    launchImageCrop(selectedUris.first())
-                } else {
-                    inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
-                    onAttachmentAdded()
-                }
-            } else {
-                Log.d("ImagePickButton", "No images selected")
-            }
-        }
 
-    val videoPickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
-                onAttachmentAdded()
-            }
-        }
-
-    // MOD r18.5: 选图/选视频前申请完整的照片/视频权限，避免系统选择器只显示部分相册
-    // （Android 14+ 若用户选了“仅所选照片”，再次申请会弹“允许访问所有照片”）
+    // MOD r18.5/r19: 选图/选视频前申请完整的照片/视频权限，自建相册页需要完整权限才能列出全部相册
+    // （Android 14+ 若用户选了“仅所选照片”，再次申请会尝试弹“允许访问所有照片”）
     val mediaPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
@@ -155,13 +133,8 @@ internal fun rememberChatAttachmentPickerActions(
     val mediaPrefs = remember {
         context.getSharedPreferences("media_picker_access", android.content.Context.MODE_PRIVATE)
     }
-    var pendingMediaPickerKind by remember { mutableStateOf<String?>(null) }
-    val launchMediaPicker: (String) -> Unit = { kind ->
-        when (kind) {
-            "image" -> imagePickerLauncher.launch("image/*")
-            "video" -> videoPickerLauncher.launch("video/*")
-        }
-    }
+    var pendingMediaPickerKind by remember { mutableStateOf<GalleryKind?>(null) }
+    var galleryPickerKind by remember { mutableStateOf<GalleryKind?>(null) }
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -176,11 +149,14 @@ internal fun rememberChatAttachmentPickerActions(
             }
             toaster.show(resources.getString(messageRes), type = ToastType.Warning)
         }
-        if (kind != null) launchMediaPicker(kind)
+        // 有部分授权时仍打开自建相册页（只显示已授权的那部分），完全拒绝则不打开
+        if (kind != null && (hasFullMediaAccess() || hasPartialMediaAccess())) {
+            galleryPickerKind = kind
+        }
     }
-    val openMediaPicker: (String) -> Unit = { kind ->
+    val openMediaPicker: (GalleryKind) -> Unit = { kind ->
         if (hasFullMediaAccess()) {
-            launchMediaPicker(kind)
+            galleryPickerKind = kind
         } else {
             val askedBefore = mediaPrefs.getBoolean("asked", false)
             val activity = context.getComponentActivity()
@@ -248,6 +224,37 @@ internal fun rememberChatAttachmentPickerActions(
 
     val scope = rememberCoroutineScope()
     var showSketch by remember { mutableStateOf(false) }
+    // MOD r19: 自建相册页（图片/视频各自一个模式），选完走原来的裁剪/附件入列管线
+    galleryPickerKind?.let { kind ->
+        LocalGalleryPickerDialog(
+            kind = kind,
+            onDismiss = { galleryPickerKind = null },
+            onConfirm = { selectedUris ->
+                galleryPickerKind = null
+                if (selectedUris.isNotEmpty()) {
+                    when (kind) {
+                        GalleryKind.IMAGE -> {
+                            if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
+                                launchImageCrop(selectedUris.first())
+                            } else {
+                                inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
+                                onAttachmentAdded()
+                            }
+                        }
+
+                        GalleryKind.VIDEO -> {
+                            inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
+                            onAttachmentAdded()
+                        }
+                    }
+                }
+            },
+            onBrowseFiles = {
+                galleryPickerKind = null
+                filePickerLauncher.launch(arrayOf("*/*"))
+            },
+        )
+    }
     if (showSketch) {
         SketchDialog(
             onDismiss = { showSketch = false },
@@ -263,8 +270,8 @@ internal fun rememberChatAttachmentPickerActions(
 
     return ChatAttachmentPickerActions(
         onTakePicture = onTakePicture,
-        onPickImage = { openMediaPicker("image") },
-        onPickVideo = { openMediaPicker("video") },
+        onPickImage = { openMediaPicker(GalleryKind.IMAGE) },
+        onPickVideo = { openMediaPicker(GalleryKind.VIDEO) },
         onPickAudio = { audioPickerLauncher.launch("audio/*") },
         onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
         onSketch = { showSketch = true },

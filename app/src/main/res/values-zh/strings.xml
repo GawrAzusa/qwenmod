@@ -249,8 +249,8 @@
   <string name="chat_input_placeholder">输入消息与AI聊天</string>
   <string name="chat_input_unsupported_file_type">不支持的文件类型：%s</string>
   <string name="chat_input_file_read_failed">文件读取失败：%s</string>
-  <string name="chat_input_media_permission_partial">当前仅允许访问所选照片，相册可能显示不全；可再次点选图片并在弹窗选“允许访问所有照片”，或到系统设置 → 应用权限 → 照片和视频中开启</string>
-  <string name="chat_input_media_permission_denied">未授予照片/视频访问权限，选择器只显示部分相册；可在系统设置 → 应用权限 → 照片和视频中允许访问</string>
+  <string name="chat_input_media_permission_partial">当前仅允许访问所选照片，自建相册只能看到已授权的照片；请到系统设置 → 应用 → 千问大小姐 → 权限 → 照片和视频，改为“允许访问所有照片”</string>
+  <string name="chat_input_media_permission_denied">未授予照片/视频访问权限，无法显示相册；请在系统设置 → 应用 → 千问大小姐 → 权限 → 照片和视频中允许访问</string>
   <string name="chat_input_media_permission_open_settings">请在系统设置中允许访问所有照片和视频，返回后重新点选图片</string>
   <string name="chat_message_add_favorite">添加收藏</string>
   <string name="chat_message_remove_favorite">取消收藏</string>
@@ -2109,4 +2109,13 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="permission_check_role_available">可设置（点击设为默认）</string>
   <string name="permission_check_role_unsupported">系统不支持该角色</string>
   <string name="permission_check_shizuku_not_running">请先安装并启动 Shizuku，再回来授权</string>
-</resources>
+  <string name="gallery_picker_title_image">选择图片</string>
+  <string name="gallery_picker_title_video">选择视频</string>
+  <string name="gallery_picker_album_all">全部</string>
+  <string name="gallery_picker_other_album">其他</string>
+  <string name="gallery_picker_empty_image">还没有可显示的图片</string>
+  <string name="gallery_picker_empty_video">还没有可显示的视频</string>
+  <string name="gallery_picker_browse_files">浏览文件</string>
+  <string name="gallery_picker_clear">清空</string>
+  <string name="gallery_picker_done">完成</string>
+  <string name="gallery_picker_done_count">完成（%1$d）</string></resources>
