@@ -1656,7 +1656,25 @@ class ChatService(
         session.replace(newConversation(conversationId), existsInDatabase = false) { previous ->
             conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
             // 数据库那份不知道只在内存里出现过的附件
-            previous?.let { filesManager.deleteChatFiles(it.files) }
+            previous?.let { prev ->
+                // MOD r25 (F-RDATA-21): Chatbox 导入和复制助手会让多个会话共用同一个文件，
+                // 删除前必须确认没有别的会话还在引用，否则会连带删掉别人的附件。
+                val files = prev.files
+                if (files.isNotEmpty()) {
+                    val stillReferenced = buildSet {
+                        files.forEach { uri ->
+                            val referenced = runCatching {
+                                conversationRepo.hasFileReference(uri.toString())
+                            }.getOrDefault(true) // 查不到就按"还在被引用"处理，宁可留垃圾也不误删
+                            if (referenced) add(uri)
+                        }
+                    }
+                    val deletable = files.filterNot { it in stillReferenced }
+                    if (deletable.isNotEmpty()) {
+                        filesManager.deleteChatFiles(deletable)
+                    }
+                }
+            }
         }
         sessionManager.removeIfIdle(session)
         draftStore.discard(conversationId)

@@ -150,14 +150,17 @@ class LocalTools(
         if (options.contains(LocalToolOption.PhoneUse) && PhoneUseManager.isSupported) {
             tools.add(phoneUseTool)
         }
-        // MOD r14: 只要系统支持读屏，就允许 AI 通过通知栏询问能否看当前屏幕（用户需点通知才生效）
-        if (PhoneUseManager.isSupported) {
+        // MOD r25 (F-RTOOLS-2)：这几项之前无论用户开关如何都无条件注册，
+        // 结果是关掉「手机操作 / 语音」之后 AI 依然能读屏、录制技能、发语音气泡。
+        if (PhoneUseManager.isSupported && options.contains(LocalToolOption.PhoneUse)) {
             tools.add(buildScreenPeekTool(context, conversationId))
             // MOD r15: 手机技能录制回放（演示一次，之后 AI 自己点；回放对不上交还模型）
             tools.add(buildSkillManagerTool(context, virtualScreenManager))
         }
         // MOD r18: 随时让 AI 发一条语音消息气泡（先生成文字、本轮结束后 TTS 合成并附 Audio part）
-        tools.add(buildVoiceMessageTool(conversationId, settingsStore))
+        if (options.contains(LocalToolOption.Tts)) {
+            tools.add(buildVoiceMessageTool(conversationId, settingsStore))
+        }
         return tools
     }
 }

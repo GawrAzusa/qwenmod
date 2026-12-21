@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.workspace.SafeDelete
 import me.rerere.workspace.WorkspaceManager
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -146,7 +147,8 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val target = parseDocId(documentId)
         require(!target.isRoot && target.relPath.isNotEmpty()) { "Cannot delete this document" }
         val file = resolveFile(target.root, target.relPath)
-        val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
+        // MOD r25 (F-RTOOLS-22): 不跟随软链，避免通过 DocumentsProvider 删到链接目标
+        val ok = if (file.isDirectory) SafeDelete.deleteTree(file) else SafeDelete.deleteLinkOrFile(file)
         require(ok) { "Failed to delete: $documentId" }
         notifyChange(buildDocId(target.root, target.relPath.substringBeforeLast('/', "")))
     }
@@ -200,7 +202,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         if (!srcFile.renameTo(dest)) {
             // 所有 workspace 都在应用私有目录下，renameTo 一般可行；失败则回退为复制+删除
             require(srcFile.copyRecursively(dest)) { "Failed to move: $sourceDocumentId" }
-            require(if (srcFile.isDirectory) srcFile.deleteRecursively() else srcFile.delete()) {
+            require(
+                if (srcFile.isDirectory) SafeDelete.deleteTree(srcFile) else SafeDelete.deleteLinkOrFile(srcFile)
+            ) {
                 "Failed to remove source after move: $sourceDocumentId"
             }
         }

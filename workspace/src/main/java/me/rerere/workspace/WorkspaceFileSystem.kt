@@ -76,9 +76,10 @@ class WorkspaceFileSystem(
         if (!file.exists()) return false
         return if (file.isDirectory) {
             require(recursive) { "Directory delete requires recursive = true" }
-            file.deleteRecursively()
+            // MOD r25 (F-RTOOLS-22): 不跟随软链，否则会删掉链接目标的内容
+            SafeDelete.deleteTree(file)
         } else {
-            file.delete()
+            SafeDelete.deleteLinkOrFile(file)
         }
     }
 
@@ -90,9 +91,9 @@ class WorkspaceFileSystem(
         if (targetFile.exists()) {
             require(overwrite) { "Target already exists: $target" }
             if (targetFile.isDirectory) {
-                targetFile.deleteRecursively()
+                SafeDelete.deleteTree(targetFile)
             } else {
-                targetFile.delete()
+                SafeDelete.deleteLinkOrFile(targetFile)
             }
         }
         targetFile.parentFile?.mkdirs()

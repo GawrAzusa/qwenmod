@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.workspace.SafeDelete
 import java.io.File
 
 class SkillManager(
@@ -87,7 +88,7 @@ class SkillManager(
         if (!dir.isDirectory) return@withContext false
         // 列表展示期间目录可能已在工作区里补全成有效技能，删除前再确认一次
         if (parseSkillDir(dir, builtin = false).isSuccess) return@withContext false
-        dir.deleteRecursively()
+        SafeDelete.deleteTree(dir)
     }
 
     // 跳过隐藏目录，如原子写入残留的 .<name>.staging.N.tmp
@@ -112,7 +113,7 @@ class SkillManager(
         val skillDir = SkillPaths.resolveSkillDir(getSkillsDir(), skill.skillDir.name) ?: return@withContext false
         // 目录不存在时 deleteRecursively 也返回 true，需提前拦截，避免误清理启用状态
         if (!skillDir.exists()) return@withContext false
-        val deleted = skillDir.deleteRecursively()
+        val deleted = SafeDelete.deleteTree(skillDir)
         // 还有同名技能（被覆盖的内置技能或另一个同名用户技能）会继续生效，保留启用状态
         if (deleted && listSkills().none { it.name == name }) {
             settingsStore.update { settings ->
@@ -207,7 +208,7 @@ class SkillManager(
                 return false
             }
 
-            backupDir?.deleteRecursively()
+            backupDir?.let { SafeDelete.deleteTree(it) }
             return true
         } catch (e: Exception) {
             Log.w(TAG, "saveSkillFilesAtomically: Failed to save $skillName", e)
@@ -217,10 +218,10 @@ class SkillManager(
             return false
         } finally {
             if (stagingDir.exists()) {
-                stagingDir.deleteRecursively()
+                SafeDelete.deleteTree(stagingDir)
             }
             if (backupDir?.exists() == true && targetDir.exists()) {
-                backupDir.deleteRecursively()
+                SafeDelete.deleteTree(backupDir)
             }
         }
     }

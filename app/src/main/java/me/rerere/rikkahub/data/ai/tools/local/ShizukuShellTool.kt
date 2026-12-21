@@ -42,15 +42,70 @@ private const val SHELL_BIND_TIMEOUT_MS = 8_000L
 private const val SHELL_CALL_GRACE_MS = 5_000L
 private const val TAG = "ShizukuShell"
 
-private val dangerousCommandPatterns = listOf(
-    Regex("""(^|[;&|]\s*)(reboot|shutdown|poweroff)\b""", RegexOption.IGNORE_CASE),
-    Regex("""\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|/\*|/data|/system|/sdcard)(/|\s|$)""", RegexOption.IGNORE_CASE),
+/**
+ * 永久拒绝：即使会话里点了确认也不执行（变砖/抹盘类不可逆操作）。
+ * 其余「有副作用但可逆」的命令不在这里拦，交给用户点确认。
+ */
+private val neverAllowedPatterns = listOf(
     Regex("""\bmkfs(\.|\s)""", RegexOption.IGNORE_CASE),
-    Regex("""\bdd\b[^;&|]*\bof=/dev/""", RegexOption.IGNORE_CASE),
-    Regex("""\bpm\s+(uninstall|clear)\b""", RegexOption.IGNORE_CASE),
-    Regex("""\bsettings\s+put\s+global\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bdd\b[^;&|]*\bof=/dev/(block|sd)""", RegexOption.IGNORE_CASE),
     Regex("""\bwipe\s+(data|userdata)\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bflash\b.*\b(partition|boot|recovery)\b""", RegexOption.IGNORE_CASE),
 )
+
+/**
+ * MOD r25 (P0-C)：只有这些「看一眼」的命令不需要用户点确认。
+ * 判定是白名单式的：只要有一段命令不在白名单里，或者出现了任何能把语义藏起来的东西
+ * （`sh -c`、`$(...)`、反引号、管道、重定向、find -exec/-delete），就一律要用户确认。
+ */
+private val READ_ONLY_SHELL_COMMANDS = setOf(
+    "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
+    "ps", "top", "uptime", "date", "id", "whoami", "getprop", "dumpsys",
+    "uname", "echo", "pwd", "which", "printenv", "logcat",
+)
+
+/** 有副作用的命令里，只认这些纯查询子命令。 */
+private val READ_ONLY_SUBCOMMANDS = mapOf(
+    "settings" to setOf("get", "list"),
+    "pm" to setOf("list", "path", "dump"),
+    "cmd" to setOf("list", "get", "-l"),
+    "wm" to setOf("size", "density"),
+)
+
+private val SHELL_WRAPPERS = setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
+
+/**
+ * 只读判定。返回 true 表示「不需要用户确认」，返回 false 表示「必须由用户点确认」。
+ * 这里不做「危险」判断，做的是「能确定无害」判断——判不出来就交给用户，而不是交给模型。
+ */
+private fun isReadOnlyShellCommand(command: String): Boolean {
+    if (command.isBlank()) return false
+    // 能让真实语义藏起来的东西，一律不算只读
+    if (command.contains("$(") || command.contains('`') || command.contains('>') ||
+        command.contains("&>") || command.contains("<(")
+    ) return false
+    val segments = command.split(';', '\n', '&', '|')
+    if (segments.isEmpty()) return false
+    for (raw in segments) {
+        val segment = raw.trim().removePrefix("!").trim()
+        if (segment.isEmpty()) continue
+        val tokens = segment.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) continue
+        val head = tokens.first().trim('\'', '"')
+        val base = head.substringAfterLast('/').lowercase()
+        if (base in SHELL_WRAPPERS) return false
+        val args = tokens.drop(1).map { it.trim('\'', '"') }
+        val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
+        val allowed = when {
+            readOnlySub != null -> args.firstOrNull()?.lowercase() in readOnlySub
+            base == "find" -> args.none { it.startsWith("-delete") || it.startsWith("-exec") || it.startsWith("-fprint") }
+            base in READ_ONLY_SHELL_COMMANDS -> true
+            else -> false
+        }
+        if (!allowed) return false
+    }
+    return true
+}
 
 /**
  * Keeps one Shizuku UserService connection alive for the shell tool so repeated calls don't
@@ -126,22 +181,32 @@ internal fun buildShizukuShellTool(context: Context): Tool {
         description = """
             Run an ADB shell command (sh -c) as the Shizuku shell user (uid 2000, same privilege as adb shell).
             Requires Shizuku service running and permission granted; if not granted the first call requests
-            Shizuku permission and asks the user to allow it, then retry. Prefer read-only inspection commands
-            first; explain before changing system state. Destructive commands (reboot, pm uninstall/clear,
-            settings put global, rm -rf on system/data paths, dd/mkfs) are refused unless confirm=true and
-            the user has explicitly agreed. Timeout defaults to 10s (max 30s); stdout/stderr are capped at
-            about 12k characters each and longer output sets truncated=true. Do not use this for interactive
-            or long-running commands; there is no stdin.
+            Shizuku permission and asks the user to allow it, then retry.
+            IMPORTANT: every command that is not a plain read-only query triggers an in-app confirmation card
+            that only the human user can tap; you cannot approve it yourself and there is no parameter to bypass
+            it. If the user denies, the command does not run — do not retry the same command a different way,
+            explain what you wanted to do instead. mkfs / dd to /dev/block / wipe data / flashing partitions are
+            refused unconditionally. Timeout defaults to 10s (max 30s); stdout/stderr are capped at about 12k
+            characters each and longer output sets truncated=true. Do not use this for interactive or
+            long-running commands; there is no stdin.
         """.trimIndent().replace("\n", " "),
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
                     put("command", buildJsonObject { put("type", "string") })
                     put("timeout_ms", buildJsonObject { put("type", "integer") })
-                    put("confirm", buildJsonObject { put("type", "boolean") })
                 },
                 required = listOf("command")
             )
+        },
+        // MOD r25 (P0-C)：审批权交还用户。老实现把 confirm 做成工具参数、由模型自己填，
+        // 等于模型自批自核（设置页写的「高危命令需确认」是假承诺）。
+        // 现在由宿主 UI 出确认卡，模型没有任何参数能绕过；判不出来的一律要确认。
+        needsApproval = { args ->
+            val command = runCatching {
+                args.jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            }.getOrDefault("")
+            !isReadOnlyShellCommand(command)
         },
         execute = { args ->
             val json = args.jsonObject
@@ -160,10 +225,10 @@ internal fun buildShizukuShellTool(context: Context): Tool {
 
             val command = json["command"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             if (command.isEmpty()) return@Tool err("command is required")
-            val confirm = json["confirm"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
-            if (!confirm && dangerousCommandPatterns.any { it.containsMatchIn(command) }) {
+            // MOD r25 (P0-C)：老的 confirm 参数已删除（模型自批自核）。这里只挡绝对不可逆的操作。
+            if (neverAllowedPatterns.any { it.containsMatchIn(command) }) {
                 return@Tool err(
-                    "High-risk command blocked: confirm with the user first and pass confirm=true if the user explicitly agreed."
+                    "Refused: this command can wipe the device (mkfs / dd to block device / wipe data / flash partition) and is never executed by this tool."
                 )
             }
             val timeoutMs = (json["timeout_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()

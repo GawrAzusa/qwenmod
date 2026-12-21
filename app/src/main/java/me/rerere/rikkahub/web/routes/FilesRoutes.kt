@@ -169,7 +169,25 @@ fun Route.filesRoutes(
                 }
             }
 
-            call.response.header("Content-Type", contentType)
+            // MOD r25 (F-RWEB-3)：原来按扩展名把 html/svg 当同源页面返回，用户点开一个
+            // HTML 附件就能在本服务来源下执行脚本、读走 localStorage 里的 JWT。
+            // 这里把可执行的文本类一律降级为附件下载（octet-stream + attachment），
+            // 只对图片/音视频/PDF 保留内联展示。
+            val executableContentTypes = setOf(
+                "text/html", "application/xhtml+xml", "image/svg+xml",
+                "text/xml", "application/xml", "text/css",
+                "text/javascript", "application/javascript", "application/ecmascript",
+            )
+            val normalizedContentType = contentType.substringBefore(';').trim().lowercase()
+            if (normalizedContentType in executableContentTypes) {
+                call.response.header("Content-Type", ContentType.Application.OctetStream.toString())
+                call.response.header(
+                    "Content-Disposition",
+                    "attachment; filename=\"${file.name.replace("\"", "")}\""
+                )
+            } else {
+                call.response.header("Content-Type", contentType)
+            }
             call.respondFile(file)
         }
     }

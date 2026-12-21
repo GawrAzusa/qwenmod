@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
+import me.rerere.workspace.SafeDelete
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -33,6 +34,18 @@ class FilesManager(
 ) {
     companion object {
         private const val TAG = "FilesManager"
+
+        /**
+         * MOD r25 (F-RDATA-20)：聊天附件只可能落在这几个托管目录里，
+         * 删除也只允许碰这些目录，避免 `databases/`、`datastore/`、`skills/` 被删。
+         */
+        private val DELETABLE_CHAT_FOLDERS = setOf(
+            FileFolders.UPLOAD,
+            "images",
+            FileFolders.TOOL_OUTPUTS,
+            FileFolders.MEDIA_CREATION,
+            FileFolders.CHAT_DRAFTS,
+        )
     }
 
     suspend fun saveManagedFromUri(
@@ -205,13 +218,30 @@ class FilesManager(
             )
         }
 
+    /**
+     * MOD r25 (F-RDATA-20): 只允许删除本应用自己托管的文件。
+     *
+     * 老实现只要 uri 是 `file:` 就 `File.delete()`，于是 Web API 的 `POST /messages`
+     * （parts 原样传进来）或 Chatbox 导入里塞一个 `file:///…/databases/rikka_hub.db`
+     * 就能把主数据库删掉。现在三层收口：
+     * 1. 只处理 `file` scheme；
+     * 2. canonical 后必须仍位于 filesDir 之内（软链逃逸到 /sdcard 不算）；
+     * 3. 只允许托管目录（upload / images / tool_outputs / media_creation / chat_drafts）。
+     */
     fun deleteChatFiles(uris: List<Uri>) {
+        val filesDir = context.filesDir
         val relativePaths = mutableSetOf<String>()
-        uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
-            getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
-            if (file.exists()) {
-                file.delete()
+        uris.filter { it.scheme == "file" }.forEach { uri ->
+            val file = runCatching { uri.toFile() }.getOrNull() ?: return@forEach
+            val relative = getRelativePathInFilesDir(file) ?: return@forEach
+            val topFolder = relative.substringBefore('/')
+            if (topFolder !in DELETABLE_CHAT_FOLDERS) {
+                Log.w(TAG, "deleteChatFiles: refused to delete non-managed path $relative")
+                return@forEach
+            }
+            relativePaths.add(relative)
+            if (file.exists() || file.isSymlink()) {
+                SafeDelete.deleteLinkOrFile(file)
             }
         }
         if (relativePaths.isNotEmpty()) {
@@ -221,6 +251,21 @@ class FilesManager(
                 }
             }
         }
+    }
+
+    private fun File.isSymlink(): Boolean =
+        runCatching { java.nio.file.Files.isSymbolicLink(toPath()) }.getOrDefault(false)
+
+    /**
+     * MOD r25 (F-RDATA-20)：判断一个附件 URL 是否指向本应用托管目录。
+     * Web 发送/编辑接口用它拒绝任意 `file://`（老实现会把该路径的文件读出来发给模型服务商）。
+     */
+    fun isManagedChatFile(url: String): Boolean {
+        if (!url.startsWith("file:")) return true
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val file = runCatching { uri.toFile() }.getOrNull() ?: return false
+        val relative = getRelativePathInFilesDir(file) ?: return false
+        return relative.substringBefore('/') in DELETABLE_CHAT_FOLDERS
     }
 
     suspend fun countChatFiles(): Pair<Int, Long> = withContext(Dispatchers.IO) {
@@ -390,7 +435,8 @@ class FilesManager(
 
         var allDeletedFromDisk = true
         entries.orEmpty().forEach { entry ->
-            if (!runCatching { entry.deleteRecursively() }.getOrDefault(false)) {
+            // MOD r25: 不跟随软链
+            if (!SafeDelete.deleteTree(entry)) {
                 allDeletedFromDisk = false
             }
         }
@@ -418,7 +464,7 @@ class FilesManager(
             .forEach { entity ->
                 val file = getFile(entity)
                 val deletedFromDisk = !file.exists() || runCatching {
-                    file.deleteRecursively()
+                    SafeDelete.deleteTree(file)
                 }.getOrDefault(false)
 
                 if (deletedFromDisk) {

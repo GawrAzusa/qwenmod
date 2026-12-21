@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultRehypePlugins } from "streamdown";
 import { cjk } from "@streamdown/cjk";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -93,10 +93,16 @@ export default function Markdown({
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
   // 与 App 端一致：关闭 LaTeX 渲染时仍解析公式语法，但不交给 KaTeX，而是以等宽字体显示源码
   const enableLatex = displaySetting?.enableLatexRendering ?? true;
-  const rehypePlugins = React.useMemo<RehypePlugins>(
-    () => (enableLatex ? [[rehypeKatex, { trust: true, strict: false }], rehypeRaw] : [rehypeRaw]),
-    [enableLatex],
-  );
+  const rehypePlugins = React.useMemo<RehypePlugins>(() => {
+    // MOD r25 (F-RWEB-20)：这里原来直接把 Streamdown 的 rehype 链换成了 [rehypeRaw]，
+    // 等于把默认的 sanitize / harden 一起扔掉——模型输出里的 <iframe srcdoc> 会原样
+    // 渲染并在 Web UI 同源执行，直接偷走 localStorage 里的 JWT 和整份设置。
+    // 现在保留 Streamdown 默认链（含 rehype-raw + sanitize + harden），只在其后追加 KaTeX。
+    const base = Object.values(defaultRehypePlugins) as NonNullable<RehypePlugins>;
+    return enableLatex
+      ? [...base, [rehypeKatex, { trust: true, strict: false }]]
+      : [...base, rehypeRaw];
+  }, [enableLatex]);
   const processedContent = React.useMemo(() => preProcess(content), [content]);
   const handlePreviewCode = React.useCallback(
     (language: string, code: string) => {

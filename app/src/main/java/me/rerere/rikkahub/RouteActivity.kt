@@ -163,6 +163,15 @@ private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
 
+// MOD r25：RouteActivity 是 exported，任何第三方 App 都能给它塞 conversationId。
+// 非法字符串会在 Screen.Chat 里触发 Uuid.parse 抛异常（甚至崩在导航前），
+// 所以外部来源的 id 一律先做 UUID 形状校验，不合格就当成「没有指定会话」忽略。
+private val CONVERSATION_ID_PATTERN =
+    Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+private fun String?.asConversationId(): String? =
+    this?.trim()?.takeIf { CONVERSATION_ID_PATTERN.matches(it) }
+
 /** 打开指定会话的聊天页 */
 fun conversationIntent(context: Context, conversationId: String): Intent =
     Intent(context, RouteActivity::class.java).apply {
@@ -201,7 +210,7 @@ class RouteActivity : ComponentActivity() {
         enableEdgeToEdge()
         disableNavigationBarContrast()
         super.onCreate(savedInstanceState)
-        if (CrashHandler.hasCrashed(this)) {
+        if (CrashHandler.hasCrashed(this) || SettingsStore.hasLoadFailure()) {
             startActivity(Intent(this, SafeModeActivity::class.java))
             finish()
             return
@@ -279,7 +288,7 @@ class RouteActivity : ComponentActivity() {
                 text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
             )
             else -> mediaCreationDestination(intent)
-                ?: intent.getStringExtra(EXTRA_CONVERSATION_ID)?.let { conversationId ->
+                ?: intent.getStringExtra(EXTRA_CONVERSATION_ID)?.asConversationId()?.let { conversationId ->
                     val chat = Screen.Chat(conversationId)
                     val navigator = Navigator(backStack)
                     // IM 模式下聊天页要紧挨着栈底的 Home，宽屏才能并排显示

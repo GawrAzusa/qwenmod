@@ -55,6 +55,10 @@ class CompanionDanmakuOverlay(context: Context) {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            // MOD r25 (审计一类)：全屏悬浮层原来 alpha=1.0，能把用户当前界面完全盖住做钓鱼
+            // （"看起来还是原 app，其实点的是弹幕层"）。压到系统触摸遮蔽上限（Android 默认 0.8），
+            // 保证底下内容始终可见；上层 API 拿不到真实上限时按 0.8 兜底。
+            alpha = 0.8f
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

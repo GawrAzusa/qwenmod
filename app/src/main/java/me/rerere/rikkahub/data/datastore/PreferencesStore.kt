@@ -97,6 +97,13 @@ class SettingsStore internal constructor(
     constructor(context: Context, scope: AppScope) : this(context.settingsStore, scope)
 
     companion object {
+        // MOD r25：启动读设置失败时置位。UI 靠它转安全模式，避免「默默用默认值继续跑」。
+        @Volatile
+        var loadFailure: Throwable? = null
+            private set
+
+        fun hasLoadFailure(): Boolean = loadFailure != null
+
         // 版本号
         val VERSION = intPreferencesKey("data_version")
 
@@ -228,16 +235,21 @@ class SettingsStore internal constructor(
     init {
         // 整份设置的 JSON 解码很重，不能放在主线程
         scope.launch(Dispatchers.Default) {
-            state.value = try {
+            val loaded: Settings? = try {
                 preferencesFlow.first().toSettings().normalized()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 // 读不出设置就不能带着占位值继续运行：界面上是一份默认设置，而任何修改都落不了盘
                 Log.e(TAG, "Failed to load settings", e)
-                Runtime.getRuntime().halt(1)
-                throw e
+                // MOD r25：原来是 Runtime.halt(1) 直接把进程干掉（用户看到的是「App 无故闪退」，
+                // 而且 halt 不走 finishAffinity，可能留下后台服务/悬浮窗）。改成标记加载失败，
+                // 由 RouteActivity 转到安全模式页让用户决定是修复还是重置；
+                // 这里不写 state，awaitLoaded 继续挂起，绝不会把默认值写回盘上覆盖用户数据。
+                loadFailure = e
+                null
             }
+            if (loaded != null) state.value = loaded
         }
     }
 

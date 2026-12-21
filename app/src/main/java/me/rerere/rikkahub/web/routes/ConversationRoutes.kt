@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
@@ -51,7 +52,8 @@ fun Route.conversationRoutes(
     chatService: ChatService,
     conversationRepo: ConversationRepository,
     folderRepo: FolderRepository,
-    settingsStore: SettingsStore
+    settingsStore: SettingsStore,
+    filesManager: FilesManager,
 ) {
     route("/conversations") {
         // GET /api/conversations - List conversations of current assistant
@@ -291,6 +293,8 @@ fun Route.conversationRoutes(
         post("/{id}/messages") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<SendMessageRequest>()
+            // MOD r25 (F-RDATA-20)：拒绝托管目录之外的 file:// 附件
+            request.parts.requireManagedAttachments(filesManager)
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
 
             chatService.initializeConversation(uuid)
@@ -305,10 +309,11 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
             val request = call.receive<EditMessageRequest>()
+            // MOD r25 (F-RDATA-20)：同样拒绝托管目录之外的 file:// 附件
+            request.parts.requireManagedAttachments(filesManager)
 
             chatService.initializeConversation(uuid)
             chatService.editMessage(uuid, messageId, request.parts)
-
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -501,4 +506,23 @@ private fun validateConversationInjectionIds(
 
 private suspend fun ConversationRepository.requireConversation(id: Uuid) {
     if (!existsConversationById(id)) throw NotFoundException("Conversation not found")
+}
+
+// MOD r25 (F-RDATA-20)：
+// Web 发送/编辑接口只接受本应用托管目录（upload/images/tool_outputs/...）里的 file:// 附件。
+// 老实现把 parts 原样交给 ChatService，攻击者可以塞一个指向 databases/rikka_hub.db 的 file:// URL，
+// 既能在删会话时删掉数据库，也能在生成时把该文件读出来发给模型服务商。
+private fun List<me.rerere.ai.ui.UIMessagePart>.requireManagedAttachments(filesManager: FilesManager) {
+    forEach { part ->
+        val url = when (part) {
+            is me.rerere.ai.ui.UIMessagePart.Image -> part.url
+            is me.rerere.ai.ui.UIMessagePart.Video -> part.url
+            is me.rerere.ai.ui.UIMessagePart.Audio -> part.url
+            is me.rerere.ai.ui.UIMessagePart.Document -> part.url
+            else -> null
+        }
+        if (url != null && url.startsWith("file:") && !filesManager.isManagedChatFile(url)) {
+            throw BadRequestException("Attachment path is not managed by the app: $url")
+        }
+    }
 }

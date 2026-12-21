@@ -30,11 +30,12 @@ class RootfsInstaller(
         val linuxDir = manager.linuxDir(root)
 
         try {
-            stagingDir.deleteRecursively()
+            // MOD r25 (F-RTOOLS-20): 一律不跟随软链，避免删到 rootfs 之外的挂载目标
+            SafeDelete.deleteTree(stagingDir)
             stagingDir.mkdirs()
             download(url, archive, onProgress)
             extractTar(archive, stagingDir, format, onProgress)
-            linuxDir.deleteRecursively()
+            SafeDelete.deleteTree(linuxDir)
             require(stagingDir.renameTo(linuxDir)) {
                 "Failed to move rootfs into workspace"
             }
@@ -42,7 +43,7 @@ class RootfsInstaller(
             onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
         } finally {
             archive.delete()
-            stagingDir.deleteRecursively()
+            SafeDelete.deleteTree(stagingDir)
         }
     }
 

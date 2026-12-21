@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetManager
 import java.io.File
 import java.io.FileNotFoundException
+import me.rerere.workspace.SafeDelete
 
 /**
  * 内置技能：以 `assets/builtin_skills/<name>/` 随 APK 发布，目录结构与用户技能相同（SKILL.md + 附属文件）。
@@ -32,7 +33,7 @@ internal object BuiltinSkills {
 
         // 先完整解压到临时目录再替换，避免中途失败留下半套文件
         val staging = targetDir.resolveSibling(".${targetDir.name}.staging")
-        staging.deleteRecursively()
+        SafeDelete.deleteTree(staging)
         staging.mkdirs()
         val assets = context.assets
         assets.list(ASSETS_ROOT).orEmpty().forEach { name ->
@@ -40,9 +41,9 @@ internal object BuiltinSkills {
         }
         staging.resolve(VERSION_FILE).writeText(stamp)
 
-        targetDir.deleteRecursively()
+        SafeDelete.deleteTree(targetDir)
         if (!staging.renameTo(targetDir)) {
-            staging.deleteRecursively()
+            SafeDelete.deleteTree(staging)
             error("Failed to move builtin skills into ${targetDir.absolutePath}")
         }
     }

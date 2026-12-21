@@ -104,7 +104,8 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
 
       mermaid.initialize({
         startOnLoad: false,
-        securityLevel: "loose",
+        // MOD r25 (F-RWEB-21)：loose 会放行图内 HTML 里的脚本/事件属性，改 strict
+        securityLevel: "strict",
       });
 
       try {
@@ -162,7 +163,10 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
           ) : (
             <iframe
               title={panel.title}
-              sandbox="allow-scripts allow-same-origin"
+              // MOD r25 (F-RWEB-21)：原来同时给 allow-scripts + allow-same-origin，
+              // 预览里的脚本等于和主页面同源，点一次"预览"就能读 localStorage 的 JWT。
+              // 只留 allow-scripts：脚本仍可跑，但处于不透明来源，碰不到父页面存储与 API。
+              sandbox="allow-scripts"
               srcDoc={iframeDoc}
               className="h-full w-full border-0"
             />

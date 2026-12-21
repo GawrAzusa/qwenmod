@@ -71,10 +71,23 @@ class AssistantVM(
 
     fun copyAssistant(assistant: Assistant, copyMemories: Boolean = false) {
         viewModelScope.launch {
+            // MOD r25 (F-RUISET-21): 背景图必须物理复制一份。老实现副本直接沿用同一个文件，
+            // 删除副本或给副本换背景时会把原助手的背景一起删掉。复制失败就留空，不共用文件。
+            val copiedBackground = assistant.background?.let { background ->
+                val uri = runCatching { background.toUri() }.getOrNull()
+                if (uri == null || uri.scheme != "file") {
+                    null
+                } else {
+                    runCatching {
+                        filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()?.toString()
+                    }.getOrNull()
+                }
+            }
             val copiedAssistant = assistant.copy(
                 id = kotlin.uuid.Uuid.random(),
                 name = "${assistant.name} (Clone)",
                 avatar = if (assistant.avatar is Avatar.Image) Avatar.Dummy else assistant.avatar,
+                background = copiedBackground,
             )
             settingsStore.update { it.copy(assistants = it.assistants.plus(copiedAssistant)) }
             if (copyMemories) {

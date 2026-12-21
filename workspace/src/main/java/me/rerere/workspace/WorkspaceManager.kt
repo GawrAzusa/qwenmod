@@ -77,7 +77,8 @@ class WorkspaceManager(
 
     fun rootfsShell(root: String): String = rootfsShell(linuxDir(root))
 
-    fun deleteWorkspace(root: String): Boolean = workspaceDir(root).deleteRecursively()
+    // MOD r25: 用不跟随软链的删除，避免工作区里的软链把共享存储递归删掉
+    fun deleteWorkspace(root: String): Boolean = SafeDelete.deleteTree(workspaceDir(root))
 
     fun listFiles(
         root: String,
@@ -329,10 +330,10 @@ class WorkspaceManager(
             val root = dir.name
             if (!root.matches(ROOT_NAME_REGEX)) continue
             // PRoot temp files
-            tempDir(root).let { if (it.exists()) it.deleteRecursively() }
+            tempDir(root).let { if (it.exists()) SafeDelete.deleteTree(it) }
             // Rootfs /tmp and /var/tmp
-            File(linuxDir(root), "tmp").let { if (it.exists()) it.deleteRecursively() }
-            File(linuxDir(root), "var/tmp").let { if (it.exists()) it.deleteRecursively() }
+            File(linuxDir(root), "tmp").let { if (it.exists()) SafeDelete.deleteTree(it) }
+            File(linuxDir(root), "var/tmp").let { if (it.exists()) SafeDelete.deleteTree(it) }
         }
     }
 
