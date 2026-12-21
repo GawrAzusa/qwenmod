@@ -134,6 +134,8 @@ class LocalTools(
             // MOD r15: 手机技能录制回放（演示一次，之后 AI 自己点；回放对不上交还模型）
             tools.add(buildSkillManagerTool(context, virtualScreenManager))
         }
+        // MOD r18: 随时让 AI 发一条语音消息气泡（先生成文字、本轮结束后 TTS 合成并附 Audio part）
+        tools.add(buildVoiceMessageTool(conversationId, settingsStore))
         return tools
     }
 }

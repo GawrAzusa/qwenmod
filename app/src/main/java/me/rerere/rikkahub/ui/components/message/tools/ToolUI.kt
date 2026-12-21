@@ -97,6 +97,7 @@ object ToolUIRegistry {
         ScrapeWebToolUI,
         GetTimeInfoToolUI,
         ClipboardToolUI,
+        VoiceMessageToolUI,
         TextToSpeechToolUI,
         GetScreenTimeToolUI,
         CalendarQueryToolUI,

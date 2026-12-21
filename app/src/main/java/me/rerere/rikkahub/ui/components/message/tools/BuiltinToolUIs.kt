@@ -326,6 +326,19 @@ object ClipboardToolUI : ToolUIRenderer {
 }
 
 /**
+ * MOD r18: 语音消息气泡标记工具，只显示一个简洁步骤；真正的语音气泡由 Audio part 渲染
+ */
+object VoiceMessageToolUI : ToolUIRenderer {
+    override val toolName: String = "send_voice_message"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.VolumeHigh
+
+    @Composable
+    override fun title(context: ToolUIContext): String =
+        stringResource(R.string.tool_ui_voice_message)
+}
+
+/**
  * 文本转语音: 摘要显示朗读文本与重播按钮
  */
 object TextToSpeechToolUI : ToolUIRenderer {

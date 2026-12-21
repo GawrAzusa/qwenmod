@@ -833,6 +833,8 @@ class ChatService(
      */
     private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
         val conversationId = session.id
+        // MOD r18: 新一轮开始前清掉上一轮遗留的语音气泡标记
+        me.rerere.rikkahub.data.ai.tools.local.VoiceMessageRequests.clear(conversationId)
         // 先清理上一轮状态；确定历史后，仅为真正的续写恢复消息 ID。
         session.replyMessageId.value = null
         // 生成开始前失败时通知只用来取消 Live Update，用不到发送者名称
@@ -965,6 +967,31 @@ class ChatService(
                     target = replyTargetOf(session.state.value, regenerateNodeId = null)
                     session.replyMessageId.value = target.continuedMessageId
                 }
+                // MOD r18: 模型调用 send_voice_message 后，本轮回复完成时把回复文字合成 TTS 并附成语音气泡
+                if (finishReason == AgentFinishReason.Completed &&
+                    me.rerere.rikkahub.data.ai.tools.local.VoiceMessageRequests.consume(conversationId)
+                ) {
+                    val replyNode = lastReplyNodeId
+                    if (replyNode != null) {
+                        session.processingStatus.value = "正在合成语音消息…"
+                        try {
+                            val attached = CompanionContent.attachVoiceBubble(
+                                ttsManager = ttsManager,
+                                settings = settings,
+                                filesManager = filesManager,
+                                session = session,
+                                replyNodeId = replyNode,
+                            )
+                            if (!attached) Log.w(TAG, "attachVoiceBubble returned false")
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "attachVoiceBubble failed", e)
+                        } finally {
+                            session.processingStatus.value = null
+                        }
+                    }
+                }
                 // MOD r14: 早安简报正文生成完后，附上 TTS 语音；偶尔再附一张日常照片
                 if (finishReason == AgentFinishReason.Completed && session.pendingMorningCompanion) {
                     session.pendingMorningCompanion = false
@@ -1005,6 +1032,7 @@ class ChatService(
             } finally {
                 withContext(NonCancellable) {
                     session.pendingMorningCompanion = false
+                    me.rerere.rikkahub.data.ai.tools.local.VoiceMessageRequests.clear(conversationId)
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()

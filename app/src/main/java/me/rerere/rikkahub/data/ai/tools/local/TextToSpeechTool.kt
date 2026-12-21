@@ -21,9 +21,9 @@ internal fun buildTextToSpeechTool(
 ): Tool = Tool(
     name = "text_to_speech",
     description = """
-        Speak text aloud to the user using the device's text-to-speech engine.
-        Use this when the user asks you to read something aloud, or when audio output is appropriate.
-        The tool returns immediately; audio plays in the background on the device.
+        Read arbitrary text aloud immediately using the device's text-to-speech engine without saving a voice message.
+        Use this only when the user wants existing or long text read aloud right now.
+        If the user asks you to send a voice message or say a short message to them, use send_voice_message instead so it becomes a playable voice bubble.
         Provide natural, readable text without markdown formatting.
     """.trimIndent().replace("\n", " "),
     systemPrompt = { _, _ ->

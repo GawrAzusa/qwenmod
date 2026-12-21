@@ -98,6 +98,9 @@ internal object CompanionPrefs {
  */
 internal object CompanionContent {
     private const val MAX_VOICE_CHARS = 500
+    // MOD r18: 随聊语音消息气泡，像早安语音那样短一点：目标 60～90 字，硬上限 100 字
+    private const val MAX_VOICE_BUBBLE_CHARS = 100
+    private const val MIN_SENTENCE_CUT_CHARS = 30
     private const val PHOTO_CHANCE = 0.22f
     private const val MIN_PHOTO_GAP_DAYS = 2L
 
@@ -115,10 +118,116 @@ internal object CompanionContent {
             .joinToString("\n") { it.text }.trim()
             .take(MAX_VOICE_CHARS)
         if (text.isBlank()) return false
-        val provider = settings.getSelectedTTSProvider() ?: return false
+        val uri = synthesizeVoiceFile(
+            ttsManager = ttsManager,
+            settings = settings,
+            filesManager = filesManager,
+            text = text,
+            filePrefix = "morning_voice",
+            timeoutMs = 45_000,
+        ) ?: return false
 
+        val audio = UIMessagePart.Audio(url = uri)
+        session.update { conversation ->
+            val latestMessage = conversation.messageNodes
+                .firstOrNull { it.id == replyNodeId }?.currentMessage ?: message
+            conversation.upsertMessage(
+                replyNodeId,
+                latestMessage.copy(parts = latestMessage.parts + audio),
+            )
+        }
+        Log.i(TAG, "morning voice attached")
+        return true
+    }
+
+    /**
+     * MOD r18: 把当前助手消息的文字用 TTS 合成语音，作为 Audio part 附在同一条回复里（可播放语音气泡）。
+     * 文本按“早安语音那样再短一点”处理：60～90 字目标、硬上限 100 字，超长优先按句末标点截断。
+     */
+    suspend fun attachVoiceBubble(
+        ttsManager: TTSManager,
+        settings: Settings,
+        filesManager: FilesManager,
+        session: ConversationSession,
+        replyNodeId: Uuid,
+    ): Boolean {
+        val message = session.state.value.messageNodes
+            .firstOrNull { it.id == replyNodeId }?.currentMessage ?: return false
+        if (message.parts.any { it is UIMessagePart.Audio }) return true
+        val rawText = message.parts.filterIsInstance<UIMessagePart.Text>()
+            .joinToString("\n") { it.text }
+        val text = prepareVoiceBubbleText(rawText)
+        if (text.isBlank()) {
+            Log.w(TAG, "voice bubble skipped: empty reply text")
+            return false
+        }
+        val uri = synthesizeVoiceFile(
+            ttsManager = ttsManager,
+            settings = settings,
+            filesManager = filesManager,
+            text = text,
+            filePrefix = "voice_message",
+            timeoutMs = 30_000,
+        ) ?: return false
+
+        val audio = UIMessagePart.Audio(url = uri)
+        session.update { conversation ->
+            val latestMessage = conversation.messageNodes
+                .firstOrNull { it.id == replyNodeId }?.currentMessage
+                ?: return@update conversation
+            if (latestMessage.parts.any { it is UIMessagePart.Audio }) {
+                conversation
+            } else {
+                conversation.upsertMessage(
+                    replyNodeId,
+                    latestMessage.copy(parts = latestMessage.parts + audio),
+                )
+            }
+        }
+        Log.i(TAG, "voice bubble attached: ${text.length} chars")
+        return true
+    }
+
+    internal fun prepareVoiceBubbleText(raw: String): String {
+        var text = raw.trim()
+        if (text.isEmpty()) return ""
+        text = text
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("!\\[[^\\]]*\\]\\([^)]*\\)"), " ")
+            .replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")
+            .replace(Regex("https?://\\S+"), " ")
+            .lines()
+            .map { line -> line.trim().trimStart('-', '*', '•', '#', '>').trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .replace(Regex("[*_`#>]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (text.length <= MAX_VOICE_BUBBLE_CHARS) return text
+        val safeEnd = if (Character.isHighSurrogate(text[MAX_VOICE_BUBBLE_CHARS - 1])) {
+            MAX_VOICE_BUBBLE_CHARS - 1
+        } else {
+            MAX_VOICE_BUBBLE_CHARS
+        }
+        val slice = text.substring(0, safeEnd).trim()
+        val cut = slice.indexOfLast { it in "。！？!?；;." }
+        if (cut >= MIN_SENTENCE_CUT_CHARS) {
+            return slice.substring(0, cut + 1).trim()
+        }
+        return slice.trimEnd('，', ',', '、', '：', ':')
+    }
+
+    private suspend fun synthesizeVoiceFile(
+        ttsManager: TTSManager,
+        settings: Settings,
+        filesManager: FilesManager,
+        text: String,
+        filePrefix: String,
+        timeoutMs: Long,
+    ): String? {
+        val provider = settings.getSelectedTTSProvider() ?: return null
         val response = try {
-            withTimeout(45_000) {
+            withTimeout(timeoutMs) {
                 withContext(Dispatchers.IO) {
                     val chunks = ttsManager.generateSpeech(provider, TTSRequest(text)).toList()
                     val format = chunks.firstOrNull()?.format ?: AudioFormat.MP3
@@ -134,17 +243,17 @@ internal object CompanionContent {
                 }
             }
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            Log.w(TAG, "morning voice synthesis timed out")
+            Log.w(TAG, "$filePrefix synthesis timed out")
             null
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "morning voice synthesis failed", e)
+            Log.w(TAG, "$filePrefix synthesis failed", e)
             null
-        } ?: return false
+        } ?: return null
 
         val (bytes, format, _) = response
-        if (bytes.isEmpty()) return false
+        if (bytes.isEmpty()) return null
         val (ext, mime) = when (format) {
             AudioFormat.PCM, AudioFormat.WAV -> "wav" to "audio/wav"
             AudioFormat.OGG -> "ogg" to "audio/ogg"
@@ -152,25 +261,13 @@ internal object CompanionContent {
             AudioFormat.OPUS -> "opus" to "audio/opus"
             AudioFormat.MP3 -> "mp3" to "audio/mpeg"
         }
-        val uri = runCatching {
+        return runCatching {
             filesManager.createChatFilesByByteArrays(
                 byteArrays = listOf(bytes),
-                displayName = "morning_voice.$ext",
+                displayName = "$filePrefix.$ext",
                 mimeType = mime,
-            ).firstOrNull()
-        }.onFailure { Log.w(TAG, "save morning voice failed", it) }.getOrNull() ?: return false
-
-        val audio = UIMessagePart.Audio(url = uri.toString())
-        session.update { conversation ->
-            val latestMessage = conversation.messageNodes
-                .firstOrNull { it.id == replyNodeId }?.currentMessage ?: message
-            conversation.upsertMessage(
-                replyNodeId,
-                latestMessage.copy(parts = latestMessage.parts + audio),
-            )
-        }
-        Log.i(TAG, "morning voice attached: ${bytes.size} bytes")
-        return true
+            ).firstOrNull()?.toString()
+        }.onFailure { Log.w(TAG, "save $filePrefix failed", it) }.getOrNull()
     }
 
     suspend fun maybeAppendDailyPhoto(
