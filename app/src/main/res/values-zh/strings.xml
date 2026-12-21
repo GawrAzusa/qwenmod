@@ -1968,8 +1968,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="companion_danmaku_need_overlay">请先给「千问大小姐」授予悬浮窗权限，再开启 AI 陪看。</string>
   <string name="companion_danmaku_need_model">还没有可用的聊天模型，请先配置模型。</string>
   <string name="companion_danmaku_need_vision_model">当前会话模型不支持图片输入，请先在对话里切换到支持视觉的模型，再开启 AI 陪看。</string>
-  <string name="companion_danmaku_choose_single_app">弹窗里请选「单个应用」并选正在看的视频 App，这样自己的弹幕浮层不会进入采集画面。</string>
-  <string name="setting_page_preferences_notification_screen_peek">读屏通知栏快捷入口</string>
+    <string name="setting_page_preferences_notification_screen_peek">读屏通知栏快捷入口</string>
   <string name="setting_page_preferences_notification_screen_peek_desc">在通知栏保留「点一下看当前屏幕」入口，可吐槽、分析或开启 AI 陪看</string>
   <string name="quick_start_page_current_service">当前：%1$s</string>
   <string name="quick_start_page_service_settings">设置</string>

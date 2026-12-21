@@ -174,49 +174,13 @@ class CompanionDanmakuService : Service() {
     private var previousThumb: IntArray? = null
     private var lastDisplayWidth = 0
     private var lastDisplayHeight = 0
-    @Volatile
-    private var capturedContentVisible = true
-    @Volatile
-    private var capturedWidth = 0
-    @Volatile
-    private var capturedHeight = 0
     private var displayListenerRegistered = false
     private var sessionStartedAtElapsed = 0L
     private val recentComments = ArrayDeque<String>()
     private val recentOcr = ArrayDeque<String>()
     private val watchEntries = ArrayDeque<CompanionWatchEntry>()
-
-    private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() {
-            Log.i(TAG, "media projection stopped by system")
-            mainHandler.post {
-                if (running) requestStopWithSummary("system")
-            }
-        }
-
-        // MOD r17.4: Android 14 单应用共享时，被共享 App 切后台/不可见就暂停采样，避免把黑屏发给模型
-        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-            Log.i(TAG, "captured content visible=$isVisible")
-            capturedContentVisible = isVisible
-            if (isVisible) {
-                lastAttemptAt = 0L
-                previousThumb = null
-            }
-        }
-
-        override fun onCapturedContentResize(width: Int, height: Int) {
-            Log.i(TAG, "captured content resized ${width}x$height")
-            if (width <= 0 || height <= 0) return
-            capturedWidth = width
-            capturedHeight = height
-            mainHandler.post {
-                if (running && !stopping) {
-                    runCatching { recreateVirtualDisplay() }
-                        .onFailure { Log.e(TAG, "resize for captured content failed", it) }
-                }
-            }
-        }
-    }
+    // MOD r18.3: 每次会话创建独立回调并校验 projection 身份，避免旧 projection 的迟到 onStop 误停新会话
+    private var projectionCallback: MediaProjection.Callback? = null
 
     private val displayChangeRunnable = Runnable {
         if (running) recreateVirtualDisplay()
@@ -308,9 +272,6 @@ class CompanionDanmakuService : Service() {
         lastAttemptAt = 0L
         lastCommentAt = 0L
         previousThumb = null
-        capturedContentVisible = true
-        capturedWidth = 0
-        capturedHeight = 0
         synchronized(stateLock) {
             recentComments.clear()
             recentOcr.clear()
@@ -371,7 +332,18 @@ class CompanionDanmakuService : Service() {
             failStart("获取屏幕录制失败，请重新开启 AI 陪看")
             return
         }
-        mediaProjection.registerCallback(projectionCallback, mainHandler)
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.i(TAG, "media projection stopped by system")
+                mainHandler.post {
+                    if (projection === mediaProjection && running) {
+                        requestStopWithSummary("system")
+                    }
+                }
+            }
+        }
+        projectionCallback = callback
+        mediaProjection.registerCallback(callback, mainHandler)
 
         if (overlay?.show() != true) {
             failStart(getString(R.string.companion_danmaku_need_overlay))
@@ -427,12 +399,7 @@ class CompanionDanmakuService : Service() {
         return dm.widthPixels to dm.heightPixels
     }
 
-    private fun captureBounds(): Pair<Int, Int> {
-        val cw = capturedWidth
-        val ch = capturedHeight
-        if (cw > 0 && ch > 0) return cw to ch
-        return currentDisplayBounds()
-    }
+    private fun captureBounds(): Pair<Int, Int> = currentDisplayBounds()
 
     private fun createCaptureResources(): Boolean {
         val mediaProjection = projection ?: return false
@@ -507,7 +474,7 @@ class CompanionDanmakuService : Service() {
                 delay(if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
                 first = false
                 if (!running || token != sessionToken) break
-                if (paused || !capturedContentVisible) continue
+                if (paused) continue
                 val powerManager = getSystemService(PowerManager::class.java)
                 if (!powerManager.isInteractive) continue
 
@@ -623,8 +590,8 @@ class CompanionDanmakuService : Service() {
         val origPixels = IntArray(cols * rows)
         frame.getPixels(srcPixels, 0, cols, dst.left, sourceTop, cols, rows)
         frame.getPixels(origPixels, 0, cols, dst.left, dst.top, cols, rows)
-        val outPixels = srcPixels.copyOf()
-        // 外围几像素做羽化，和周围画面自然过渡；矩形本身已预留 padding，边缘处不含弹幕文字
+        // 外围几像素做羽化，和周围画面自然过渡；矩形本身已预留 padding，边缘处不含弹幕文字。
+        // 直接在 srcPixels 上原地混合，省掉一份等大的 IntArray。
         val feather = minOf(6, rows / 4, cols / 4).coerceAtLeast(1)
         for (y in 0 until rows) {
             val wy = minOf(y, rows - 1 - y)
@@ -633,11 +600,11 @@ class CompanionDanmakuService : Service() {
                 if (d < feather) {
                     val w = (d + 1).toFloat() / (feather + 1).toFloat()
                     val idx = y * cols + x
-                    outPixels[idx] = blendArgb(srcPixels[idx], origPixels[idx], w)
+                    srcPixels[idx] = blendArgb(srcPixels[idx], origPixels[idx], w)
                 }
             }
         }
-        frame.setPixels(outPixels, 0, cols, dst.left, dst.top, cols, rows)
+        frame.setPixels(srcPixels, 0, cols, dst.left, dst.top, cols, rows)
     }
 
     private fun blendArgb(src: Int, dst: Int, srcWeight: Float): Int {
@@ -671,7 +638,7 @@ class CompanionDanmakuService : Service() {
     }
 
     private suspend fun processFrame(frame: Bitmap, token: Int) {
-        if (!running || token != sessionToken || !capturedContentVisible) return
+        if (!running || token != sessionToken) return
         val thumb = makeThumbLuma(frame)
         val diff = computeDiff(thumb)
         val now = SystemClock.uptimeMillis()
@@ -698,7 +665,7 @@ class CompanionDanmakuService : Service() {
             Log.w(TAG, "ocr failed", e)
             ""
         }
-        if (!running || token != sessionToken || !capturedContentVisible) return
+        if (!running || token != sessionToken) return
         val ocrSnippet = ocrText.take(300)
         if (ocrSnippet.isNotBlank()) {
             synchronized(stateLock) {
@@ -718,7 +685,7 @@ class CompanionDanmakuService : Service() {
             Log.w(TAG, "request observation failed", e)
             null
         }
-        if (!running || token != sessionToken || !capturedContentVisible) return
+        if (!running || token != sessionToken) return
         if (observation == null) {
             val fallbackSee = ocrSnippet.take(80)
             if (fallbackSee.isNotBlank()) {
@@ -813,15 +780,11 @@ class CompanionDanmakuService : Service() {
         val pixels = IntArray(THUMB_SIZE * THUMB_SIZE)
         thumb.getPixels(pixels, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE)
         if (thumb !== frame) thumb.recycle()
-        return IntArray(pixels.size) { index ->
-            // 画面顶部 45% 是自己的弹幕轨道：屏蔽掉，避免自己的弹幕滚动被当成视频场景变化
-            if (index / THUMB_SIZE < (THUMB_SIZE * 0.45f).toInt()) {
-                0
-            } else {
-                val p = pixels[index]
-                (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
-            }
-        }
+        return pixels.map { p ->
+            // MOD r18.3: 自身弹幕已在 maskOwnDanmaku 中抹掉，不再粗暴屏蔽顶部 45%，
+            // 让画面中上部的场景变化也能触发采样
+            (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+        }.toIntArray()
     }
 
     private fun computeDiff(thumb: IntArray): Float {
@@ -843,39 +806,11 @@ class CompanionDanmakuService : Service() {
             val result = withContext(Dispatchers.Main) {
                 textRecognizer.process(input).awaitTask()
             }
-            val filtered = filterOwnDanmakuFromOcr(result.text)
-            return filtered.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
+            return result.text.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
         } finally {
             if (!crop.isRecycled) crop.recycle()
         }
     }
-
-    /**
-     * MOD r17.1: 弹幕层不隐藏也不加 FLAG_SECURE（避免黑屏/闪烁），靠提示词 + 这里 OCR 过滤兜底，
-     * 丢掉与最近自己发出的弹幕相同或包含自己弹幕的识别行，防止模型吐槽自己的话。
-     */
-    private fun filterOwnDanmakuFromOcr(rawText: String): String {
-        if (rawText.isBlank()) return rawText
-        val ownComments = synchronized(stateLock) {
-            recentComments.takeLast(8).toList()
-        }.map { normalizeForMatch(it) }
-            .filter { it.length >= 2 }
-            .distinct()
-        if (ownComments.isEmpty()) return rawText
-        return rawText.lineSequence().filterNot { line ->
-            val normalized = normalizeForMatch(line)
-            if (normalized.isEmpty()) return@filterNot false
-            val withoutBadge = normalized.removePrefix("千")
-            ownComments.any { own ->
-                withoutBadge == own ||
-                    normalized == own ||
-                    (normalized.length <= own.length + 8 && normalized.contains(own))
-            }
-        }.joinToString("\n")
-    }
-
-    private fun normalizeForMatch(text: String): String =
-        text.replace(Regex("[\\s\\p{Punct}，。！？、；：“”‘’（）()《》【】…—·~]+"), "")
 
     private fun cropForOcr(frame: Bitmap): Bitmap? {
         val left = (frame.width * 0.02f).toInt()
@@ -1087,11 +1022,14 @@ class CompanionDanmakuService : Service() {
             imageReader?.close()
             imageReader = null
         }
-        projection?.let { p ->
-            runCatching { p.unregisterCallback(projectionCallback) }
+        val p = projection
+        val callback = projectionCallback
+        projection = null
+        projectionCallback = null
+        if (p != null) {
+            if (callback != null) runCatching { p.unregisterCallback(callback) }
             runCatching { p.stop() }
         }
-        projection = null
         if (hideOverlay) {
             overlay?.hide()
         } else {

@@ -171,6 +171,7 @@ internal object CompanionContent {
         ) ?: return false
 
         val audio = UIMessagePart.Audio(url = uri)
+        var attached = false
         session.update { conversation ->
             val latestMessage = conversation.messageNodes
                 .firstOrNull { it.id == replyNodeId }?.currentMessage
@@ -178,14 +179,35 @@ internal object CompanionContent {
             if (latestMessage.parts.any { it is UIMessagePart.Audio }) {
                 conversation
             } else {
+                // MOD r18.3: 展示文字与语音保持一致，统一为清洗/截断后的口语文本，避免模型超字时“文字很长、语音截断”
+                val parts = buildList {
+                    var textInserted = false
+                    latestMessage.parts.forEach { part ->
+                        if (part is UIMessagePart.Text) {
+                            if (!textInserted) {
+                                add(UIMessagePart.Text(text))
+                                textInserted = true
+                            }
+                        } else {
+                            add(part)
+                        }
+                    }
+                    if (!textInserted) add(UIMessagePart.Text(text))
+                    add(audio)
+                }
+                attached = true
                 conversation.upsertMessage(
                     replyNodeId,
-                    latestMessage.copy(parts = latestMessage.parts + audio),
+                    latestMessage.copy(parts = parts),
                 )
             }
         }
-        Log.i(TAG, "voice bubble attached: ${text.length} chars")
-        return true
+        if (attached) {
+            Log.i(TAG, "voice bubble attached: ${text.length} chars")
+        } else {
+            Log.w(TAG, "voice bubble skipped: reply message not found")
+        }
+        return attached
     }
 
     internal fun prepareVoiceBubbleText(raw: String): String {

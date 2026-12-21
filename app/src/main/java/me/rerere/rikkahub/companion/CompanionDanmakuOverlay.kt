@@ -235,17 +235,20 @@ private class DanmakuView(context: Context) : View(context) {
         val bandBottom = h * 0.45f
         val laneHeight = ((bandBottom - bandTop).coerceAtLeast(1f)) / LANE_COUNT
         val pad = 4f * density
-        val topExtent = max(badgeHeight / 2f, -mainPaint.ascent()) + strokePaint.strokeWidth + pad
-        val bottomExtent = max(badgeHeight / 2f, mainPaint.descent()) + strokePaint.strokeWidth + pad
+        val strokePad = strokePaint.strokeWidth + pad
         val rects = ArrayList<RectF>(items.size)
         for (item in items) {
             val x = w - item.speedPxPerSec * (now - item.startMs) / 1000f
             if (x + item.totalWidth < 0f || x > w) continue
             val centerY = bandTop + item.lane * laneHeight + laneHeight / 2f
+            // 与 drawItem 保持同一套几何：按徽标和文字真实上下边界收紧遮罩，减少修补面积
+            val baseline = centerY - (mainPaint.ascent() + mainPaint.descent()) / 2f
+            val badgeTop = centerY - badgeHeight / 2f
+            val badgeBottom = centerY + badgeHeight / 2f
+            val top = (minOf(badgeTop, baseline + mainPaint.ascent()) - strokePad).coerceAtLeast(0f)
+            val bottom = (maxOf(badgeBottom, baseline + mainPaint.descent()) + strokePad).coerceAtMost(h)
             val left = (x - pad).coerceAtLeast(0f)
             val right = (x + item.totalWidth + pad).coerceAtMost(w)
-            val top = (centerY - topExtent).coerceAtLeast(0f)
-            val bottom = (centerY + bottomExtent).coerceAtMost(h)
             if (right > left && bottom > top) {
                 rects.add(RectF(left, top, right, bottom))
             }

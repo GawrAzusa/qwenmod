@@ -43,7 +43,7 @@ internal fun buildVoiceMessageTool(
     description = """
         Send the user a short playable voice message bubble using the configured TTS voice.
         Use this whenever the user asks you to say something aloud, send a voice message, or reply by voice.
-        IMPORTANT: write the complete spoken text as your normal reply message (not only inside this tool call); the system converts your reply text after you finish.
+        IMPORTANT: your final reply message must contain ONLY the short spoken text (not only inside this tool call); do not add any preface, confirmation, or commentary about calling the tool, because the system converts your entire reply text after you finish.
         Keep the spoken reply short, like a morning voice greeting but slightly shorter: target 60-90 Chinese characters, hard limit 100 characters, 2-3 short sentences, one paragraph, no markdown, no lists, no URLs, no stage directions.
         Do not call this tool for every normal reply unless the user wants a voice message.
     """.trimIndent().replace("\n", " "),

@@ -1969,8 +1969,7 @@
   <string name="companion_danmaku_need_overlay">Grant overlay permission to Qianqian first, then start AI companion.</string>
   <string name="companion_danmaku_need_model">No chat model is available yet. Configure a model first.</string>
   <string name="companion_danmaku_need_vision_model">The current chat model does not support image input. Switch to a vision-capable model before starting AI companion.</string>
-  <string name="companion_danmaku_choose_single_app">Choose “Single app” and pick the video app, so your own danmaku overlay stays out of the captured screen.</string>
-  <string name="setting_page_preferences_notification_screen_peek">Screen-peek notification shortcut</string>
+    <string name="setting_page_preferences_notification_screen_peek">Screen-peek notification shortcut</string>
   <string name="setting_page_preferences_notification_screen_peek_desc">Keep the “peek at my screen” entry in the shade for roast, analyze and AI companion</string>
   <string name="quick_start_page_current_service">Current: %1$s</string>
   <string name="quick_start_page_service_settings">Settings</string>
