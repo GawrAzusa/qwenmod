@@ -168,6 +168,12 @@ class CompanionDanmakuService : Service() {
     private var previousThumb: IntArray? = null
     private var lastDisplayWidth = 0
     private var lastDisplayHeight = 0
+    @Volatile
+    private var capturedContentVisible = true
+    @Volatile
+    private var capturedWidth = 0
+    @Volatile
+    private var capturedHeight = 0
     private var displayListenerRegistered = false
     private var sessionStartedAtElapsed = 0L
     private val recentComments = ArrayDeque<String>()
@@ -179,6 +185,29 @@ class CompanionDanmakuService : Service() {
             Log.i(TAG, "media projection stopped by system")
             mainHandler.post {
                 if (running) requestStopWithSummary("system")
+            }
+        }
+
+        // MOD r17.4: Android 14 单应用共享时，被共享 App 切后台/不可见就暂停采样，避免把黑屏发给模型
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            Log.i(TAG, "captured content visible=$isVisible")
+            capturedContentVisible = isVisible
+            if (isVisible) {
+                lastAttemptAt = 0L
+                previousThumb = null
+            }
+        }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            Log.i(TAG, "captured content resized ${width}x$height")
+            if (width <= 0 || height <= 0) return
+            capturedWidth = width
+            capturedHeight = height
+            mainHandler.post {
+                if (running && !stopping) {
+                    runCatching { recreateVirtualDisplay() }
+                        .onFailure { Log.e(TAG, "resize for captured content failed", it) }
+                }
             }
         }
     }
@@ -273,6 +302,9 @@ class CompanionDanmakuService : Service() {
         lastAttemptAt = 0L
         lastCommentAt = 0L
         previousThumb = null
+        capturedContentVisible = true
+        capturedWidth = 0
+        capturedHeight = 0
         synchronized(stateLock) {
             recentComments.clear()
             recentOcr.clear()
@@ -389,9 +421,16 @@ class CompanionDanmakuService : Service() {
         return dm.widthPixels to dm.heightPixels
     }
 
+    private fun captureBounds(): Pair<Int, Int> {
+        val cw = capturedWidth
+        val ch = capturedHeight
+        if (cw > 0 && ch > 0) return cw to ch
+        return currentDisplayBounds()
+    }
+
     private fun createCaptureResources(): Boolean {
         val mediaProjection = projection ?: return false
-        val (width, height) = currentDisplayBounds()
+        val (width, height) = captureBounds()
         if (width <= 0 || height <= 0) return false
         val densityDpi = resources.displayMetrics.densityDpi
         val newReader = runCatching {
@@ -446,7 +485,7 @@ class CompanionDanmakuService : Service() {
 
     private fun recreateVirtualDisplay() {
         if (!running || projection == null) return
-        val (w, h) = currentDisplayBounds()
+        val (w, h) = captureBounds()
         if (w == lastDisplayWidth && h == lastDisplayHeight) return
         Log.i(TAG, "resize virtual display for new bounds ${w}x$h")
         runCatching { createCaptureResources() }
@@ -462,7 +501,7 @@ class CompanionDanmakuService : Service() {
                 delay(if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
                 first = false
                 if (!running || token != sessionToken) break
-                if (paused) continue
+                if (paused || !capturedContentVisible) continue
                 val powerManager = getSystemService(PowerManager::class.java)
                 if (!powerManager.isInteractive) continue
 
@@ -509,7 +548,7 @@ class CompanionDanmakuService : Service() {
     }
 
     private suspend fun processFrame(frame: Bitmap, token: Int) {
-        if (!running || token != sessionToken) return
+        if (!running || token != sessionToken || !capturedContentVisible) return
         val thumb = makeThumbLuma(frame)
         val diff = computeDiff(thumb)
         val now = SystemClock.uptimeMillis()
@@ -536,7 +575,7 @@ class CompanionDanmakuService : Service() {
             Log.w(TAG, "ocr failed", e)
             ""
         }
-        if (!running || token != sessionToken) return
+        if (!running || token != sessionToken || !capturedContentVisible) return
         val ocrSnippet = ocrText.take(300)
         if (ocrSnippet.isNotBlank()) {
             synchronized(stateLock) {
@@ -548,8 +587,15 @@ class CompanionDanmakuService : Service() {
         }
         Log.i(TAG, "ocr chars=${ocrText.length} text=${ocrText.take(80).replace('\n', ' ')}")
 
-        val observation = requestObservation(frame, ocrText, token)
-        if (!running || token != sessionToken) return
+        val observation = try {
+            requestObservation(frame, ocrText, token)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "request observation failed", e)
+            null
+        }
+        if (!running || token != sessionToken || !capturedContentVisible) return
         if (observation == null) {
             val fallbackSee = ocrSnippet.take(80)
             if (fallbackSee.isNotBlank()) {
