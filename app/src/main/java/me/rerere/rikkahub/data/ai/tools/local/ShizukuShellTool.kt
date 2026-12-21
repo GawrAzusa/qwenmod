@@ -56,12 +56,16 @@ private val neverAllowedPatterns = listOf(
 /**
  * MOD r25 (P0-C)：只有这些「看一眼」的命令不需要用户点确认。
  * 判定是白名单式的：只要有一段命令不在白名单里，或者出现了任何能把语义藏起来的东西
- * （`sh -c`、`$(...)`、反引号、管道、重定向、find -exec/-delete），就一律要用户确认。
+ * （`sh -c` 里套别的、`$(...)`、反引号、写文件的重定向、find -exec/-delete），就一律要用户确认。
  */
 private val READ_ONLY_SHELL_COMMANDS = setOf(
     "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
-    "ps", "top", "uptime", "date", "id", "whoami", "getprop", "dumpsys",
-    "uname", "echo", "pwd", "which", "printenv", "logcat",
+    "ps", "top", "uptime", "id", "whoami", "getprop", "dumpsys",
+    "uname", "echo", "pwd", "which", "printenv", "logcat", "date",
+    "sort", "uniq", "cut", "tr", "nl", "tac", "rev", "strings",
+    "readlink", "realpath", "basename", "dirname", "fold", "expand", "column",
+    "md5sum", "sha1sum", "sha256sum", "pidof", "pgrep", "nproc", "vmstat",
+    "free", "file", "true",
 )
 
 /** 有副作用的命令里，只认这些纯查询子命令。 */
@@ -70,41 +74,78 @@ private val READ_ONLY_SUBCOMMANDS = mapOf(
     "pm" to setOf("list", "path", "dump"),
     "cmd" to setOf("list", "get", "-l"),
     "wm" to setOf("size", "density"),
+    "content" to setOf("query"),
 )
 
 private val SHELL_WRAPPERS = setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
+
+/** 整个命令就是一条 `sh -c "…"` / `sh -c '…'`（模型常见写法）时，剥出内部命令继续判定。 */
+private val SH_C_WRAPPER =
+    Regex("""^\s*(?:/system/bin/|/bin/)?(?:sh|bash|ash|mksh)\s+-c\s+(["'])([\s\S]*)\1\s*$""")
+
+/** 只往 /dev/null 丢或者描述符互转的重定向：不改动任何文件，可以从只读判定里剔除。 */
+private val HARMLESS_REDIRECT = Regex("""\s*(?:[012&]?>>?\s*/dev/null|[012]?>&[012])""")
+
+private val TOKEN_REGEX = Regex("""'[^']*'|"[^"]*"|\S+""")
 
 /**
  * 只读判定。返回 true 表示「不需要用户确认」，返回 false 表示「必须由用户点确认」。
  * 这里不做「危险」判断，做的是「能确定无害」判断——判不出来就交给用户，而不是交给模型。
  */
 private fun isReadOnlyShellCommand(command: String): Boolean {
-    if (command.isBlank()) return false
-    // 能让真实语义藏起来的东西，一律不算只读
-    if (command.contains("$(") || command.contains('`') || command.contains('>') ||
-        command.contains("&>") || command.contains("<(")
-    ) return false
-    val segments = command.split(';', '\n', '&', '|')
+    val trimmed = command.trim()
+    if (trimmed.isEmpty()) return false
+    // `sh -c 'pm list packages'` 这种整体包一层：剥掉壳再看里面到底是什么
+    SH_C_WRAPPER.matchEntire(trimmed)?.let { match ->
+        return isReadOnlyShellCommand(match.groupValues[2])
+    }
+    // 能把真实语义藏起来的东西，一律不算只读
+    if (trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains("<(")) return false
+    val cleaned = trimmed.replace(HARMLESS_REDIRECT, " ")
+    if (cleaned.contains('>') || cleaned.contains('<')) return false
+    val segments = cleaned.split(';', '\n', '&', '|')
     if (segments.isEmpty()) return false
     for (raw in segments) {
         val segment = raw.trim().removePrefix("!").trim()
         if (segment.isEmpty()) continue
-        val tokens = segment.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val tokens = TOKEN_REGEX.findAll(segment).map { it.value.trim('\'', '"') }.filter { it.isNotEmpty() }.toList()
         if (tokens.isEmpty()) continue
-        val head = tokens.first().trim('\'', '"')
-        val base = head.substringAfterLast('/').lowercase()
-        if (base in SHELL_WRAPPERS) return false
-        val args = tokens.drop(1).map { it.trim('\'', '"') }
-        val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
-        val allowed = when {
-            readOnlySub != null -> args.firstOrNull()?.lowercase() in readOnlySub
-            base == "find" -> args.none { it.startsWith("-delete") || it.startsWith("-exec") || it.startsWith("-fprint") }
-            base in READ_ONLY_SHELL_COMMANDS -> true
-            else -> false
-        }
-        if (!allowed) return false
+        if (!isReadOnlyTokens(tokens)) return false
     }
     return true
+}
+
+private fun isReadOnlyTokens(tokens: List<String>): Boolean {
+    if (tokens.isEmpty()) return false
+    val base = tokens.first().substringAfterLast('/').lowercase()
+    val args = tokens.drop(1)
+    if (base in SHELL_WRAPPERS) return false
+    // timeout 只决定最多跑多久，真正干活的还是后面那条命令
+    if (base == "timeout") {
+        val rest = args.dropWhile { it.startsWith("-") }.drop(1)
+        return rest.isNotEmpty() && isReadOnlyTokens(rest)
+    }
+    val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
+    if (readOnlySub != null) return args.firstOrNull()?.lowercase() in readOnlySub
+    // find：只读遍历可以，但 -delete / -exec / -ok / -fprint 会写盘或执行命令
+    if (base == "find") {
+        return args.none {
+            it.startsWith("-delete") || it.startsWith("-exec") || it.startsWith("-ok") || it.startsWith("-fprint")
+        }
+    }
+    if (base !in READ_ONLY_SHELL_COMMANDS) return false
+    // 白名单里个别命令带了能写东西的参数，单独挡掉
+    return when (base) {
+        // date -s "…" / date MMDDhhmm 会改系统时间
+        "date" -> args.none { it == "-s" || it.startsWith("--set") || it.firstOrNull()?.isDigit() == true }
+        // sort -o 写文件
+        "sort" -> args.none { it.startsWith("-o") || it.startsWith("--output") || (it.startsWith("-") && !it.startsWith("--") && it.contains('o')) }
+        // uniq IN OUT 第二个位置参数是输出文件
+        "uniq" -> args.count { !it.startsWith("-") } <= 1
+        // logcat -c 清缓冲区 / -G 改缓冲区大小 / -f 写文件
+        "logcat" -> args.none { it == "-c" || it.startsWith("-G") || it.startsWith("-f") }
+        else -> true
+    }
 }
 
 /**
@@ -179,7 +220,8 @@ internal fun buildShizukuShellTool(context: Context): Tool {
     return Tool(
         name = "shizuku_shell",
         description = """
-            Run an ADB shell command (sh -c) as the Shizuku shell user (uid 2000, same privilege as adb shell).
+            Run a shell command as the Shizuku shell user (uid 2000, same privilege as adb shell); the command
+            is executed directly by sh, so do NOT wrap it in another `sh -c`.
             Requires Shizuku service running and permission granted; if not granted the first call requests
             Shizuku permission and asks the user to allow it, then retry.
             IMPORTANT: every command that is not a plain read-only query triggers an in-app confirmation card
@@ -206,7 +248,10 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             val command = runCatching {
                 args.jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
             }.getOrDefault("")
-            !isReadOnlyShellCommand(command)
+            val readOnly = isReadOnlyShellCommand(command)
+            // 记一笔方便排查「为什么这条只读命令也弹了确认」（logcat -s ShizukuShell）
+            Log.d(TAG, "needsApproval readOnly=$readOnly command=${command.take(200)}")
+            !readOnly
         },
         execute = { args ->
             val json = args.jsonObject
