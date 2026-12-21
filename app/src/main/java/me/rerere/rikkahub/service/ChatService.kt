@@ -557,6 +557,19 @@ class ChatService(
         }
     }
 
+    /**
+     * MOD r18.6: 组合键小窗使用的固定会话；不存在时按当前助手创建，标题为空时补成 [title]。
+     * 已存在的用户对话不会被改名。
+     */
+    suspend fun ensureFloatingWakeConversation(conversationId: Uuid, title: String) {
+        withLoadedSession(conversationId) { session ->
+            if (session.state.value.title.isBlank()) {
+                session.update { it.copy(title = title) }
+                session.flush()
+            }
+        }
+    }
+
     /** 会话空闲时从收件箱开始下一轮：先发用户输入，只剩通知时单独开一轮 */
     private fun dispatchInbox(conversationId: Uuid): Job? {
         val session = sessionManager.get(conversationId) ?: return null

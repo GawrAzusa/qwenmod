@@ -7,17 +7,24 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,10 +34,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -45,7 +54,16 @@ import me.rerere.rikkahub.companion.CompanionDanmakuDensity
 import me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity
 import me.rerere.rikkahub.companion.CompanionDanmakuStyle
 import me.rerere.rikkahub.data.datastore.DisplaySetting
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.service.AssistantRoleState
+import me.rerere.rikkahub.service.FloatingWakePrefs
 import me.rerere.rikkahub.service.ScreenPeekNotifier
+import me.rerere.rikkahub.service.assistantRoleState
+import me.rerere.rikkahub.service.isShizukuWakeReady
+import me.rerere.rikkahub.service.isWakeAccessibilityFallbackEnabled
+import me.rerere.rikkahub.service.requestDefaultAssistantRole
+import me.rerere.rikkahub.service.requestShizukuWakePermission
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
@@ -58,6 +76,7 @@ import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 
 private val UPDATE_PAUSE_DAY_OPTIONS = listOf(7, 14, 21)
 private const val MILLIS_PER_DAY = 24 * 60 * 60 * 1_000L
@@ -90,10 +109,27 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     var ignoringBatteryOptimizations by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var companionConfig by remember { mutableStateOf(CompanionDanmakuConfig.load(context)) }
     var screenPeekHidden by remember { mutableStateOf(ScreenPeekNotifier.isQuickEntryHidden(context)) }
+
+    // MOD r18.6: 组合键小窗
+    val conversationRepository: ConversationRepository = koinInject()
+    val currentAssistantId = settings.getCurrentAssistant().id
+    val conversations by remember(currentAssistantId) {
+        conversationRepository.getConversationsOfAssistant(currentAssistantId)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    var wakeShortcutEnabled by remember { mutableStateOf(FloatingWakePrefs.isEnabled(context)) }
+    var wakeCustomId by remember { mutableStateOf(FloatingWakePrefs.customConversationId(context)) }
+    var showWakeConversationDialog by remember { mutableStateOf(false) }
+    var wakeShizukuReady by remember { mutableStateOf(isShizukuWakeReady()) }
+    var wakeAccessibilityOn by remember { mutableStateOf(isWakeAccessibilityFallbackEnabled(context)) }
+    var wakeAssistantRole by remember { mutableStateOf(assistantRoleState(context)) }
+
     // 从系统设置页授权回来后刷新
     LifecycleResumeEffect(Unit) {
         canDrawOverlays = Settings.canDrawOverlays(context)
         ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(context)
+        wakeShizukuReady = isShizukuWakeReady()
+        wakeAccessibilityOn = isWakeAccessibilityFallbackEnabled(context)
+        wakeAssistantRole = assistantRoleState(context)
         onPauseOrDispose {}
     }
 
@@ -193,6 +229,107 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
                             onClick = ::requestOverlayPermission,
                             headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_overlay_permission)) },
                             supportingContent = { Text(stringResource(R.string.setting_page_preferences_notification_overlay_permission_desc)) },
+                            trailingContent = {
+                                Icon(HugeIcons.ArrowRight01, contentDescription = null)
+                            },
+                        )
+                    }
+                    if (displaySetting.enableFloatingChatWindow) {
+                        switchItem(
+                            checked = wakeShortcutEnabled,
+                            onCheckedChange = { enabled ->
+                                wakeShortcutEnabled = enabled
+                                FloatingWakePrefs.setEnabled(context, enabled)
+                                if (enabled) {
+                                    requestShizukuWakePermission()
+                                    wakeShizukuReady = isShizukuWakeReady()
+                                    wakeAccessibilityOn = isWakeAccessibilityFallbackEnabled(context)
+                                }
+                            },
+                            supportingContent = {
+                                Text(
+                                    stringResource(R.string.setting_page_preferences_notification_wake_shortcut_desc) +
+                                        "\n" + stringResource(
+                                            R.string.setting_page_preferences_notification_wake_shortcut_status,
+                                            stringResource(
+                                                if (wakeShizukuReady) {
+                                                    R.string.setting_page_preferences_notification_wake_shizuku_ready
+                                                } else {
+                                                    R.string.setting_page_preferences_notification_wake_shizuku_not_ready
+                                                }
+                                            ),
+                                            stringResource(
+                                                if (wakeAccessibilityOn) {
+                                                    R.string.setting_page_preferences_notification_wake_accessibility_on
+                                                } else {
+                                                    R.string.setting_page_preferences_notification_wake_accessibility_off
+                                                }
+                                            ),
+                                        )
+                                )
+                            },
+                            headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_wake_shortcut)) },
+                        )
+                        val assistantOnClick: (() -> Unit)? = when (wakeAssistantRole) {
+                            AssistantRoleState.AVAILABLE -> {
+                                {
+                                    if (!requestDefaultAssistantRole(context)) {
+                                        Toast.makeText(
+                                            context,
+                                            R.string.setting_page_preferences_notification_wake_assistant_request_failed,
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                            AssistantRoleState.HELD -> {
+                                {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            R.string.setting_page_preferences_notification_wake_assistant_request_failed,
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                            AssistantRoleState.UNSUPPORTED -> null
+                        }
+                        item(
+                            onClick = assistantOnClick,
+                            headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_wake_assistant)) },
+                            supportingContent = {
+                                Text(
+                                    stringResource(
+                                        when (wakeAssistantRole) {
+                                            AssistantRoleState.AVAILABLE -> R.string.setting_page_preferences_notification_wake_assistant_available
+                                            AssistantRoleState.HELD -> R.string.setting_page_preferences_notification_wake_assistant_held
+                                            AssistantRoleState.UNSUPPORTED -> R.string.setting_page_preferences_notification_wake_assistant_unsupported
+                                        }
+                                    )
+                                )
+                            },
+                            trailingContent = if (assistantOnClick != null) {
+                                { Icon(HugeIcons.ArrowRight01, contentDescription = null) }
+                            } else null,
+                        )
+                        item(
+                            onClick = { showWakeConversationDialog = true },
+                            headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_wake_conversation)) },
+                            supportingContent = {
+                                val customConversation = wakeCustomId?.let { id ->
+                                    conversations.firstOrNull { it.id == id }
+                                }
+                                val label = when {
+                                    wakeCustomId == null -> stringResource(R.string.setting_page_preferences_notification_wake_conversation_default)
+                                    customConversation == null -> stringResource(R.string.setting_page_preferences_notification_wake_conversation_untitled)
+                                    customConversation.title.isBlank() -> stringResource(R.string.setting_page_preferences_notification_wake_conversation_untitled)
+                                    else -> customConversation.title
+                                }
+                                Text(label)
+                            },
                             trailingContent = {
                                 Icon(HugeIcons.ArrowRight01, contentDescription = null)
                             },
@@ -350,6 +487,73 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
             },
             dismissButton = {
                 TextButton(onClick = { showUpdatePauseDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    if (showWakeConversationDialog) {
+        AlertDialog(
+            onDismissRequest = { showWakeConversationDialog = false },
+            title = { Text(stringResource(R.string.setting_page_preferences_notification_wake_conversation_dialog_title)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                FloatingWakePrefs.setCustomConversationId(context, null)
+                                wakeCustomId = null
+                                showWakeConversationDialog = false
+                            }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = wakeCustomId == null, onClick = null)
+                        Text(
+                            text = stringResource(R.string.setting_page_preferences_notification_wake_conversation_dialog_default),
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                    if (conversations.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.setting_page_preferences_notification_wake_conversation_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    }
+                    conversations.take(80).forEach { conversation ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    FloatingWakePrefs.setCustomConversationId(context, conversation.id)
+                                    wakeCustomId = conversation.id
+                                    showWakeConversationDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = wakeCustomId == conversation.id, onClick = null)
+                            Text(
+                                text = conversation.title.ifBlank {
+                                    stringResource(R.string.setting_page_preferences_notification_wake_conversation_untitled)
+                                },
+                                modifier = Modifier.padding(start = 8.dp),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWakeConversationDialog = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },

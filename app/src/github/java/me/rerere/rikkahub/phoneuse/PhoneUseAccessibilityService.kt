@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.Display
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -26,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.service.ScreenPeekNotifier
+import me.rerere.rikkahub.service.VolumeChordWatcher
 import org.koin.android.ext.android.inject
 import java.io.ByteArrayOutputStream
 import java.util.Collections
@@ -125,6 +127,19 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
     }
 
     override fun onInterrupt() {}
+
+    // MOD r18.6: 组合键小窗的无障碍兜底；只旁路喂给监听器，不消费音量键，系统音量调节照常
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    VolumeChordWatcher.onKey(event.keyCode, down = true)
+                }
+                KeyEvent.ACTION_UP -> VolumeChordWatcher.onKey(event.keyCode, down = false)
+            }
+        }
+        return super.onKeyEvent(event)
+    }
 
     // ---- 读取屏幕 ----
 

@@ -90,7 +90,8 @@ object ReminderWake {
 
     /** 闹钟到点后调用：给原会话注入一条触发说明，让 AI 生成提醒消息 */
     fun wake(context: Context, entry: AlarmEntry) {
-        if (!entry.aiMessage) return
+        // r18.6: 闹钟类型始终尝试唤醒 AI（旧版排期的 alarm 也一样）；普通提醒仍尊重 ai_message
+        if (!entry.aiMessage && entry.kind != "alarm") return
         if (!WakePrefs.aiMessageEnabled(context)) {
             Log.i(TAG, "ai message disabled by user, alarm #${entry.id} stays plain notification")
             return
@@ -165,8 +166,9 @@ object ReminderWake {
 
     private fun reminderPrompt(context: Context, entry: AlarmEntry, timeText: String): String? {
         val lines = mutableListOf<String>()
-        lines += "【定时提醒触发】"
-        lines += "现在是 $timeText。这不是用户发来的新消息，而是你之前帮用户设置的定时提醒到点了。请直接发出这条提醒本身，不要重新设置同一条提醒。"
+        val kindLabel = if (entry.kind == "alarm") "闹钟" else "定时提醒"
+        lines += "【${kindLabel}触发】"
+        lines += "现在是 $timeText。这不是用户发来的新消息，而是你之前帮用户设置的${kindLabel}到点了。请直接发出这条提醒本身，不要重新设置同一条提醒。"
 
         var hasBody = false
         if (entry.eventId != null) {

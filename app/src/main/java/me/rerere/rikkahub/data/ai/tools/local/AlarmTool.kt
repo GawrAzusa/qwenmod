@@ -104,10 +104,10 @@ internal fun buildAlarmTool(context: Context, conversationId: Uuid? = null): Too
     description = """
         Set, list or cancel exact alarms and reminders that fire even in Doze.
         action=set: trigger_at (epoch milliseconds; must be in the future unless repeat=daily), label (shown on the notification),
-        kind=alarm (system alarm clock entry, alarm sound) or reminder (high priority notification, default).
+        kind=alarm (exact alarm scheduled via AlarmManager; plays the alarm ringtone/vibrates as a high-priority notification AND wakes the assistant to speak a reminder in the bound conversation; it is NOT added to the system Clock app's alarm list) or reminder (high priority notification, default).
         Optional for reminders:
         - note: what the user asked to be reminded of and any useful context (the user's own words); at trigger time the assistant reads it back.
-        - ai_message=true: at trigger time, in addition to the notification, the assistant itself sends a message in this conversation (natural persona phrasing based on note). Use true whenever the user expects the assistant to "tell me / remind me / message me" at that time; use false for a plain silent notification.
+        - ai_message=true: at trigger time, in addition to the notification, the assistant itself sends a message in this conversation (natural persona phrasing based on note). Alarms always do this (ai_message=true) when bound to a conversation; for reminders use true whenever the user expects the assistant to "tell me / remind me / message me" at that time, false for a plain silent notification.
         - repeat=daily: fires every day at the same time of day.
         - preset=morning_brief: daily morning briefing at the trigger time that makes the assistant fetch today's weather and calendar by itself, then greet the user in persona and ask if they are up. preset=morning_brief always forces repeat=daily and ai_message=true; use kind=reminder, label "早安简报", trigger_at the next 08:00 local time.
         action=list returns pending entries (including conversation/note/ai_message/repeat/preset flags); action=cancel takes id.
@@ -215,8 +215,12 @@ private fun setAlarm(
         return buildJsonObject { put("error", "trigger_at must be in the future") }
     }
     val note = args["note"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-    // r12: preset 必须由 AI 发言；普通提醒才看 ai_message（默认 false）
-    val aiMessage = if (presetRaw != null) true else (args["ai_message"]?.jsonPrimitive?.booleanOrNull ?: false)
+    // r18.6: 闹钟响的同时必须唤醒 AI 发言（绑定会话时忽略 ai_message=false）；普通提醒仍看 ai_message（默认 false）
+    val aiMessage = when {
+        presetRaw != null -> true
+        kind == "alarm" -> true
+        else -> args["ai_message"]?.jsonPrimitive?.booleanOrNull ?: false
+    }
 
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         ?: return buildJsonObject { put("error", "alarm service unavailable") }

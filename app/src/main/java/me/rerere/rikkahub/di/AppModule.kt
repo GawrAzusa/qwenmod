@@ -11,6 +11,7 @@ import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatNotificationManager
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.FloatingWakeController
 import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.ui.floating.ChatFloatingWindows
 import me.rerere.rikkahub.vscreen.VirtualScreenManager
@@ -97,6 +98,17 @@ val appModule = module {
             appScope = get(),
             tracker = get(),
             phoneUseManager = get(),
+            lazyChatService = lazy { get() },
+        )
+    }
+
+    // MOD r18.6: 音量加 + 音量减组合键唤起小窗（Shizuku 主监听 + 无障碍兜底）
+    single(createdAtStart = true) {
+        FloatingWakeController(
+            context = get(),
+            appScope = get(),
+            tracker = get(),
+            settingsStore = get(),
             lazyChatService = lazy { get() },
         )
     }

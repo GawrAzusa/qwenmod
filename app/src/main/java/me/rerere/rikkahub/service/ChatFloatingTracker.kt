@@ -47,12 +47,27 @@ class ChatFloatingTracker(
     private val isForeground = MutableStateFlow(true)
     private val actions = MutableSharedFlow<Action>(extraBufferCapacity = 8)
 
-    val window: StateFlow<FloatingChatWindow?> = combine(
-        settingsStore.settingsFlow.map { it.displaySetting.enableFloatingChatWindow },
-        isForeground,
-    ) { enabled, foreground -> enabled && !foreground }
+    // r18.6: 组合键手动唤起的小窗。优先于后台生成状态，收起/关闭只影响这一路
+    private val manual = MutableStateFlow<ManualWindow?>(null)
+
+    private val enabledFlow = settingsStore.settingsFlow
+        .map { it.displaySetting.enableFloatingChatWindow }
+        .distinctUntilChanged()
+
+    private val backgroundWindow: Flow<FloatingChatWindow?> = combine(enabledFlow, isForeground) { enabled, foreground ->
+        enabled && !foreground
+    }
         .distinctUntilChanged()
         .flatMapLatest { active -> if (active) trackInBackground() else flowOf(null) }
+
+    val window: StateFlow<FloatingChatWindow?> = combine(enabledFlow, backgroundWindow, manual) { enabled, bg, manualWindow ->
+        when {
+            !enabled -> null
+            manualWindow != null -> FloatingChatWindow(manualWindow.conversationId, manualWindow.expanded)
+            else -> bg
+        }
+    }
+        .distinctUntilChanged()
         .stateIn(appScope, SharingStarted.Eagerly, null)
 
     init {
@@ -60,7 +75,11 @@ class ChatFloatingTracker(
             ProcessLifecycleOwner.get().lifecycle.addObserver(
                 LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_START -> isForeground.value = true
+                        Lifecycle.Event.ON_START -> {
+                            isForeground.value = true
+                            // 打开应用本身（比如点了小窗的“打开对话”）后不再让手动小窗盖在自己界面上
+                            manual.value = null
+                        }
                         Lifecycle.Event.ON_STOP -> isForeground.value = false
                         else -> {}
                     }
@@ -81,18 +100,40 @@ class ChatFloatingTracker(
         }
     }
 
+    /** r18.6: 主动弹出手动小窗，直接展开到指定会话 */
+    fun wake(conversationId: Uuid) {
+        manual.value = ManualWindow(conversationId, expanded = true)
+    }
+
     fun expand() {
-        actions.tryEmit(Action.Expand)
+        val current = manual.value
+        if (current != null) {
+            manual.value = current.copy(expanded = true)
+        } else {
+            actions.tryEmit(Action.Expand)
+        }
     }
 
     fun collapse() {
-        actions.tryEmit(Action.Collapse)
+        val current = manual.value
+        if (current != null) {
+            manual.value = current.copy(expanded = false)
+        } else {
+            actions.tryEmit(Action.Collapse)
+        }
     }
 
     /** 关掉悬浮窗，等下一个开始生成的会话 */
     fun dismiss() {
-        actions.tryEmit(Action.Dismiss)
+        val current = manual.value
+        if (current != null) {
+            manual.value = null
+        } else {
+            actions.tryEmit(Action.Dismiss)
+        }
     }
+
+    private data class ManualWindow(val conversationId: Uuid, val expanded: Boolean)
 
     // 每次切到后台从头开始，这时已经在生成的会话也算刚开始
     private fun trackInBackground(): Flow<FloatingChatWindow?> =
