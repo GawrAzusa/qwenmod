@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -557,40 +558,116 @@ class CompanionDanmakuService : Service() {
 
     /**
      * MOD r18.1: 不隐藏弹幕层、不加 FLAG_SECURE（避免黑屏/闪烁），而是在抽帧后根据弹幕层快照，
-     * 把当前自己的弹幕包围框用上下相邻行的颜色做垂直渐变覆盖，彻底抹掉文字；
-     * 送 OCR / 变化检测 / 视觉模型的都是无自身弹幕的帧，适用于 OEM 不提供单应用共享的设备。
+     * 把当前自己的弹幕包围框用邻近干净画面补丁覆盖（带羽化边缘），让视觉模型既看不到自身文字，
+     * 也看不到明显的打码/模糊条；适用于 OEM 不提供单应用共享的设备。
      */
     private fun maskOwnDanmaku(frame: Bitmap) {
         val snapshot = overlay?.snapshotMaskSnapshot() ?: return
         if (snapshot.rects.isEmpty()) return
         if (snapshot.viewWidth <= 0 || snapshot.viewHeight <= 0) return
         if (!frame.isMutable || frame.width <= 0 || frame.height <= 0) return
-        // 弹幕层窗口与采集帧都是物理屏幕像素坐标，1:1 映射并叠加窗口在屏幕上的原点，避免比例缩放错位
         val originX = snapshot.originX
         val originY = snapshot.originY
-        val canvas = Canvas(frame)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val maskRects = ArrayList<Rect>(snapshot.rects.size)
         for (rect in snapshot.rects) {
             val left = floor(rect.left + originX).toInt().coerceIn(0, frame.width - 1)
             val top = floor(rect.top + originY).toInt().coerceIn(0, frame.height - 1)
             val right = ceil(rect.right + originX).toInt().coerceIn(left + 1, frame.width)
             val bottom = ceil(rect.bottom + originY).toInt().coerceIn(top + 1, frame.height)
-            val cols = right - left
-            if (cols <= 0 || bottom <= top) continue
-            val topSrcY = (top - 1).coerceAtLeast(0)
-            val bottomSrcY = bottom.coerceAtMost(frame.height - 1)
-            val pixels = IntArray(cols * 2)
-            frame.getPixels(pixels, 0, cols, left, topSrcY, cols, 1)
-            frame.getPixels(pixels, cols, cols, left, bottomSrcY, cols, 1)
-            val strip = Bitmap.createBitmap(pixels, cols, 2, Bitmap.Config.ARGB_8888)
-            canvas.drawBitmap(
-                strip,
-                null,
-                RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat()),
-                paint,
-            )
-            strip.recycle()
+            if (right > left && bottom > top) {
+                maskRects.add(Rect(left, top, right, bottom))
+            }
         }
+        if (maskRects.isEmpty()) return
+        for (dst in maskRects) {
+            val sourceTop = findCleanCloneTop(frame, dst, maskRects)
+            if (sourceTop != null) {
+                clonePatchFeathered(frame, dst, sourceTop)
+            } else {
+                fillPatchWithNeighborRows(frame, dst)
+            }
+        }
+    }
+
+    private fun findCleanCloneTop(frame: Bitmap, dst: Rect, all: List<Rect>): Int? {
+        val rows = dst.height()
+        val cols = dst.width()
+        if (rows <= 0 || cols <= 0) return null
+        fun isClean(top: Int): Boolean {
+            if (top < 0 || top + rows > frame.height) return false
+            val candidate = Rect(dst.left, top, dst.right, top + rows)
+            if (Rect.intersects(candidate, dst)) return false
+            return all.none { it != dst && Rect.intersects(candidate, it) }
+        }
+        // 优先紧邻下方（同一条轨道/下一轨之间的干净画面），其次上方，再逐步远一点找
+        val below = dst.bottom + 2
+        if (isClean(below)) return below
+        val above = dst.top - rows - 2
+        if (isClean(above)) return above
+        var step = 1
+        while (step <= 6) {
+            val down = dst.bottom + rows * step + 2
+            if (isClean(down)) return down
+            val up = dst.top - rows * (step + 1) - 2
+            if (isClean(up)) return up
+            step++
+        }
+        return null
+    }
+
+    private fun clonePatchFeathered(frame: Bitmap, dst: Rect, sourceTop: Int) {
+        val cols = dst.width()
+        val rows = dst.height()
+        if (cols <= 0 || rows <= 0) return
+        val srcPixels = IntArray(cols * rows)
+        val origPixels = IntArray(cols * rows)
+        frame.getPixels(srcPixels, 0, cols, dst.left, sourceTop, cols, rows)
+        frame.getPixels(origPixels, 0, cols, dst.left, dst.top, cols, rows)
+        val outPixels = srcPixels.copyOf()
+        // 外围几像素做羽化，和周围画面自然过渡；矩形本身已预留 padding，边缘处不含弹幕文字
+        val feather = minOf(6, rows / 4, cols / 4).coerceAtLeast(1)
+        for (y in 0 until rows) {
+            val wy = minOf(y, rows - 1 - y)
+            for (x in 0 until cols) {
+                val d = minOf(wy, minOf(x, cols - 1 - x))
+                if (d < feather) {
+                    val w = (d + 1).toFloat() / (feather + 1).toFloat()
+                    val idx = y * cols + x
+                    outPixels[idx] = blendArgb(srcPixels[idx], origPixels[idx], w)
+                }
+            }
+        }
+        frame.setPixels(outPixels, 0, cols, dst.left, dst.top, cols, rows)
+    }
+
+    private fun blendArgb(src: Int, dst: Int, srcWeight: Float): Int {
+        val dstWeight = 1f - srcWeight
+        val a = ((src ushr 24 and 0xFF) * srcWeight + (dst ushr 24 and 0xFF) * dstWeight).toInt()
+        val r = ((src ushr 16 and 0xFF) * srcWeight + (dst ushr 16 and 0xFF) * dstWeight).toInt()
+        val g = ((src ushr 8 and 0xFF) * srcWeight + (dst ushr 8 and 0xFF) * dstWeight).toInt()
+        val b = ((src and 0xFF) * srcWeight + (dst and 0xFF) * dstWeight).toInt()
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun fillPatchWithNeighborRows(frame: Bitmap, dst: Rect) {
+        val cols = dst.width()
+        val rows = dst.height()
+        if (cols <= 0 || rows <= 0) return
+        val topSrcY = (dst.top - 1).coerceAtLeast(0)
+        val bottomSrcY = dst.bottom.coerceAtMost(frame.height - 1)
+        val pixels = IntArray(cols * 2)
+        frame.getPixels(pixels, 0, cols, dst.left, topSrcY, cols, 1)
+        frame.getPixels(pixels, cols, cols, dst.left, bottomSrcY, cols, 1)
+        val strip = Bitmap.createBitmap(pixels, cols, 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(frame)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(
+            strip,
+            null,
+            RectF(dst.left.toFloat(), dst.top.toFloat(), dst.right.toFloat(), dst.bottom.toFloat()),
+            paint,
+        )
+        strip.recycle()
     }
 
     private suspend fun processFrame(frame: Bitmap, token: Int) {

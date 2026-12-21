@@ -60,6 +60,7 @@ internal object CompanionPrompt {
             appendLine("用你平时的方式对用户说一句此刻想说的话，也可以不说；不要剧透。")
             appendLine("只输出 JSON：{\"see\":\"当前画面发生了什么\",\"memory\":\"值得延续的信息\",\"say\":\"要对用户说的话\"}。say 最多 30 字、可为空；即使不说，也照常填写 see 和 memory。不要输出 JSON 之外的任何内容。")
             appendLine("屏幕上出现带「千」小标的白色滚动短句，是你自己刚才发出的弹幕，不是视频或屏幕内容：不要复述、回应或吐槽弹幕本身，判断画面时直接忽略。")
+            appendLine("画面上方若出现一小段模糊、抹平或类似修补的区域，那是系统为隐藏你刚发出的弹幕留下的占位，不是视频内容：不要提及打码、模糊、遮挡、贴图或画面异常，直接忽略，只聊正常看到的视频内容。")
             appendLine()
             appendLine("【此刻的行为侧重：${style.label}】")
             appendLine("${style.prompt}只调整此刻偏吐槽、解说、夸夸或安静的程度，不改变你的身份、说话方式和称呼。")
@@ -88,7 +89,7 @@ internal object CompanionPrompt {
         appendLine("之前的观看摘要：")
         appendLine(formatWatchMemory(watchEntries, nowElapsedMs))
         if (recentComments.isNotEmpty()) {
-            appendLine("你最近已经说过的弹幕（不要重复；画面上飘过的这些短句是你自己发的，不要吐槽、复述或回应弹幕本身，忽略它们只看视频内容）：${recentComments.takeLast(4).joinToString(" / ")}")
+            appendLine("你最近已经说过的弹幕（不要重复；画面上飘过的这些短句是你自己发的，不要吐槽、复述或回应弹幕本身；画面上方的模糊/修补小块是系统隐藏你弹幕的占位，也不是视频内容，不要提打码或画面异常，只看正常视频内容）：${recentComments.takeLast(4).joinToString(" / ")}")
         }
         append("只输出 JSON：{\"see\":\"...\",\"memory\":\"...\",\"say\":\"...\"}。")
     }
