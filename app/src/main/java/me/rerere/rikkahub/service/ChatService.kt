@@ -1000,7 +1000,6 @@ class ChatService(
                         session.processingStatus.value = "正在准备早安语音…"
                         try {
                             CompanionContent.attachMorningVoice(
-                                context = context,
                                 ttsManager = ttsManager,
                                 settings = settings,
                                 filesManager = filesManager,

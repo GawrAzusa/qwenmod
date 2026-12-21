@@ -105,7 +105,6 @@ internal object CompanionContent {
     private const val MIN_PHOTO_GAP_DAYS = 2L
 
     suspend fun attachMorningVoice(
-        context: Context,
         ttsManager: TTSManager,
         settings: Settings,
         filesManager: FilesManager,

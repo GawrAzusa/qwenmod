@@ -44,6 +44,9 @@ private const val TAG = "VirtualScreenManager"
 private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 private const val REQUEST_CODE = 1001
 private const val FRAME_INTERVAL_MS = 100L
+// MOD r18.4: 预览窗隐藏且没有截图/输入需求时，仅低频排空 ImageReader（避免副屏生产者阻塞），
+// 不再每 100ms 拷贝整帧/查询旋转；预览显示、输入后 1.5s 内、截图时自动回到 100ms。
+private const val IDLE_FRAME_INTERVAL_MS = 1000L
 private const val PREVIEW_SHORT_SIDE = 360
 private const val MSG_FRAME = 1
 private const val PREVIEW_BUFFER_COUNT = 3
@@ -152,6 +155,9 @@ class VirtualScreenManager(private val context: Context) {
     private var spareFrame: Bitmap? = null
     @Volatile
     private var lastFrameAt = 0L
+    /** r18.4: 最近一次取帧/排空的时间，用于节流调度；与 fullFrame 新鲜度 [lastFrameAt] 分开 */
+    @Volatile
+    private var lastProcessAt = 0L
     /** r12: 最近一次输入/启动动作完成的时间（uptimeMillis），截图时据此等待新帧，避免拿到动作前的旧画面 */
     @Volatile
     private var lastInputAt = 0L
@@ -169,7 +175,6 @@ class VirtualScreenManager(private val context: Context) {
     private var previewIndex = 0
     private var previewSeq = 0L
     private var previewCanvas: Canvas? = null
-    private val previewSrcRect = Rect()
     private val previewDstRect = Rect()
     // r15: 当前虚拟屏旋转（0..3）与最近一次读树结果；读树结果供 tap_node 使用
     @Volatile
@@ -304,6 +309,7 @@ class VirtualScreenManager(private val context: Context) {
         session = s
         sessionToken++
         lastFrameAt = 0L
+        lastProcessAt = 0L
         lastInputAt = 0L
         retryUntil = SystemClock.uptimeMillis() + 3000L
         val thread = HandlerThread("vscreen-frames").apply { start() }
@@ -327,7 +333,12 @@ class VirtualScreenManager(private val context: Context) {
     private fun scheduleFrame() {
         val handler = frameHandler ?: return
         val now = SystemClock.uptimeMillis()
-        val due = maxOf(now, lastFrameAt + FRAME_INTERVAL_MS)
+        val interval = if (VirtualScreenPreview.isActive || now < retryUntil) {
+            FRAME_INTERVAL_MS
+        } else {
+            IDLE_FRAME_INTERVAL_MS
+        }
+        val due = maxOf(now, lastProcessAt + interval)
         handler.removeMessages(MSG_FRAME)
         handler.sendEmptyMessageAtTime(MSG_FRAME, due)
     }
@@ -336,9 +347,9 @@ class VirtualScreenManager(private val context: Context) {
         val s = session ?: return
         val token = sessionToken
         val image = runCatching { s.reader.acquireLatestImage() }.getOrNull()
+        val now = SystemClock.uptimeMillis()
         if (image == null) {
             // r13: 刚建屏/刚输入后的短窗口继续轮询拿首帧；静止画面之后不再每 100ms 空转，等新帧回调唤醒
-            val now = SystemClock.uptimeMillis()
             val waitingFirst = synchronized(frameLock) { fullFrame == null }
             if (sessionToken == token && (waitingFirst || now < retryUntil)) {
                 frameHandler?.sendEmptyMessageDelayed(MSG_FRAME, FRAME_INTERVAL_MS)
@@ -347,6 +358,12 @@ class VirtualScreenManager(private val context: Context) {
         }
         try {
             if (sessionToken != token) return
+            // r18.4: 无预览、无输入/截图需求时只排空缓冲，不做整帧拷贝和旋转 binder 查询
+            val needFullFrame = VirtualScreenPreview.isActive || now < retryUntil
+            if (!needFullFrame) {
+                lastProcessAt = now
+                return
+            }
             val bmp = copyFrame(image, s.width, s.height) ?: return
             var published = false
             synchronized(frameLock) {
@@ -358,7 +375,8 @@ class VirtualScreenManager(private val context: Context) {
                 }
             }
             if (!published) return
-            lastFrameAt = SystemClock.uptimeMillis()
+            lastProcessAt = now
+            lastFrameAt = now
             val rotation = queryRotation(s)
             val changed = rotation != currentRotation
             currentRotation = rotation
@@ -498,6 +516,7 @@ class VirtualScreenManager(private val context: Context) {
         frameThread = null
         frameHandler = null
         lastFrameAt = 0L
+        lastProcessAt = 0L
         lastInputAt = 0L
         retryUntil = 0L
         currentRotation = 0
@@ -516,8 +535,8 @@ class VirtualScreenManager(private val context: Context) {
     suspend fun screenshot(): Pair<ByteArray, Pair<Int, Int>> = opMutex.withLock {
         val s = session ?: error("No virtual screen session. Call create first.")
         runCatching { binder?.pokeDisplay(s.displayId) }
-        val now = SystemClock.uptimeMillis()
-        retryUntil = maxOf(retryUntil, now + 1500L)
+        val requestAt = SystemClock.uptimeMillis()
+        retryUntil = maxOf(retryUntil, requestAt + 1500L)
         scheduleFrame()
         var bmp = synchronized(frameLock) { fullFrame }
         if (bmp == null) {
@@ -540,6 +559,14 @@ class VirtualScreenManager(private val context: Context) {
                     if (lastFrameAt >= inputAt) delay(120)
                     bmp = synchronized(frameLock) { fullFrame } ?: bmp
                 }
+            } else if (lastFrameAt < requestAt) {
+                // r18.4: 空闲降频后 fullFrame 可能最多旧 1 秒；截图时短暂等待一帧新画面，静态画面等不到则沿用缓存
+                val deadline = SystemClock.uptimeMillis() + 400L
+                while (SystemClock.uptimeMillis() < deadline && lastFrameAt < requestAt) {
+                    delay(25)
+                }
+                if (lastFrameAt >= requestAt) delay(80)
+                bmp = synchronized(frameLock) { fullFrame } ?: bmp
             }
         }
         // r13: 在锁内复制一份快照，帧线程之后复用/覆盖旧位图不会影响这次 PNG 编码
@@ -759,7 +786,10 @@ class VirtualScreenManager(private val context: Context) {
         currentRotation = queryRotation(s)
         val aspect = logicalAspect(s)
         val ok = VirtualScreenPreview.show(context, preview, aspect)
-        if (ok) frameHandler?.post { refreshPreviewNow() }
+        if (ok) {
+            scheduleFrame()
+            frameHandler?.post { refreshPreviewNow() }
+        }
         ok
     }
 

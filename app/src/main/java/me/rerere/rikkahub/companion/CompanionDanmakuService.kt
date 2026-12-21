@@ -169,9 +169,17 @@ class CompanionDanmakuService : Service() {
     private var config = CompanionDanmakuConfig()
     @Volatile
     private var lastAttemptAt = 0L
-    private var lastCommentAt = 0L
+    // MOD r18.4: 复用缩略图采样缓冲，避免每帧 createScaledBitmap + 两次 IntArray 分配
     @Volatile
     private var previousThumb: IntArray? = null
+    private val currentThumb = IntArray(THUMB_SIZE * THUMB_SIZE)
+    private var thumbRowPixels = IntArray(0)
+    private var thumbColMap = IntArray(0)
+    private val thumbColR = IntArray(THUMB_SIZE)
+    private val thumbColG = IntArray(THUMB_SIZE)
+    private val thumbColB = IntArray(THUMB_SIZE)
+    private val thumbColCount = IntArray(THUMB_SIZE)
+    private val jpegOut = ByteArrayOutputStream()
     private var lastDisplayWidth = 0
     private var lastDisplayHeight = 0
     private var displayListenerRegistered = false
@@ -270,7 +278,6 @@ class CompanionDanmakuService : Service() {
         config = CompanionDanmakuConfig.load(this)
         paused = false
         lastAttemptAt = 0L
-        lastCommentAt = 0L
         previousThumb = null
         synchronized(stateLock) {
             recentComments.clear()
@@ -399,11 +406,9 @@ class CompanionDanmakuService : Service() {
         return dm.widthPixels to dm.heightPixels
     }
 
-    private fun captureBounds(): Pair<Int, Int> = currentDisplayBounds()
-
     private fun createCaptureResources(): Boolean {
         val mediaProjection = projection ?: return false
-        val (width, height) = captureBounds()
+        val (width, height) = currentDisplayBounds()
         if (width <= 0 || height <= 0) return false
         val densityDpi = resources.displayMetrics.densityDpi
         val newReader = runCatching {
@@ -458,7 +463,7 @@ class CompanionDanmakuService : Service() {
 
     private fun recreateVirtualDisplay() {
         if (!running || projection == null) return
-        val (w, h) = captureBounds()
+        val (w, h) = currentDisplayBounds()
         if (w == lastDisplayWidth && h == lastDisplayHeight) return
         Log.i(TAG, "resize virtual display for new bounds ${w}x$h")
         runCatching { createCaptureResources() }
@@ -728,7 +733,6 @@ class CompanionDanmakuService : Service() {
                 if (chosen != null) {
                     recentComments.addLast(chosen)
                     while (recentComments.size > 8) recentComments.removeFirst()
-                    lastCommentAt = SystemClock.uptimeMillis()
                 } else if (say.isNotBlank()) {
                     shouldLogDuplicate = true
                 } else {
@@ -776,25 +780,77 @@ class CompanionDanmakuService : Service() {
     }
 
     private fun makeThumbLuma(frame: Bitmap): IntArray {
-        val thumb = Bitmap.createScaledBitmap(frame, THUMB_SIZE, THUMB_SIZE, true)
-        val pixels = IntArray(THUMB_SIZE * THUMB_SIZE)
-        thumb.getPixels(pixels, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE)
-        if (thumb !== frame) thumb.recycle()
-        return pixels.map { p ->
-            // MOD r18.3: 自身弹幕已在 maskOwnDanmaku 中抹掉，不再粗暴屏蔽顶部 45%，
-            // 让画面中上部的场景变化也能触发采样
-            (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
-        }.toIntArray()
+        val w = frame.width
+        val h = frame.height
+        val out = currentThumb
+        if (w <= 0 || h <= 0) {
+            out.fill(0)
+            return out
+        }
+        if (thumbRowPixels.size != w) {
+            thumbRowPixels = IntArray(w)
+            thumbColMap = IntArray(w) { x ->
+                ((x.toLong() * THUMB_SIZE) / w).toInt().coerceIn(0, THUMB_SIZE - 1)
+            }
+        }
+        val row = thumbRowPixels
+        val colMap = thumbColMap
+        val rSum = thumbColR
+        val gSum = thumbColG
+        val bSum = thumbColB
+        val count = thumbColCount
+        // r18.3: 自身弹幕已在 maskOwnDanmaku 中抹掉，不再粗暴屏蔽顶部 45%，
+        // 让画面中上部的场景变化也能触发采样。
+        // r18.4: 直接对原帧做 16x16 网格采样（每格取 3 行、整行一次 getPixels），
+        // 结果与原 createScaledBitmap(16,16,filter=true) 的平均亮度近似；全程复用缓冲。
+        for (ty in 0 until THUMB_SIZE) {
+            rSum.fill(0)
+            gSum.fill(0)
+            bSum.fill(0)
+            count.fill(0)
+            val y0 = (ty.toLong() * h / THUMB_SIZE).toInt().coerceIn(0, h - 1)
+            val y1 = (((ty + 1).toLong() * h + THUMB_SIZE - 1) / THUMB_SIZE)
+                .toInt().coerceIn(y0 + 1, h)
+            for (sample in 0 until 3) {
+                val sy = when (sample) {
+                    0 -> y0
+                    1 -> (y0 + y1 - 1) / 2
+                    else -> y1 - 1
+                }
+                frame.getPixels(row, 0, w, 0, sy, w, 1)
+                for (x in 0 until w) {
+                    val tx = colMap[x]
+                    val p = row[x]
+                    rSum[tx] += (p shr 16) and 0xFF
+                    gSum[tx] += (p shr 8) and 0xFF
+                    bSum[tx] += p and 0xFF
+                    count[tx]++
+                }
+            }
+            val base = ty * THUMB_SIZE
+            for (tx in 0 until THUMB_SIZE) {
+                val c = count[tx].coerceAtLeast(1)
+                val r = rSum[tx] / c
+                val g = gSum[tx] / c
+                val b = bSum[tx] / c
+                out[base + tx] = (r * 77 + g * 150 + b * 29) shr 8
+            }
+        }
+        return out
     }
 
     private fun computeDiff(thumb: IntArray): Float {
         val previous = previousThumb
-        previousThumb = thumb
-        if (previous == null || previous.size != thumb.size) return 255f
+        if (previous == null || previous.size != thumb.size) {
+            previousThumb = thumb.copyOf()
+            return 255f
+        }
         var sum = 0
         for (i in thumb.indices) {
             sum += kotlin.math.abs(thumb[i] - previous[i])
         }
+        // thumb 是复用的 currentThumb，必须把像素拷进独立的 previousThumb 再返回
+        System.arraycopy(thumb, 0, previous, 0, thumb.size)
         return sum.toFloat() / thumb.size
     }
 
@@ -997,9 +1053,9 @@ class CompanionDanmakuService : Service() {
             frame
         }
         return try {
-            val out = ByteArrayOutputStream()
-            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)) return null
-            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            jpegOut.reset()
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 82, jpegOut)) return null
+            val encoded = Base64.encodeToString(jpegOut.toByteArray(), Base64.NO_WRAP)
             "data:image/jpeg;base64,$encoded"
         } finally {
             if (bmp !== frame && !bmp.isRecycled) bmp.recycle()
