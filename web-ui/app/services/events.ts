@@ -1,4 +1,4 @@
-import { sse } from "~/services/api";
+import { ApiError, sse } from "~/services/api";
 
 /**
  * Multiplexed SSE client for `/api/events`.
@@ -16,12 +16,17 @@ export const EVENT_FOLDERS = "folders";
 
 type EventListener = (data: unknown) => void;
 
-const RECONNECT_DELAY_MS = 1000;
+// MOD r25.3 (W3 / F-RWEB-22)：401 之后不再每秒重连（原来会反复派发「需要登录」把登录框清空），
+// 登录成功后页面会整页 reload，重新建立连接；其余断线按指数退避重连。
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 15000;
 
 const listeners = new Map<string, Set<EventListener>>();
 let abortController: AbortController | null = null;
 let running = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let lastErrorCode: number | null = null;
 
 function hasListeners(): boolean {
   for (const set of listeners.values()) {
@@ -44,15 +49,21 @@ function dispatch(event: string, data: unknown) {
 
 function scheduleReconnect() {
   if (reconnectTimer !== null) return;
+  const delay = Math.min(
+    RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt,
+    RECONNECT_MAX_DELAY_MS,
+  );
+  reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startConnection();
-  }, RECONNECT_DELAY_MS);
+  }, delay);
 }
 
 function startConnection() {
   if (running || !hasListeners()) return;
   running = true;
+  lastErrorCode = null;
 
   const controller = new AbortController();
   abortController = controller;
@@ -60,10 +71,14 @@ function startConnection() {
   void sse<unknown>(
     "events",
     {
+      onOpen: () => {
+        reconnectAttempt = 0;
+      },
       onMessage: ({ event, data }) => {
         dispatch(event, data);
       },
       onError: (error) => {
+        lastErrorCode = error instanceof ApiError ? error.code : null;
         console.error("Events SSE error:", error);
       },
       onClose: () => {
@@ -72,7 +87,9 @@ function startConnection() {
           abortController = null;
         }
         // Reconnect on unexpected drop while listeners remain; skip intentional aborts.
-        if (!controller.signal.aborted && hasListeners()) {
+        // 401 表示需要重新登录：等用户登录（页面 reload）后再连，不再自动重试。
+        const authFailed = lastErrorCode === 401;
+        if (!controller.signal.aborted && hasListeners() && !authFailed) {
           scheduleReconnect();
         }
       },
@@ -90,6 +107,7 @@ function stopIfIdle() {
   abortController?.abort();
   abortController = null;
   running = false;
+  reconnectAttempt = 0;
 }
 
 /**

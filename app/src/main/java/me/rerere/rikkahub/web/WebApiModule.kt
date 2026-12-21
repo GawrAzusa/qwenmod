@@ -19,6 +19,7 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
@@ -210,6 +211,10 @@ private fun Application.installWebHostGuard() {
 private object WebHostAllowList {
     private val fixedHosts = setOf("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
+    // MOD r25.3 (W1)：设置页展示的 mDNS 地址是 http://rikkahub.local:<port>（NsdServiceRegistrar
+    // 注册名 rikkahub，冲突时改叫 rikkahub-<n>），r25 的白名单只认 IP 和 localhost，导致该地址 403。
+    private val mdnsHostPattern = Regex("^rikkahub(-\\d+)?\\.local$")
+
     @Volatile
     private var cachedLocalAddresses: Set<String> = emptySet()
 
@@ -221,10 +226,11 @@ private object WebHostAllowList {
         val host = normalizeHost(hostHeader)
         if (host.isBlank()) return false
         if (host in fixedHosts) return true
+        if (mdnsHostPattern.matches(host)) return true
         return host in localAddresses()
     }
 
-    /** 去掉端口与 IPv6 方括号，返回小写主机名 */
+    /** 去掉端口与 IPv6 方括号，返回小写主机名；IPv6 统一成 InetAddress 的规范写法 */
     private fun normalizeHost(hostHeader: String): String {
         var host = hostHeader.trim().lowercase()
         if (host.startsWith("[")) {
@@ -233,7 +239,17 @@ private object WebHostAllowList {
         } else if (host.count { it == ':' } == 1) {
             host = host.substringBefore(':')
         }
-        return host
+        return canonicalizeIpv6(host)
+    }
+
+    // MOD r25.3 (W5)：Host 头里的 IPv6 是压缩写法（[fe80::1]），网卡取到的 hostAddress 可能是
+    // 展开写法，字面比较会误 403。两边都过一遍 InetAddress.hostAddress，统一成同一种文本形式。
+    private fun canonicalizeIpv6(host: String): String {
+        if (!host.contains(':')) return host
+        val bare = host.substringBefore('%')
+        return runCatching {
+            InetAddress.getByName(bare).hostAddress?.substringBefore('%')?.lowercase() ?: bare
+        }.getOrDefault(bare)
     }
 
     private fun localAddresses(): Set<String> {
@@ -243,7 +259,10 @@ private object WebHostAllowList {
             NetworkInterface.getNetworkInterfaces().toList()
                 .filter { it.isUp && !it.isLoopback }
                 .flatMap { nic -> nic.inetAddresses.toList() }
-                .mapNotNull { addr -> addr.hostAddress?.substringBefore('%')?.lowercase() }
+                .mapNotNull { addr ->
+                    val raw = addr.hostAddress?.substringBefore('%')?.lowercase() ?: return@mapNotNull null
+                    canonicalizeIpv6(raw)
+                }
                 .toSet()
         }.getOrDefault(emptySet())
         cachedLocalAddresses = addresses

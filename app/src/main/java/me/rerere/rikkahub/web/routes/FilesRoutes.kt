@@ -3,8 +3,10 @@ package me.rerere.rikkahub.web.routes
 import android.content.Context
 import androidx.core.net.toUri
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -16,6 +18,9 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URLEncoder
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
@@ -23,8 +28,6 @@ import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkahub.web.dto.UploadedFileDto
-import java.io.ByteArrayOutputStream
-import java.io.File
 
 private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
 
@@ -110,8 +113,9 @@ fun Route.filesRoutes(
                 throw NotFoundException("File not found on disk")
             }
 
-            call.response.header("Content-Type", entity.mimeType)
-            call.respondFile(file)
+            // MOD r25.3 (W2)：原来直接回写 entity.mimeType 并内联返回，上传的 html/svg 会成为
+            // 同源页面。上传时的 mime 由客户端 multipart 头决定，不可信，这里和 /path 共用降级逻辑。
+            call.respondInlineOrDownload(file, entity.mimeType, entity.displayName)
         }
 
         // GET /api/files/path/{...} - Get file by relative path
@@ -127,9 +131,23 @@ fun Route.filesRoutes(
             val filesDir = context.filesDir
             val file = File(filesDir, relativePath)
 
-            // Ensure the file is within the app's files directory
-            if (!file.canonicalPath.startsWith(filesDir.canonicalPath)) {
+            // Ensure the file is within the app's files directory（按 canonical 路径算相对路径，
+            // 软链指向 filesDir 内其他目录时也能被下面的目录白名单拦住）
+            val canonicalRelative = runCatching {
+                file.canonicalFile.relativeTo(filesDir.canonicalFile).invariantSeparatorsPath
+            }.getOrNull()
+            if (canonicalRelative.isNullOrEmpty() || canonicalRelative == ".." ||
+                canonicalRelative.startsWith("../") || canonicalRelative.startsWith("/")
+            ) {
                 throw BadRequestException("Invalid file path")
+            }
+
+            // MOD r25.3 (W4)：filesDir 下还有 datastore/settings.preferences_pb（明文 API Key、
+            // Web 访问密码）、databases 等目录，文件接口只该开放聊天附件所在的托管目录，
+            // 或能在 managed_files 表里查到的文件；其余一律按不存在处理。
+            val managed = filesManager.getByRelativePath(canonicalRelative)
+            if (managed == null && canonicalRelative.substringBefore('/') !in WEB_SERVABLE_FOLDERS) {
+                throw NotFoundException("File not found")
             }
 
             if (!file.exists() || !file.isFile) {
@@ -137,7 +155,7 @@ fun Route.filesRoutes(
             }
 
             // Use managed file MIME type first because on-disk file names are UUID-only.
-            val managedFileMime = filesManager.getByRelativePath(relativePath)?.mimeType
+            val managedFileMime = managed?.mimeType
             val contentType = if (!managedFileMime.isNullOrBlank()) {
                 managedFileMime
             } else {
@@ -169,28 +187,56 @@ fun Route.filesRoutes(
                 }
             }
 
-            // MOD r25 (F-RWEB-3)：原来按扩展名把 html/svg 当同源页面返回，用户点开一个
-            // HTML 附件就能在本服务来源下执行脚本、读走 localStorage 里的 JWT。
-            // 这里把可执行的文本类一律降级为附件下载（octet-stream + attachment），
-            // 只对图片/音视频/PDF 保留内联展示。
-            val executableContentTypes = setOf(
-                "text/html", "application/xhtml+xml", "image/svg+xml",
-                "text/xml", "application/xml", "text/css",
-                "text/javascript", "application/javascript", "application/ecmascript",
-            )
-            val normalizedContentType = contentType.substringBefore(';').trim().lowercase()
-            if (normalizedContentType in executableContentTypes) {
-                call.response.header("Content-Type", ContentType.Application.OctetStream.toString())
-                call.response.header(
-                    "Content-Disposition",
-                    "attachment; filename=\"${file.name.replace("\"", "")}\""
-                )
-            } else {
-                call.response.header("Content-Type", contentType)
-            }
-            call.respondFile(file)
+            call.respondInlineOrDownload(file, contentType, managed?.displayName ?: file.name)
         }
     }
+}
+
+// MOD r25.3 (W4)：/api/files/path 只开放这些聊天附件目录（与 FilesManager.DELETABLE_CHAT_FOLDERS 一致）
+private val WEB_SERVABLE_FOLDERS = setOf(
+    "upload",
+    "images",
+    "tool_outputs",
+    "media_creation",
+    "chat_drafts",
+)
+
+// MOD r25.3 (W2)：可执行的文本类一律降级为附件下载（octet-stream + attachment），
+// 只对图片/音视频/PDF 保留内联展示。/api/files/id 与 /api/files/path 共用。
+private val EXECUTABLE_CONTENT_TYPES = setOf(
+    "text/html", "application/xhtml+xml", "image/svg+xml",
+    "text/xml", "application/xml", "text/css",
+    "text/javascript", "application/javascript", "application/ecmascript",
+)
+
+private suspend fun ApplicationCall.respondInlineOrDownload(
+    file: File,
+    contentType: String,
+    downloadName: String,
+) {
+    val normalizedContentType = contentType.substringBefore(';').trim().lowercase()
+    if (normalizedContentType in EXECUTABLE_CONTENT_TYPES) {
+        response.header(HttpHeaders.ContentType, ContentType.Application.OctetStream.toString())
+        response.header(HttpHeaders.ContentDisposition, buildAttachmentContentDisposition(downloadName))
+    } else {
+        response.header(HttpHeaders.ContentType, contentType)
+    }
+    respondFile(file)
+}
+
+/** Content-Disposition: attachment，带 ASCII 回退名和 RFC 5987 的 UTF-8 文件名 */
+private fun buildAttachmentContentDisposition(rawName: String): String {
+    val name = rawName
+        .replace(Regex("[\\u0000-\\u001F\\u007F\"]"), "")
+        .trim()
+        .ifBlank { "file" }
+    val asciiFallback = buildString {
+        for (ch in name) {
+            if (ch.code in 0x20..0x7E && ch != '\\' && ch != '"') append(ch) else append('_')
+        }
+    }.ifBlank { "file" }
+    val encoded = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+    return "attachment; filename=\"$asciiFallback\"; filename*=UTF-8''$encoded"
 }
 
 // GET /api/assets/{...} - Get file from app assets
