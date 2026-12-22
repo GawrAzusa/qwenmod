@@ -441,11 +441,13 @@ class WakeSessionDriverTest {
         for (close in listOf(false, true)) {
             val turn = pauseForApproval()
             if (close) turn.driver.onHide() else turn.driver.stopGeneration()
-            runCurrent()
             assertTrue(turn.handle.completion.isCancelled)
-            assertTrue(turn.driver.state.value.pendingTools.isEmpty())
+            // A tap can arrive before the overlay collects the updated conversation.
             turn.driver.approve("tool", true)
+            turn.driver.approve("tool", false)
+            assertNull(turn.session.getJob())
             runCurrent()
+            assertTrue(turn.driver.state.value.pendingTools.isEmpty())
             assertNull(turn.session.getJob())
             assertTrue(turn.globalPlayback.replayCache.isEmpty())
         }

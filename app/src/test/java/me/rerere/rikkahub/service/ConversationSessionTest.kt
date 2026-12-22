@@ -665,6 +665,73 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `late approval after stop cannot revive a checkpoint reply while its save is suspended`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val store = FakeConversationStore()
+        val (session, handle) = pauseDuringCheckpointSave(save, store)
+        val publisher = checkNotNull(session.getJob())
+        var resumed = false
+
+        handle.cancel()
+        approve(session, "second") {
+            resumed = true
+            TurnResult.Finished(AgentFinishReason.Completed)
+        }
+        val jobAfterApproval = session.getJob()
+        val cancelledBeforeSave = handle.completion.isCancelled
+        val pendingBeforeSave = session.state.value.pendingToolCalls
+        save.complete(Unit)
+        runCurrent()
+
+        assertFalse(resumed)
+        assertSame(publisher, jobAfterApproval)
+        assertTrue(cancelledBeforeSave)
+        assertTrue(pendingBeforeSave.isEmpty())
+        assertTrue(handle.completion.isCancelled)
+        assertNull(session.assistantTurn)
+        assertTrue(session.canStartNextTurn)
+        val saved = checkNotNull(store.persisted).currentMessages.last().getTools().single()
+        assertEquals("second", saved.toolCallId)
+        assertFalse(saved.isPending)
+        assertTrue((saved.output.single() as UIMessagePart.Text).text.contains("cancelled"))
+        session.checkVoiceAdmission { "next turn blocked: $it" }
+        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next"))) {}
+        assertEquals(next.turnId, (session.inbox.takeNext() as InboxTurn.Message).message.id)
+    }
+
+    @Test
+    fun `cancelled checkpoint publisher rejects an approval even before job completion`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, handle) = pauseDuringCheckpointSave(save)
+        val publisher = checkNotNull(session.getJob())
+        publisher.cancel()
+        approve(session, "second") { error("cancelled publisher must not resume") }
+        assertSame(publisher, session.getJob())
+        save.complete(Unit)
+        runCurrent()
+        assertTrue(handle.completion.isCancelled)
+        assertTrue(session.canStartNextTurn)
+    }
+
+    @Test
+    fun `withdrawing an unstarted approval keeps the cancelled publisher in its slot until saved`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, handle) = pauseDuringCheckpointSave(save)
+        val publisher = checkNotNull(session.getJob())
+        approve(session, "second") { error("withdrawn approval must not run") }
+        handle.cancel()
+        runCurrent()
+        assertTrue(handle.completion.isCancelled)
+        assertTrue(publisher.isCancelled)
+        assertSame(publisher, session.getJob())
+        assertFalse(session.canStartNextTurn)
+        save.complete(Unit)
+        runCurrent()
+        assertNull(session.assistantTurn)
+        assertTrue(session.canStartNextTurn)
+    }
+
+    @Test
     fun `early approval of checkpoint reply waits for its save and continues the same voice turn`() = runTest {
         val save = CompletableDeferred<Unit>()
         val (session, handle) = pauseDuringCheckpointSave(save)
@@ -709,6 +776,8 @@ class ConversationSessionTest {
         assertNull(session.getJob())
         assertEquals(alternate, session.state.value.currentMessages.last())
         assertEquals("first", session.state.value.pendingToolCalls.single().toolCallId)
+        val withdrawn = session.state.value.messageNodes.last().messages.first()
+        assertFalse(withdrawn.getTools().single().isPending)
     }
 
     @Test

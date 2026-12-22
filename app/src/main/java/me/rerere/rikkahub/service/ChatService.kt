@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -174,17 +175,25 @@ internal fun ConversationSession.launchToolApproval(
     val owner = assistantTurn
     val replyId = owner?.let { bindAssistantApproval(it, toolCallId) ?: return@synchronized }
     val cancelOnStop = sharesCancellationWith(owner)
-    val hasOtherPendingTools = state.value.pendingToolCalls.any { it.toolCallId != toolCallId }
+    val pending = state.value.pendingToolCalls
+    if (isInitialized && pending.none { it.toolCallId == toolCallId }) return@synchronized
+    val hasOtherPendingTools = pending.any { it.toolCallId != toolCallId }
     val job = createJob(!hasOtherPendingTools) {
         try {
             afterPreviousGeneration(previous, cancelOnStop) {
+                // join() alone also succeeds when the publisher was cancelled after binding.
+                if (owner != null && cancelOnStop && previous?.isCancelled == true) {
+                    throw CancellationException("Assistant reply publisher cancelled")
+                }
                 initialize()
                 val updated = tryUpdate { current ->
                     if (owner == null) return@tryUpdate current.withToolApproval(toolCallId, decision)
-                    if (assistantTurn !== owner || owner.reply?.isActive != true) return@tryUpdate null
+                    if (bindAssistantApproval(owner, toolCallId) != replyId) return@tryUpdate null
                     current.editApprovalReply(checkNotNull(replyId)) { it.withToolApproval(toolCallId, decision) }
                 } ?: return@afterPreviousGeneration
                 flush()
+                currentCoroutineContext().ensureActive()
+                if (owner != null && !canResumeAssistantTurn(owner)) return@afterPreviousGeneration
                 if (!updated.isAwaitingToolApproval) {
                     deliverTurnResult(owner, continueTurn(), generationDone)
                 } else if (owner == null) {
