@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -904,6 +905,7 @@ class ChatService(
      */
     private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
         val conversationId = session.id
+        val generationJob = currentCoroutineContext().job
         // MOD r18: 新一轮开始前清掉上一轮遗留的语音气泡标记
         me.rerere.rikkahub.data.ai.tools.local.VoiceMessageRequests.clear(conversationId)
         // 先清理上一轮状态；确定历史后，仅为真正的续写恢复消息 ID。
@@ -975,8 +977,7 @@ class ChatService(
                     suspend fun applyMessageUpdate(message: UIMessage) {
                         // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
                         session.processingStatus.value = null
-                        session.update { it.upsertMessage(replyNodeId, message) }
-                        session.replyMessageId.value = message.id
+                        session.publishReply(generationJob, replyNodeId, message)
                         // 通知等边缘副作用由 ChatNotificationManager 消费；
                         // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
                         appEventBus.tryEmit(

@@ -8,9 +8,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
@@ -18,11 +20,13 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -572,9 +576,11 @@ class ConversationSessionTest {
         ),
     )
 
-    private suspend fun TestScope.pauseForApproval(): Pair<ConversationSession, VoiceTurnHandle> {
+    private suspend fun TestScope.pauseForApproval(
+        store: FakeConversationStore = FakeConversationStore(),
+    ): Pair<ConversationSession, VoiceTurnHandle> {
         val initial = Conversation.ofId(Uuid.random())
-        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        val session = ConversationSession(initial.id, initial, backgroundScope, store, {})
         session.initialize(load = { initial })
         val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question"))) { error("already dispatched") }
         val queued = (session.inbox.takeNext() as InboxTurn.Message).message
@@ -583,10 +589,101 @@ class ConversationSessionTest {
         val user = UIMessage.user("question").copy(id = handle.turnId)
         val generation = CompletableDeferred<Unit>()
         session.setJob(generation, message = queued)
-        session.replyMessageId.value = reply.id
-        session.update { it.updateCurrentMessages(listOf(user, reply)) }
+        session.update { it.updateCurrentMessages(listOf(user)) }
+        session.publishReply(generation, Uuid.random(), reply)
         generation.complete(Unit)
         return session to handle
+    }
+
+    private fun TestScope.approve(session: ConversationSession, toolId: String, resume: suspend () -> TurnResult) {
+        session.launchToolApproval(
+            toolId, ToolApprovalState.Approved, MutableSharedFlow(),
+            createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
+            initialize = { check(session.isInitialized) },
+            continueTurn = resume,
+            onFailure = { throw it },
+        )
+    }
+
+    private suspend fun TestScope.pauseDuringCheckpointSave(
+        save: CompletableDeferred<Unit>,
+        store: FakeConversationStore = FakeConversationStore(),
+    ): Pair<ConversationSession, VoiceTurnHandle> {
+        val (session, handle) = pauseForApproval(store)
+        val saving = CompletableDeferred<Unit>()
+        approve(session, "first") {
+            val node = session.state.value.messageNodes.last()
+            val first = node.currentMessage.getTools().single()
+            assertEquals(ToolApprovalState.Approved, first.approvalState)
+            val executed = first.copy(output = listOf(UIMessagePart.Text("result")))
+            val job = currentCoroutineContext().job
+            session.publishReply(job, node.id, node.currentMessage.copy(parts = listOf(executed)))
+            session.update { checkNotNull(it.insertContextCheckpoint(node.id, "summary")) }
+            session.replyMessageId.value = null
+            val second = first.copy(toolCallId = "second", approvalState = ToolApprovalState.Pending)
+            val reply = UIMessage.assistant("").copy(parts = listOf(second))
+            session.publishReply(job, Uuid.random(), reply)
+            store.beforeWrite = {
+                saving.complete(Unit)
+                save.await()
+            }
+            session.finishGeneration()
+            TurnResult.Finished(AgentFinishReason.AwaitingApproval(setOf("second")))
+        }
+        runCurrent()
+        assertTrue(saving.isCompleted)
+        assertTrue(session.state.value.currentMessages.dropLast(1).last().isContextCheckpoint)
+        assertEquals("second", session.state.value.pendingToolCalls.single().toolCallId)
+        assertSame(handle.completion, session.assistantTurn?.reply)
+        return session to handle
+    }
+
+    @Test
+    fun `interrupt during checkpoint reply save cancels only the owned tool and admits the next voice turn`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val store = FakeConversationStore()
+        val (session, handle) = pauseDuringCheckpointSave(save, store)
+        val node = session.state.value.messageNodes.last()
+        val alternate = node.currentMessage.copy(id = Uuid.random())
+        session.update {
+            it.copy(messageNodes = it.messageNodes.dropLast(1) + node.copy(messages = node.messages + alternate))
+        }
+
+        handle.cancel()
+        save.complete(Unit)
+        runCurrent()
+        assertTrue(handle.completion.isCancelled)
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        val saved = checkNotNull(store.persisted).messageNodes.last()
+        assertEquals(session.state.value.messageNodes.last(), saved)
+        val output = saved.currentMessage.getTools().single().output.single() as UIMessagePart.Text
+        assertTrue(output.text.contains("cancelled"))
+        assertEquals(alternate, saved.messages.last())
+        session.checkVoiceAdmission { "next turn blocked: $it" }
+        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next"))) {}
+        assertEquals(next.turnId, (session.inbox.takeNext() as InboxTurn.Message).message.id)
+    }
+
+    @Test
+    fun `early approval of checkpoint reply waits for its save and continues the same voice turn`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, handle) = pauseDuringCheckpointSave(save)
+        val previous = checkNotNull(session.getJob())
+        approve(session, "second") {
+            assertSame(handle.completion, session.assistantTurn?.reply)
+            val node = session.state.value.messageNodes.last()
+            assertEquals(ToolApprovalState.Approved, node.currentMessage.getTools().single().approvalState)
+            session.update { it.upsertMessage(node.id, UIMessage.assistant("done").copy(id = node.currentMessage.id)) }
+            TurnResult.Finished(AgentFinishReason.Completed)
+        }
+        runCurrent()
+        assertTrue(checkNotNull(session.getJob()) !== previous)
+        assertEquals("second", session.state.value.pendingToolCalls.single().toolCallId)
+        save.complete(Unit)
+        runCurrent()
+        assertTrue(handle.completion.isCompleted)
+        assertEquals("done", handle.completion.await())
+        assertNull(session.assistantTurn)
     }
 
     @Test
@@ -594,13 +691,7 @@ class ConversationSessionTest {
         val (session, handle) = pauseForApproval()
         val compression = CompletableDeferred<Unit>()
         session.setJob(compression, activity = SessionActivity.Compressing)
-        session.launchToolApproval(
-            "first", ToolApprovalState.Approved, MutableSharedFlow(),
-            createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
-            initialize = { check(session.isInitialized) },
-            continueTurn = { error("withdrawn approval must not run") },
-            onFailure = { throw it },
-        )
+        approve(session, "first") { error("withdrawn approval must not run") }
         val approval = checkNotNull(session.getJob())
         assertTrue(approval !== compression && approval.isActive)
         // Switch before the waiter even enters its body. The same tool ID is not the same reply.

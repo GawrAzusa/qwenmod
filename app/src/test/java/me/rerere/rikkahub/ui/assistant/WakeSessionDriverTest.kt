@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -225,8 +226,8 @@ class WakeSessionDriverTest {
                 val job = scope.launch(start = CoroutineStart.LAZY) {
                     session.initialize(load = { initial })
                     val user = UIMessage.user("question").copy(id = queued.id, parts = queued.parts)
-                    session.replyMessageId.value = reply.id
-                    session.update { it.updateCurrentMessages(listOf(user, reply)) }
+                    session.update { it.updateCurrentMessages(listOf(user)) }
+                    session.publishReply(coroutineContext.job, Uuid.random(), reply)
                     session.deliverTurnResult(
                         queued, TurnResult.Finished(AgentFinishReason.AwaitingApproval(setOf("tool"))), globalPlayback,
                     )
