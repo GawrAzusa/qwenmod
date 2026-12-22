@@ -1,0 +1,197 @@
+package me.rerere.rikkahub.assistant
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Bitmap
+import androidx.core.net.toUri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.phoneuse.PhoneScreen
+import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import java.io.ByteArrayOutputStream
+
+/** The host hides the card, runs capture and restores the card in finally. */
+typealias HideAssistantOverlay = suspend (suspend () -> ByteArray?) -> ByteArray?
+
+enum class ScreenCaptureStatus { IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED }
+
+data class AssistantScreenPayload(val part: UIMessagePart) {
+    init { require(part is UIMessagePart.Image || part is UIMessagePart.Text) }
+}
+
+data class AttachedScreenSnapshot(val payload: AssistantScreenPayload) {
+    val thumbnailUri: String? get() = (payload.part as? UIMessagePart.Image)?.url
+    val isTextFallback: Boolean get() = payload.part is UIMessagePart.Text
+}
+
+internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: (String) -> Unit) {
+    constructor(files: FilesManager) : this(
+        save = { jpeg ->
+            withContext(Dispatchers.IO) {
+                files.createChatFilesByByteArrays(listOf(jpeg), "assistant_screen.jpg", "image/jpeg").single().toString()
+            }
+        },
+        delete = { files.deleteChatFiles(listOf(it.toUri())) },
+    )
+
+    // Keep ownership of a newly written file even when the caller is cancelled during I/O.
+    suspend fun persist(jpeg: ByteArray, current: () -> Boolean): AssistantScreenPayload? {
+        val uri = withContext(NonCancellable) { save(jpeg) }
+        try {
+            currentCoroutineContext().ensureActive()
+            if (current()) return AssistantScreenPayload(UIMessagePart.Image(url = uri))
+        } catch (cancelled: CancellationException) {
+            delete(uri)
+            throw cancelled
+        }
+        delete(uri)
+        return null
+    }
+}
+
+internal class AccessibleScreen(val pixels: suspend () -> ByteArray, val text: suspend () -> String)
+
+/** One instance per assistant wake. Call clear on dismissal to drop any unsubmitted image. */
+class AssistantScreenContextManager internal constructor(
+    private val store: ScreenStore,
+    private val accessible: () -> AccessibleScreen?,
+) {
+    constructor(phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(ScreenStore(filesManager), {
+        phoneUseManager.controller.value?.let { controller ->
+            AccessibleScreen(
+                pixels = { controller.screenshot(maxSide = 1600) },
+                text = { controller.captureScreen().assistantText() },
+            )
+        }
+    })
+
+    private val attachment = MutableStateFlow<AttachedScreenSnapshot?>(null)
+    val attachedScreen = attachment.asStateFlow()
+    private val captureStatus = MutableStateFlow(ScreenCaptureStatus.IDLE)
+    val status = captureStatus.asStateFlow()
+    private var systemSource: (suspend () -> ByteArray?)? = null
+    private var revision = 0L
+
+    fun setSystemAssistScreenshot(bitmap: Bitmap?) {
+        systemSource = null
+        if (bitmap != null) setSystemSource { withContext(Dispatchers.Default) { bitmap.assistantJpeg() } }
+    }
+
+    internal fun setSystemSource(source: suspend () -> ByteArray?) { systemSource = source }
+
+    fun clear() {
+        revision++
+        systemSource = null
+        val old = attachment.value
+        attachment.value = null
+        captureStatus.value = ScreenCaptureStatus.IDLE
+        old?.thumbnailUri?.let(store.delete)
+    }
+
+    suspend fun retake(hideOverlayDuringCapture: HideAssistantOverlay) =
+        captureSingleScreen(hideOverlayDuringCapture, forceFresh = true)
+
+    suspend fun captureSingleScreen(
+        hideOverlayDuringCapture: HideAssistantOverlay,
+        forceFresh: Boolean = false,
+    ): ScreenCaptureStatus {
+        val source = systemSource.takeUnless { forceFresh }
+        clear()
+        val request = revision
+        captureStatus.value = ScreenCaptureStatus.CAPTURING
+        fun finish(result: ScreenCaptureStatus): ScreenCaptureStatus {
+            if (request == revision) captureStatus.value = result
+            return captureStatus.value
+        }
+        suspend fun attach(jpeg: ByteArray?): Boolean {
+            if (jpeg == null || jpeg.isEmpty() || request != revision) return false
+            val payload = store.persist(jpeg) { request == revision } ?: return false
+            attachment.value = AttachedScreenSnapshot(payload)
+            return true
+        }
+        try {
+            if (source != null && attempt { attach(source()) } == true) return finish(ScreenCaptureStatus.ATTACHED)
+            if (request != revision) return status.value
+            val screen = accessible() ?: return finish(ScreenCaptureStatus.NO_PERMISSION)
+            val bytes = try {
+                hideOverlayDuringCapture {
+                    delay(60)
+                    if (request == revision) screen.pixels() else null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // PhoneUseAccessibilityService wraps the platform callback code in this message.
+                when (e.message) {
+                    "Screenshot failed (code ${AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW})." ->
+                        return finish(ScreenCaptureStatus.PROTECTED_SCREEN)
+                    "Screenshot failed (code ${AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS})." ->
+                        return finish(ScreenCaptureStatus.NO_PERMISSION)
+                }
+                if (e is SecurityException) return finish(ScreenCaptureStatus.NO_PERMISSION)
+                null
+            }
+            if (attempt { attach(bytes) } == true) return finish(ScreenCaptureStatus.ATTACHED)
+            if (request != revision) return status.value
+            val text = attempt { screen.text() }?.trim().orEmpty()
+            if (request != revision) return status.value
+            if (text.isEmpty()) return finish(ScreenCaptureStatus.CAPTURE_FAILED)
+            val part = UIMessagePart.Text("[屏幕内容，仅作参考]\n$text")
+            attachment.value = AttachedScreenSnapshot(AssistantScreenPayload(part))
+            return finish(ScreenCaptureStatus.ATTACHED)
+        } catch (e: CancellationException) {
+            finish(ScreenCaptureStatus.IDLE)
+            throw e
+        }
+    }
+
+    /** A submitted URI now belongs to ChatService; never delete it on the next clear. */
+    suspend fun providePayloadForTurn(share: AssistantScreenShareController? = null): AssistantScreenPayload? {
+        val single = attachment.value ?: return share?.providePayloadForTurn()
+        attachment.value = null
+        captureStatus.value = ScreenCaptureStatus.IDLE
+        return single.payload
+    }
+}
+
+private suspend fun <T> attempt(block: suspend () -> T): T? = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null // Retry the next independent source, never a consent dialog.
+}
+
+internal fun PhoneScreen.assistantText(): String {
+    val labels = elements.asSequence().filterNot { it.password || it.inputType == "password" }
+        .map { it.label.trim().take(240) }.filter { it.isNotEmpty() }.distinct().take(80).joinToString("\n")
+    if (labels.isEmpty()) return ""
+    return listOfNotNull(appLabel ?: packageName, labels).joinToString("\n").take(4000)
+}
+
+internal fun Bitmap.assistantJpeg(): ByteArray? {
+    if (isRecycled) return null
+    val source = if (config == Bitmap.Config.HARDWARE) copy(Bitmap.Config.ARGB_8888, false) ?: return null else this
+    try {
+        val ratio = 1600f / maxOf(width, height)
+        val scaled = if (ratio >= 1f) source else Bitmap.createScaledBitmap(
+            source, (width * ratio).toInt().coerceAtLeast(1), (height * ratio).toInt().coerceAtLeast(1), true,
+        )
+        try {
+            val out = ByteArrayOutputStream()
+            return if (scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)) out.toByteArray() else null
+        } finally {
+            if (scaled !== source) scaled.recycle()
+        }
+    } finally {
+        if (source !== this) source.recycle()
+    }
+}
