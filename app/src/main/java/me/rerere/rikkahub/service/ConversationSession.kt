@@ -111,6 +111,12 @@ class ConversationSession(
         val updated = transform(_state.value) ?: return null
         require(updated.id == id)
         _state.value = updated
+        val waiting = awaitingAssistantTurn
+        if (waiting != null && !updated.hasPendingApprovalFor(waiting.id)) {
+            // The new branch may have tools of its own. Only withdraw the old waiter.
+            assistantTurn = null
+            waiting.reply?.cancel()
+        }
         return updated
     }
 
@@ -242,10 +248,23 @@ class ConversationSession(
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     private var activeTurnId: Uuid? = null
-    // The job slot is empty between an approval request and its decision; ownership is not.
+
     @Volatile
     internal var assistantTurn: QueuedMessage? = null
         private set
+
+    // Guarded by the session lock. Approval binds activeTurnId before changing the tool state;
+    // a standalone compression occupies the job slot but never owns the paused turn.
+    private val awaitingAssistantTurn: QueuedMessage?
+        get() = assistantTurn?.takeUnless { it.id == activeTurnId }
+
+    private fun Conversation.hasPendingApprovalFor(turnId: Uuid): Boolean {
+        val replyId = replyMessageId.value
+        return voiceTurnReplies(turnId).any { message ->
+            (replyId == null || message.id == replyId) && message.getTools().any { it.isPending }
+        }
+    }
+
     private val activeJobs = mutableSetOf<Job>()
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
@@ -293,8 +312,11 @@ class ConversationSession(
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
         val owner = message?.takeIf { it.assistantOwned }
-        if (assistantTurn !== owner) assistantTurn?.reply?.cancel()
-        assistantTurn = owner
+        val keepWaiting = activity == SessionActivity.Compressing && awaitingAssistantTurn != null
+        if (!keepWaiting && assistantTurn !== owner) {
+            assistantTurn?.reply?.cancel()
+            assistantTurn = owner
+        }
         activeTurnId = message?.id ?: turnId
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()
@@ -313,7 +335,7 @@ class ConversationSession(
                         when {
                             cause is CancellationException -> cancelAssistantTurn()
                             cause != null -> reply.completeExceptionally(cause)
-                            reply.isActive && !state.value.isAwaitingToolApproval -> reply.complete(null)
+                            reply.isActive && !state.value.hasPendingApprovalFor(owner.id) -> reply.cancel()
                         }
                         if (reply.isCompleted) assistantTurn = null
                     }
@@ -383,7 +405,7 @@ class ConversationSession(
 
     @Synchronized
     fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
-        if (getJob() == null) cancelAssistantTurn()
+        if (getJob() == null || awaitingAssistantTurn != null) cancelAssistantTurn()
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }
@@ -425,6 +447,11 @@ class ConversationSession(
 /** Notices and compression checkpoints use the user role but do not begin a new voice turn. */
 internal val UIMessage.isVoiceTurnInput: Boolean
     get() = role == MessageRole.USER && !isNoticeOnly && !isContextCheckpoint
+
+internal fun Conversation.voiceTurnReplies(turnId: Uuid): Sequence<UIMessage> = currentMessages.asSequence()
+    .dropWhile { it.id != turnId }.drop(1)
+    .takeWhile { !it.isVoiceTurnInput }
+    .filter { it.role == MessageRole.ASSISTANT && !it.isNoticeOnly }
 
 /** Success carries only this item's text; withdrawal returns null and generation failures throw. */
 internal class VoiceTurnHandle(

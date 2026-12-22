@@ -31,9 +31,13 @@ import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenStore
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.deleteMessage
+import me.rerere.rikkahub.data.model.insertContextCheckpoint
+import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
 import me.rerere.rikkahub.service.InboxTurn
+import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.VoiceTurnHandle
 import me.rerere.rikkahub.service.checkVoiceAdmission
@@ -43,6 +47,7 @@ import me.rerere.rikkahub.service.launchToolApproval
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -263,6 +268,84 @@ class WakeSessionDriverTest {
         assertNull(turn.driver.state.value.error)
         assertTrue(turn.globalPlayback.replayCache.isEmpty())
         return turn
+    }
+
+    private fun TestScope.approveAfterCompression(retainSuffix: Boolean): ApprovalTurn {
+        val turn = pauseForApproval()
+        val session = turn.session
+        val compression = CompletableDeferred<Unit>()
+        session.setJob(compression, activity = SessionActivity.Compressing)
+        assertSame(turn.handle.completion, session.assistantTurn?.reply)
+        assertTrue(turn.handle.completion.isActive)
+        if (retainSuffix) {
+            session.update { checkNotNull(it.insertContextCheckpoint(it.messageNodes.first().id, "summary")) }
+            compression.complete(Unit)
+        } else {
+            compression.completeExceptionally(IllegalStateException("compression rejected"))
+        }
+        runCurrent()
+        assertNull(session.getJob())
+        assertSame(turn.handle.completion, session.assistantTurn?.reply)
+        assertTrue(turn.handle.completion.isActive)
+        assertTrue(turn.driver.state.value.awaitingToolApproval)
+        turn.driver.setTtsEnabled(false)
+        turn.driver.approve("tool", true)
+        runCurrent()
+        assertEquals(AssistantPhase.STREAMING, turn.driver.state.value.phase)
+        assertSame(turn.handle.completion, session.assistantTurn?.reply)
+        return turn
+    }
+
+    @Test
+    fun retainedApprovalAfterCompressionKeepsMutedPlaybackLocal() = runTest {
+        val turn = approveAfterCompression(retainSuffix = true)
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertEquals("final answer", turn.handle.completion.await())
+        assertTrue(turn.rig.spoken.isEmpty())
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
+    fun rejectedCompressionLeavesApprovalContinuationInterruptible() = runTest {
+        val turn = approveAfterCompression(retainSuffix = false)
+        val continuation = checkNotNull(turn.session.getJob())
+        turn.driver.stopGeneration()
+        runCurrent()
+        assertTrue(continuation.isCancelled)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertEquals(AssistantPhase.IDLE, turn.driver.state.value.phase)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    private suspend fun TestScope.removeApproval(transform: (Conversation) -> Conversation) {
+        val turn = pauseForApproval()
+        assertTrue(turn.session.inbox.state.value.items.isEmpty())
+        assertEquals(AssistantPhase.THINKING, turn.driver.state.value.phase)
+        turn.session.update(transform)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertNull(turn.session.assistantTurn)
+        turn.session.flush()
+        runCurrent()
+        assertNull(turn.session.getJob())
+        assertEquals(AssistantVoicePhase.IDLE, turn.driver.state.value.voicePhase)
+        assertEquals(AssistantPhase.IDLE, turn.driver.state.value.phase)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
+    fun deletingPendingReplySettlesWakeWithoutAnotherTurn() = runTest {
+        removeApproval { checkNotNull(it.deleteMessage(it.currentMessages.last().id)) }
+    }
+
+    @Test
+    fun switchingAwayFromPendingReplySettlesWakeWithoutAnotherTurn() = runTest {
+        removeApproval { conversation ->
+            val node = conversation.messageNodes.last()
+            val branches = node.copy(messages = node.messages + UIMessage.assistant("alternate"))
+            conversation.copy(messageNodes = conversation.messageNodes.dropLast(1) + branches)
+                .selectBranch(node.id, branches.messages.lastIndex)
+        }
     }
 
     @Test

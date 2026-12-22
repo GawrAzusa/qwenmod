@@ -154,10 +154,7 @@ internal suspend fun ConversationSession.deliverTurnResult(
         return
     }
     reply.completeVoiceReply(checkNotNull(result)) {
-        state.value.currentMessages.asSequence()
-            .dropWhile { it.id != message.id }.drop(1)
-            .takeWhile { !it.isVoiceTurnInput }
-            .filter { it.role == MessageRole.ASSISTANT && !it.isNoticeOnly }
+        state.value.voiceTurnReplies(message.id)
             .joinToString("\n") { it.toText() }.trim()
     }
 }

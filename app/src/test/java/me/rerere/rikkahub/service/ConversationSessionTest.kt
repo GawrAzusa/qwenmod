@@ -17,9 +17,11 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.pendingToolCalls
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -567,6 +569,34 @@ class ConversationSessionTest {
             ),
         ),
     )
+
+    @Test
+    fun `switching to another pending reply during compression only cancels the old waiter`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question"))) { error("already dispatched") }
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val tool = UIMessagePart.Tool("first", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        val reply = UIMessage.assistant("").copy(parts = listOf(tool))
+        val user = UIMessage.user("question").copy(id = handle.turnId)
+        val generation = CompletableDeferred<Unit>()
+        session.setJob(generation, message = queued)
+        session.replyMessageId.value = reply.id
+        session.update { it.updateCurrentMessages(listOf(user, reply)) }
+        generation.complete(Unit)
+
+        val compression = CompletableDeferred<Unit>()
+        session.setJob(compression, activity = SessionActivity.Compressing)
+        assertTrue(handle.completion.isActive)
+        val alternate = UIMessage.assistant("").copy(parts = listOf(tool.copy(toolCallId = "second")))
+        session.update { it.upsertMessage(it.messageNodes.last().id, alternate) }
+        assertTrue(handle.completion.isCancelled)
+        assertNull(session.assistantTurn)
+        assertEquals("second", session.state.value.pendingToolCalls.single().toolCallId)
+        assertTrue(compression.isActive)
+        compression.complete(Unit)
+    }
 
     @Test
     fun `stop does not resume queued approval when predecessor cancels immediately`() = runBlocking {
