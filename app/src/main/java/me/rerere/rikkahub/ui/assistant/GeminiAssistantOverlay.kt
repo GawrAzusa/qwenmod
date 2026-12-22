@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.assistant
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Rect
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
@@ -45,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -64,6 +66,9 @@ import me.rerere.hugeicons.stroke.Mic01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.VolumeHigh
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantVoicePhase
+import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.ui.components.richtext.MaterialMarkdown
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
@@ -83,7 +88,7 @@ internal fun GeminiAssistantOverlay(
     val tts = rememberCustomTtsState()
     val speaking by tts.isSpeaking.collectAsStateWithLifecycle()
     val ttsError by tts.error.collectAsStateWithLifecycle()
-    val hasActivity = state.generating || state.isSharing || state.screenshot != null || state.pendingTools.isNotEmpty()
+    val hasActivity = state.generating || state.isSharing || state.attachedScreen != null || state.pendingTools.isNotEmpty()
     LaunchedEffect(hasActivity) {
         if (hasActivity && panel.mode == AssistantMode.LISTENING_CAPSULE) panel = panel.expand()
     }
@@ -135,7 +140,7 @@ internal fun GeminiAssistantOverlay(
                 .onSizeChanged { panelSize = it }
                 .graphicsLayer(scaleX = 0.88f + 0.12f * bloom, scaleY = 0.88f + 0.12f * bloom, alpha = bloom.coerceIn(0f, 1f))
                 .onGloballyPositioned { coordinates ->
-                    val r = touchableBounds(coordinates.boundsInWindow(), state.isTemporarilyHiddenForCapture)
+                    val r = touchableBounds(coordinates.boundsInWindow(), false)
                     onTouchableBoundsChanged(Rect(r.left, r.top, r.right, r.bottom))
                 }
                 .geminiGlow(radius, state)
@@ -178,6 +183,7 @@ internal fun GeminiAssistantOverlay(
                         if (driver == null) {
                             if (state.error != null) TextButton(onClick = onRetry) { Text("重试") }
                         } else {
+                            if (state.microphoneRequired) MicrophonePermission(onClose)
                             if (expanded) {
                                 Conversation(state, driver, onOpenChat)
                             }
@@ -195,7 +201,7 @@ internal fun GeminiAssistantOverlay(
                                     driver.setSharing(!state.isSharing)
                                 }) { Text(if (state.isSharing) "停止共享" else "共享屏幕") }
                                 FilledTonalButton(onClick = {
-                                    if (panel.keyboard) keyboard?.hide()
+                                    if (panel.keyboard) keyboard?.hide() else driver.cancelListening()
                                     panel = panel.toggleKeyboard()
                                 }) { Text(if (panel.keyboard) "收键盘" else "键盘") }
                             }
@@ -208,14 +214,25 @@ internal fun GeminiAssistantOverlay(
                                         driver.listen()
                                     }) {
                                         Icon(HugeIcons.Mic01, null, Modifier.size(18.dp))
-                                        Text(" 继续说话")
+                                        val listening = state.voicePhase == AssistantVoicePhase.LISTENING
+                                        Text(stringResource(if (listening) R.string.assistant_wake_finish_speech else R.string.assistant_wake_listen))
                                     }
                                     val body = state.reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                                    val playing = speaking || state.phase == AssistantPhase.SPEAKING
                                     IconButton(
-                                        onClick = { if (speaking) tts.stop() else tts.speak(body) },
-                                        enabled = speaking || body.isNotBlank(),
+                                        onClick = {
+                                            when {
+                                                speaking -> tts.stop()
+                                                playing -> driver.stopGeneration()
+                                                else -> {
+                                                    driver.cancelListening()
+                                                    tts.speak(body)
+                                                }
+                                            }
+                                        },
+                                        enabled = playing || (!state.generating && body.isNotBlank()),
                                     ) {
-                                        Icon(if (speaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh, if (speaking) "停止朗读" else "朗读")
+                                        Icon(if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh, if (playing) "停止朗读" else "朗读")
                                     }
                                     if (state.generating) TextButton(onClick = driver::stopGeneration) { Text("停止生成") }
                                 }
@@ -224,6 +241,7 @@ internal fun GeminiAssistantOverlay(
                     }
                     if (panel.keyboard && driver != null) {
                         TextInput(draft, { draft = it }, state) {
+                            tts.stop()
                             driver.send(draft) {
                                 draft = ""
                                 keyboard?.hide()
@@ -237,9 +255,30 @@ internal fun GeminiAssistantOverlay(
     }
 }
 
+@Composable
+private fun MicrophonePermission(onClose: () -> Unit) {
+    val context = LocalContext.current
+    Text(stringResource(R.string.assistant_wake_microphone_hint), style = MaterialTheme.typography.bodyMedium)
+    FilledTonalButton(onClick = {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(intent)
+            onClose()
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, R.string.assistant_wake_microphone_hint, Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(context, R.string.assistant_wake_microphone_hint, Toast.LENGTH_LONG).show()
+        }
+    }) { Text(stringResource(R.string.assistant_wake_microphone_action)) }
+}
+
+@Composable
 private fun GeminiAssistantUiState.status(ready: Boolean): String = when {
     !ready -> if (error == null) "正在准备…" else "暂时无法启动"
     partialTranscript.isNotBlank() -> partialTranscript
+    voicePhase == AssistantVoicePhase.CONNECTING -> stringResource(R.string.assistant_wake_connecting)
+    voicePhase == AssistantVoicePhase.FINALIZING_ASR -> stringResource(R.string.assistant_wake_finalizing)
     phase == AssistantPhase.LISTENING -> "正在聆听…"
     pendingTools.isNotEmpty() -> "等待你的确认"
     phase == AssistantPhase.THINKING -> "正在思考…"
@@ -270,7 +309,7 @@ private fun ActivityIndicator(state: GeminiAssistantUiState) {
 private fun TextInput(text: String, change: (String) -> Unit, state: GeminiAssistantUiState, send: () -> Unit) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val canSend = !state.sending && (text.isNotBlank() || state.screenshot != null)
+    val canSend = !state.sending && (text.isNotBlank() || state.attachedScreen != null)
     OutlinedTextField(
         value = text, onValueChange = change, readOnly = state.sending,
         modifier = Modifier.fillMaxWidth().focusRequester(focus),
@@ -293,16 +332,28 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
             Text("正在共享屏幕 · 点击停止", Modifier.padding(12.dp))
         }
     }
-    AnimatedContent(targetState = state.screenshot, label = "screenshot") { bitmap ->
-        if (bitmap != null) {
+    val statusMessage = when (state.captureStatus) {
+        ScreenCaptureStatus.CAPTURING -> R.string.assistant_wake_capturing
+        ScreenCaptureStatus.NO_PERMISSION -> R.string.assistant_wake_capture_permission
+        ScreenCaptureStatus.PROTECTED_SCREEN -> R.string.assistant_wake_capture_protected
+        ScreenCaptureStatus.CAPTURE_FAILED -> R.string.assistant_wake_capture_failed
+        else -> null
+    }
+    statusMessage?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
+    AnimatedContent(targetState = state.attachedScreen, label = "screenshot") { attachment ->
+        if (attachment != null) {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
                 Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    AsyncImage(bitmap, "已附加截屏", Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)))
+                    if (attachment.isTextFallback) {
+                        Text(stringResource(R.string.assistant_wake_screen_text), Modifier.weight(1f))
+                    } else {
+                        AsyncImage(attachment.thumbnailUri, "已附加截屏", Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)))
+                    }
                     TextButton(onClick = { driver.captureScreen(true) }, enabled = !state.sending) { Text("重截") }
                     TextButton(onClick = driver::removeScreenshot, enabled = !state.sending) { Text("移除") }
                 }
             }
-        } else if (state.offerRetake) {
+        } else if (state.captureStatus == ScreenCaptureStatus.CAPTURE_FAILED) {
             TextButton(onClick = { driver.captureScreen(true) }) { Text("无障碍重截") }
         }
     }
@@ -337,6 +388,10 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
                 is UIMessagePart.Image -> AsyncImage(
                     part.url, "生成的图片", Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(18.dp)),
                 )
+                is UIMessagePart.Tool -> if (!part.isPending) {
+                    Text(part.toolName, style = MaterialTheme.typography.labelMedium)
+                }
+                is UIMessagePart.ServerTool -> Text(part.toolName, style = MaterialTheme.typography.labelMedium)
                 else -> Unit
             }
         }

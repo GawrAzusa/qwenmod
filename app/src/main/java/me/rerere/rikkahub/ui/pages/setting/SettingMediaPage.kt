@@ -21,6 +21,10 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularWavyProgressIndicator
@@ -59,7 +63,9 @@ import me.rerere.mediagen.model.MediaKind
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.remote.RemoteFileStore
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -181,7 +187,8 @@ private fun MediaProviderList(
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
         val newProviders = settings.mediaGenerationProviders.toMutableList().apply {
-            add(to.index, removeAt(from.index))
+            // The first lazy item is the drawing preferences, not a provider.
+            add(to.index - 1, removeAt(from.index - 1))
         }
         onUpdateSettings { it.copy(mediaGenerationProviders = newProviders) }
     }
@@ -199,6 +206,7 @@ private fun MediaProviderList(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             state = lazyListState
         ) {
+            item(key = "assistant-image-settings") { AssistantImageSettings(settings, onUpdateSettings) }
             items(settings.mediaGenerationProviders, key = { it.id }) { provider ->
                 ReorderableItem(
                     state = reorderableState,
@@ -235,6 +243,80 @@ private fun MediaProviderList(
         onDismiss = { deleteTarget = null },
     ) {
         Text(stringResource(R.string.common_delete_confirm_message, deleteTarget?.name.orEmpty()))
+    }
+}
+
+@Composable
+private fun AssistantImageSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
+    val choices = remember(settings.mediaGenerationProviders) { settings.assistantImageChoices() }
+    val selected = settings.displaySetting.defaultAssistantImageModelId
+    val automatic = stringResource(R.string.setting_media_page_image_auto)
+    val assistant = settings.getCurrentAssistant()
+    val enabled = LocalToolOption.ImageGeneration in assistant.localTools
+    var showPicker by remember { mutableStateOf(false) }
+    val toggle: (Boolean) -> Unit = { checked ->
+        update { latest ->
+            latest.copy(assistants = latest.assistants.map { item ->
+                if (item.id != assistant.id) return@map item
+                val otherTools = item.localTools - LocalToolOption.ImageGeneration
+                item.copy(localTools = if (checked) otherTools + LocalToolOption.ImageGeneration else otherTools)
+            })
+        }
+    }
+    CardGroup {
+        item(
+            onClick = if (choices.isEmpty()) null else ({ showPicker = true }),
+            leadingContent = { CardGroupIcon(HugeIcons.Image02) },
+            headlineContent = { Text(stringResource(R.string.setting_media_page_image_default)) },
+            supportingContent = {
+                Text(if (choices.isEmpty()) stringResource(R.string.setting_media_page_image_empty) else choices[selected] ?: automatic)
+            },
+        )
+        item(
+            onClick = { toggle(!enabled) },
+            headlineContent = { Text(stringResource(R.string.setting_media_page_image_tool)) },
+            supportingContent = { Text(assistant.name) },
+            trailingContent = { Switch(checked = enabled, onCheckedChange = toggle) },
+        )
+    }
+    if (showPicker) {
+        AlertDialog(
+            onDismissRequest = { showPicker = false },
+            title = { Text(stringResource(R.string.setting_media_page_image_default)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    CardGroup {
+                        (mapOf("" to automatic) + choices).forEach { (id, label) ->
+                            item(
+                                onClick = {
+                                    update { latest ->
+                                        latest.copy(displaySetting = latest.displaySetting.copy(defaultAssistantImageModelId = id))
+                                    }
+                                    showPicker = false
+                                },
+                                headlineContent = { Text(label) },
+                                leadingContent = { RadioButton(selected = id == selected.takeIf { it in choices }.orEmpty(), onClick = null) },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showPicker = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}
+
+// Match generate_image eligibility; persist the UUID to distinguish identically named models.
+internal fun Settings.assistantImageChoices(): Map<String, String> = buildMap {
+    for (provider in mediaGenerationProviders) {
+        if (provider.apiKey.isBlank() || provider.baseUrl.isBlank() || MediaKind.IMAGE !in provider.supportedKinds) continue
+        if (provider is MediaGenerationProviderSetting.Aliyun && provider.workspaceId.isBlank() &&
+            MediaGenerationProviderSetting.Aliyun.WORKSPACE_PLACEHOLDER in provider.baseUrl
+        ) continue
+        for (model in provider.models) {
+            if (model.kind != MediaKind.IMAGE || model.modelId.isBlank()) continue
+            put(model.id.toString(), "${provider.name} · ${model.displayName.ifBlank { model.modelId }}")
+        }
     }
 }
 

@@ -42,6 +42,7 @@ import me.rerere.hugeicons.stroke.Cloud
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.Files02
+import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.JavaScript
 import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.MessageQuestion
@@ -377,6 +378,12 @@ private fun AssistantLocalToolContent(
                 icon = HugeIcons.Files02,
                 title = R.string.assistant_page_local_tools_file_search_title,
                 description = R.string.assistant_page_local_tools_file_search_desc,
+            )
+            toolItem(
+                option = LocalToolOption.ImageGeneration,
+                icon = HugeIcons.Image02,
+                title = R.string.assistant_page_local_tools_image_generation_title,
+                description = R.string.assistant_page_local_tools_image_generation_desc,
             )
             // r11: 天气工具 + 默认城市（早安简报和手动问天气都用它）
             toolItem(

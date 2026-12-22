@@ -124,6 +124,8 @@ class AssistantVoiceCoordinator internal constructor(
     private var finish = MutableStateFlow<Endpoint?>(null)
     private enum class Endpoint { SERVER, FLUSH, EMPTY }
 
+    fun microphoneGranted() = hasPermission()
+
     fun startListening() {
         if (turn?.isActive == true) return
         phase.value = AssistantVoicePhase.CONNECTING
@@ -137,12 +139,13 @@ class AssistantVoiceCoordinator internal constructor(
         if (phase.value == AssistantVoicePhase.LISTENING) finish.value = Endpoint.FLUSH
     }
 
-    fun submitText(text: String) {
-        if (text.isBlank()) return
+    fun submitText(text: String, allowAttachmentOnly: Boolean = false, onSent: () -> Unit = {}) {
+        if (text.isBlank() && !allowAttachmentOnly) return
+        if (phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
         cancelListening()
         if (turn?.isActive == true) return
         phase.value = AssistantVoicePhase.THINKING_STREAMING
-        runTurn(text.trim())
+        runTurn(text.trim(), onSent)
     }
 
     fun cancelListening() {
@@ -159,6 +162,12 @@ class AssistantVoiceCoordinator internal constructor(
         if (generating) scope.launch(start = CoroutineStart.UNDISPATCHED) { stopGeneration() }
     }
 
+    // Dismissing the voice UI must not cancel unrelated work in a retained chat.
+    fun close() {
+        reset()
+        last.value = ""
+    }
+
     private fun reset() {
         turn?.cancel()
         partial.value = ""
@@ -167,7 +176,7 @@ class AssistantVoiceCoordinator internal constructor(
         phase.value = AssistantVoicePhase.IDLE
     }
 
-    private fun runTurn(typed: String?) {
+    private fun runTurn(typed: String?, onSent: () -> Unit = {}) {
         failure.value = null
         partial.value = ""
         val previous = turn
@@ -176,13 +185,18 @@ class AssistantVoiceCoordinator internal constructor(
             try {
                 previous?.join()
                 val text = typed ?: listen(endpoint).trim()
-                if (text.isNotEmpty()) {
+                if (typed != null || text.isNotEmpty()) {
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
                     prepare()
                     val screen = screenContextSupplier()
                     currentCoroutineContext().ensureActive()
-                    last.value = text
-                    val reply = send(listOfNotNull(screen?.part, UIMessagePart.Text(text)))
+                    val parts =
+                        listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
+                    if (parts.isNotEmpty()) {
+                        last.value = text
+                        onSent()
+                    }
+                    val reply = if (parts.isEmpty()) null else send(parts)
                     currentCoroutineContext().ensureActive()
                     if (!reply.isNullOrBlank()) {
                         phase.value = AssistantVoicePhase.SPEAKING_TTS
@@ -241,7 +255,10 @@ class AssistantVoiceCoordinator internal constructor(
         serverVad: Boolean,
         endpoint: MutableStateFlow<Endpoint?>,
     ): Endpoint = coroutineScope {
-        val idle = launch { delay(noSpeechTimeoutMs); endpoint.compareAndSet(null, Endpoint.EMPTY) }
+        val idle = launch {
+            delay(noSpeechTimeoutMs)
+            endpoint.compareAndSet(null, Endpoint.EMPTY)
+        }
         var silence: Job? = null
         var heard = false
         try {
@@ -261,7 +278,10 @@ class AssistantVoiceCoordinator internal constructor(
                         silence?.cancel()
                         silence = null
                     } else if (silence == null) {
-                        silence = launch { delay(900); endpoint.compareAndSet(null, Endpoint.FLUSH) }
+                        silence = launch {
+                            delay(900)
+                            endpoint.compareAndSet(null, Endpoint.FLUSH)
+                        }
                     }
                 }
                 if (serverVad && state.voiceTurn.speechEnded) Endpoint.SERVER else request

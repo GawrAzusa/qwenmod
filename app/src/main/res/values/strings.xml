@@ -2123,4 +2123,23 @@
   <string name="assistant_page_local_tools_file_search_title">Files &amp; Gallery Search</string>
   <string name="assistant_page_local_tools_file_search_desc">Let the AI search photos, videos and files by keyword, album or date (needs Photos and videos permission; full file search needs All files access)</string>
   <string name="chat_input_attachment_read_failed">Failed to read the selected files. Please try again.</string>
+  <string name="assistant_wake_finish_speech">Send now</string>
+  <string name="assistant_wake_listen">Speak again</string>
+  <string name="assistant_wake_microphone_hint">Allow microphone access in App permissions, then wake the assistant again. You can also type.</string>
+  <string name="assistant_wake_microphone_action">Open app permissions</string>
+  <string name="assistant_wake_capturing">Capturing screen…</string>
+  <string name="assistant_wake_capture_permission">No system screenshot. Enable Phone Use accessibility to capture the screen.</string>
+  <string name="assistant_wake_capture_protected">This screen is protected.</string>
+  <string name="assistant_wake_capture_failed">Could not capture the screen.</string>
+  <string name="assistant_wake_screen_text">Screen text attached</string>
+  <string name="setting_page_chatgpt_image_generation_desc">Use built-in drawing with your signed-in ChatGPT account when supported. No separate media provider is required.</string>
+  <string name="assistant_page_local_tools_image_generation_title">Generate images</string>
+  <string name="assistant_page_local_tools_image_generation_desc">Use the default image model in Media generation. Provider charges may apply.</string>
+  <string name="setting_media_page_image_default">Default assistant image model</string>
+  <string name="setting_media_page_image_auto">Automatic · First available image model</string>
+  <string name="setting_media_page_image_empty">Configure a provider and an image model first</string>
+  <string name="setting_media_page_image_tool">Enable drawing for the current assistant</string>
+  <string name="assistant_wake_frame_timeout">No shared frame received. Try again.</string>
+  <string name="assistant_wake_connecting">Connecting to voice recognition…</string>
+  <string name="assistant_wake_finalizing">Finishing transcription…</string>
 </resources>

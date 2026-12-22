@@ -1,7 +1,19 @@
 package me.rerere.rikkahub.di
 
+import android.content.Context
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantScreenContextManager
+import me.rerere.rikkahub.assistant.AssistantScreenShareController
+import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
+import me.rerere.rikkahub.ui.assistant.WakeSessionDriver
+import me.rerere.rikkahub.ui.assistant.assistantConversation
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
@@ -25,6 +37,8 @@ import me.rerere.rikkahub.web.WebServerManager
 import me.rerere.tts.provider.TTSManager
 import org.koin.dsl.module
 
+internal fun StateFlow<Settings>.preferredAssistantImageModel(): String = value.displaySetting.defaultAssistantImageModelId
+
 val appModule = module {
     single<Json> { JsonInstant }
 
@@ -41,7 +55,36 @@ val appModule = module {
     }
 
     single {
-        LocalTools(get(), get(), get(), get(), get(), get(), get())
+        val settings = get<SettingsStore>()
+        LocalTools(
+            get(), get(), get(), settings, get(), get(), get(),
+            preferredModelIdProvider = settings.settingsFlow::preferredAssistantImageModel,
+        )
+    }
+
+    factory { AssistantScreenContextManager(phoneUseManager = get(), filesManager = get()) }
+    factory { AssistantScreenShareController(context = get(), filesManager = get()) }
+    single<GeminiAssistantSessionDriver.Factory> {
+        val chat by lazy { get<ChatService>() }
+        GeminiAssistantSessionDriver.Factory { scope, id, screen, hideOverlay ->
+            WakeSessionDriver(
+                scope = scope,
+                screen = screen,
+                hideOverlay = hideOverlay,
+                frameTimeoutMessage = get<Context>().getString(R.string.assistant_wake_frame_timeout),
+                screenManager = get(),
+                shareController = get(),
+                conversation = chat.assistantConversation(id),
+                stopChat = { scope.launch { chat.stopGeneration(id) } },
+                toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved) },
+                createVoice = { supplier ->
+                    AssistantVoiceCoordinator(
+                        context = get(), scope = scope, conversationId = id, chatService = chat,
+                        settingsStore = get(), client = get(), ttsManager = get(), screenContextSupplier = supplier,
+                    )
+                },
+            )
+        }
     }
 
     single {

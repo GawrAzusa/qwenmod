@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -7,11 +10,18 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.mediagen.provider.MediaGenerationManager
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
+import me.rerere.rikkahub.data.datastore.putSettings
+import me.rerere.rikkahub.data.datastore.toSettings
+import me.rerere.rikkahub.di.preferredAssistantImageModel
+import me.rerere.rikkahub.ui.pages.setting.assistantImageChoices
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -38,7 +48,8 @@ class ImageGenerationToolTest {
         MediaGenerationProviderSetting.Aliyun(apiKey = "test"),
     )
     private var providers: List<MediaGenerationProviderSetting> = unavailable + listOf(
-        provider, provider.copy(models = listOf(preferred, explicit)),
+        provider,
+        provider.copy(models = listOf(preferred, explicit)),
     )
     private var preferredId: String? = preferred.id.toString()
     private var result = """{"data":[{"b64_json":"aW1hZ2U="}]}"""
@@ -47,7 +58,9 @@ class ImageGenerationToolTest {
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
         requests += request
-        val body = if (request.method == "POST") result.toResponseBody() else {
+        val body = if (request.method == "POST") {
+            result.toResponseBody()
+        } else {
             "download".toResponseBody("image/webp".toMediaType())
         }
         Response.Builder().request(request).protocol(Protocol.HTTP_2).code(200).message("").body(body).build()
@@ -74,6 +87,54 @@ class ImageGenerationToolTest {
     private fun lastBody() = Buffer().let { buffer ->
         requests.last().body!!.writeTo(buffer)
         Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+    }
+
+    @Test
+    fun `ChatGPT model tools and local drawing opt in survive storage independently`() {
+        val old = emptyPreferences().toSettings()
+        val model = Model(modelId = "chat", tools = setOf(BuiltInTools.Search))
+        val account = ProviderSetting.ChatGPT(models = listOf(model))
+        val enabled = account.editModel(model.copy(tools = model.tools + BuiltInTools.ImageGeneration))
+        val assistant = old.assistants.first()
+        val updated = old.copy(
+            providers = listOf(enabled),
+            assistants = listOf(assistant.copy(localTools = assistant.localTools + LocalToolOption.ImageGeneration)),
+        )
+        val restored = mutablePreferencesOf().apply { putSettings(updated) }.toSettings()
+        val storedModel = (restored.providers.single() as ProviderSetting.ChatGPT).models.single()
+        assertEquals(setOf(BuiltInTools.Search, BuiltInTools.ImageGeneration), storedModel.tools)
+        assertTrue(LocalToolOption.ImageGeneration in restored.assistants.single().localTools)
+        assertTrue(restored.mediaGenerationProviders.isEmpty())
+    }
+
+    @Test
+    fun `assistant picker survives preferences and the live LocalTools binding resolves each request`() {
+        val old = emptyPreferences().toSettings()
+        assertEquals("", old.displaySetting.defaultAssistantImageModelId)
+        val configured = old.copy(
+            mediaGenerationProviders = providers,
+            displaySetting = old.displaySetting.copy(defaultAssistantImageModelId = preferred.id.toString()),
+        )
+        val stored = mutablePreferencesOf().apply { putSettings(configured) }
+        val settings = MutableStateFlow(stored.toSettings())
+        assertEquals(
+            listOf(first, preferred, explicit).map { it.id.toString() },
+            settings.value.assistantImageChoices().keys.toList()
+        )
+        val local = buildImageGenerationTool(
+            providers = { settings.value.mediaGenerationProviders },
+            preferredModelIdProvider = settings::preferredAssistantImageModel,
+            manager = MediaGenerationManager(client),
+            client = client,
+            saveImage = { _, _ -> "file:///drawing.png" },
+        )
+        fun submit() = runBlocking {
+            local.execute(buildJsonObject { put("prompt", "draw") })
+            lastBody()["model"]!!.jsonPrimitive.content
+        }
+        assertEquals("preferred", submit())
+        settings.value = configured.copy(displaySetting = old.displaySetting)
+        assertEquals("first", submit())
     }
 
     @Test

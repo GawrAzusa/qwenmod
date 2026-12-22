@@ -723,6 +723,7 @@ private fun ModelSettingsForm(
                 ModelFormTab.BUILT_IN_TOOLS -> {
                     // 内置工具页面
                     BuiltInToolsSettings(
+                        chatGptAccount = parentProvider is ProviderSetting.ChatGPT,
                         tools = model.tools,
                         onUpdateTools = { tools ->
                             onModelChange(model.copy(tools = tools))
@@ -1446,6 +1447,7 @@ private fun ModelCard(
 
 @Composable
 private fun BuiltInToolsSettings(
+    chatGptAccount: Boolean,
     tools: Set<BuiltInTools>,
     onUpdateTools: (Set<BuiltInTools>) -> Unit
 ) {
@@ -1478,7 +1480,10 @@ private fun BuiltInToolsSettings(
             ),
             BuiltInTools.ImageGeneration to Pair(
                 stringResource(R.string.setting_page_built_in_tools_image_generation),
-                stringResource(R.string.setting_page_built_in_tools_image_generation_desc)
+                stringResource(
+                    if (chatGptAccount) R.string.setting_page_chatgpt_image_generation_desc
+                    else R.string.setting_page_built_in_tools_image_generation_desc
+                )
             )
         )
 

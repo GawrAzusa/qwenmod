@@ -2125,4 +2125,23 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_page_local_tools_file_search_title">文件与相册检索</string>
   <string name="assistant_page_local_tools_file_search_desc">让 AI 按关键词、相册或时间搜索本机照片、视频和文件（需照片和视频权限；搜全盘文件需“所有文件访问”权限）</string>
   <string name="chat_input_attachment_read_failed">读取所选文件失败，请重试</string>
+  <string name="assistant_wake_finish_speech">结束并发送</string>
+  <string name="assistant_wake_listen">继续说话</string>
+  <string name="assistant_wake_microphone_hint">请在应用权限中允许使用麦克风，再次唤醒助手。也可以直接用键盘输入。</string>
+  <string name="assistant_wake_microphone_action">打开应用权限设置</string>
+  <string name="assistant_wake_capturing">正在截屏…</string>
+  <string name="assistant_wake_capture_permission">系统未提供截图。请开启手机操作无障碍服务后重截。</string>
+  <string name="assistant_wake_capture_protected">此画面受保护，无法截屏。</string>
+  <string name="assistant_wake_capture_failed">无法读取屏幕，请重试。</string>
+  <string name="assistant_wake_screen_text">已附上屏幕文字</string>
+  <string name="setting_page_chatgpt_image_generation_desc">通过已登录的 ChatGPT 账号使用内置绘图，需账号与模型支持，无需另配媒体供应商。</string>
+  <string name="assistant_page_local_tools_image_generation_title">绘图</string>
+  <string name="assistant_page_local_tools_image_generation_desc">使用「媒体生成」中的助手默认绘图模型，供应商可能收取费用。</string>
+  <string name="setting_media_page_image_default">助手默认绘图模型</string>
+  <string name="setting_media_page_image_auto">自动 · 首个可用绘图模型</string>
+  <string name="setting_media_page_image_empty">请先配置供应商和图片模型</string>
+  <string name="setting_media_page_image_tool">为当前助手启用绘图工具</string>
+  <string name="assistant_wake_frame_timeout">未收到共享画面，请重试。</string>
+  <string name="assistant_wake_connecting">正在连接语音识别服务…</string>
+  <string name="assistant_wake_finalizing">正在确认识别结果…</string>
 </resources>

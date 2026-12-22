@@ -38,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -46,7 +47,6 @@ import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
-import me.rerere.rikkahub.ui.assistant.TextSessionDriver
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import org.koin.java.KoinJavaComponent
 import kotlin.uuid.Uuid
@@ -98,7 +98,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         val host = requireNotNull(window.window)
         host.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        host.clearFlags(
+            LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        )
         host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
         host.setSoftInputMode(LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         WindowCompat.setDecorFitsSystemWindows(host, false)
@@ -118,7 +120,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                     state = ui,
                     driver = driver,
                     onRetry = ::startWake,
-                    onClose = ::finish,
+                    onClose = {
+                        endWake()
+                        finish()
+                    },
                     onOpenChat = {
                         conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
                     },
@@ -168,16 +173,26 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 val chat = koin.get<ChatService>()
                 chat.addConversationReference(id)
                 try {
+                    // Acquiring a reference alone does not load saved pending approvals.
+                    chat.initializeConversation(id)
+                    check(context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != true) {
+                        "请先解锁，再点重试"
+                    }
                     conversationId = id
-                    val text = TextSessionDriver(wake, id, screen, chat, koin.get(), koin.get())
-                    val active = koin.getOrNull<GeminiAssistantSessionDriver.Factory>()
-                        ?.create(wake, id, screen, text) ?: text
+                    val active = koin.get<GeminiAssistantSessionDriver.Factory>().create(wake, id, screen) { capture ->
+                        setCaptureHidden(true)
+                        try {
+                            // Commit the zero-alpha window and empty input region before reading pixels.
+                            awaitFrame()
+                            awaitFrame()
+                            capture()
+                        } finally {
+                            if (scope === wake) setCaptureHidden(false)
+                        }
+                    }
                     driver = active
                     active.onShow(fromKeyguard)
-                    active.state.collect {
-                        setCaptureHidden(it.isTemporarilyHiddenForCapture)
-                        ui = it
-                    }
+                    active.state.collect { ui = it }
                 } finally {
                     chat.removeConversationReference(id)
                 }
@@ -187,6 +202,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 Log.w("FloatingWakeVoice", "Assistant startup failed", e)
                 driver?.onHide()
                 driver = null
+                conversationId = null
                 ui = GeminiAssistantUiState(error = e.message ?: "助手启动失败")
                 wake.cancel()
             }
@@ -204,8 +220,11 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onComputeInsets(outInsets: Insets) {
         outInsets.contentInsets.setEmpty()
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-        if (hidden || scope == null) outInsets.touchableRegion.setEmpty()
-        else outInsets.touchableRegion.set(touchable)
+        if (hidden || scope == null) {
+            outInsets.touchableRegion.setEmpty()
+        } else {
+            outInsets.touchableRegion.set(touchable)
+        }
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {

@@ -24,7 +24,9 @@ typealias HideAssistantOverlay = suspend (suspend () -> ByteArray?) -> ByteArray
 enum class ScreenCaptureStatus { IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED }
 
 data class AssistantScreenPayload(val part: UIMessagePart) {
-    init { require(part is UIMessagePart.Image || part is UIMessagePart.Text) }
+    init {
+        require(part is UIMessagePart.Image || part is UIMessagePart.Text)
+    }
 }
 
 data class AttachedScreenSnapshot(val payload: AssistantScreenPayload) {
@@ -36,7 +38,11 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
     constructor(files: FilesManager) : this(
         save = { jpeg ->
             withContext(Dispatchers.IO) {
-                files.createChatFilesByByteArrays(listOf(jpeg), "assistant_screen.jpg", "image/jpeg").single().toString()
+                files.createChatFilesByByteArrays(
+                    listOf(jpeg),
+                    "assistant_screen.jpg",
+                    "image/jpeg"
+                ).single().toString()
             }
         },
         delete = { files.deleteChatFiles(listOf(it.toUri())) },
@@ -85,7 +91,9 @@ class AssistantScreenContextManager internal constructor(
         if (bitmap != null) setSystemSource { withContext(Dispatchers.Default) { bitmap.assistantJpeg() } }
     }
 
-    internal fun setSystemSource(source: suspend () -> ByteArray?) { systemSource = source }
+    internal fun setSystemSource(source: suspend () -> ByteArray?) {
+        systemSource = source
+    }
 
     fun clear() {
         revision++
@@ -141,7 +149,14 @@ class AssistantScreenContextManager internal constructor(
             }
             if (attempt { attach(bytes) } == true) return finish(ScreenCaptureStatus.ATTACHED)
             if (request != revision) return status.value
-            val text = attempt { screen.text() }?.trim().orEmpty()
+            val text = attempt {
+                var labels: String? = null
+                hideOverlayDuringCapture {
+                    if (request == revision) labels = screen.text()
+                    null
+                }
+                labels
+            }?.trim().orEmpty()
             if (request != revision) return status.value
             if (text.isEmpty()) return finish(ScreenCaptureStatus.CAPTURE_FAILED)
             val part = UIMessagePart.Text("[屏幕内容，仅作参考]\n$text")
@@ -182,9 +197,16 @@ internal fun Bitmap.assistantJpeg(): ByteArray? {
     val source = if (config == Bitmap.Config.HARDWARE) copy(Bitmap.Config.ARGB_8888, false) ?: return null else this
     try {
         val ratio = 1600f / maxOf(width, height)
-        val scaled = if (ratio >= 1f) source else Bitmap.createScaledBitmap(
-            source, (width * ratio).toInt().coerceAtLeast(1), (height * ratio).toInt().coerceAtLeast(1), true,
-        )
+        val scaled = if (ratio >= 1f) {
+            source
+        } else {
+            Bitmap.createScaledBitmap(
+                source,
+                (width * ratio).toInt().coerceAtLeast(1),
+                (height * ratio).toInt().coerceAtLeast(1),
+                true,
+            )
+        }
         try {
             val out = ByteArrayOutputStream()
             return if (scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)) out.toByteArray() else null
