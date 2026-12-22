@@ -5,7 +5,10 @@ import { ApiError, sse } from "~/services/api";
  *
  * A single shared connection carries several event types (settings, conversation list
  * invalidation, ...). Consumers subscribe by event name; the connection is opened on the
- * first subscriber, reused by all, reconnected on drop, and closed when nobody listens.
+ * first subscriber, reused by all, reconnected on drop with exponential backoff, and closed
+ * when nobody listens. A 401 pauses the connection for the rest of the page's life; retrying it
+ * would only produce more 401s and keep re-triggering the login prompt. A successful login
+ * reloads the page (see WebAuthGate), which starts a fresh connection.
  *
  * @see app/src/main/java/me/rerere/rikkahub/web/routes/EventsRoutes.kt
  */
@@ -16,17 +19,15 @@ export const EVENT_FOLDERS = "folders";
 
 type EventListener = (data: unknown) => void;
 
-// MOD r25.3 (W3 / F-RWEB-22)：401 之后不再每秒重连（原来会反复派发「需要登录」把登录框清空），
-// 登录成功后页面会整页 reload，重新建立连接；其余断线按指数退避重连。
 const RECONNECT_BASE_DELAY_MS = 1000;
-const RECONNECT_MAX_DELAY_MS = 15000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
 
 const listeners = new Map<string, Set<EventListener>>();
 let abortController: AbortController | null = null;
 let running = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
-let lastErrorCode: number | null = null;
+let pausedForAuth = false;
 
 function hasListeners(): boolean {
   for (const set of listeners.values()) {
@@ -49,11 +50,8 @@ function dispatch(event: string, data: unknown) {
 
 function scheduleReconnect() {
   if (reconnectTimer !== null) return;
-  const delay = Math.min(
-    RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt,
-    RECONNECT_MAX_DELAY_MS,
-  );
-  reconnectAttempt += 1;
+  const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt, RECONNECT_MAX_DELAY_MS);
+  reconnectAttempt++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startConnection();
@@ -61,9 +59,8 @@ function scheduleReconnect() {
 }
 
 function startConnection() {
-  if (running || !hasListeners()) return;
+  if (running || pausedForAuth || !hasListeners()) return;
   running = true;
-  lastErrorCode = null;
 
   const controller = new AbortController();
   abortController = controller;
@@ -78,7 +75,11 @@ function startConnection() {
         dispatch(event, data);
       },
       onError: (error) => {
-        lastErrorCode = error instanceof ApiError ? error.code : null;
+        // 401/403：需要登录（403 = 开了认证但没设密码）；406：旧版服务端 SSE 认证失败被内容协商吞掉状态码
+        if (error instanceof ApiError && (error.code === 401 || error.code === 403 || error.code === 406)) {
+          pausedForAuth = true;
+          return;
+        }
         console.error("Events SSE error:", error);
       },
       onClose: () => {
@@ -87,12 +88,7 @@ function startConnection() {
           abortController = null;
         }
         // Reconnect on unexpected drop while listeners remain; skip intentional aborts.
-        // 401 表示需要重新登录：等用户登录（页面 reload）后再连，不再自动重试。
-        // 401/403 表示需要重新登录（403 = 服务端开了认证但没设密码）；406 是旧版服务端在
-        // SSE 请求上认证失败时被内容协商吞掉状态码的写法。都等用户登录（页面 reload）后再连。
-        const authFailed =
-          lastErrorCode === 401 || lastErrorCode === 403 || lastErrorCode === 406;
-        if (!controller.signal.aborted && hasListeners() && !authFailed) {
+        if (!controller.signal.aborted && !pausedForAuth && hasListeners()) {
           scheduleReconnect();
         }
       },
@@ -110,7 +106,6 @@ function stopIfIdle() {
   abortController?.abort();
   abortController = null;
   running = false;
-  reconnectAttempt = 0;
 }
 
 /**

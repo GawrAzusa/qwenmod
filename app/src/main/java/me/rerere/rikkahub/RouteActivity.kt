@@ -46,8 +46,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
@@ -64,6 +66,7 @@ import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import me.rerere.ui.toast.Toaster
 import me.rerere.ui.toast.rememberToasterState
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -211,10 +214,16 @@ class RouteActivity : ComponentActivity() {
         enableEdgeToEdge()
         disableNavigationBarContrast()
         super.onCreate(savedInstanceState)
-        if (CrashHandler.hasCrashed(this) || SettingsStore.hasLoadFailure()) {
-            startActivity(Intent(this, SafeModeActivity::class.java))
-            finish()
+        if (CrashHandler.hasCrashed(this) || settingsStore.loadFailure.value != null) {
+            openSafeMode()
             return
+        }
+        // 设置是异步读的，读盘失败通常发生在界面已经显示之后。等回到前台再跳，后台启动 Activity 会被系统拦下
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                settingsStore.loadFailure.first { it != null }
+                openSafeMode()
+            }
         }
         if (savedInstanceState == null) {
             handleIntent(intent)
@@ -255,6 +264,11 @@ class RouteActivity : ComponentActivity() {
                 startupPermissionLauncher.launch(missingPermissions)
             }
         }
+    }
+
+    private fun openSafeMode() {
+        startActivity(Intent(this, SafeModeActivity::class.java))
+        finish()
     }
 
     private fun disableNavigationBarContrast() {

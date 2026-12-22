@@ -25,6 +25,44 @@ function readStringField(payload: Record<string, unknown>, key: string): string 
   return typeof value === "string" ? value : "";
 }
 
+// 预览页由同一服务器提供（web-ui/public/code-preview.html），服务端只对该路径放行内联脚本
+const CODE_PREVIEW_URL = "/code-preview.html";
+const CODE_PREVIEW_READY = "rikkahub:code-preview-ready";
+const CODE_PREVIEW_RENDER = "rikkahub:code-preview-render";
+
+/**
+ * 在独立的沙箱预览页里渲染完整 HTML 文档：srcdoc 会继承 Web UI 的严格 CSP，内联脚本跑不了，
+ * 所以改为加载预览页，等它就绪后用 postMessage 把文档传进去
+ * 只给 allow-scripts：预览页是不透明来源，碰不到 Web UI 的存储与 API
+ * 预览页渲染后会丢掉自己的监听器，文档变化时由调用方换 key 重新挂载
+ */
+function SandboxedPreviewFrame({ title, html }: { title: string; html: string }) {
+  const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+
+  React.useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const frameWindow = iframeRef.current?.contentWindow;
+      // 沙箱 iframe 的来源是不透明的 "null"，只能靠 source 认出是自己的预览页
+      if (!frameWindow || event.source !== frameWindow || event.origin !== "null") return;
+      const data = event.data as { type?: unknown } | null;
+      if (data?.type !== CODE_PREVIEW_READY) return;
+      frameWindow.postMessage({ type: CODE_PREVIEW_RENDER, html }, "*");
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [html]);
+
+  return (
+    <iframe
+      ref={iframeRef}
+      title={title}
+      sandbox="allow-scripts"
+      src={CODE_PREVIEW_URL}
+      className="h-full w-full border-0"
+    />
+  );
+}
+
 function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
   const { t } = useTranslation();
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
@@ -161,15 +199,7 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
               <Markdown content={code} allowCodePreview={false} />
             </div>
           ) : (
-            <iframe
-              title={panel.title}
-              // MOD r25 (F-RWEB-21)：原来同时给 allow-scripts + allow-same-origin，
-              // 预览里的脚本等于和主页面同源，点一次"预览"就能读 localStorage 的 JWT。
-              // 只留 allow-scripts：脚本仍可跑，但处于不透明来源，碰不到父页面存储与 API。
-              sandbox="allow-scripts"
-              srcDoc={iframeDoc}
-              className="h-full w-full border-0"
-            />
+            <SandboxedPreviewFrame key={iframeDoc} title={panel.title} html={iframeDoc} />
           )
         ) : (
           <pre className="h-full overflow-auto bg-muted/30 p-4 text-xs">

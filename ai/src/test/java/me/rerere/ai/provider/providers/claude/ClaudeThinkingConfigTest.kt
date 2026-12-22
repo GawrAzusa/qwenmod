@@ -1,28 +1,29 @@
 package me.rerere.ai.provider.providers.claude
 
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.util.json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
+/**
+ * thinking 字段要按模型能发的类型来：4.5 及更早不能 adaptive，5.5 起的 Opus/Sonnet 与 Fable/Mythos 不能 disabled
+ */
 class ClaudeThinkingConfigTest {
     private val provider = ClaudeProvider(OkHttpClient())
 
     private fun request(
         modelId: String,
         level: ReasoningLevel,
-        maxTokens: Int = 64_000,
-        reasoningAbility: Boolean = true,
+        maxTokens: Int? = null,
+        topP: Float? = null,
     ): JsonObject {
         val method = ClaudeProvider::class.java.getDeclaredMethod(
             "buildMessageRequest",
@@ -32,144 +33,198 @@ class ClaudeThinkingConfigTest {
             Boolean::class.javaPrimitiveType,
         )
         method.isAccessible = true
-        val abilities = if (reasoningAbility) listOf(ModelAbility.REASONING) else emptyList()
         val params = TextGenerationParams(
-            model = Model(modelId = modelId, abilities = abilities),
-            maxTokens = maxTokens,
+            model = Model(modelId = modelId, abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING)),
             reasoningLevel = level,
+            maxTokens = maxTokens,
+            topP = topP,
         )
-        return method.invoke(
-            provider,
-            ProviderSetting.Claude(promptCaching = false),
-            listOf(UIMessage.user("hi")),
-            params,
-            false,
-        ) as JsonObject
+        return method.invoke(provider, ProviderSetting.Claude(), listOf(UIMessage.user("hi")), params, false)
+            as JsonObject
     }
 
-    private fun thinking(modelId: String, level: ReasoningLevel, maxTokens: Int = 64_000) =
-        request(modelId, level, maxTokens)["thinking"]?.jsonObject
+    private fun obj(value: String) = json.parseToJsonElement(value)
 
-    private fun effort(modelId: String, level: ReasoningLevel): String? =
-        request(modelId, level)["output_config"]?.jsonObject?.get("effort")?.jsonPrimitive?.content
-
-    @Test
-    fun `claude 4_5 and earlier use enabled with budget tokens`() {
-        val opus45 = "claude-opus-4-5-20251101"
-        val auto = thinking(opus45, ReasoningLevel.AUTO)!!
-        assertEquals("enabled", auto["type"]?.jsonPrimitive?.content)
-        assertEquals(8_000, auto["budget_tokens"]?.jsonPrimitive?.content?.toInt())
-        assertNull(request(opus45, ReasoningLevel.AUTO)["output_config"])
-
-        val low = thinking(opus45, ReasoningLevel.LOW)!!
-        assertEquals("enabled", low["type"]?.jsonPrimitive?.content)
-        // API 要求 budget_tokens >= 1024
-        assertEquals(1_024, low["budget_tokens"]?.jsonPrimitive?.content?.toInt())
-
-        val sonnet45 = thinking("claude-sonnet-4-5-20250929", ReasoningLevel.HIGH)!!
-        assertEquals("enabled", sonnet45["type"]?.jsonPrimitive?.content)
-        assertEquals(8_000, sonnet45["budget_tokens"]?.jsonPrimitive?.content?.toInt())
-
-        val haiku45 = thinking("claude-haiku-4-5", ReasoningLevel.HIGH)!!
-        assertEquals("enabled", haiku45["type"]?.jsonPrimitive?.content)
-        assertEquals("disabled", thinking("claude-haiku-4-5", ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content)
-    }
+    private val adaptive = obj("""{"type":"adaptive","display":"summarized"}""")
+    private val disabled = obj("""{"type":"disabled"}""")
 
     @Test
-    fun `manual extended budget stays below max tokens and falls back to disabled when impossible`() {
-        val modelId = "claude-opus-4-5"
-        val clamped = thinking(modelId, ReasoningLevel.MAX, maxTokens = 2_000)!!
-        assertEquals("enabled", clamped["type"]?.jsonPrimitive?.content)
-        assertEquals(1_999, clamped["budget_tokens"]?.jsonPrimitive?.content?.toInt())
+    fun `budget only models should not get adaptive thinking`() {
+        listOf(
+            "claude-opus-4-5-20251101",
+            "claude-haiku-4-5-20251001",
+            "anthropic/claude-haiku-4.5",
+            "us.anthropic.claude-opus-4-5-20251101-v1:0",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-20250219",
+        ).forEach { id ->
+            val auto = request(id, ReasoningLevel.AUTO)
+            assertEquals(id, obj("""{"type":"enabled","budget_tokens":1024}"""), auto["thinking"])
+            assertNull(id, auto["output_config"])
 
-        val impossible = thinking(modelId, ReasoningLevel.HIGH, maxTokens = 1_024)!!
-        assertEquals("disabled", impossible["type"]?.jsonPrimitive?.content)
-    }
+            assertEquals(id, disabled, request(id, ReasoningLevel.OFF)["thinking"])
 
-    @Test
-    fun `claude 4_6 uses adaptive and downgrades xhigh to high`() {
-        val modelId = "claude-sonnet-4-6"
-        assertEquals("adaptive", thinking(modelId, ReasoningLevel.AUTO)?.get("type")?.jsonPrimitive?.content)
-        assertNull(effort(modelId, ReasoningLevel.AUTO))
-        assertEquals("high", effort(modelId, ReasoningLevel.HIGH))
-        // Claude 4.6 不支持 xhigh
-        assertEquals("high", effort(modelId, ReasoningLevel.XHIGH))
-        assertEquals("max", effort(modelId, ReasoningLevel.MAX))
-        val off = thinking(modelId, ReasoningLevel.OFF)!!
-        assertEquals("disabled", off["type"]?.jsonPrimitive?.content)
-        assertFalse(off.containsKey("display"))
-    }
+            val high = request(id, ReasoningLevel.HIGH)
+            assertEquals(id, obj("""{"type":"enabled","budget_tokens":8000}"""), high["thinking"])
+            assertNull(id, high["output_config"])
 
-    @Test
-    fun `claude 4_7 and 4_8 support xhigh and disabled`() {
-        for (modelId in listOf("claude-opus-4-7", "claude-opus-4-8")) {
-            assertEquals("xhigh", effort(modelId, ReasoningLevel.XHIGH))
-            assertEquals("max", effort(modelId, ReasoningLevel.MAX))
-            assertEquals("disabled", thinking(modelId, ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content)
+            assertEquals(
+                id,
+                obj("""{"type":"enabled","budget_tokens":1024}"""),
+                request(id, ReasoningLevel.LOW)["thinking"],
+            )
         }
     }
 
     @Test
-    fun `claude opus 5 and sonnet 5 support disabled and xhigh`() {
-        for (modelId in listOf("claude-opus-5", "claude-sonnet-5")) {
-            assertEquals("disabled", thinking(modelId, ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content)
-            assertEquals("xhigh", effort(modelId, ReasoningLevel.XHIGH))
+    fun `models that accept disabled should keep adaptive and disabled`() {
+        listOf(
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+        ).forEach { id ->
+            assertEquals(id, adaptive, request(id, ReasoningLevel.AUTO)["thinking"])
+
+            val off = request(id, ReasoningLevel.OFF)
+            assertEquals(id, disabled, off["thinking"])
+            assertNull(id, off["output_config"])
+
+            val high = request(id, ReasoningLevel.HIGH)
+            assertEquals(id, adaptive, high["thinking"])
+            assertEquals(id, obj("""{"effort":"high"}"""), high["output_config"])
         }
     }
 
     @Test
-    fun `claude haiku 5_5 supports disabled at default effort and xhigh`() {
-        val modelId = "claude-haiku-5-5"
-        assertEquals("disabled", thinking(modelId, ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content)
-        assertEquals("xhigh", effort(modelId, ReasoningLevel.XHIGH))
-    }
-
-    @Test
-    fun `claude models that cannot disable thinking fall back to adaptive low`() {
-        val alwaysOnModels = listOf(
+    fun `always thinking models should turn off with lowest effort instead of disabled`() {
+        listOf(
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-opus-5-6",
             "claude-sonnet-5-6",
             "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-preview",
+        ).forEach { id ->
+            val off = request(id, ReasoningLevel.OFF)
+            assertNull(id, off["thinking"])
+            assertEquals(id, obj("""{"effort":"low"}"""), off["output_config"])
+
+            assertEquals(id, adaptive, request(id, ReasoningLevel.AUTO)["thinking"])
+            assertEquals(id, obj("""{"effort":"max"}"""), request(id, ReasoningLevel.MAX)["output_config"])
+        }
+    }
+
+    @Test
+    fun `claude ids without a recognizable family or version should never send disabled`() {
+        listOf("claude-latest", "claude-opus-preview").forEach { id ->
+            val off = request(id, ReasoningLevel.OFF)
+            assertNull(id, off["thinking"])
+            assertEquals(id, obj("""{"effort":"low"}"""), off["output_config"])
+            assertEquals(id, adaptive, request(id, ReasoningLevel.AUTO)["thinking"])
+        }
+    }
+
+    @Test
+    fun `non claude models behind anthropic compatible endpoints should still be turned off with disabled`() {
+        listOf("deepseek-chat", "glm-4.6", "kimi-k2", "MiniMax-M2").forEach { id ->
+            val off = request(id, ReasoningLevel.OFF)
+            assertEquals(id, disabled, off["thinking"])
+            assertNull(id, off["output_config"])
+
+            assertEquals(id, adaptive, request(id, ReasoningLevel.AUTO)["thinking"])
+
+            val high = request(id, ReasoningLevel.HIGH)
+            assertEquals(id, adaptive, high["thinking"])
+            assertEquals(id, obj("""{"effort":"high"}"""), high["output_config"])
+        }
+    }
+
+    @Test
+    fun `xhigh effort should fall back to high on models without xhigh`() {
+        listOf("claude-opus-4-6", "claude-sonnet-4-6", "claude-mythos-preview", "claude-latest").forEach { id ->
+            val xhigh = request(id, ReasoningLevel.XHIGH)
+            assertEquals(id, adaptive, xhigh["thinking"])
+            assertEquals(id, obj("""{"effort":"high"}"""), xhigh["output_config"])
+            assertEquals(id, obj("""{"effort":"max"}"""), request(id, ReasoningLevel.MAX)["output_config"])
+        }
+    }
+
+    @Test
+    fun `xhigh effort should be sent as is on models that support it`() {
+        listOf(
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
             "claude-mythos-5-1",
-        )
-        for (modelId in alwaysOnModels) {
-            val off = thinking(modelId, ReasoningLevel.OFF)!!
-            assertEquals("adaptive", off["type"]?.jsonPrimitive?.content)
-            assertEquals("summarized", off["display"]?.jsonPrimitive?.content)
-            assertEquals("low", effort(modelId, ReasoningLevel.OFF))
+            "deepseek-chat",
+        ).forEach { id ->
+            assertEquals(id, obj("""{"effort":"xhigh"}"""), request(id, ReasoningLevel.XHIGH)["output_config"])
         }
     }
 
     @Test
-    fun `model id variants are classified by family and version`() {
-        val manualIds = listOf(
-            "anthropic/claude-opus-4.5",
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "claude-3-7-sonnet-20250219",
-            "claude-sonnet-4-20250514",
-        )
-        for (modelId in manualIds) {
-            val body = thinking(modelId, ReasoningLevel.MEDIUM)!!
-            assertEquals(modelId, "enabled", body["type"]?.jsonPrimitive?.content)
-            assertEquals(modelId, 2_000, body["budget_tokens"]?.jsonPrimitive?.content?.toInt())
-        }
-
+    fun `thinking budget should stay below max tokens`() {
+        val id = "claude-opus-4-5-20251101"
         assertEquals(
-            "disabled",
-            thinking("claude-3-7-sonnet-20250219", ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content,
+            obj("""{"type":"enabled","budget_tokens":4095}"""),
+            request(id, ReasoningLevel.HIGH, maxTokens = 4096)["thinking"],
         )
         assertEquals(
-            "adaptive",
-            thinking("claude-opus-5.5", ReasoningLevel.OFF)?.get("type")?.jsonPrimitive?.content,
+            obj("""{"type":"enabled","budget_tokens":32000}"""),
+            request(id, ReasoningLevel.MAX)["thinking"],
         )
     }
 
     @Test
-    fun `model without reasoning ability sends no thinking or output config`() {
-        val body = request("claude-opus-4-5", ReasoningLevel.HIGH, reasoningAbility = false)
-        assertFalse(body.containsKey("thinking"))
-        assertFalse(body.containsKey("output_config"))
+    fun `thinking should be left out when max tokens leaves no room for the minimum budget`() {
+        val request = request("claude-haiku-4-5-20251001", ReasoningLevel.MEDIUM, maxTokens = 1024)
+        assertEquals(json.parseToJsonElement("1024"), request["max_tokens"])
+        assertNull(request["thinking"])
+    }
+
+    @Test
+    fun `auto thinking uses the minimum budget and needs room below max tokens`() {
+        val id = "claude-opus-4-5-20251101"
+        assertEquals(
+            obj("""{"type":"enabled","budget_tokens":1024}"""),
+            request(id, ReasoningLevel.AUTO, maxTokens = 4096)["thinking"],
+        )
+        assertNull(request(id, ReasoningLevel.AUTO, maxTokens = 1024)["thinking"])
+    }
+
+    @Test
+    fun `top p should be clamped into the range allowed with thinking`() {
+        listOf(
+            Triple("claude-opus-4-5-20251101", ReasoningLevel.AUTO, "0.95"),
+            Triple("claude-haiku-4-5-20251001", ReasoningLevel.HIGH, "0.95"),
+            Triple("claude-opus-4-6", ReasoningLevel.AUTO, "0.95"),
+            Triple("claude-opus-4-7", ReasoningLevel.AUTO, "0.99"),
+            Triple("claude-opus-5-5", ReasoningLevel.MEDIUM, "0.99"),
+            Triple("claude-latest", ReasoningLevel.AUTO, "0.99"),
+        ).forEach { (id, level, expected) ->
+            assertEquals(id, obj(expected), request(id, level, topP = 0.5f)["top_p"])
+        }
+        assertEquals(obj("0.97"), request("claude-opus-4-5-20251101", ReasoningLevel.HIGH, topP = 0.97f)["top_p"])
+        // 4.7 及之后只接受 0.99，界面默认的 1.0 也要压下来
+        assertEquals(obj("0.99"), request("claude-opus-4-7", ReasoningLevel.AUTO, topP = 1.0f)["top_p"])
+        assertEquals(obj("1.0"), request("claude-opus-4-6", ReasoningLevel.AUTO, topP = 1.0f)["top_p"])
+    }
+
+    @Test
+    fun `top p should be sent as is without thinking or for non claude models`() {
+        assertEquals(obj("0.5"), request("claude-opus-4-5-20251101", ReasoningLevel.OFF, topP = 0.5f)["top_p"])
+        assertEquals(
+            obj("0.5"),
+            request("claude-opus-4-5-20251101", ReasoningLevel.AUTO, maxTokens = 1024, topP = 0.5f)["top_p"],
+        )
+        assertEquals(obj("0.5"), request("deepseek-chat", ReasoningLevel.AUTO, topP = 0.5f)["top_p"])
     }
 }

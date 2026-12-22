@@ -4,14 +4,18 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.preferencesOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -19,10 +23,14 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkahub.data.model.Lorebook
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -30,6 +38,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
 
@@ -43,18 +53,158 @@ class SettingsStoreTest {
 
     private var opened: OpenedStore? = null
 
+    // store 后台协程里没人接的异常，留到 tearDown 让测试失败，不能漏到别的测试类里
+    private val uncaught = ConcurrentLinkedQueue<Throwable>()
+    private val backgroundErrors = CoroutineExceptionHandler { _, e -> uncaught += e }
+
+    // store 记下的失败日志（JVM 测试里没有 android.util.Log）
+    private val loggedErrors = ConcurrentLinkedQueue<Throwable>()
+    private val recordError: (String, Throwable) -> Unit = { _, e -> loggedErrors += e }
+
+    // 用内存盘的测试的后台协程
+    private val memoryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + backgroundErrors)
+
     @After
     fun tearDown() {
-        runBlocking { opened?.close() }
+        runBlocking {
+            opened?.close()
+            memoryScope.coroutineContext.job.cancelAndJoin()
+        }
+        assertEquals(emptyList<Throwable>(), uncaught.toList())
     }
 
     // 同一个文件同一时间只能有一个 DataStore，重新打开前先关掉上一个
     private suspend fun open(loadGate: CompletableDeferred<Unit>? = null): OpenedStore {
         opened?.close()
-        return OpenedStore(File(temp.root, "settings.preferences_pb"), loadGate).also { opened = it }
+        val file = File(temp.root, "settings.preferences_pb")
+        return OpenedStore(file, loadGate, backgroundErrors, recordError).also { opened = it }
     }
 
     private suspend fun reopened(): Settings = open().store.awaitLoaded()
+
+    // 这两个测试只关心读盘失败，用内存里的盘，不受 Windows 上 DataStore 覆盖重命名失败的影响
+    @Test
+    fun `a load failure after observers subscribed is observed`() = runBlocking {
+        val loadGate = CompletableDeferred<Unit>()
+        val store = SettingsStore(MemoryDataStore(brokenLorebooks(), loadGate), memoryScope, recordError)
+        // 和启动时一样：界面先起来开始观察，读盘后失败
+        val observed = async(start = CoroutineStart.UNDISPATCHED) { store.loadFailure.first { it != null } }
+        assertNull(store.loadFailure.value)
+
+        loadGate.complete(Unit)
+
+        assertNotNull(observed.await())
+        assertTrue(store.settingsFlow.value.init)
+    }
+
+    @Test
+    fun `resetting the broken field after a load failure loads the rest`() = runBlocking {
+        val disk = MemoryDataStore(brokenLorebooks())
+        val store = SettingsStore(disk, memoryScope, recordError)
+        store.loadFailure.first { it != null }
+
+        store.resetStoredField(SettingsStore.LOREBOOKS.name)
+
+        assertNull(store.loadFailure.value)
+        assertEquals("kept", store.awaitLoaded().titlePrompt)
+        assertEquals(emptyList<Lorebook>(), store.settingsFlow.value.lorebooks)
+        assertNull(disk.data.first()[SettingsStore.LOREBOOKS])
+    }
+
+    @Test
+    fun `the field that fails to decode is located without decoding oversized ones`() = runBlocking {
+        val disk = MemoryDataStore(
+            preferencesOf(
+                SettingsStore.LOREBOOKS to "not json",
+                SettingsStore.MODE_INJECTIONS to "x".repeat(100),
+                SettingsStore.TITLE_PROMPT to "kept",
+            )
+        )
+        val store = SettingsStore(disk, memoryScope, recordError)
+
+        // 超过上限的字段即使也解码不了，也不在这里出现
+        assertEquals(
+            listOf(SettingsStore.LOREBOOKS.name),
+            store.undecodableStoredFieldsFlow(maxChars = 50).first(),
+        )
+    }
+
+    @Test
+    fun `resetting all settings after a load failure recovers with defaults`() = runBlocking {
+        val disk = MemoryDataStore(brokenLorebooks())
+        val store = SettingsStore(disk, memoryScope, recordError)
+        store.loadFailure.first { it != null }
+
+        store.resetAllStoredFields()
+
+        assertNull(store.loadFailure.value)
+        val settings = store.awaitLoaded()
+        assertEquals(emptyList<Lorebook>(), settings.lorebooks)
+        assertTrue(settings.titlePrompt != "kept")
+    }
+
+    @Test
+    fun `a failing reset after a load failure reports the error and keeps the failure`() = runBlocking {
+        val disk = MemoryDataStore(brokenLorebooks()).apply { failWrites = true }
+        val store = SettingsStore(disk, memoryScope, recordError)
+        store.loadFailure.first { it != null }
+        // load() 先发布失败再记日志，等读盘失败那条日志落下再清空，只留重置自己的那条
+        while (loggedErrors.isEmpty()) delay(1)
+        loggedErrors.clear()
+
+        // 安全模式靠这个异常给出提示，不能吞掉，也不能把失败状态清掉；store 自己记一次日志
+        val error = runCatching { store.resetAllStoredFields() }.exceptionOrNull()
+
+        assertTrue(error is IOException)
+        // await 抛出的是协程恢复调用栈时复制出的异常，不是同一个实例，按类型比
+        assertTrue(loggedErrors.single() is IOException)
+        assertNotNull(store.loadFailure.value)
+        assertTrue(store.settingsFlow.value.init)
+    }
+
+    @Test
+    fun `a reset finishes and clears the load failure even if its caller is cancelled`() = runBlocking {
+        val disk = MemoryDataStore(brokenLorebooks())
+        val store = SettingsStore(disk, memoryScope, recordError)
+        store.loadFailure.first { it != null }
+        val gate = CompletableDeferred<Unit>()
+        disk.writeGate = gate
+
+        // 和安全模式里点了重置后马上返回一样：页面的作用域在写盘途中被取消
+        val caller = launch(Dispatchers.Default) { store.resetAllStoredFields() }
+        disk.writeStarted.await()
+        caller.cancelAndJoin()
+        gate.complete(Unit)
+
+        store.loadFailure.first { it == null }
+        assertEquals(emptyList<Lorebook>(), store.awaitLoaded().lorebooks)
+    }
+
+    @Test
+    fun `overlapping resets end with the result of the last one`() = runBlocking {
+        val disk = MemoryDataStore(
+            preferencesOf(
+                SettingsStore.LOREBOOKS to "not json",
+                SettingsStore.MODE_INJECTIONS to "not json",
+                SettingsStore.TITLE_PROMPT to "kept",
+            )
+        )
+        val store = SettingsStore(disk, memoryScope, recordError)
+        store.loadFailure.first { it != null }
+
+        // 安全模式重建后又点了一次清除：两次重置同时进行，只清掉一个字段的那次重读仍会失败
+        listOf(SettingsStore.LOREBOOKS, SettingsStore.MODE_INJECTIONS).map { key ->
+            launch(Dispatchers.Default) { runCatching { store.resetStoredField(key.name) } }
+        }.joinAll()
+
+        assertNull(store.loadFailure.value)
+        assertEquals("kept", store.awaitLoaded().titlePrompt)
+    }
+
+    private fun brokenLorebooks() = preferencesOf(
+        SettingsStore.LOREBOOKS to "not json",
+        SettingsStore.TITLE_PROMPT to "kept",
+    )
 
     @Test
     fun `typing faster than the disk can write loses no keystroke`() = runBlocking {
@@ -260,10 +410,15 @@ class SettingsStoreTest {
     }
 }
 
-private class OpenedStore(file: File, loadGate: CompletableDeferred<Unit>?) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+private class OpenedStore(
+    file: File,
+    loadGate: CompletableDeferred<Unit>?,
+    backgroundErrors: CoroutineExceptionHandler,
+    logError: (String, Throwable) -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + backgroundErrors)
     val disk = GatedDataStore(PreferenceDataStoreFactory.create(scope = scope) { file }, loadGate)
-    val store = SettingsStore(disk, scope)
+    val store = SettingsStore(disk, scope, logError)
 
     suspend fun close() = scope.coroutineContext.job.cancelAndJoin()
 }
@@ -292,4 +447,32 @@ private class GatedDataStore(
         delay(writeDelayMillis)
         return delegate.updateData(transform)
     }
+}
+
+private class MemoryDataStore(
+    initial: Preferences,
+    private val loadGate: CompletableDeferred<Unit>? = null,
+) : DataStore<Preferences> {
+    private val state = MutableStateFlow(initial)
+    private val lock = Mutex()
+
+    @Volatile
+    var failWrites = false
+
+    @Volatile
+    var writeGate: CompletableDeferred<Unit>? = null
+    val writeStarted = CompletableDeferred<Unit>()
+
+    override val data: Flow<Preferences> = flow {
+        loadGate?.await()
+        emitAll(state)
+    }
+
+    override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+        lock.withLock {
+            if (failWrites) throw IOException("disk is read-only")
+            writeStarted.complete(Unit)
+            writeGate?.await()
+            transform(state.value).also { state.value = it }
+        }
 }

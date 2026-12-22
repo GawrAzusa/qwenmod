@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonElement
@@ -420,13 +419,20 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         params: TextGenerationParams,
         stream: Boolean = false
     ): JsonObject {
+        val capabilities = claudeModelCapabilities(params.model.modelId)
         return buildJsonObject {
             put("model", params.model.modelId)
             put(
                 "messages",
-                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl)
+                buildMessages(
+                    messages,
+                    providerSetting.promptCaching,
+                    providerSetting.promptCacheTtl,
+                    capabilities.isClaude,
+                )
             )
-            put("max_tokens", params.maxTokens ?: 64_000)
+            val maxTokens = params.maxTokens ?: 64_000
+            put("max_tokens", maxTokens)
 
             // 顶层 cache_control: 让 Anthropic 自动管理缓存断点
             if (providerSetting.promptCaching) {
@@ -439,7 +445,16 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     params.temperature
                 )
             }
-            if (params.topP != null) put("top_p", params.topP)
+            val thinkingFields = if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                claudeThinkingFields(capabilities, params.reasoningLevel, maxTokens)
+            } else {
+                emptyMap()
+            }
+            params.topP?.let { topP ->
+                // 超出开启思考时的合法范围就钳到最近的合法值，最接近用户意图
+                val clamped = capabilities.isClaude && thinkingFields.enablesThinking()
+                put("top_p", if (clamped) topP.coerceIn(capabilities.topPWithThinking) else topP)
+            }
 
             put("stream", stream)
 
@@ -460,18 +475,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 })
             }
 
-            // 处理 thinking
-            // 不同代际 Claude 模型支持的 thinking 参数不同：4.5 及更早用 enabled+budget_tokens，
-            // 新模型用 adaptive+effort；不能关闭思考的模型在 OFF 档降级到最低 effort
-            if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                val thinkingPayload = ClaudeThinkingConfig.buildPayload(
-                    modelId = params.model.modelId,
-                    reasoningLevel = params.reasoningLevel,
-                    maxTokens = params.maxTokens ?: 64_000,
-                )
-                thinkingPayload.thinking?.let { put("thinking", it) }
-                thinkingPayload.outputConfig?.let { put("output_config", it) }
-            }
+            thinkingFields.forEach { (key, value) -> put(key, value) }
 
             // 处理工具
             val useFunctionTools =
@@ -524,13 +528,14 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
     private fun buildMessages(
         messages: List<UIMessage>,
         promptCaching: Boolean,
-        promptCacheTtl: ClaudePromptCacheTtl
+        promptCacheTtl: ClaudePromptCacheTtl,
+        requireThinkingSignature: Boolean,
     ) = buildJsonArray {
         messages
             .filter { it.isValidToUpload() && it.role != MessageRole.SYSTEM }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantMessage(message)
+                    addAssistantMessage(message, requireThinkingSignature)
                 } else {
                     addUserMessage(message)
                 }
@@ -589,8 +594,22 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         })
     }
 
-    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage) {
-        val groups = groupPartsByToolBoundary(message.parts)
+    /**
+     * [requireThinkingSignature] 只对 Claude 模型为 true：Claude 拒收没有签名的思考块，
+     * 停止生成留下的半截思考（签名为空）和其他模型的推理（没有签名）发出去会 400 "Invalid signature" / "Field required"
+     * 只丢一部分思考块也会 400（删掉一串里的某块、或删掉夹在两块保留块之间的），整轮都不带思考则合法，
+     * 所以这一轮只要有一块没有签名，就把这一轮的思考全部去掉
+     *
+     * 经 Anthropic 兼容端点接入的其他模型要求原样回传思考，保持不过滤
+     */
+    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage, requireThinkingSignature: Boolean) {
+        val reasoningParts = message.parts.filterIsInstance<UIMessagePart.Reasoning>()
+        val parts = if (!requireThinkingSignature || reasoningParts.all { it.hasClaudeSignature() }) {
+            message.parts
+        } else {
+            message.parts.filterNot { it is UIMessagePart.Reasoning }
+        }
+        val groups = groupPartsByToolBoundary(parts)
         val contentBuffer = mutableListOf<JsonObject>()
 
         for (group in groups) {
@@ -739,30 +758,25 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
         }
 
-        is UIMessagePart.Reasoning -> {
+        is UIMessagePart.Reasoning -> buildJsonObject {
             val claudeMetadata = metadataAs<ClaudeReasoningMetadata>()
-            val redactedData = claudeMetadata?.redactedData?.takeIf { it.isNotBlank() }
-            val signature = claudeMetadata?.signature?.takeIf { it.isNotBlank() }
-            when {
-                // redacted_thinking 原样回传
-                redactedData != null -> buildJsonObject {
-                    put("type", "redacted_thinking")
-                    put("data", redactedData)
-                }
-
-                // 只有带非空 Claude 签名的思考块才能作为 thinking 回传；
-                // 其他 provider 的 reasoning、空/残缺签名的思考块回传会触发 400，直接丢弃
-                signature != null -> buildJsonObject {
-                    put("type", "thinking")
-                    put("thinking", reasoning)
-                    put("signature", signature)
-                }
-
-                else -> null
+            val redactedData = claudeMetadata?.redactedData
+            if (redactedData != null) {
+                put("type", "redacted_thinking")
+                put("data", redactedData)
+            } else {
+                put("type", "thinking")
+                put("thinking", reasoning)
+                claudeMetadata?.signature?.let { put("signature", it) }
             }
         }
 
         else -> null
+    }
+
+    private fun UIMessagePart.Reasoning.hasClaudeSignature(): Boolean {
+        val claudeMetadata = metadataAs<ClaudeReasoningMetadata>() ?: return false
+        return claudeMetadata.redactedData != null || !claudeMetadata.signature.isNullOrEmpty()
     }
 
     private fun UIMessagePart.Tool.toToolUseBlock() = buildJsonObject {
@@ -798,7 +812,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
                 "thinking", "thinking_delta", "signature_delta" -> {
                     val thinking = block["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
-                    val signature = block["signature"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val signature = block["signature"]?.jsonPrimitive?.contentOrNull
                     if (thinking.isNotEmpty() || signature != null) {
                         val reasoning = UIMessagePart.Reasoning(
                             reasoning = thinking,
@@ -813,7 +827,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 }
 
                 "redacted_thinking" -> {
-                    block["data"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }?.let { data ->
+                    block["data"]?.jsonPrimitiveOrNull?.contentOrNull?.let { data ->
                         parts.add(
                             UIMessagePart.Reasoning(
                                 reasoning = "",

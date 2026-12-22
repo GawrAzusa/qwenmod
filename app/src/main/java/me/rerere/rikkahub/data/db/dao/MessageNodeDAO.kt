@@ -9,9 +9,17 @@ import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 
 @Dao
 interface MessageNodeDAO {
-    // 使用与 messages 相同的 JSON 编码，保守保留所有分支中出现的 URL。
-    @Query("SELECT EXISTS(SELECT 1 FROM message_node WHERE instr(messages, :encodedFileUrl) > 0)")
-    suspend fun hasFileReference(encodedFileUrl: String): Boolean
+    /**
+     * 返回 [encodedFileUrlsJson]（JSON 数组，元素是按 messages 列同样方式 JSON 编码后的 URL）里
+     * 在任一节点任一分支中出现过的元素
+     *
+     * CROSS JOIN 固定 message_node 为外层：message_node 只读一遍，不再每个 URL 各扫一次全表
+     */
+    @Query(
+        "SELECT DISTINCT u.value FROM message_node AS m CROSS JOIN json_each(:encodedFileUrlsJson) AS u " +
+            "WHERE instr(m.messages, u.value) > 0"
+    )
+    suspend fun findReferencedFiles(encodedFileUrlsJson: String): List<String>
 
     @Query("SELECT * FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC")
     suspend fun getNodesOfConversation(conversationId: String): List<MessageNodeEntity>

@@ -14,19 +14,12 @@ export function WebAuthGate() {
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
-  const openRef = React.useRef(false);
 
   React.useEffect(() => {
+    // Several requests can hit 401 while the prompt is open; only open it, never reset what
+    // the user is typing or the last login error.
     return onWebAuthRequired(() => {
-      // MOD r25.3 (W3 / F-RWEB-22)：只在登录框第一次弹出时清空输入和错误；
-      // 后续再收到「需要登录」事件（例如其他请求的 401）不再把正在输入的内容抹掉。
-      if (!openRef.current) {
-        openRef.current = true;
-        setPassword("");
-        setError(null);
-      }
       setOpen(true);
-      setSubmitting(false);
     });
   }, []);
 
@@ -47,7 +40,6 @@ export function WebAuthGate() {
       setError(null);
       try {
         await requestWebAuthToken(password);
-        openRef.current = false;
         setOpen(false);
         window.location.reload();
       } catch (submitError) {

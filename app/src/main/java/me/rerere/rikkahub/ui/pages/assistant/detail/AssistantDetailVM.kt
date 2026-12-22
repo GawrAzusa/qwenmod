@@ -19,14 +19,14 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.skills.SkillManager
-import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.Avatar
+import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.Tag
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.skills.SkillManager
+import me.rerere.rikkahub.data.skills.SkillMetadata
 import kotlin.uuid.Uuid
 
 private const val TAG = "AssistantDetailVM"
@@ -58,7 +58,9 @@ class AssistantDetailVM(
         .settingsFlow.map { settings ->
             settings.mcpServers
         }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
         )
 
     val assistant: StateFlow<Assistant> = settingsStore
@@ -66,7 +68,9 @@ class AssistantDetailVM(
         .map { settings ->
             settings.assistants.find { it.id == assistantId } ?: Assistant()
         }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = Assistant()
         )
 
     val memories = assistant
@@ -74,7 +78,9 @@ class AssistantDetailVM(
             memoryRepository.getFilesFlow(memoryIdOf(currentAssistant))
         }
         .stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
         )
 
     val memoryConsolidation: StateFlow<MemoryConsolidationStatus> = assistant
@@ -82,7 +88,9 @@ class AssistantDetailVM(
             memoryConsolidationScheduler.statusOf(memoryIdOf(currentAssistant))
         }
         .stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = MemoryConsolidationStatus()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = MemoryConsolidationStatus()
         )
 
     val providers = settingsStore
@@ -90,7 +98,9 @@ class AssistantDetailVM(
         .map { settings ->
             settings.providers
         }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
         )
 
     val tags = settingsStore
@@ -98,7 +108,9 @@ class AssistantDetailVM(
         .map { settings ->
             settings.assistantTags
         }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
         )
 
     val workspaces: StateFlow<List<WorkspaceEntity>> = workspaceRepository
@@ -164,42 +176,37 @@ class AssistantDetailVM(
     }
 
     fun update(assistant: Assistant) {
-        update { assistant }
+        updateAssistant(assistant.id) { assistant }
     }
 
     /**
-     * MOD r27 (F-RUISET-20): 按当前最新助手对象做局部修改，避免调用方拿着旧快照整体覆盖，
-     * 把本次进入页面后的其他修改（开关、新正则等）悄悄写回旧值。
+     * 在设置里最新的这个助手上做修改。只改一个字段时用它：页面手里的助手可能已经过时，
+     * 整份写回会把这期间别处（包括同一页其他控件）的修改盖掉
      */
     fun update(transform: (Assistant) -> Assistant) {
+        updateAssistant(assistantId, transform)
+    }
+
+    private fun updateAssistant(id: Uuid, transform: (Assistant) -> Assistant) {
         viewModelScope.launch {
-            var previous: Assistant? = null
+            var replaced: Assistant? = null
             var updated: Assistant? = null
             settingsStore.update { settings ->
-                val current = settings.assistants.find { it.id == assistantId }
-                if (current == null) {
-                    settings
-                } else {
-                    val next = transform(current)
-                    if (next == current) {
-                        settings
+                // 助手已被删除时什么也不做，不把修改写到任何助手上
+                if (settings.assistants.none { it.id == id }) return@update settings
+                settings.copy(assistants = settings.assistants.map {
+                    if (it.id == id) {
+                        replaced = it
+                        transform(it).also { new -> updated = new }
                     } else {
-                        previous = current
-                        updated = next
-                        settings.copy(
-                            assistants = settings.assistants.map {
-                                if (it.id == assistantId) next else it
-                            }
-                        )
+                        it
                     }
-                }
+                })
             }
-            val old = previous
-            val new = updated
-            if (old != null && new != null) {
-                checkAvatarDelete(old = old, new = new) // 删除旧头像
-                checkBackgroundDelete(old = old, new = new) // 删除旧背景
-            }
+            val old = replaced ?: return@launch
+            val new = updated ?: return@launch
+            checkAvatarDelete(old = old, new = new) // 删除旧头像
+            checkBackgroundDelete(old = old, new = new) // 删除旧背景
         }
     }
 

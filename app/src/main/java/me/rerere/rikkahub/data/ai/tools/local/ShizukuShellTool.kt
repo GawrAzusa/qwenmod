@@ -56,380 +56,120 @@ private val neverAllowedPatterns = listOf(
 /**
  * MOD r25 (P0-C)：只有这些「看一眼」的命令不需要用户点确认。
  * 判定是白名单式的：只要有一段命令不在白名单里，或者出现了任何能把语义藏起来的东西
- * （`$(...)`、反引号、写文件的重定向、find -exec/-delete），就一律要用户确认。
- * MOD r25.2：按真机日志补齐模型常写的只读写法——引号内不再误切管道、
- * `sh -c "…"` 可以出现在任意一段、`awk`/`sed` 的只读子集、`cmd package list/path/dump …`、
- * 以及对 `/data/local/tmp` 下临时文件的读写重定向。原则不变：能确定无害才放行。
+ * （`sh -c`、`$(...)`、反引号、管道、重定向、find -exec/-delete），就一律要用户确认。
  */
 private val READ_ONLY_SHELL_COMMANDS = setOf(
     "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
-    "ps", "top", "uptime", "id", "whoami", "getprop", "dumpsys",
-    "uname", "echo", "pwd", "which", "printenv", "logcat", "date",
-    "sort", "uniq", "cut", "tr", "nl", "tac", "rev", "strings",
-    "readlink", "realpath", "basename", "dirname", "fold", "expand", "column",
-    "md5sum", "sha1sum", "sha256sum", "pidof", "pgrep", "nproc", "vmstat",
-    "free", "file", "true",
+    "ps", "top", "uptime", "id", "whoami", "getprop",
+    "uname", "echo", "pwd", "which", "printenv",
 )
 
 /** 有副作用的命令里，只认这些纯查询子命令。 */
 private val READ_ONLY_SUBCOMMANDS = mapOf(
     "settings" to setOf("get", "list"),
     "pm" to setOf("list", "path", "dump"),
-    "wm" to setOf("size", "density"),
-    "content" to setOf("query"),
+    "cmd" to setOf("list", "get", "-l"),
 )
 
-/** `cmd package …` 里只读的二级子命令（`cmd package list packages` 等）。 */
-private val CMD_PACKAGE_READ_ONLY = setOf(
-    "list", "path", "dump", "resolve-activity", "query-activities",
-    "query-services", "query-receivers", "query-providers", "has-feature",
-)
+// 后面不带参数时是查询，带了就是设置（wm size 100x100、wm density 50、wm size reset）
+private val WM_QUERY_SUBCOMMANDS = setOf("size", "density")
 
-private val CMD_READ_ONLY_FIRST = setOf("list", "get", "-l")
+// 这些服务的 dump 参数只用来过滤输出；其余服务（battery set/unplug/reset、deviceidle force-idle、
+// batterystats --reset 等）会把参数当成修改命令执行，只有单独 dump 整个服务才算只读；
+// activity、window 不在内：它们会把参数转给应用或窗口自己的 dump 实现（dumpsys activity service <组件> <参数>），
+// 无法保证只读
+private val DUMPSYS_FILTER_ONLY_SERVICES = setOf("meminfo", "cpuinfo", "package")
 
-private val SHELL_WRAPPERS = setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
-private val SHELL_BINARIES = setOf("sh", "bash", "ash", "mksh")
+// find 里会删文件、写文件或执行命令的动作（-fprint 也覆盖 -fprint0/-fprintf，-ok 也覆盖 -okdir）
+private val FIND_SIDE_EFFECT_ACTIONS = listOf("-delete", "-exec", "-ok", "-fprint", "-fls")
 
-/** 整个命令就是一条 `sh -c "…"` / `sh -c '…'`（模型常见写法）时，剥出内部命令继续判定。 */
-private val SH_C_WRAPPER =
-    Regex("""^\s*(?:/system/bin/|/bin/)?(?:sh|bash|ash|mksh)\s+-c\s+(["'])([\s\S]*)\1\s*$""")
+// logcat 只认这些只读选项（-g 是查询缓冲区大小，设置用的是 -G），其余（-c、-f、-G、-P 以及所有长选项）都要确认；
+// 长选项不放行：getopt_long 接受无歧义前缀，--cl 就是 --clear，按名字比对挡不住
+private const val LOGCAT_READ_ONLY_FLAGS = "dsDLBSg"
+private const val LOGCAT_READ_ONLY_OPTIONS_WITH_VALUE = "vtTbem"
 
-/** 只往 /dev/null 丢或者描述符互转的重定向：不改动任何文件，可以从只读判定里剔除。 */
-private val HARMLESS_REDIRECT = Regex("""\s*(?:[012&]?>>?\s*/dev/null|[012]?>&[012])""")
+/**
+ * shell 会对这些字符做引号去除、转义、变量/命令替换、通配、花括号和 ~ 展开、重定向或注释，
+ * 真正执行的参数可能和这里按空白切出来的不一样（find -de'l'ete、logcat \-c），
+ * 出现任何一个就不做判断，直接交给用户确认，不在这里模拟 shell
+ */
+private const val SHELL_EXPANSION_CHARS = "'\"\\$`*?[]{}~()<>#"
 
-/** 临时文件只在 /data/local/tmp 下放行（shell uid 的公共草稿目录，动不了系统）。 */
-private val SCRATCH_REDIRECT = Regex("""\s*(?:[012]?>>?|<)\s*(/data/local/tmp/[A-Za-z0-9._/-]+)""")
-private val SCRATCH_PATH = Regex("""^/data/local/tmp/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$""")
-
-private val TOKEN_REGEX = Regex("""'[^']*'|"[^"]*"|\S+""")
-
-/** 剔除无害重定向；只放行读写 /data/local/tmp 下临时文件的重定向，其余原样保留（后续会被 `>`/`<` 检查拦下）。 */
-private fun cleanRedirects(input: String): String {
-    var s = input.replace(HARMLESS_REDIRECT, " ")
-    s = SCRATCH_REDIRECT.replace(s) { m ->
-        val path = m.groupValues[1]
-        val safe = SCRATCH_PATH.matches(path) && path.split('/').none { it == ".." || it == "." }
-        if (safe) " " else m.value
-    }
-    return s
-}
-
-/** 引号外面是否出现指定字符（引号里的 `>`/`<` 只是数据，例如 `awk 'NR>1 …'`、`grep 'a>b'`）。 */
-private fun hasUnquotedAny(input: String, chars: String): Boolean {
-    var quote: Char? = null
-    var i = 0
-    while (i < input.length) {
-        val c = input[i]
-        if (quote != null) {
-            if (c == '\\' && quote == '"') {
-                i += 2
-                continue
-            }
-            if (c == quote) quote = null
-        } else if (c == '\'' || c == '"') {
-            quote = c
-        } else if (c == '\\') {
-            i += 2
-            continue
-        } else if (chars.indexOf(c) >= 0) {
-            return true
-        }
-        i++
-    }
-    return false
-}
-
-/** 按 `;` `&` `|` 换行 切段，但不切引号里面的（`grep -E "a|b"`、`sed 's|a|b|'` 保持一整段）。 */
-private fun splitShellSegments(input: String): List<String> {
-    val out = ArrayList<String>()
-    val sb = StringBuilder()
-    var quote: Char? = null
-    var i = 0
-    while (i < input.length) {
-        val c = input[i]
-        if (quote != null) {
-            sb.append(c)
-            if (c == '\\' && quote == '"' && i + 1 < input.length) {
-                i++
-                sb.append(input[i])
-            } else if (c == quote) {
-                quote = null
-            }
-        } else when {
-            c == '\'' || c == '"' -> {
-                quote = c
-                sb.append(c)
-            }
-            c == '\\' && i + 1 < input.length -> {
-                sb.append(c)
-                i++
-                sb.append(input[i])
-            }
-            c == ';' || c == '&' || c == '|' || c == '\n' -> {
-                out.add(sb.toString())
-                sb.setLength(0)
-            }
-            else -> sb.append(c)
-        }
-        i++
-    }
-    out.add(sb.toString())
-    return out
-}
+private val SHELL_WRAPPERS =
+    setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
 
 /**
  * 只读判定。返回 true 表示「不需要用户确认」，返回 false 表示「必须由用户点确认」。
  * 这里不做「危险」判断，做的是「能确定无害」判断——判不出来就交给用户，而不是交给模型。
  */
-private fun isReadOnlyShellCommand(command: String): Boolean {
-    val trimmed = command.trim()
-    if (trimmed.isEmpty()) return false
-    // `sh -c 'pm list packages'` 这种整体包一层：剥掉壳再看里面到底是什么
-    SH_C_WRAPPER.matchEntire(trimmed)?.let { match ->
-        return isReadOnlyShellCommand(match.groupValues[2])
-    }
-    // 能把真实语义藏起来的东西，一律不算只读
-    if (trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains("<(") || trimmed.contains(">(")) return false
-    val cleaned = cleanRedirects(trimmed)
-    if (hasUnquotedAny(cleaned, "<>")) return false
-    var sawAny = false
-    for (raw in splitShellSegments(cleaned)) {
+internal fun isReadOnlyShellCommand(command: String): Boolean {
+    if (command.isBlank()) return false
+    if (command.any { it in SHELL_EXPANSION_CHARS }) return false
+    val segments = command.split(';', '\n', '&', '|')
+    if (segments.isEmpty()) return false
+    for (raw in segments) {
         val segment = raw.trim().removePrefix("!").trim()
         if (segment.isEmpty()) continue
-        val tokens = TOKEN_REGEX.findAll(segment).map { it.value.trim('\'', '"') }.filter { it.isNotEmpty() }.toList()
+        val tokens = segment.split(Regex("""\s+""")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) continue
-        sawAny = true
-        if (!isReadOnlyTokens(tokens)) return false
-    }
-    return sawAny
-}
-
-private fun isReadOnlyTokens(tokens: List<String>): Boolean {
-    if (tokens.isEmpty()) return false
-    val base = tokens.first().substringAfterLast('/').lowercase()
-    val args = tokens.drop(1)
-    // `sh -c "pm list packages"` 出现在管道/多段里（前面可能已经剥掉重定向）：递归看内部
-    if (base in SHELL_BINARIES) {
-        return args.size == 2 && args[0] == "-c" && isReadOnlyShellCommand(args[1])
-    }
-    if (base in SHELL_WRAPPERS) return false
-    // timeout 只决定最多跑多久，真正干活的还是后面那条命令
-    if (base == "timeout") {
-        var i = 0
-        while (i < args.size && args[i].startsWith("-")) {
-            i += if (args[i] == "-k" || args[i] == "-s" || args[i] == "--signal" || args[i] == "--kill-after") 2 else 1
-        }
-        if (i >= args.size) return false
-        val rest = args.drop(i + 1)
-        return rest.isNotEmpty() && isReadOnlyTokens(rest)
-    }
-    if (base == "awk" || base == "gawk" || base == "mawk") return isSafeAwkArgs(args)
-    if (base == "sed") return isSafeSedArgs(args)
-    if (base == "cmd") {
-        val first = args.firstOrNull()?.lowercase()
-        return when {
-            first in CMD_READ_ONLY_FIRST -> true
-            first == "package" -> args.getOrNull(1)?.lowercase() in CMD_PACKAGE_READ_ONLY
+        val base = commandName(tokens.first()) ?: return false
+        if (base in SHELL_WRAPPERS) return false
+        val args = tokens.drop(1)
+        val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
+        val allowed = when {
+            readOnlySub != null -> args.firstOrNull()?.lowercase() in readOnlySub
+            base == "wm" -> args.size == 1 && args[0].lowercase() in WM_QUERY_SUBCOMMANDS
+            base == "dumpsys" -> isReadOnlyDumpsys(args)
+            base == "find" -> args.none { arg -> FIND_SIDE_EFFECT_ACTIONS.any { arg.startsWith(it) } }
+            base == "logcat" -> isReadOnlyLogcat(args)
+            // 只放行显示格式；其余写法里有设置时间的，不逐个区分，一律确认
+            base == "date" -> args.all { it == "-u" || it.startsWith("+") }
+            base in READ_ONLY_SHELL_COMMANDS -> true
             else -> false
         }
-    }
-    val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
-    if (readOnlySub != null) return args.firstOrNull()?.lowercase() in readOnlySub
-    // find：只读遍历可以，但 -delete / -exec / -ok / -fprint 会写盘或执行命令
-    if (base == "find") {
-        return args.none {
-            it.startsWith("-delete") || it.startsWith("-exec") || it.startsWith("-ok") || it.startsWith("-fprint")
-        }
-    }
-    if (base !in READ_ONLY_SHELL_COMMANDS) return false
-    // 白名单里个别命令带了能写东西的参数，单独挡掉
-    return when (base) {
-        // date -s "…" / date MMDDhhmm 会改系统时间
-        "date" -> args.none { it == "-s" || it.startsWith("--set") || it.firstOrNull()?.isDigit() == true }
-        // sort -o 写文件
-        "sort" -> args.none { it.startsWith("-o") || it.startsWith("--output") || (it.startsWith("-") && !it.startsWith("--") && it.contains('o')) }
-        // uniq IN OUT 第二个位置参数是输出文件
-        "uniq" -> args.count { !it.startsWith("-") } <= 1
-        // logcat -c 清缓冲区 / -G 改缓冲区大小 / -f 写文件
-        "logcat" -> args.none { it == "-c" || it.startsWith("-G") || it.startsWith("-f") }
-        else -> true
-    }
-}
-
-/**
- * awk：只放行不带 -f / --file（避免从文件加载任意程序）且程序里没有
- * 管道/输出重定向/system()/getline/@load 的纯计算写法。
- * 输出重定向只可能出现在 print/printf 语句里，所以按语句看：含 print 又含 `>` 就拒绝。
- */
-private fun isSafeAwkArgs(args: List<String>): Boolean {
-    var program: String? = null
-    var i = 0
-    while (i < args.size) {
-        val a = args[i]
-        when {
-            a == "-F" || a == "-v" -> {
-                if (i + 1 >= args.size) return false
-                i += 2
-            }
-            a.startsWith("-F") && a.length > 2 -> i++
-            a.startsWith("-v") && a.length > 2 -> i++
-            a == "--" -> {
-                i++
-                if (program == null && i < args.size) {
-                    program = args[i]
-                    i++
-                }
-                break
-            }
-            a.startsWith("-") && a.length > 1 -> return false
-            program == null -> {
-                program = a
-                i++
-            }
-            else -> i++ // 后面的都是输入文件，只读
-        }
-    }
-    return program != null && isSafeAwkProgram(program)
-}
-
-private fun isSafeAwkProgram(program: String): Boolean {
-    if (program.isBlank()) return false
-    if ('|' in program) return false
-    val lower = program.lowercase()
-    if ("system" in lower || "getline" in lower || "@load" in lower || "@include" in lower) return false
-    for (stmt in program.split(';', '\n', '{', '}')) {
-        val s = stmt.trim()
-        if (s.isEmpty()) continue
-        val l = s.lowercase()
-        if ('>' in s && ("print" in l || "printf" in l)) return false
+        if (!allowed) return false
     }
     return true
 }
 
-/** sed：只放行 -n/-E/-r/-s/-e，脚本只允许 s/y/p/d/q/=/l/n/N 这类不改文件的命令。 */
-private fun isSafeSedArgs(args: List<String>): Boolean {
-    var scriptGiven = false
+// 带路径的命令只认系统目录里的：/data/local/tmp/ls、./cat 可能是放在可写目录里的同名脚本
+private val SYSTEM_BIN_DIRS = listOf("/system/bin/", "/system/xbin/")
+
+private fun commandName(head: String): String? {
+    if ('/' !in head) return head.lowercase()
+    val dir = SYSTEM_BIN_DIRS.find { head.startsWith(it) } ?: return null
+    val name = head.removePrefix(dir)
+    // 不允许再带子路径（/system/bin/../../data/local/tmp/ls）
+    return name.takeIf { it.isNotEmpty() && '/' !in it }?.lowercase()
+}
+
+private fun isReadOnlyDumpsys(args: List<String>): Boolean {
+    // 只认 dumpsys 自己的 -l（列服务），其余开头带 - 的选项不认
+    if (args.isEmpty() || args == listOf("-l")) return true
+    val service = args.first()
+    if (service.startsWith("-")) return false
+    return args.size == 1 || service.lowercase() in DUMPSYS_FILTER_ONLY_SERVICES
+}
+
+// 按 getopt 的规则读短选项：可以连写（-dv），带值的选项吃掉同一个词里剩下的部分，没有就吃掉下一个词；
+// 不带 - 的词是过滤规则（Tag:W）
+private fun isReadOnlyLogcat(args: List<String>): Boolean {
     var i = 0
     while (i < args.size) {
-        val a = args[i]
-        when {
-            a == "-e" || a == "--expression" -> {
-                val s = args.getOrNull(i + 1) ?: return false
-                if (!isSafeSedScript(s)) return false
-                scriptGiven = true
-                i += 2
-            }
-            a.startsWith("--expression=") -> {
-                if (!isSafeSedScript(a.substringAfter("="))) return false
-                scriptGiven = true
-                i++
-            }
-            a.startsWith("-e") && a.length > 2 -> {
-                if (!isSafeSedScript(a.substring(2))) return false
-                scriptGiven = true
-                i++
-            }
-            a == "--" -> i++
-            a.startsWith("-") && a.length > 1 -> {
-                // 组合短选项只允许 n/E/r/s（-i 原地改写、-f 载脚本、-z 等一律不放行）
-                if (a.startsWith("--") || !a.substring(1).all { it == 'n' || it == 'E' || it == 'r' || it == 's' }) return false
-                i++
-            }
-            !scriptGiven -> {
-                if (!isSafeSedScript(a)) return false
-                scriptGiven = true
-                i++
-            }
-            else -> i++ // 输入文件，只读
-        }
-    }
-    return scriptGiven
-}
-
-/** 跳过 sed 的地址前缀（行号 / `$` / `/regex/` / `\c regex c`），没有地址时返回原位置。 */
-private fun skipSedAddress(s: String, start: Int): Int {
-    val n = s.length
-    if (start >= n) return start
-    return when {
-        s[start] == '$' -> start + 1
-        s[start].isDigit() -> {
-            var i = start
-            while (i < n && s[i].isDigit()) i++
-            i
-        }
-        s[start] == '/' -> skipSedDelimited(s, start + 1, '/')
-        s[start] == '\\' && start + 1 < n && s[start + 1] != '\n' ->
-            skipSedDelimited(s, start + 2, s[start + 1])
-        else -> start
-    }
-}
-
-/** 从 [start] 开始跳到未转义的 `delim` 之后；找不到返回 -1。 */
-private fun skipSedDelimited(s: String, start: Int, delim: Char): Int {
-    var i = start
-    while (i < s.length) {
-        val c = s[i]
-        if (c == '\\') {
-            i += 2
-            continue
-        }
-        if (c == delim) return i + 1
-        if (c == '\n') return -1
-        i++
-    }
-    return -1
-}
-
-private fun isSafeSedScript(script: String): Boolean {
-    if (script.isBlank()) return false
-    val n = script.length
-    var i = 0
-    while (i < n) {
-        while (i < n && (script[i].isWhitespace() || script[i] == ';' || script[i] == '{' || script[i] == '}')) i++
-        if (i >= n) break
-        if (script[i] == '#') {
-            while (i < n && script[i] != '\n') i++
-            continue
-        }
-        // 最多两个地址：1,10p / /foo/d / 2,/bar/p
-        var addrCount = 0
-        while (addrCount < 2) {
-            val next = skipSedAddress(script, i)
-            if (next == i) break
-            i = next
-            addrCount++
-            if (i < n && script[i] == ',') {
-                i++
-                continue
-            }
-            break
-        }
-        if (i >= n) return false
-        when (script[i]) {
-            // s 替换 / y 字符映射：三段定界符包住的内容，s 后只允许 g/p/i/I/m/数字 这些标志（w/e 拒绝）
-            's', 'y' -> {
-                val op = script[i]
-                val delim = script.getOrNull(i + 1) ?: return false
-                if (delim == '\\' || delim == '\n' || delim.isLetterOrDigit() || delim == ' ') return false
-                val afterPattern = skipSedDelimited(script, i + 2, delim)
-                if (afterPattern < 0) return false
-                val afterReplacement = skipSedDelimited(script, afterPattern, delim)
-                if (afterReplacement < 0) return false
-                i = afterReplacement
-                if (op == 's') {
-                    while (i < n && !script[i].isWhitespace() && script[i] != ';' && script[i] != '}' && script[i] != '\n') {
-                        if (script[i] !in "gpiImM0123456789") return false
-                        i++
-                    }
+        val arg = args[i++]
+        if (!arg.startsWith("-")) continue
+        if (arg == "-" || arg.startsWith("--")) return false
+        var c = 1
+        while (c < arg.length) {
+            val option = arg[c++]
+            when (option) {
+                in LOGCAT_READ_ONLY_FLAGS -> Unit
+                in LOGCAT_READ_ONLY_OPTIONS_WITH_VALUE -> {
+                    if (c == arg.length) i++
+                    break
                 }
+                else -> return false
             }
-            // 只动模式空间/输出到 stdout 的命令：不写文件、不执行命令
-            'p', 'd', 'P', 'D', 'n', 'N', '=', 'q', 'Q', 'l', 'L' -> {
-                i++
-                while (i < n && (script[i].isDigit() || script[i] == ' ' || script[i] == '\t')) i++
-            }
-            // r/R/w/W/e/b/t/: 等一律不放行（会读/写文件、执行命令或跳转出可验证范围）
-            else -> return false
         }
     }
     return true
@@ -448,6 +188,7 @@ private class ShizukuShellServiceHolder(context: Context) {
             // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
             .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 21)
     }
+
     @Volatile
     private var service: IShizukuShell? = null
     private val lock = Any()
@@ -493,7 +234,9 @@ private class ShizukuShellServiceHolder(context: Context) {
             }
         }
         return bound ?: throw IllegalStateException(
-            "Failed to bind Shizuku shell service ${bindError?.let { "($it)" } ?: "(timeout ${SHELL_BIND_TIMEOUT_MS}ms)"}"
+            "Failed to bind Shizuku shell service ${bindError?.let {
+                "($it)"
+            } ?: "(timeout ${SHELL_BIND_TIMEOUT_MS}ms)"}"
         )
     }
 
@@ -507,11 +250,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
     return Tool(
         name = "shizuku_shell",
         description = """
-            Run a shell command as the Shizuku shell user (uid 2000, same privilege as adb shell); the command
-            is executed directly by sh, so do NOT wrap it in another `sh -c`. Plain read-only pipelines (ls/cat/
-            head/tail/wc/grep/sort/uniq/cut/tr/sed/awk/getprop/dumpsys/logcat/df/du/ps/id …), `sh -c "…"` wrappers
-            and redirects to/from /data/local/tmp scratch files are auto-approved without asking the user.
-            for-loops, $(...), and redirects to any other path will pop the confirmation card.
+            Run an ADB shell command (sh -c) as the Shizuku shell user (uid 2000, same privilege as adb shell).
             Requires Shizuku service running and permission granted; if not granted the first call requests
             Shizuku permission and asks the user to allow it, then retry.
             IMPORTANT: every command that is not a plain read-only query triggers an in-app confirmation card
@@ -538,10 +277,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             val command = runCatching {
                 args.jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
             }.getOrDefault("")
-            val readOnly = isReadOnlyShellCommand(command)
-            // 记一笔方便排查「为什么这条只读命令也弹了确认」（logcat -s ShizukuShell）
-            Log.d(TAG, "needsApproval readOnly=$readOnly command=${command.take(200)}")
-            !readOnly
+            !isReadOnlyShellCommand(command)
         },
         execute = { args ->
             val json = args.jsonObject
@@ -572,7 +308,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             // Shizuku binder / permission preflight
             val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
             if (!binderAlive) {
-                return@Tool err("Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry.")
+                return@Tool err(
+                    "Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry."
+                )
             }
             val granted = runCatching {
                 Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -596,7 +334,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                     holder.acquire()
                 } catch (t: Throwable) {
                     Log.w(TAG, "bind shell service failed", t)
-                    return@withContext err("Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}")
+                    return@withContext err(
+                        "Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}"
+                    )
                 }
                 val raw = try {
                     // 外层兜底：服务端内部有 timeoutMs 硬超时 + 进程强杀，这里只防 binder 调用本身失控
@@ -606,7 +346,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                 } catch (t: Throwable) {
                     holder.invalidate(service)
                     Log.w(TAG, "execShell binder call failed", t)
-                    return@withContext err("Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}")
+                    return@withContext err(
+                        "Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+                    )
                 }
                 if (raw == null) {
                     Log.w(TAG, "execShell returned no result within outer timeout")
