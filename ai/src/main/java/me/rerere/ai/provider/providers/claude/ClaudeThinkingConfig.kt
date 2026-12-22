@@ -1,7 +1,10 @@
 package me.rerere.ai.provider.providers.claude
 
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.registry.tokenize
@@ -30,12 +33,19 @@ internal enum class ClaudeThinkingSupport {
  *
  * [supportsXHighEffort]：官方 effort 文档写明 4.7 及之后的模型支持 xhigh，
  * Opus 4.6、Sonnet 4.6 和 Mythos Preview 只支持到 max、不支持 xhigh（发了返回 400）
+ *
+ * [topPWithThinking]：开启思考时 top_p 的合法范围，依据官方 "Sampling parameters" 表（API 版本 2023-06-01）：
+ * 4.7 及之后和 Mythos Preview 只接受 0.99，Opus/Sonnet 4.6 与 4.5 开启思考时只接受 0.95–1，其他值返回 400
  */
 internal data class ClaudeModelCapabilities(
     val isClaude: Boolean,
     val thinking: ClaudeThinkingSupport,
     val supportsXHighEffort: Boolean,
+    val topPWithThinking: ClosedFloatingPointRange<Float>,
 )
+
+private val TOP_P_WITH_THINKING_UP_TO_4_6 = 0.95f..1f
+private val TOP_P_FROM_4_7 = 0.99f..0.99f
 
 private val CLAUDE_FAMILIES = setOf("opus", "sonnet", "haiku", "fable", "mythos")
 
@@ -48,8 +58,8 @@ private const val MIN_THINKING_BUDGET_TOKENS = 1_024
  *
  * 不是 Claude 的模型（经 Anthropic 兼容端点接入的 DeepSeek、GLM 等）沿用 [ClaudeThinkingSupport.ADAPTIVE]
  * 且 effort 原样发送，它们靠 disabled 关闭思考。是 Claude 但认不出系列或版本的（含 claude-mythos-preview）
- * 按 [ClaudeThinkingSupport.ADAPTIVE_ALWAYS_ON] 且不支持 xhigh 处理：这样发出的请求在 4.6 及之后所有 Claude 模型上都合法，
- * 4.5 及更早的模型 id 都带版本号，能认出来
+ * 按 [ClaudeThinkingSupport.ADAPTIVE_ALWAYS_ON]、不支持 xhigh、开启思考时 top_p 只用 0.99 处理：thinking 与 effort 在 4.6 及之后
+ * 所有 Claude 模型上都合法；不开启思考时 top_p 原样发送，不在这里保证。4.5 及更早的模型 id 都带版本号，能认出来
  */
 internal fun claudeModelCapabilities(modelId: String): ClaudeModelCapabilities {
     val tokens = tokenize(modelId).filter { it.first().isLetterOrDigit() }
@@ -58,6 +68,7 @@ internal fun claudeModelCapabilities(modelId: String): ClaudeModelCapabilities {
         isClaude = true,
         thinking = ClaudeThinkingSupport.ADAPTIVE_ALWAYS_ON,
         supportsXHighEffort = false,
+        topPWithThinking = TOP_P_FROM_4_7,
     )
     if (familyIndex < 0) {
         return if ("claude" in tokens) {
@@ -67,6 +78,7 @@ internal fun claudeModelCapabilities(modelId: String): ClaudeModelCapabilities {
                 isClaude = false,
                 thinking = ClaudeThinkingSupport.ADAPTIVE,
                 supportsXHighEffort = true,
+                topPWithThinking = 0f..1f,
             )
         }
     }
@@ -80,7 +92,12 @@ internal fun claudeModelCapabilities(modelId: String): ClaudeModelCapabilities {
         version < 505 -> ClaudeThinkingSupport.ADAPTIVE
         else -> ClaudeThinkingSupport.ADAPTIVE_ALWAYS_ON
     }
-    return ClaudeModelCapabilities(isClaude = true, thinking = thinking, supportsXHighEffort = version >= 407)
+    return ClaudeModelCapabilities(
+        isClaude = true,
+        thinking = thinking,
+        supportsXHighEffort = version >= 407,
+        topPWithThinking = if (version >= 407) TOP_P_FROM_4_7 else TOP_P_WITH_THINKING_UP_TO_4_6,
+    )
 }
 
 /** 版本号编码为 major * 100 + minor；新写法版本在系列名之后，3.x 旧写法在之前 */
@@ -100,7 +117,8 @@ private fun claudeVersion(tokens: List<String>, familyIndex: Int): Int? {
 /**
  * 生成请求里的 thinking 与 output_config 字段，不需要的字段不出现在结果里
  *
- * AUTO 在 [ClaudeThinkingSupport.BUDGET] 模型上不传 thinking，沿用模型自身默认（不思考），与其他 provider 的 AUTO 语义一致
+ * AUTO 在 [ClaudeThinkingSupport.BUDGET] 模型上按最低预算开启思考：这些模型没有 adaptive，
+ * 标题、建议、记忆整理等后台请求也走 AUTO，预算压到最低以免它们变慢变贵，需要深想时由用户选更高档
  *
  * budget_tokens 必须小于 [maxTokens]，留不出 1024 的下限时不传 thinking
  *
@@ -126,26 +144,12 @@ internal fun claudeThinkingFields(
         }
 
         ReasoningLevel.AUTO -> when (support) {
-            ClaudeThinkingSupport.BUDGET -> emptyMap()
+            ClaudeThinkingSupport.BUDGET -> budgetThinking(MIN_THINKING_BUDGET_TOKENS, maxTokens)
             else -> mapOf("thinking" to adaptive)
         }
 
         else -> when (support) {
-            ClaudeThinkingSupport.BUDGET -> {
-                val budget = level.budgetTokens
-                    .coerceAtLeast(MIN_THINKING_BUDGET_TOKENS)
-                    .coerceAtMost(maxTokens - 1)
-                if (budget < MIN_THINKING_BUDGET_TOKENS) {
-                    emptyMap()
-                } else {
-                    mapOf(
-                        "thinking" to buildJsonObject {
-                            put("type", "enabled")
-                            put("budget_tokens", budget)
-                        }
-                    )
-                }
-            }
+            ClaudeThinkingSupport.BUDGET -> budgetThinking(level.budgetTokens, maxTokens)
 
             else -> {
                 val effortLevel = if (level == ReasoningLevel.XHIGH && !capabilities.supportsXHighEffort) {
@@ -157,4 +161,23 @@ internal fun claudeThinkingFields(
             }
         }
     }
+}
+
+private fun budgetThinking(budgetTokens: Int, maxTokens: Int): Map<String, JsonElement> {
+    val budget = budgetTokens
+        .coerceAtLeast(MIN_THINKING_BUDGET_TOKENS)
+        .coerceAtMost(maxTokens - 1)
+    if (budget < MIN_THINKING_BUDGET_TOKENS) return emptyMap()
+    return mapOf(
+        "thinking" to buildJsonObject {
+            put("type", "enabled")
+            put("budget_tokens", budget)
+        }
+    )
+}
+
+/** [claudeThinkingFields] 的结果是否开启了思考（enabled 或 adaptive） */
+internal fun Map<String, JsonElement>.enablesThinking(): Boolean {
+    val type = (this["thinking"] as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull
+    return type != null && type != "disabled"
 }

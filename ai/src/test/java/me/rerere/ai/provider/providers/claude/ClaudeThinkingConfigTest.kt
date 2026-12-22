@@ -19,7 +19,12 @@ import org.junit.Test
 class ClaudeThinkingConfigTest {
     private val provider = ClaudeProvider(OkHttpClient())
 
-    private fun request(modelId: String, level: ReasoningLevel, maxTokens: Int? = null): JsonObject {
+    private fun request(
+        modelId: String,
+        level: ReasoningLevel,
+        maxTokens: Int? = null,
+        topP: Float? = null,
+    ): JsonObject {
         val method = ClaudeProvider::class.java.getDeclaredMethod(
             "buildMessageRequest",
             ProviderSetting.Claude::class.java,
@@ -32,6 +37,7 @@ class ClaudeThinkingConfigTest {
             model = Model(modelId = modelId, abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING)),
             reasoningLevel = level,
             maxTokens = maxTokens,
+            topP = topP,
         )
         return method.invoke(provider, ProviderSetting.Claude(), listOf(UIMessage.user("hi")), params, false)
             as JsonObject
@@ -53,7 +59,7 @@ class ClaudeThinkingConfigTest {
             "claude-3-7-sonnet-20250219",
         ).forEach { id ->
             val auto = request(id, ReasoningLevel.AUTO)
-            assertNull(id, auto["thinking"])
+            assertEquals(id, obj("""{"type":"enabled","budget_tokens":1024}"""), auto["thinking"])
             assertNull(id, auto["output_config"])
 
             assertEquals(id, disabled, request(id, ReasoningLevel.OFF)["thinking"])
@@ -182,5 +188,43 @@ class ClaudeThinkingConfigTest {
         val request = request("claude-haiku-4-5-20251001", ReasoningLevel.MEDIUM, maxTokens = 1024)
         assertEquals(json.parseToJsonElement("1024"), request["max_tokens"])
         assertNull(request["thinking"])
+    }
+
+    @Test
+    fun `auto thinking uses the minimum budget and needs room below max tokens`() {
+        val id = "claude-opus-4-5-20251101"
+        assertEquals(
+            obj("""{"type":"enabled","budget_tokens":1024}"""),
+            request(id, ReasoningLevel.AUTO, maxTokens = 4096)["thinking"],
+        )
+        assertNull(request(id, ReasoningLevel.AUTO, maxTokens = 1024)["thinking"])
+    }
+
+    @Test
+    fun `top p should be clamped into the range allowed with thinking`() {
+        listOf(
+            Triple("claude-opus-4-5-20251101", ReasoningLevel.AUTO, "0.95"),
+            Triple("claude-haiku-4-5-20251001", ReasoningLevel.HIGH, "0.95"),
+            Triple("claude-opus-4-6", ReasoningLevel.AUTO, "0.95"),
+            Triple("claude-opus-4-7", ReasoningLevel.AUTO, "0.99"),
+            Triple("claude-opus-5-5", ReasoningLevel.MEDIUM, "0.99"),
+            Triple("claude-latest", ReasoningLevel.AUTO, "0.99"),
+        ).forEach { (id, level, expected) ->
+            assertEquals(id, obj(expected), request(id, level, topP = 0.5f)["top_p"])
+        }
+        assertEquals(obj("0.97"), request("claude-opus-4-5-20251101", ReasoningLevel.HIGH, topP = 0.97f)["top_p"])
+        // 4.7 及之后只接受 0.99，界面默认的 1.0 也要压下来
+        assertEquals(obj("0.99"), request("claude-opus-4-7", ReasoningLevel.AUTO, topP = 1.0f)["top_p"])
+        assertEquals(obj("1.0"), request("claude-opus-4-6", ReasoningLevel.AUTO, topP = 1.0f)["top_p"])
+    }
+
+    @Test
+    fun `top p should be sent as is without thinking or for non claude models`() {
+        assertEquals(obj("0.5"), request("claude-opus-4-5-20251101", ReasoningLevel.OFF, topP = 0.5f)["top_p"])
+        assertEquals(
+            obj("0.5"),
+            request("claude-opus-4-5-20251101", ReasoningLevel.AUTO, maxTokens = 1024, topP = 0.5f)["top_p"],
+        )
+        assertEquals(obj("0.5"), request("deepseek-chat", ReasoningLevel.AUTO, topP = 0.5f)["top_p"])
     }
 }

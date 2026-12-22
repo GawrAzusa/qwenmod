@@ -459,7 +459,16 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     params.temperature
                 )
             }
-            if (params.topP != null) put("top_p", params.topP)
+            val thinkingFields = if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                claudeThinkingFields(capabilities, params.reasoningLevel, maxTokens)
+            } else {
+                emptyMap()
+            }
+            params.topP?.let { topP ->
+                // 超出开启思考时的合法范围就钳到最近的合法值，最接近用户意图
+                val clamped = capabilities.isClaude && thinkingFields.enablesThinking()
+                put("top_p", if (clamped) topP.coerceIn(capabilities.topPWithThinking) else topP)
+            }
 
             put("stream", stream)
 
@@ -480,10 +489,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 })
             }
 
-            if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                claudeThinkingFields(capabilities, params.reasoningLevel, maxTokens)
-                    .forEach { (key, value) -> put(key, value) }
-            }
+            thinkingFields.forEach { (key, value) -> put(key, value) }
 
             // 处理工具
             val useFunctionTools =
