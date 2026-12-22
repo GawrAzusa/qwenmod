@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.web
 
+import android.util.Log
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
 import io.ktor.server.application.createApplicationPlugin
@@ -13,30 +14,103 @@ import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.compression.Compression
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
+import io.ktor.server.request.path
 import io.ktor.server.response.header
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
+
+private const val TAG = "WebServer"
+
+/** web-ui/public/code-preview.html：工作台代码预览的沙箱页面，要跑用户内容里的内联脚本 */
+internal const val CODE_PREVIEW_PATH = "/code-preview.html"
+
+private val INLINE_SCRIPT_REGEX = Regex(
+    "<script\\b([^>]*)>(.*?)</script\\s*>",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+private val SRC_ATTRIBUTE_REGEX = Regex("\\bsrc\\s*=", RegexOption.IGNORE_CASE)
 
 /**
- * MOD r25 (F-RWEB-20 / F-RWEB-21)：Web UI 的安全响应头。
- * - frame-ancestors/object-src：禁止被嵌套与插件注入，降低同源脚本执行后的横向面；
- * - script-src 'self'：只跑打包进 APK 的脚本（Vite 产物无内联脚本也不需要 eval）；
- * - connect-src 'self'：SSE / fetch 只能打自己的 API。
+ * 计算 HTML 中每段内联脚本的 CSP hash source（不带引号，如 `sha256-...`）
+ *
+ * React Router 预渲染的 index.html 里 `<Scripts />` 会写入内联的路由上下文与入口 import，
+ * 不放行它们 Web UI 就白屏。hash 按脚本标签内的原始文本计算，先把 CRLF / CR 换成 LF，
+ * 与浏览器解析 HTML 时对输入流的换行规整一致；不处理字符引用，脚本元素内容本来也不解码
  */
-private const val WEB_CSP =
-    "default-src 'self'; " +
-        // esm.sh 是 Mermaid 预览 iframe 的唯一外部依赖（沙箱内不透明来源，无同源权限）
-        "script-src 'self' https://esm.sh; " +
+internal fun inlineScriptHashes(html: String): List<String> {
+    return INLINE_SCRIPT_REGEX.findAll(html)
+        .filterNot { SRC_ATTRIBUTE_REGEX.containsMatchIn(it.groupValues[1]) }
+        .map { match ->
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalizeNewlines(match.groupValues[2]).toByteArray(Charsets.UTF_8))
+            "sha256-" + Base64.getEncoder().encodeToString(digest)
+        }
+        .distinct()
+        .toList()
+}
+
+private fun normalizeNewlines(text: String): String = text.replace("\r\n", "\n").replace('\r', '\n')
+
+/**
+ * Web UI 页面的 CSP：只跑打包进 APK 的脚本和 index.html 里 hash 命中的内联脚本，
+ * SSE / fetch 只能打自己的 API，禁止被嵌套与插件注入
+ */
+internal fun buildAppCsp(inlineScriptHashes: Collection<String>): String {
+    val hashSources = inlineScriptHashes.joinToString("") { " '$it'" }
+    return "default-src 'self'; " +
+        "script-src 'self'$hashSources; " +
         "style-src 'self' 'unsafe-inline'; " +
         "img-src 'self' data: blob: https:; " +
         "media-src 'self' blob: data:; " +
         "font-src 'self' data:; " +
-        "connect-src 'self' https://esm.sh; " +
+        "connect-src 'self'; " +
         "frame-src 'self'; " +
         "frame-ancestors 'none'; " +
         "object-src 'none'; " +
         "base-uri 'none'; " +
         "form-action 'self'"
+}
+
+/**
+ * 代码预览页的 CSP：预览内容是模型生成的任意 HTML / Mermaid，需要内联脚本和 CDN 脚本，
+ * 隔离靠父页面给 iframe 的 sandbox="allow-scripts"（不透明来源，碰不到 Web UI 的存储与带凭据的 API），
+ * 这里只收紧到 https 外链、不许回连本服务、只允许被同源页面嵌入
+ */
+internal const val CODE_PREVIEW_CSP =
+    "default-src 'none'; " +
+        "script-src 'unsafe-inline' https:; " +
+        "style-src 'unsafe-inline' https:; " +
+        "img-src https: data: blob:; " +
+        "media-src https: data: blob:; " +
+        "font-src https: data:; " +
+        "connect-src https:; " +
+        "frame-ancestors 'self'; " +
+        "base-uri 'none'; " +
+        "form-action 'none'"
+
+/**
+ * 读取打包的 index.html 生成页面 CSP，失败时退回不含 hash 的严格策略，不放开 'unsafe-inline'
+ *
+ * 资源不存在时 staticResources 也提供不了 index.html，没有会因此白屏的页面；
+ * 资源存在但读取出错时页面仍会下发而内联脚本被拦，会白屏，以错误日志为准排查
+ */
+private fun Application.loadAppCsp(): String {
+    val html = try {
+        environment.classLoader.getResourceAsStream("static/index.html")
+            ?.use { it.readBytes().toString(Charsets.UTF_8) }
+    } catch (e: IOException) {
+        Log.e(TAG, "Failed to read static/index.html, serving CSP without inline script hashes", e)
+        return buildAppCsp(emptyList())
+    }
+    if (html == null) {
+        Log.e(TAG, "static/index.html is missing, serving CSP without inline script hashes")
+        return buildAppCsp(emptyList())
+    }
+    return buildAppCsp(inlineScriptHashes(html))
+}
 
 fun startWebServer(
     port: Int = 8080,
@@ -62,10 +136,16 @@ fun startWebServer(
         install(DefaultHeaders)
         // MOD r25：用 ApplicationPlugin 挂安全头（intercept 在 embeddedServer 的 module 里
         // 拿不到 call，改用 onCall 钩子）
+        val appCsp = loadAppCsp()
         install(createApplicationPlugin("SecurityHeaders") {
             onCall { call ->
-                call.response.header("Content-Security-Policy", WEB_CSP)
-                call.response.header("X-Frame-Options", "DENY")
+                if (call.request.path() == CODE_PREVIEW_PATH) {
+                    call.response.header("Content-Security-Policy", CODE_PREVIEW_CSP)
+                    call.response.header("X-Frame-Options", "SAMEORIGIN")
+                } else {
+                    call.response.header("Content-Security-Policy", appCsp)
+                    call.response.header("X-Frame-Options", "DENY")
+                }
                 call.response.header("X-Content-Type-Options", "nosniff")
                 call.response.header("Referrer-Policy", "no-referrer")
             }

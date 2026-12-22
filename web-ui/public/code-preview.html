@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  </head>
+  <body>
+    <!--
+      工作台代码预览的沙箱页面，由父页面以 sandbox="allow-scripts" 嵌入（不透明来源）
+      服务端只给这个路径下发允许内联脚本的 CSP；父页面通过 postMessage 传入完整 HTML 文档，
+      这里整页替换渲染；document.open 会清掉本页的监听器，所以每份内容对应一次加载
+    -->
+    <script>
+      (function () {
+        var READY = "rikkahub:code-preview-ready";
+        var RENDER = "rikkahub:code-preview-render";
+        // 父页面与本页同一服务器；本页是不透明来源，但 location 仍是服务器地址
+        var parentOrigin = window.location.origin;
+
+        function onMessage(event) {
+          if (event.source !== window.parent || event.origin !== parentOrigin) return;
+          var data = event.data;
+          if (!data || data.type !== RENDER || typeof data.html !== "string") return;
+          window.removeEventListener("message", onMessage);
+          document.open();
+          document.write(data.html);
+          document.close();
+        }
+
+        window.addEventListener("message", onMessage);
+        // 不透明来源无法作为 targetOrigin，只能用 "*"；消息不含任何数据
+        window.parent.postMessage({ type: READY }, "*");
+      })();
+    </script>
+  </body>
+</html>
