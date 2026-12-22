@@ -19,13 +19,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
@@ -92,18 +96,13 @@ private fun createSettingsDataStore(context: Context): DataStore<Preferences> {
  */
 class SettingsStore internal constructor(
     private val dataStore: DataStore<Preferences>,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
+    // 读盘和重置失败时记日志，测试里换成记录调用的实现
+    private val logError: (message: String, error: Throwable) -> Unit = { message, error -> Log.e(TAG, message, error) },
 ) {
     constructor(context: Context, scope: AppScope) : this(context.settingsStore, scope)
 
     companion object {
-        // MOD r25：启动读设置失败时置位。UI 靠它转安全模式，避免「默默用默认值继续跑」。
-        @Volatile
-        var loadFailure: Throwable? = null
-            private set
-
-        fun hasLoadFailure(): Boolean = loadFailure != null
-
         // 版本号
         val VERSION = intPreferencesKey("data_version")
 
@@ -225,6 +224,14 @@ class SettingsStore internal constructor(
     /** 等启动时的读盘完成后返回当前设置，不会返回 [Settings.dummy]。已经加载完时直接返回。 */
     suspend fun awaitLoaded(): Settings = state.first { !it.init }
 
+    private val _loadFailure = MutableStateFlow<Throwable?>(null)
+
+    /**
+     * 读盘失败的原因。非 null 时 [settingsFlow] 停在 [Settings.dummy]，[awaitLoaded] 和 [update] 挂起到重置后重读成功，
+     * 界面要转到安全模式。读盘是异步的，失败可能发生在界面启动之后，所以要持续观察而不是只查一次
+     */
+    val loadFailure: StateFlow<Throwable?> = _loadFailure.asStateFlow()
+
     private val stateLock = Any()
 
     // 已经落盘的那一份，只在持有 persistMutex 时读写。
@@ -233,24 +240,27 @@ class SettingsStore internal constructor(
     private val persistMutex = Mutex()
 
     init {
+        // scope 跑在主线程，整份设置的读盘和解码不能排在 Application/Activity 启动之后
+        scope.launch(Dispatchers.Default) { load() }
+    }
+
+    // 读不出设置就不能带着占位值继续运行：不写 state，awaitLoaded 继续挂起，默认值不会写回盘上覆盖用户数据，
+    // 由安全模式让用户清理或导入备份
+    private suspend fun load() {
         // 整份设置的 JSON 解码很重，不能放在主线程
-        scope.launch(Dispatchers.Default) {
-            val loaded: Settings? = try {
+        val loaded = withContext(Dispatchers.Default) {
+            try {
                 preferencesFlow.first().toSettings().normalized()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 读不出设置就不能带着占位值继续运行：界面上是一份默认设置，而任何修改都落不了盘
-                Log.e(TAG, "Failed to load settings", e)
-                // MOD r25：原来是 Runtime.halt(1) 直接把进程干掉（用户看到的是「App 无故闪退」，
-                // 而且 halt 不走 finishAffinity，可能留下后台服务/悬浮窗）。改成标记加载失败，
-                // 由 RouteActivity 转到安全模式页让用户决定是修复还是重置；
-                // 这里不写 state，awaitLoaded 继续挂起，绝不会把默认值写回盘上覆盖用户数据。
-                loadFailure = e
+                _loadFailure.value = e
+                logError("Failed to load settings", e)
                 null
             }
-            if (loaded != null) state.value = loaded
-        }
+        } ?: return
+        state.value = loaded
+        _loadFailure.value = null
     }
 
     // 启动次数每次启动都会变，不放进 Settings，否则刚进入应用所有读取设置的界面就要重组一遍
@@ -311,12 +321,72 @@ class SettingsStore internal constructor(
                 .sortedByDescending { (_, chars) -> chars }
         }
         .distinctUntilChanged()
+        .emptyOnReadFailure("largeStoredFieldsFlow")
 
-    /** 把 [keyName] 对应的字段恢复成默认值，返回时已经落盘。认不出的 key 不做任何事。 */
+    /**
+     * 盘上存着、但解码失败的字段的 key 名，给安全模式在读盘失败时定位是哪个字段坏了
+     *
+     * 原始字符串不小于 [maxChars] 的字段不解码（它们由 [largeStoredFieldsFlow] 列出，再解码一次可能撑爆内存），
+     * 字段解码失败本身就是要的结果，不记日志
+     */
+    fun undecodableStoredFieldsFlow(maxChars: Int): Flow<List<String>> = preferencesFlow
+        .map { preferences ->
+            SETTINGS_FIELDS
+                .filter { field ->
+                    val stored = preferences[field.key] ?: return@filter false
+                    if (stored is String && stored.length >= maxChars) return@filter false
+                    runCatching { field.read(preferences, Settings.dummy()) }.isFailure
+                }
+                .map { it.key.name }
+        }
+        .distinctUntilChanged()
+        // 整份设置的 JSON 解码很重，不能放在主线程
+        .flowOn(Dispatchers.Default)
+        .emptyOnReadFailure("undecodableStoredFieldsFlow")
+
+    // 这两个列表给安全模式用，盘本身读不出来时不能让安全模式跟着崩，按「没有可清理的字段」处理
+    private fun <T> Flow<List<T>>.emptyOnReadFailure(name: String): Flow<List<T>> = catch { e ->
+        Log.w(TAG, "$name: failed to read settings", e)
+        emit(emptyList())
+    }
+
+    /** 把 [keyName] 对应的字段恢复成默认值，返回时已经落盘。认不出的 key 不做任何事 */
     suspend fun resetStoredField(keyName: String) {
         val field = SETTINGS_FIELDS.find { it.key.name == keyName } ?: return
-        update { field.reset(it) }
+        resetFields(listOf(field))
     }
+
+    /** 把所有设置恢复成默认值，返回时已经落盘。启动次数等不属于设置的 key 保留 */
+    suspend fun resetAllStoredFields() {
+        resetFields(SETTINGS_FIELDS)
+    }
+
+    private val resetMutex = Mutex()
+
+    // 读盘失败时也能用：直接删掉盘上的 key（等同恢复默认）再重读一次，读成功后设置恢复正常；
+    // 删 key 和重读是一个整体，在 store 自己的作用域里跑完：调用方（安全模式页面）被取消只是不再等结果，
+    // 不会留下「盘已经修好、内存还是读盘失败」的中间状态；
+    // 多次重置排队执行，先开始的那次重读失败不会盖掉后一次成功的结果；
+    // 失败在这里记日志（调用方可能已经不在了），再把异常交给还在等的调用方
+    private suspend fun resetFields(fields: List<SettingsField<*, *>>) = scope.async {
+        try {
+            resetMutex.withLock {
+                // 等读盘有了结果再决定怎么清
+                combine(state, _loadFailure) { settings, failure -> !settings.init || failure != null }.first { it }
+                if (_loadFailure.value == null) {
+                    update { settings -> fields.fold(settings) { acc, field -> field.reset(acc) } }
+                } else {
+                    dataStore.edit { preferences -> fields.forEach { preferences.remove(it.key) } }
+                    load()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logError("Failed to reset settings", e)
+            throw e
+        }
+    }.await()
 
     // 只原子地修改单个 key，不经过 Settings
     suspend fun incrementLaunchCount(): Int {

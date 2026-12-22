@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.Settings
@@ -94,9 +95,21 @@ class SafeModeActivity : ComponentActivity() {
         setContent {
             RikkahubTheme {
                 val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+                // 读盘失败时内存里只有占位设置：进入应用会被弹回安全模式，切换助手、导出会一直等下去
+                val loadFailure by settingsStore.loadFailure.collectAsStateWithLifecycle()
+                val settingsLoaded = loadFailure == null
                 var showAssistantPicker by remember { mutableStateOf(false) }
                 val largeFields by remember { settingsStore.largeStoredFieldsFlow(LARGE_FIELD_MIN_CHARS) }
                     .collectAsStateWithLifecycle(emptyList())
+                // 只在读盘失败时才去找坏字段：要把设置再解码一遍，进安全模式常常就是因为内存不够
+                val brokenFields by remember(settingsLoaded) {
+                    if (settingsLoaded) {
+                        flowOf(emptyList())
+                    } else {
+                        settingsStore.undecodableStoredFieldsFlow(LARGE_FIELD_MIN_CHARS)
+                    }
+                }.collectAsStateWithLifecycle(emptyList())
+                var showResetAllConfirm by remember { mutableStateOf(false) }
                 var pendingClearKey by remember { mutableStateOf<String?>(null) }
                 var clearing by remember { mutableStateOf(false) }
                 var exporting by remember { mutableStateOf(false) }
@@ -196,6 +209,19 @@ class SafeModeActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
+                        loadFailure?.let { failure ->
+                            val hint = if (brokenFields.isNotEmpty() || largeFields.isNotEmpty()) {
+                                "Clear the data listed below, import a backup, or reset all settings."
+                            } else {
+                                "Import a backup or reset all settings."
+                            }
+                            Text(
+                                text = "Settings failed to load: ${failure.message ?: failure}\n$hint",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
                         Text(
                             text = stringResource(
                                 R.string.safe_mode_current_assistant,
@@ -208,6 +234,7 @@ class SafeModeActivity : ComponentActivity() {
                                 startActivity(Intent(this@SafeModeActivity, RouteActivity::class.java))
                                 finish()
                             },
+                            enabled = settingsLoaded,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(stringResource(R.string.safe_mode_enter_app))
@@ -215,6 +242,7 @@ class SafeModeActivity : ComponentActivity() {
 
                         OutlinedButton(
                             onClick = { showAssistantPicker = true },
+                            enabled = settingsLoaded,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(stringResource(R.string.safe_mode_switch_assistant))
@@ -226,7 +254,7 @@ class SafeModeActivity : ComponentActivity() {
                                     .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
                                 exportLauncher.launch("rikkahub_backup_$timestamp.zip")
                             },
-                            enabled = !busy,
+                            enabled = !busy && settingsLoaded,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
@@ -246,6 +274,37 @@ class SafeModeActivity : ComponentActivity() {
                                     if (importing) R.string.backup_page_importing else R.string.backup_page_import_desc
                                 )
                             )
+                        }
+
+                        if (brokenFields.isNotEmpty()) {
+                            CardGroup(
+                                modifier = Modifier.fillMaxWidth(),
+                                title = { Text("Unreadable data") },
+                            ) {
+                                brokenFields.forEach { key ->
+                                    item(
+                                        headlineContent = { Text(storedFieldLabel(key)) },
+                                        trailingContent = {
+                                            FilledTonalButton(
+                                                onClick = { pendingClearKey = key },
+                                                enabled = !clearing,
+                                            ) {
+                                                Text("Clear")
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (loadFailure != null) {
+                            OutlinedButton(
+                                onClick = { showResetAllConfirm = true },
+                                enabled = !clearing,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Reset all settings", color = MaterialTheme.colorScheme.error)
+                            }
                         }
 
                         if (largeFields.isNotEmpty()) {
@@ -345,12 +404,7 @@ class SafeModeActivity : ComponentActivity() {
                     AlertDialog(
                         onDismissRequest = { pendingClearKey = null },
                         title = { Text("Clear ${storedFieldLabel(key)}?") },
-                        text = {
-                            Text(
-                                "This data is large enough to make the app run out of memory. " +
-                                    "Clearing resets it to the default and cannot be undone."
-                            )
-                        },
+                        text = { Text("Clearing resets it to the default and cannot be undone.") },
                         confirmButton = {
                             TextButton(
                                 onClick = {
@@ -359,6 +413,11 @@ class SafeModeActivity : ComponentActivity() {
                                     scope.launch {
                                         try {
                                             settingsStore.resetStoredField(key)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Throwable) {
+                                            Toast.makeText(context, "Clear failed: ${e.message ?: e}", Toast.LENGTH_LONG)
+                                                .show()
                                         } finally {
                                             clearing = false
                                         }
@@ -370,6 +429,45 @@ class SafeModeActivity : ComponentActivity() {
                         },
                         dismissButton = {
                             TextButton(onClick = { pendingClearKey = null }) { Text("Cancel") }
+                        },
+                    )
+                }
+
+                if (showResetAllConfirm) {
+                    AlertDialog(
+                        onDismissRequest = { showResetAllConfirm = false },
+                        title = { Text("Reset all settings?") },
+                        text = {
+                            Text(
+                                "Every setting goes back to the default, including providers and API keys, " +
+                                    "assistants, prompts and display preferences. " +
+                                    "Chat history and files are kept. This cannot be undone."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showResetAllConfirm = false
+                                    clearing = true
+                                    scope.launch {
+                                        try {
+                                            settingsStore.resetAllStoredFields()
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Throwable) {
+                                            Toast.makeText(context, "Reset failed: ${e.message ?: e}", Toast.LENGTH_LONG)
+                                                .show()
+                                        } finally {
+                                            clearing = false
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Reset", color = MaterialTheme.colorScheme.error)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showResetAllConfirm = false }) { Text("Cancel") }
                         },
                     )
                 }
