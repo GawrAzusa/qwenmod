@@ -73,7 +73,7 @@ internal class WakeSessionDriver(
 ) : GeminiAssistantSessionDriver {
     private val microphoneRequired = MutableStateFlow(false)
     private enum class ScreenChoice { RETRY, TEXT_ONLY }
-    private val pendingChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
+    private val pendingScreenChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
     private val voice = createVoice {
         // A VAD endpoint can race a retake. Do not silently submit without that attachment.
         screenManager.status.first { it != ScreenCaptureStatus.CAPTURING }
@@ -89,11 +89,11 @@ internal class WakeSessionDriver(
         var payload = screenManager.providePayloadForTurn(shareController)
         while (payload == null && screenManager.status.value in captureFailures) {
             val choice = CompletableDeferred<ScreenChoice>()
-            pendingChoice.value = choice
+            pendingScreenChoice.value = choice
             val decision = try {
                 choice.await()
             } finally {
-                pendingChoice.value = null
+                pendingScreenChoice.value = null
             }
             if (decision == ScreenChoice.TEXT_ONLY) {
                 screenManager.clear()
@@ -121,8 +121,12 @@ internal class WakeSessionDriver(
         shareController.isSharing,
         shareController.errorMessage,
     ) { chat, attachment, status, sharing, shareError ->
-        chat.copy(attachedScreen = attachment, captureStatus = status, isSharing = sharing, error =
-            shareError ?: chat.error)
+        chat.copy(
+            attachedScreen = attachment,
+            captureStatus = status,
+            isSharing = sharing,
+            error = shareError ?: chat.error,
+        )
     }
 
     private val turnState = combine(
@@ -150,7 +154,7 @@ internal class WakeSessionDriver(
     }
 
     override val state = combine(
-        turnState, voice.audioLevel, voice.partialTranscript, voice.ttsEnabled, pendingChoice,
+        turnState, voice.audioLevel, voice.partialTranscript, voice.ttsEnabled, pendingScreenChoice,
     ) { turn, level, partial, speaker, pending ->
         turn.copy(
             audioLevel = level,
@@ -162,7 +166,6 @@ internal class WakeSessionDriver(
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
-        // FloatingWakeController has already awaited settings and the host checked the lock.
         listen()
     }
 
@@ -185,7 +188,7 @@ internal class WakeSessionDriver(
 
     override fun captureScreen(retake: Boolean) {
         if (screenManager.status.value == ScreenCaptureStatus.CAPTURING) return
-        pendingChoice.value?.let {
+        pendingScreenChoice.value?.let {
             it.complete(ScreenChoice.RETRY)
             return
         }
@@ -195,7 +198,7 @@ internal class WakeSessionDriver(
     }
 
     override fun sendTextOnly() {
-        pendingChoice.value?.complete(ScreenChoice.TEXT_ONLY)
+        pendingScreenChoice.value?.complete(ScreenChoice.TEXT_ONLY)
     }
 
     override fun removeScreenshot() = screenManager.clear()

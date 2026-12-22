@@ -15,6 +15,13 @@ import org.junit.Test
 internal const val PNG_PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 internal const val WEBP_PIXEL = "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA"
 
+internal fun assertWebpPixel(uri: String) {
+    assertEquals("data:image/webp;base64,$WEBP_PIXEL", uri)
+    val bytes = java.util.Base64.getDecoder().decode(uri.substringAfter(','))
+    assertEquals("RIFF", bytes.decodeToString(0, 4))
+    assertEquals("WEBP", bytes.decodeToString(8, 12))
+}
+
 class StreamChunkHandlerTest {
     private val model = Model(modelId = "test-model")
 
@@ -97,10 +104,19 @@ class StreamChunkHandlerTest {
         messages = handler.handle(messages, StreamChunk.ImageEnd("image-1"))
 
         val image = messages.last().parts.single() as UIMessagePart.Image
-        assertEquals("data:image/webp;base64,$WEBP_PIXEL", image.url)
-        val bytes = java.util.Base64.getDecoder().decode(image.url.substringAfter(','))
-        assertEquals("RIFF", bytes.decodeToString(0, 4))
-        assertEquals("WEBP", bytes.decodeToString(8, 12))
+        assertWebpPixel(image.url)
+    }
+
+    @Test
+    fun `snapshot without a format keeps the previous explicit type`() {
+        val handler = StreamChunkHandler(model)
+        val chunks = listOf(
+            StreamChunk.ImageStart("pixel", "image/webp"),
+            StreamChunk.ImageSnapshot("pixel", WEBP_PIXEL),
+            StreamChunk.ImageEnd("pixel"),
+        )
+        val parts = chunks.fold(listOf(UIMessage.user("draw")), handler::handle).last().parts
+        assertWebpPixel((parts.single() as UIMessagePart.Image).url)
     }
 
     @Test

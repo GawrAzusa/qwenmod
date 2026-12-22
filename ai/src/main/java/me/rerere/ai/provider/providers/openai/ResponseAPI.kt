@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonNull
@@ -62,7 +61,6 @@ import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonObjectOrNull
-import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -722,7 +720,10 @@ internal fun JsonObject.functionCallOutputText(): String = when (val output = ge
     else -> output.toString()
 }
 
-internal fun JsonObject.imageMimeType(): String = when (get("output_format")?.jsonPrimitive?.contentOrNull) {
+internal fun JsonObject.imageMimeType(): String = imageMimeTypeOrNull() ?: "image/png"
+
+internal fun JsonObject.imageMimeTypeOrNull(): String? = when (get("output_format")?.jsonPrimitive?.contentOrNull) {
+    null -> null
     "jpeg", "jpg" -> "image/jpeg"
     "webp" -> "image/webp"
     else -> "image/png"

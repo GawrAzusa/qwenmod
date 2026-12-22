@@ -41,7 +41,6 @@ enum class AssistantVoicePhase { IDLE, CONNECTING, LISTENING, FINALIZING_ASR, TH
 
 internal data class AssistantCapture(val recorder: ASRController, val serverVad: Boolean)
 
-/** One wake = one turn. Use the session's main scope; cancelling it releases the mic and playback. */
 class AssistantVoiceCoordinator internal constructor(
     private val scope: CoroutineScope,
     private val hasPermission: () -> Boolean,
@@ -121,7 +120,7 @@ class AssistantVoiceCoordinator internal constructor(
     private val failure = MutableStateFlow<String?>(null)
     val errorMessage = failure.asStateFlow()
     private var turn: Job? = null
-    private var active: VoiceTurnHandle? = null
+    private var inFlightTurn: VoiceTurnHandle? = null
     private val submitted = MutableStateFlow<Uuid?>(null)
     val submittedTurnId = submitted.asStateFlow()
     private var finish = MutableStateFlow<Endpoint?>(null)
@@ -168,8 +167,8 @@ class AssistantVoiceCoordinator internal constructor(
     }
 
     private fun reset() {
-        val owned = active
-        active = null
+        val owned = inFlightTurn
+        inFlightTurn = null
         turn?.cancel()
         owned?.cancel()
         partial.value = ""
@@ -197,7 +196,7 @@ class AssistantVoiceCoordinator internal constructor(
                         listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
                     val reply = if (parts.isEmpty()) null else {
                         val handle = send(parts)
-                        active = handle
+                        inFlightTurn = handle
                         submitted.value = handle.turnId
                         onSent()
                         try {
@@ -207,8 +206,8 @@ class AssistantVoiceCoordinator internal constructor(
                             null // Only the owned generation was cancelled, not the wake scope.
                         } finally {
                             // The host may cancel the wake scope directly, without an explicit interrupt.
-                            if (!isActive && active === handle) handle.cancel()
-                            active = null
+                            if (!isActive && inFlightTurn === handle) handle.cancel()
+                            inFlightTurn = null
                         }
                     }
                     currentCoroutineContext().ensureActive()

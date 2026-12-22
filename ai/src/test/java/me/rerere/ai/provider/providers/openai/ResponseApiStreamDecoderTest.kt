@@ -19,6 +19,7 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WEBP_PIXEL
+import me.rerere.ai.ui.assertWebpPixel
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.json
@@ -218,11 +219,7 @@ class ResponseApiStreamDecoderTest {
         assertEquals("image_generation", tool.toolName)
         assertEquals(ServerToolStatus.COMPLETED, tool.status)
         assertFalse(tool.toString().contains(WEBP_PIXEL))
-        val uri = (parts[1] as UIMessagePart.Image).url
-        assertEquals("data:image/webp;base64,$WEBP_PIXEL", uri)
-        val bytes = java.util.Base64.getDecoder().decode(uri.substringAfter(','))
-        assertEquals("RIFF", bytes.decodeToString(0, 4))
-        assertEquals("WEBP", bytes.decodeToString(8, 12))
+        assertWebpPixel((parts[1] as UIMessagePart.Image).url)
     }
 
     @Test

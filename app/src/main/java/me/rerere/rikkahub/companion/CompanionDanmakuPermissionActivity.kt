@@ -3,7 +3,6 @@ package me.rerere.rikkahub.companion
 import android.app.Activity
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast

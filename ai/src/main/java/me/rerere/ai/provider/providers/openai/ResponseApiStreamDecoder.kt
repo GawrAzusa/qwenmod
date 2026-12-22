@@ -332,11 +332,11 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         fun imageSnapshot(id: String, data: String, item: JsonObject): List<StreamChunk> = buildList {
             if (id in finishedImageIds) return@buildList
             addAll(startServerTool(id, "image_generation"))
+            val mime = item.imageMimeTypeOrNull()
             if (openImageIds.add(id)) {
                 interruptTexts()
-                add(StreamChunk.ImageStart(id, item.imageMimeType()))
+                add(StreamChunk.ImageStart(id, mime ?: "image/png"))
             }
-            val mime = item["output_format"]?.jsonPrimitive?.contentOrNull?.let { item.imageMimeType() }
             add(StreamChunk.ImageSnapshot(id, data, mimeType = mime))
         }
 

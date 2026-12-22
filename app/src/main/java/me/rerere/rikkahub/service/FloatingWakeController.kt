@@ -2,7 +2,6 @@ package me.rerere.rikkahub.service
 
 import android.app.role.RoleManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler

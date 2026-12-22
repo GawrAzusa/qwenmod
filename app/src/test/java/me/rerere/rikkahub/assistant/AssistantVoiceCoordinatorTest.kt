@@ -3,9 +3,9 @@ package me.rerere.rikkahub.assistant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -79,6 +79,22 @@ class AssistantVoiceCoordinatorTest {
             assertTrue(r.spoken.isEmpty())
             assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
         }
+    }
+
+    @Test fun keyboardAutoplayRequiresBothPreferenceAndSessionSpeaker() = runTest {
+        val r = Rig(this, autoPlay = true)
+        assertTrue(r.voice.ttsEnabled.value)
+        r.reply.complete("read once")
+        r.voice.submitText("first")
+        runCurrent()
+        assertEquals(listOf("read once"), r.spoken)
+        r.voice.setTtsEnabled(false)
+        runCurrent()
+        r.voice.submitText("second")
+        runCurrent()
+        assertTrue(r.playbackStopped)
+        assertEquals(2, r.sent.size)
+        assertEquals(listOf("read once"), r.spoken)
     }
 
     @Test fun sessionOptInIsVoiceOnlyAndMutingStopsAndPreventsPlayback() = runTest {
