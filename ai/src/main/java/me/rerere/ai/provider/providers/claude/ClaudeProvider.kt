@@ -30,7 +30,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.merge
 import me.rerere.ai.core.sum
@@ -434,13 +433,20 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         params: TextGenerationParams,
         stream: Boolean = false
     ): JsonObject {
+        val capabilities = claudeModelCapabilities(params.model.modelId)
         return buildJsonObject {
             put("model", params.model.modelId)
             put(
                 "messages",
-                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl)
+                buildMessages(
+                    messages,
+                    providerSetting.promptCaching,
+                    providerSetting.promptCacheTtl,
+                    capabilities.isClaude,
+                )
             )
-            put("max_tokens", params.maxTokens ?: 64_000)
+            val maxTokens = params.maxTokens ?: 64_000
+            put("max_tokens", maxTokens)
 
             // 顶层 cache_control: 让 Anthropic 自动管理缓存断点
             if (providerSetting.promptCaching) {
@@ -474,32 +480,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 })
             }
 
-            // 处理 thinking
-            // Anthropic 新 API: adaptive 模式 + output_config.effort 控制强度
-            // 旧的 type=enabled + budget_tokens 在 Opus 4.7+ 上已不支持
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                when (params.reasoningLevel) {
-                    ReasoningLevel.OFF -> {
-                        put("thinking", buildJsonObject { put("type", "disabled") })
-                    }
-
-                    ReasoningLevel.AUTO -> {
-                        put("thinking", buildJsonObject {
-                            put("type", "adaptive")
-                            put("display", "summarized")
-                        })
-                    }
-
-                    else -> {
-                        put("thinking", buildJsonObject {
-                            put("type", "adaptive")
-                            put("display", "summarized")
-                        })
-                        put("output_config", buildJsonObject {
-                            put("effort", params.reasoningLevel.effort)
-                        })
-                    }
-                }
+                claudeThinkingFields(capabilities, params.reasoningLevel, maxTokens)
+                    .forEach { (key, value) -> put(key, value) }
             }
 
             // 处理工具
@@ -553,13 +536,14 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
     private fun buildMessages(
         messages: List<UIMessage>,
         promptCaching: Boolean,
-        promptCacheTtl: ClaudePromptCacheTtl
+        promptCacheTtl: ClaudePromptCacheTtl,
+        requireThinkingSignature: Boolean,
     ) = buildJsonArray {
         messages
             .filter { it.isValidToUpload() && it.role != MessageRole.SYSTEM }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantMessage(message)
+                    addAssistantMessage(message, requireThinkingSignature)
                 } else {
                     addUserMessage(message)
                 }
@@ -618,8 +602,22 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         })
     }
 
-    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage) {
-        val groups = groupPartsByToolBoundary(message.parts)
+    /**
+     * [requireThinkingSignature] 只对 Claude 模型为 true：Claude 拒收没有签名的思考块，
+     * 停止生成留下的半截思考（签名为空）和其他模型的推理（没有签名）发出去会 400 "Invalid signature" / "Field required"
+     * 只丢一部分思考块也会 400（删掉一串里的某块、或删掉夹在两块保留块之间的），整轮都不带思考则合法，
+     * 所以这一轮只要有一块没有签名，就把这一轮的思考全部去掉
+     *
+     * 经 Anthropic 兼容端点接入的其他模型要求原样回传思考，保持不过滤
+     */
+    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage, requireThinkingSignature: Boolean) {
+        val reasoningParts = message.parts.filterIsInstance<UIMessagePart.Reasoning>()
+        val parts = if (!requireThinkingSignature || reasoningParts.all { it.hasClaudeSignature() }) {
+            message.parts
+        } else {
+            message.parts.filterNot { it is UIMessagePart.Reasoning }
+        }
+        val groups = groupPartsByToolBoundary(parts)
         val contentBuffer = mutableListOf<JsonObject>()
 
         for (group in groups) {
@@ -771,6 +769,11 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         }
 
         else -> null
+    }
+
+    private fun UIMessagePart.Reasoning.hasClaudeSignature(): Boolean {
+        val claudeMetadata = metadataAs<ClaudeReasoningMetadata>() ?: return false
+        return claudeMetadata.redactedData != null || !claudeMetadata.signature.isNullOrEmpty()
     }
 
     private fun UIMessagePart.Tool.toToolUseBlock() = buildJsonObject {
