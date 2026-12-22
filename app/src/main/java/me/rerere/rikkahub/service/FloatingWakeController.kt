@@ -12,13 +12,16 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.Settings as AppSettings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
@@ -224,7 +227,7 @@ class FloatingWakeController(
     private suspend fun watchShizuku() {
         while (currentCoroutineContext().isActive) {
             val active = FloatingWakePrefs.isEnabled(context) &&
-                settingsStore.settingsFlow.value.displaySetting.enableFloatingChatWindow
+                settingsStore.awaitLoaded().displaySetting.enableFloatingChatWindow
             if (!active || !isShizukuWakeReady()) {
                 delay(SHIZUKU_RETRY_MS)
                 continue
@@ -265,29 +268,38 @@ class FloatingWakeController(
         VolumeChordWatcher.onKey(code, match.groupValues[2] == "DOWN")
     }
 
-    /** r18.8: 系统数字助理入口触发；用户手动关闭“使用系统数字助理”后直接忽略 */
-    fun triggerFromAssistant() {
-        if (!FloatingWakePrefs.isSystemAssistantEnabled(context)) return
-        trigger()
+    /** Native assistant windows need neither FloatingX nor the volume chord or overlay permission. */
+    suspend fun triggerFromAssistant(): Uuid {
+        check(FloatingWakePrefs.isSystemAssistantEnabled(context)) { "已关闭系统数字助理入口" }
+        return wakeConversation(awaitWakeSettings(settingsStore::awaitLoaded))
+    }
+
+    private suspend fun wakeConversation(settings: AppSettings): Uuid {
+        FloatingWakePrefs.customConversationId(context)?.let { return it }
+        val id = FloatingWakePrefs.autoConversationId(context, settings.getCurrentAssistant().id)
+        chatService.ensureFloatingWakeConversation(id, DEFAULT_WAKE_TITLE)
+        return id
     }
 
     fun trigger() {
         if (!FloatingWakePrefs.isEnabled(context)) return
-        val settings = settingsStore.settingsFlow.value
-        if (!settings.displaySetting.enableFloatingChatWindow || !Settings.canDrawOverlays(context)) {
-            Toast.makeText(context, R.string.floating_wake_need_window, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val assistantId = settings.getCurrentAssistant().id
-        val custom = FloatingWakePrefs.customConversationId(context)
-        val conversationId = custom ?: FloatingWakePrefs.autoConversationId(context, assistantId)
-        val title = if (custom == null) DEFAULT_WAKE_TITLE else null
         appScope.launch {
-            if (title != null) {
-                runCatching { chatService.ensureFloatingWakeConversation(conversationId, title) }
-                    .onFailure { Log.w(TAG, "ensure floating wake conversation failed", it) }
+            try {
+                val settings = awaitWakeSettings(settingsStore::awaitLoaded)
+                if (!settings.displaySetting.enableFloatingChatWindow || !Settings.canDrawOverlays(context)) {
+                    Toast.makeText(context, R.string.floating_wake_need_window, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                tracker.wake(wakeConversation(settings))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Volume wake failed", e)
+                Toast.makeText(context, e.message ?: "小窗唤醒失败", Toast.LENGTH_SHORT).show()
             }
-            tracker.wake(conversationId)
         }
     }
 }
+
+internal suspend fun awaitWakeSettings(awaitLoaded: suspend () -> AppSettings): AppSettings =
+    checkNotNull(withTimeoutOrNull(3_000L) { awaitLoaded() }) { "设置加载超时，请重试" }
