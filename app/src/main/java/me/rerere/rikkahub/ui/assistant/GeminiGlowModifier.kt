@@ -23,8 +23,10 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 internal val GeminiAssistantUiState.glowAlpha: Float
     get() = when {
@@ -32,6 +34,14 @@ internal val GeminiAssistantUiState.glowAlpha: Float
         generating -> 0.65f
         else -> 0.21f
     }
+
+internal fun computeGlowAlphas(strength: Float, phase: Float): Pair<Int, Int> {
+    // Two breaths per gradient orbit; keep the border visible at the trough.
+    val breath = 0.82f + 0.18f * sin(phase * 4.0 * PI).toFloat()
+    val modulated = (strength * breath).coerceIn(0f, 1f)
+    val edge = (0.46f + modulated * 0.54f).coerceIn(0f, 1f)
+    return (modulated * 255f).roundToInt() to (edge * 255f).roundToInt()
+}
 
 @Composable
 internal fun Modifier.geminiGlow(radius: Dp, state: GeminiAssistantUiState): Modifier {
@@ -75,12 +85,13 @@ internal fun Modifier.geminiGlow(radius: Dp, state: GeminiAssistantUiState): Mod
         onDrawWithContent {
             shift.setTranslate(span * phase, 0f)
             gradient.setLocalMatrix(shift)
+            val (haloAlpha, edgeAlpha) = computeGlowAlphas(strength, phase)
             if (mask != null) {
-                halo.alpha = (strength * 255).roundToInt()
+                halo.alpha = haloAlpha
                 drawIntoCanvas { it.nativeCanvas.drawBitmap(mask, null, bounds, halo) }
             }
             drawContent()
-            edge.alpha = ((0.48f + strength * 0.52f) * 255).roundToInt()
+            edge.alpha = edgeAlpha
             drawIntoCanvas {
                 it.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, corner, corner, edge)
             }

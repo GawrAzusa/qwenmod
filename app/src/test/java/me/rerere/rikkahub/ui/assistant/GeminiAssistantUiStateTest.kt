@@ -27,6 +27,39 @@ class GeminiAssistantUiStateTest {
     }
 
     @Test
+    fun haloAndEdgeBreatheSmoothlyAndBrightenWithStrength() {
+        val idle = GeminiAssistantUiState()
+        val strengths = listOf(
+            idle.glowAlpha,
+            idle.copy(phase = AssistantPhase.LISTENING, audioLevel = 0f).glowAlpha,
+            idle.copy(phase = AssistantPhase.STREAMING).glowAlpha,
+            idle.copy(phase = AssistantPhase.LISTENING, audioLevel = 1f).glowAlpha,
+        )
+        for (strength in strengths) {
+            val mid = computeGlowAlphas(strength, 0f)
+            val peak = computeGlowAlphas(strength, 0.125f)
+            val trough = computeGlowAlphas(strength, 0.375f)
+            assertTrue("halo: $peak, $mid, $trough", peak.first > mid.first && mid.first > trough.first)
+            assertTrue("edge: $peak, $mid, $trough", peak.second > mid.second && mid.second > trough.second)
+            assertEquals(mid, computeGlowAlphas(strength, 1f))
+            assertEquals(peak, computeGlowAlphas(strength, 0.625f))
+
+            // Sample the full orbit, including the wrap, to catch abrupt steps.
+            var previous = mid
+            for (step in 1..256) {
+                val current = computeGlowAlphas(strength, step / 256f)
+                assertTrue(current.first in 0..255 && current.second in 0..255)
+                assertTrue(current.first - previous.first in -3..3)
+                assertTrue(current.second - previous.second in -3..3)
+                previous = current
+            }
+        }
+        strengths.map { computeGlowAlphas(it, 0.125f) }.zipWithNext { lower, higher ->
+            assertTrue(lower.first < higher.first && lower.second < higher.second)
+        }
+    }
+
+    @Test
     fun wakeAndRestoreNeverSummonIme() {
         val wake = AssistantPanel()
         assertEquals(AssistantMode.LISTENING_CAPSULE, wake.mode)

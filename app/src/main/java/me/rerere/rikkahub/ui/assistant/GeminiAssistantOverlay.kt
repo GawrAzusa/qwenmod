@@ -308,6 +308,7 @@ internal fun GeminiAssistantOverlay(
                                                 } else {
                                                     MaterialTheme.colorScheme.onSurfaceVariant
                                                 },
+                                                disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.42f),
                                             ),
                                             enabled = playing || (!state.generating && state.error == null && body.isNotBlank()),
                                         ) {
