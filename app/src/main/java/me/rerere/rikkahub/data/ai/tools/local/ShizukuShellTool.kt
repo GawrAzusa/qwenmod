@@ -60,8 +60,8 @@ private val neverAllowedPatterns = listOf(
  */
 private val READ_ONLY_SHELL_COMMANDS = setOf(
     "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
-    "ps", "top", "uptime", "date", "id", "whoami", "getprop", "dumpsys",
-    "uname", "echo", "pwd", "which", "printenv", "logcat",
+    "ps", "top", "uptime", "id", "whoami", "getprop",
+    "uname", "echo", "pwd", "which", "printenv",
 )
 
 /** 有副作用的命令里，只认这些纯查询子命令。 */
@@ -69,21 +69,42 @@ private val READ_ONLY_SUBCOMMANDS = mapOf(
     "settings" to setOf("get", "list"),
     "pm" to setOf("list", "path", "dump"),
     "cmd" to setOf("list", "get", "-l"),
-    "wm" to setOf("size", "density"),
 )
 
-private val SHELL_WRAPPERS = setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
+// 后面不带参数时是查询，带了就是设置（wm size 100x100、wm density 50、wm size reset）
+private val WM_QUERY_SUBCOMMANDS = setOf("size", "density")
+
+// 这些服务的 dump 参数只用来过滤输出；其余服务（battery set/unplug/reset、deviceidle force-idle、
+// batterystats --reset 等）会把参数当成修改命令执行，只有单独 dump 整个服务才算只读；
+// activity、window 不在内：它们会把参数转给应用或窗口自己的 dump 实现（dumpsys activity service <组件> <参数>），
+// 无法保证只读
+private val DUMPSYS_FILTER_ONLY_SERVICES = setOf("meminfo", "cpuinfo", "package")
+
+// find 里会删文件、写文件或执行命令的动作（-fprint 也覆盖 -fprint0/-fprintf，-ok 也覆盖 -okdir）
+private val FIND_SIDE_EFFECT_ACTIONS = listOf("-delete", "-exec", "-ok", "-fprint", "-fls")
+
+// logcat 只认这些只读选项（-g 是查询缓冲区大小，设置用的是 -G），其余（-c、-f、-G、-P 以及所有长选项）都要确认；
+// 长选项不放行：getopt_long 接受无歧义前缀，--cl 就是 --clear，按名字比对挡不住
+private const val LOGCAT_READ_ONLY_FLAGS = "dsDLBSg"
+private const val LOGCAT_READ_ONLY_OPTIONS_WITH_VALUE = "vtTbem"
+
+/**
+ * shell 会对这些字符做引号去除、转义、变量/命令替换、通配、花括号和 ~ 展开、重定向或注释，
+ * 真正执行的参数可能和这里按空白切出来的不一样（find -de'l'ete、logcat \-c），
+ * 出现任何一个就不做判断，直接交给用户确认，不在这里模拟 shell
+ */
+private const val SHELL_EXPANSION_CHARS = "'\"\\$`*?[]{}~()<>#"
+
+private val SHELL_WRAPPERS =
+    setOf("sh", "bash", "ash", "mksh", "su", "sudo", "env", "eval", "xargs", "busybox", "toybox")
 
 /**
  * 只读判定。返回 true 表示「不需要用户确认」，返回 false 表示「必须由用户点确认」。
  * 这里不做「危险」判断，做的是「能确定无害」判断——判不出来就交给用户，而不是交给模型。
  */
-private fun isReadOnlyShellCommand(command: String): Boolean {
+internal fun isReadOnlyShellCommand(command: String): Boolean {
     if (command.isBlank()) return false
-    // 能让真实语义藏起来的东西，一律不算只读
-    if (command.contains("$(") || command.contains('`') || command.contains('>') ||
-        command.contains("&>") || command.contains("<(")
-    ) return false
+    if (command.any { it in SHELL_EXPANSION_CHARS }) return false
     val segments = command.split(';', '\n', '&', '|')
     if (segments.isEmpty()) return false
     for (raw in segments) {
@@ -91,18 +112,65 @@ private fun isReadOnlyShellCommand(command: String): Boolean {
         if (segment.isEmpty()) continue
         val tokens = segment.split(Regex("""\s+""")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) continue
-        val head = tokens.first().trim('\'', '"')
-        val base = head.substringAfterLast('/').lowercase()
+        val base = commandName(tokens.first()) ?: return false
         if (base in SHELL_WRAPPERS) return false
-        val args = tokens.drop(1).map { it.trim('\'', '"') }
+        val args = tokens.drop(1)
         val readOnlySub = READ_ONLY_SUBCOMMANDS[base]
         val allowed = when {
             readOnlySub != null -> args.firstOrNull()?.lowercase() in readOnlySub
-            base == "find" -> args.none { it.startsWith("-delete") || it.startsWith("-exec") || it.startsWith("-fprint") }
+            base == "wm" -> args.size == 1 && args[0].lowercase() in WM_QUERY_SUBCOMMANDS
+            base == "dumpsys" -> isReadOnlyDumpsys(args)
+            base == "find" -> args.none { arg -> FIND_SIDE_EFFECT_ACTIONS.any { arg.startsWith(it) } }
+            base == "logcat" -> isReadOnlyLogcat(args)
+            // 只放行显示格式；其余写法里有设置时间的，不逐个区分，一律确认
+            base == "date" -> args.all { it == "-u" || it.startsWith("+") }
             base in READ_ONLY_SHELL_COMMANDS -> true
             else -> false
         }
         if (!allowed) return false
+    }
+    return true
+}
+
+// 带路径的命令只认系统目录里的：/data/local/tmp/ls、./cat 可能是放在可写目录里的同名脚本
+private val SYSTEM_BIN_DIRS = listOf("/system/bin/", "/system/xbin/")
+
+private fun commandName(head: String): String? {
+    if ('/' !in head) return head.lowercase()
+    val dir = SYSTEM_BIN_DIRS.find { head.startsWith(it) } ?: return null
+    val name = head.removePrefix(dir)
+    // 不允许再带子路径（/system/bin/../../data/local/tmp/ls）
+    return name.takeIf { it.isNotEmpty() && '/' !in it }?.lowercase()
+}
+
+private fun isReadOnlyDumpsys(args: List<String>): Boolean {
+    // 只认 dumpsys 自己的 -l（列服务），其余开头带 - 的选项不认
+    if (args.isEmpty() || args == listOf("-l")) return true
+    val service = args.first()
+    if (service.startsWith("-")) return false
+    return args.size == 1 || service.lowercase() in DUMPSYS_FILTER_ONLY_SERVICES
+}
+
+// 按 getopt 的规则读短选项：可以连写（-dv），带值的选项吃掉同一个词里剩下的部分，没有就吃掉下一个词；
+// 不带 - 的词是过滤规则（Tag:W）
+private fun isReadOnlyLogcat(args: List<String>): Boolean {
+    var i = 0
+    while (i < args.size) {
+        val arg = args[i++]
+        if (!arg.startsWith("-")) continue
+        if (arg == "-" || arg.startsWith("--")) return false
+        var c = 1
+        while (c < arg.length) {
+            val option = arg[c++]
+            when (option) {
+                in LOGCAT_READ_ONLY_FLAGS -> Unit
+                in LOGCAT_READ_ONLY_OPTIONS_WITH_VALUE -> {
+                    if (c == arg.length) i++
+                    break
+                }
+                else -> return false
+            }
+        }
     }
     return true
 }
@@ -120,6 +188,7 @@ private class ShizukuShellServiceHolder(context: Context) {
             // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
             .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 21)
     }
+
     @Volatile
     private var service: IShizukuShell? = null
     private val lock = Any()
@@ -165,7 +234,9 @@ private class ShizukuShellServiceHolder(context: Context) {
             }
         }
         return bound ?: throw IllegalStateException(
-            "Failed to bind Shizuku shell service ${bindError?.let { "($it)" } ?: "(timeout ${SHELL_BIND_TIMEOUT_MS}ms)"}"
+            "Failed to bind Shizuku shell service ${bindError?.let {
+                "($it)"
+            } ?: "(timeout ${SHELL_BIND_TIMEOUT_MS}ms)"}"
         )
     }
 
@@ -237,7 +308,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             // Shizuku binder / permission preflight
             val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
             if (!binderAlive) {
-                return@Tool err("Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry.")
+                return@Tool err(
+                    "Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry."
+                )
             }
             val granted = runCatching {
                 Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -261,7 +334,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                     holder.acquire()
                 } catch (t: Throwable) {
                     Log.w(TAG, "bind shell service failed", t)
-                    return@withContext err("Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}")
+                    return@withContext err(
+                        "Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}"
+                    )
                 }
                 val raw = try {
                     // 外层兜底：服务端内部有 timeoutMs 硬超时 + 进程强杀，这里只防 binder 调用本身失控
@@ -271,7 +346,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                 } catch (t: Throwable) {
                     holder.invalidate(service)
                     Log.w(TAG, "execShell binder call failed", t)
-                    return@withContext err("Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}")
+                    return@withContext err(
+                        "Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+                    )
                 }
                 if (raw == null) {
                     Log.w(TAG, "execShell returned no result within outer timeout")
