@@ -164,22 +164,41 @@ class AssistantDetailVM(
     }
 
     fun update(assistant: Assistant) {
+        update { assistant }
+    }
+
+    /**
+     * MOD r27 (F-RUISET-20): 按当前最新助手对象做局部修改，避免调用方拿着旧快照整体覆盖，
+     * 把本次进入页面后的其他修改（开关、新正则等）悄悄写回旧值。
+     */
+    fun update(transform: (Assistant) -> Assistant) {
         viewModelScope.launch {
-            var replaced: Assistant? = null
+            var previous: Assistant? = null
+            var updated: Assistant? = null
             settingsStore.update { settings ->
-                settings.copy(
-                    assistants = settings.assistants.map {
-                        if (it.id == assistant.id) {
-                            replaced = it
-                            assistant
-                        } else {
-                            it
-                        }
-                    })
+                val current = settings.assistants.find { it.id == assistantId }
+                if (current == null) {
+                    settings
+                } else {
+                    val next = transform(current)
+                    if (next == current) {
+                        settings
+                    } else {
+                        previous = current
+                        updated = next
+                        settings.copy(
+                            assistants = settings.assistants.map {
+                                if (it.id == assistantId) next else it
+                            }
+                        )
+                    }
+                }
             }
-            replaced?.let { old ->
-                checkAvatarDelete(old = old, new = assistant) // 删除旧头像
-                checkBackgroundDelete(old = old, new = assistant) // 删除旧背景
+            val old = previous
+            val new = updated
+            if (old != null && new != null) {
+                checkAvatarDelete(old = old, new = new) // 删除旧头像
+                checkBackgroundDelete(old = old, new = new) // 删除旧背景
             }
         }
     }

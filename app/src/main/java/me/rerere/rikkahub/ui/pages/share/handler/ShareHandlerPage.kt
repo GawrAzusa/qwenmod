@@ -49,6 +49,7 @@ import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.utils.SharedFileIntentPolicy
 import me.rerere.rikkahub.utils.base64Encode
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.plus
@@ -200,7 +201,17 @@ fun ShareHandlerPage(text: String, files: List<String> = emptyList()) {
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
     val context = LocalContext.current
-    val sharedFiles = remember(files) { files.map { resolveSharedFile(context, it) } }
+    // MOD r27 (F-CXG2-2): 页面侧再做一次防御过滤，不把 file:// 或本应用自身 provider 当附件传给会话
+    val allowedFileUris = remember(files, context.packageName) {
+        files.mapNotNull { raw ->
+            runCatching { raw.toUri() }.getOrNull()?.takeIf { uri ->
+                SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, context.packageName)
+            }
+        }
+    }
+    val sharedFiles = remember(allowedFileUris) {
+        allowedFileUris.map { resolveSharedFile(context, it.toString()) }
+    }
     var navigating by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
@@ -257,7 +268,7 @@ fun ShareHandlerPage(text: String, files: List<String> = emptyList()) {
                                 navigateToChatPage(
                                     navigator = navController,
                                     initText = vm.shareText.takeIf { it.isNotBlank() }?.base64Encode(),
-                                    initFiles = files.map { it.toUri() }
+                                    initFiles = allowedFileUris
                                 )
                             }
                         }

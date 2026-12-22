@@ -151,6 +151,7 @@ import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.SharedFileIntentPolicy
 import me.rerere.rikkahub.utils.missingStartupRuntimePermissions
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
@@ -316,6 +317,13 @@ class RouteActivity : ComponentActivity() {
 
     private fun extractSharedFiles(intent: Intent): List<String> {
         val uris = mutableListOf<android.net.Uri>()
+        val appPackage = packageName
+        fun addIfAllowed(uri: android.net.Uri?) {
+            if (uri != null && SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, appPackage)) {
+                uris.add(uri)
+            }
+        }
+
         val multiple = intent.action == Intent.ACTION_SEND_MULTIPLE
         val raw: List<android.net.Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (multiple) {
@@ -331,18 +339,19 @@ class RouteActivity : ComponentActivity() {
                 listOfNotNull(intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM))
             }
         }
-        uris.addAll(raw)
+        raw.forEach(::addIfAllowed)
         if (uris.isEmpty()) {
             val clip = intent.clipData
             if (clip != null) {
                 for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                    addIfAllowed(clip.getItemAt(i).uri)
                 }
             }
         }
         if (uris.isEmpty()) {
-            intent.getStringExtra(Intent.EXTRA_STREAM)?.takeIf { it.isNotBlank() }?.let { value ->
-                runCatching { android.net.Uri.parse(value) }.getOrNull()?.let { uris.add(it) }
+            val value = SharedFileIntentPolicy.normalizeContentUriString(intent.getStringExtra(Intent.EXTRA_STREAM))
+            if (value != null) {
+                runCatching { android.net.Uri.parse(value) }.getOrNull()?.let(::addIfAllowed)
             }
         }
         return uris.map { it.toString() }.distinct()

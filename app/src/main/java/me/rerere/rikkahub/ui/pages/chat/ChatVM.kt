@@ -57,6 +57,7 @@ import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
+import me.rerere.rikkahub.utils.SharedFileIntentPolicy
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.UpdateChecker
 import me.rerere.rikkahub.web.ApiException
@@ -185,6 +186,10 @@ class ChatVM(
         // MOD r20: 分享进来的文件逐个复制，支持图片/视频/音频，其余作为文档附件（含原始文件名与 MIME）
         return buildList {
             files.forEach { uri ->
+                // MOD r27 (F-CXG2-2): 只接受系统分享授权的 content://，拒绝 file:// 或本应用自身 provider
+                if (!SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, context.packageName)) {
+                    return@forEach
+                }
                 val localFile = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull() ?: return@forEach
                 val type = filesManager.getFileMimeType(uri) ?: filesManager.getFileMimeType(localFile)
                 when {

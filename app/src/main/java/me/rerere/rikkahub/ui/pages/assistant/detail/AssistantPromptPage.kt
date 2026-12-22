@@ -136,7 +136,7 @@ fun AssistantPromptPage(id: String) {
             innerPadding = innerPadding,
             assistant = assistant,
             settings = settings,
-            onUpdate = { vm.update(it) }
+            onUpdate = { transform -> vm.update(transform) }
         )
     }
 }
@@ -146,7 +146,7 @@ private fun AssistantPromptContent(
     innerPadding: PaddingValues,
     assistant: Assistant,
     settings: Settings,
-    onUpdate: (Assistant) -> Unit
+    onUpdate: ((Assistant) -> Assistant) -> Unit
 ) {
     val context = LocalContext.current
     val templateTransformer = koinInject<TemplateTransformer>()
@@ -171,12 +171,12 @@ private fun AssistantPromptContent(
                     TextFieldState(initialText = assistant.systemPrompt)
                 }
                 LaunchedEffect(Unit) {
-                    snapshotFlow { systemPromptValue.text }.collect {
-                        onUpdate(
-                            assistant.copy(
-                                systemPrompt = it.toString()
+                    snapshotFlow { systemPromptValue.text }.collect { value ->
+                        onUpdate { latest ->
+                            latest.copy(
+                                systemPrompt = value.toString()
                             )
-                        )
+                        }
                     }
                 }
 
@@ -214,12 +214,12 @@ private fun AssistantPromptContent(
             }
             switchItem(
                 checked = assistant.allowConversationSystemPrompt,
-                onCheckedChange = {
-                    onUpdate(
-                        assistant.copy(
-                            allowConversationSystemPrompt = it
+                onCheckedChange = { checked ->
+                    onUpdate { latest ->
+                        latest.copy(
+                            allowConversationSystemPrompt = checked
                         )
-                    )
+                    }
                 },
                 supportingContent = {
                     Text(stringResource(R.string.assistant_page_allow_conversation_system_prompt_desc))
@@ -266,7 +266,7 @@ private fun AssistantPromptContent(
                 trailingContent = {
                     IconButton(
                         onClick = {
-                            onUpdate(assistant.copy(messageTemplate = "{{ message }}"))
+                            onUpdate { latest -> latest.copy(messageTemplate = "{{ message }}") }
                         },
                         enabled = assistant.messageTemplate != "{{ message }}",
                     ) {
@@ -280,12 +280,12 @@ private fun AssistantPromptContent(
                 val missingMessage = "{{ message }}" !in assistant.messageTemplate
                 OutlinedTextField(
                     value = assistant.messageTemplate,
-                    onValueChange = {
-                        onUpdate(
-                            assistant.copy(
-                                messageTemplate = it
+                    onValueChange = { value ->
+                        onUpdate { latest ->
+                            latest.copy(
+                                messageTemplate = value
                             )
-                        )
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 5,
@@ -369,20 +369,20 @@ private fun AssistantPromptContent(
             action = {
                 SectionAddButton(
                     onClick = {
-                        val lastRole = assistant.presetMessages.lastOrNull()?.role ?: MessageRole.ASSISTANT
-                        val nextRole = when (lastRole) {
-                            MessageRole.USER -> MessageRole.ASSISTANT
-                            MessageRole.ASSISTANT -> MessageRole.USER
-                            else -> MessageRole.USER
-                        }
-                        onUpdate(
-                            assistant.copy(
-                                presetMessages = assistant.presetMessages + UIMessage(
+                        onUpdate { latest ->
+                            val lastRole = latest.presetMessages.lastOrNull()?.role ?: MessageRole.ASSISTANT
+                            val nextRole = when (lastRole) {
+                                MessageRole.USER -> MessageRole.ASSISTANT
+                                MessageRole.ASSISTANT -> MessageRole.USER
+                                else -> MessageRole.USER
+                            }
+                            latest.copy(
+                                presetMessages = latest.presetMessages + UIMessage(
                                     role = nextRole,
                                     parts = listOf(UIMessagePart.Text(""))
                                 )
                             )
-                        )
+                        }
                     }
                 )
             },
@@ -399,9 +399,9 @@ private fun AssistantPromptContent(
                             options = listOf(MessageRole.USER, MessageRole.ASSISTANT),
                             selectedOption = presetMessage.role,
                             onOptionSelected = { role ->
-                                onUpdate(
-                                    assistant.copy(
-                                        presetMessages = assistant.presetMessages.mapIndexed { i, msg ->
+                                onUpdate { latest ->
+                                    latest.copy(
+                                        presetMessages = latest.presetMessages.mapIndexed { i, msg ->
                                             if (i == index) {
                                                 msg.copy(role = role)
                                             } else {
@@ -409,20 +409,20 @@ private fun AssistantPromptContent(
                                             }
                                         }
                                     )
-                                )
+                                }
                             },
                             modifier = Modifier.width(180.dp)
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         IconButton(
                             onClick = {
-                                onUpdate(
-                                    assistant.copy(
-                                        presetMessages = assistant.presetMessages.filterIndexed { i, _ ->
+                                onUpdate { latest ->
+                                    latest.copy(
+                                        presetMessages = latest.presetMessages.filterIndexed { i, _ ->
                                             i != index
                                         }
                                     )
-                                )
+                                }
                             }
                         ) {
                             Icon(HugeIcons.Cancel01, stringResource(R.string.delete))
@@ -431,9 +431,9 @@ private fun AssistantPromptContent(
                     OutlinedTextField(
                         value = presetMessage.toText(),
                         onValueChange = { text ->
-                            onUpdate(
-                                assistant.copy(
-                                    presetMessages = assistant.presetMessages.mapIndexed { i, msg ->
+                            onUpdate { latest ->
+                                latest.copy(
+                                    presetMessages = latest.presetMessages.mapIndexed { i, msg ->
                                         if (i == index) {
                                             msg.copy(parts = listOf(UIMessagePart.Text(text)))
                                         } else {
@@ -441,7 +441,7 @@ private fun AssistantPromptContent(
                                         }
                                     }
                                 )
-                            )
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 6
@@ -456,13 +456,13 @@ private fun AssistantPromptContent(
             action = {
                 SectionAddButton(
                     onClick = {
-                        onUpdate(
-                            assistant.copy(
-                                regexes = assistant.regexes + AssistantRegex(
+                        onUpdate { latest ->
+                            latest.copy(
+                                regexes = latest.regexes + AssistantRegex(
                                     id = Uuid.random()
                                 )
                             )
-                        )
+                        }
                     }
                 )
             },
@@ -471,10 +471,12 @@ private fun AssistantPromptContent(
         ReorderableColumn(
             list = assistant.regexes,
             onSettle = { fromIndex, toIndex ->
-                val regexes = assistant.regexes.toMutableList().apply {
-                    add(toIndex, removeAt(fromIndex))
+                onUpdate { latest ->
+                    val regexes = latest.regexes.toMutableList().apply {
+                        add(toIndex, removeAt(fromIndex))
+                    }
+                    latest.copy(regexes = regexes)
                 }
-                onUpdate(assistant.copy(regexes = regexes))
             },
             verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
         ) { index, regex, isDragging ->
@@ -508,7 +510,7 @@ private fun AssistantPromptContent(
 @Composable
 private fun AssistantRegexCard(
     regex: AssistantRegex,
-    onUpdate: (Assistant) -> Unit,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
     assistant: Assistant,
     index: Int,
     shape: Shape,
@@ -555,9 +557,9 @@ private fun AssistantRegexCard(
                 Switch(
                     checked = regex.enabled,
                     onCheckedChange = { enabled ->
-                        onUpdate(
-                            assistant.copy(
-                                regexes = assistant.regexes.mapIndexed { i, reg ->
+                        onUpdate { latest ->
+                            latest.copy(
+                                regexes = latest.regexes.mapIndexed { i, reg ->
                                     if (i == index) {
                                         reg.copy(enabled = enabled)
                                     } else {
@@ -565,7 +567,7 @@ private fun AssistantRegexCard(
                                     }
                                 }
                             )
-                        )
+                        }
                     },
                     modifier = Modifier.padding(start = 8.dp)
                 )
@@ -589,9 +591,9 @@ private fun AssistantRegexCard(
                     OutlinedTextField(
                         value = regex.name,
                         onValueChange = { name ->
-                            onUpdate(
-                                assistant.copy(
-                                    regexes = assistant.regexes.mapIndexed { i, reg ->
+                            onUpdate { latest ->
+                                latest.copy(
+                                    regexes = latest.regexes.mapIndexed { i, reg ->
                                         if (i == index) {
                                             reg.copy(name = name)
                                         } else {
@@ -599,7 +601,7 @@ private fun AssistantRegexCard(
                                         }
                                     }
                                 )
-                            )
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(R.string.assistant_page_regex_name)) }
@@ -608,9 +610,9 @@ private fun AssistantRegexCard(
                     OutlinedTextField(
                         value = regex.findRegex,
                         onValueChange = { findRegex ->
-                            onUpdate(
-                                assistant.copy(
-                                    regexes = assistant.regexes.mapIndexed { i, reg ->
+                            onUpdate { latest ->
+                                latest.copy(
+                                    regexes = latest.regexes.mapIndexed { i, reg ->
                                         if (i == index) {
                                             reg.copy(findRegex = findRegex.trim())
                                         } else {
@@ -618,7 +620,7 @@ private fun AssistantRegexCard(
                                         }
                                     }
                                 )
-                            )
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(R.string.assistant_page_regex_find_regex)) },
@@ -628,9 +630,9 @@ private fun AssistantRegexCard(
                     OutlinedTextField(
                         value = regex.replaceString,
                         onValueChange = { replaceString ->
-                            onUpdate(
-                                assistant.copy(
-                                    regexes = assistant.regexes.mapIndexed { i, reg ->
+                            onUpdate { latest ->
+                                latest.copy(
+                                    regexes = latest.regexes.mapIndexed { i, reg ->
                                         if (i == index) {
                                             reg.copy(replaceString = replaceString)
                                         } else {
@@ -638,7 +640,7 @@ private fun AssistantRegexCard(
                                         }
                                     }
                                 )
-                            )
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(R.string.assistant_page_regex_replace_string)) },
@@ -664,9 +666,9 @@ private fun AssistantRegexCard(
                                     } else {
                                         regex.affectingScope + scope
                                     }
-                                    onUpdate(
-                                        assistant.copy(
-                                            regexes = assistant.regexes.mapIndexed { i, reg ->
+                                    onUpdate { latest ->
+                                        latest.copy(
+                                            regexes = latest.regexes.mapIndexed { i, reg ->
                                                 if (i == index) {
                                                     reg.copy(affectingScope = newScopes)
                                                 } else {
@@ -674,7 +676,7 @@ private fun AssistantRegexCard(
                                                 }
                                             }
                                         )
-                                    )
+                                    }
                                 },
                                 label = {
                                     Text(scope.name.lowercase().replaceFirstChar { it.uppercase() })
@@ -704,9 +706,9 @@ private fun AssistantRegexCard(
                         Switch(
                             checked = regex.visualOnly,
                             onCheckedChange = { visualOnly ->
-                                onUpdate(
-                                    assistant.copy(
-                                        regexes = assistant.regexes.mapIndexed { i, reg ->
+                                onUpdate { latest ->
+                                    latest.copy(
+                                        regexes = latest.regexes.mapIndexed { i, reg ->
                                             if (i == index) {
                                                 reg.copy(visualOnly = visualOnly)
                                             } else {
@@ -714,7 +716,7 @@ private fun AssistantRegexCard(
                                             }
                                         }
                                     )
-                                )
+                                }
                             }
                         )
                     }
@@ -730,7 +732,7 @@ private fun AssistantRegexCard(
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
             showDeleteDialog = false
-            onUpdate(assistant.copy(regexes = assistant.regexes.filter { it.id != regex.id }))
+            onUpdate { latest -> latest.copy(regexes = latest.regexes.filter { it.id != regex.id }) }
         },
         onDismiss = { showDeleteDialog = false },
     ) {
