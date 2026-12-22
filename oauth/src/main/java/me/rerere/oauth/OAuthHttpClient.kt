@@ -2,18 +2,18 @@ package me.rerere.oauth
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.Call
-import okhttp3.Callback
+import me.rerere.common.http.awaitUse
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,13 +21,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /** OAuth 2.x 的通用 HTTP、PKCE、授权码和刷新令牌客户端。 */
 class OAuthHttpClient(
@@ -38,6 +35,8 @@ class OAuthHttpClient(
         isLenient = true
         encodeDefaults = true
         explicitNulls = false
+        // 响应里有令牌，解析失败的异常不能带上原文
+        exceptionsWithDebugInfo = false
     }
 
     /** RFC 7591 动态客户端注册请求。 */
@@ -264,7 +263,7 @@ class OAuthHttpClient(
                 .build()
             // 响应体在回调所在的调度器上读，调用方可能在主线程，读网络放到 IO
             val (code, body) = withContext(Dispatchers.IO) {
-                executeRaw(httpRequest).use { it.code to it.body.string() }
+                httpClient.newCall(httpRequest).awaitUse { it.code to it.body.string() }
             }
             if (code in 200..299) return json.decodeFromString(TokenResponse.serializer(), body)
             val error = runCatching {
@@ -277,7 +276,7 @@ class OAuthHttpClient(
                 "expired_token" -> throw DeviceAuthorizationException(error, "Device code expired")
                 else -> throw DeviceAuthorizationException(
                     error ?: "http_$code",
-                    "HTTP $code for ${request.tokenEndpoint}: ${body.take(300)}",
+                    httpErrorMessage(code, request.tokenEndpoint, body),
                 )
             }
         }
@@ -295,29 +294,23 @@ class OAuthHttpClient(
     }
 
     private suspend fun execute(request: Request): String {
-        executeRaw(request).use { response ->
+        httpClient.newCall(request).awaitUse { response ->
             val body = response.body.string()
             if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} for ${request.url}: ${body.take(300)}")
+                throw IOException(httpErrorMessage(response.code, request.url.toString(), body))
             }
             return body
         }
     }
 
-    private suspend fun executeRaw(request: Request): Response =
-        suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (continuation.isActive) continuation.resume(response) else response.close()
-                }
-            })
-        }
+    // 只取标准的错误字段（RFC 6749 5.2）；OpenAI 的 error 是对象，取其中的 code。响应原文可能带令牌，不放进文案
+    private fun httpErrorMessage(code: Int, url: String, body: String): String {
+        val fields = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+        val error = fields?.get("error").let { if (it is JsonObject) it["code"] else it }
+        val details = listOf(error, fields?.get("error_description"))
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        return (listOf("HTTP $code for $url") + details).joinToString(": ").take(500)
+    }
 
     private fun base64Url(bytes: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
