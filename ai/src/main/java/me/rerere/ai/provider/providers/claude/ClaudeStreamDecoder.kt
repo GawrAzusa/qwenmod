@@ -53,14 +53,12 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
                     ?: contentBlock["tool_use_id"]?.jsonPrimitive?.contentOrNull
                     ?: "${responseId ?: event.id ?: "response"}:block-$index"
                 val metadata = when (kind) {
-                    "thinking" -> contentBlock["signature"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf { it.isNotBlank() }?.let {
-                            ClaudeReasoningMetadata(signature = it).toMetadata()
-                        }
-                    "redacted_thinking" -> contentBlock["data"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf { it.isNotBlank() }?.let {
-                            ClaudeReasoningMetadata(redactedData = it).toMetadata()
-                        }
+                    "thinking" -> contentBlock["signature"]?.jsonPrimitive?.contentOrNull?.let {
+                        ClaudeReasoningMetadata(signature = it).toMetadata()
+                    }
+                    "redacted_thinking" -> contentBlock["data"]?.jsonPrimitive?.contentOrNull?.let {
+                        ClaudeReasoningMetadata(redactedData = it).toMetadata()
+                    }
                     else -> null
                 }
                 blocks[index] = ClaudeStreamBlock(kind, blockId, metadata)
@@ -126,17 +124,9 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
                     ))
                     "signature_delta" -> {
                         // 签名可能分成多个 delta 到达，要接在这一块已收到的签名后面
-                        val deltaSignature = delta["signature"]?.jsonPrimitive?.contentOrNull
-                        val metadata = if (deltaSignature != null) {
+                        val metadata = delta["signature"]?.jsonPrimitive?.contentOrNull?.let {
                             val received = block.metadata?.get("signature")?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val combined = received + deltaSignature
-                            if (combined.isNotBlank()) {
-                                ClaudeReasoningMetadata(signature = combined).toMetadata()
-                            } else {
-                                null
-                            }
-                        } else {
-                            null
+                            ClaudeReasoningMetadata(signature = received + it).toMetadata()
                         }
                         blocks[index] = block.copy(metadata = metadata ?: block.metadata)
                         add(StreamChunk.ReasoningDelta(block.id, "", metadata))

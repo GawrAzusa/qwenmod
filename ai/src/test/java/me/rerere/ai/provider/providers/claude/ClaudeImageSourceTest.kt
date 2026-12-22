@@ -26,10 +26,11 @@ class ClaudeImageSourceTest {
             "buildMessages",
             List::class.java,
             Boolean::class.javaPrimitiveType,
-            ClaudePromptCacheTtl::class.java
+            ClaudePromptCacheTtl::class.java,
+            Boolean::class.javaPrimitiveType
         )
         method.isAccessible = true
-        return method.invoke(provider, messages, false, ClaudePromptCacheTtl.FIVE_MINUTES) as JsonArray
+        return method.invoke(provider, messages, false, ClaudePromptCacheTtl.FIVE_MINUTES, true) as JsonArray
     }
 
     private fun firstUserBlock(url: String) = invokeBuildMessages(
