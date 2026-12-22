@@ -30,7 +30,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.merge
 import me.rerere.ai.core.sum
@@ -475,31 +474,16 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
 
             // 处理 thinking
-            // Anthropic 新 API: adaptive 模式 + output_config.effort 控制强度
-            // 旧的 type=enabled + budget_tokens 在 Opus 4.7+ 上已不支持
+            // 不同代际 Claude 模型支持的 thinking 参数不同：4.5 及更早用 enabled+budget_tokens，
+            // 新模型用 adaptive+effort；不能关闭思考的模型在 OFF 档降级到最低 effort
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                when (params.reasoningLevel) {
-                    ReasoningLevel.OFF -> {
-                        put("thinking", buildJsonObject { put("type", "disabled") })
-                    }
-
-                    ReasoningLevel.AUTO -> {
-                        put("thinking", buildJsonObject {
-                            put("type", "adaptive")
-                            put("display", "summarized")
-                        })
-                    }
-
-                    else -> {
-                        put("thinking", buildJsonObject {
-                            put("type", "adaptive")
-                            put("display", "summarized")
-                        })
-                        put("output_config", buildJsonObject {
-                            put("effort", params.reasoningLevel.effort)
-                        })
-                    }
-                }
+                val thinkingPayload = ClaudeThinkingConfig.buildPayload(
+                    modelId = params.model.modelId,
+                    reasoningLevel = params.reasoningLevel,
+                    maxTokens = params.maxTokens ?: 64_000,
+                )
+                thinkingPayload.thinking?.let { put("thinking", it) }
+                thinkingPayload.outputConfig?.let { put("output_config", it) }
             }
 
             // 处理工具
@@ -757,16 +741,26 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
         }
 
-        is UIMessagePart.Reasoning -> buildJsonObject {
+        is UIMessagePart.Reasoning -> {
             val claudeMetadata = metadataAs<ClaudeReasoningMetadata>()
-            val redactedData = claudeMetadata?.redactedData
-            if (redactedData != null) {
-                put("type", "redacted_thinking")
-                put("data", redactedData)
-            } else {
-                put("type", "thinking")
-                put("thinking", reasoning)
-                claudeMetadata?.signature?.let { put("signature", it) }
+            val redactedData = claudeMetadata?.redactedData?.takeIf { it.isNotBlank() }
+            val signature = claudeMetadata?.signature?.takeIf { it.isNotBlank() }
+            when {
+                // redacted_thinking 原样回传
+                redactedData != null -> buildJsonObject {
+                    put("type", "redacted_thinking")
+                    put("data", redactedData)
+                }
+
+                // 只有带非空 Claude 签名的思考块才能作为 thinking 回传；
+                // 其他 provider 的 reasoning、空/残缺签名的思考块回传会触发 400，直接丢弃
+                signature != null -> buildJsonObject {
+                    put("type", "thinking")
+                    put("thinking", reasoning)
+                    put("signature", signature)
+                }
+
+                else -> null
             }
         }
 
@@ -806,7 +800,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
                 "thinking", "thinking_delta", "signature_delta" -> {
                     val thinking = block["thinking"]?.jsonPrimitive?.contentOrNull ?: ""
-                    val signature = block["signature"]?.jsonPrimitive?.contentOrNull
+                    val signature = block["signature"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     if (thinking.isNotEmpty() || signature != null) {
                         val reasoning = UIMessagePart.Reasoning(
                             reasoning = thinking,
@@ -821,7 +815,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 }
 
                 "redacted_thinking" -> {
-                    block["data"]?.jsonPrimitiveOrNull?.contentOrNull?.let { data ->
+                    block["data"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }?.let { data ->
                         parts.add(
                             UIMessagePart.Reasoning(
                                 reasoning = "",

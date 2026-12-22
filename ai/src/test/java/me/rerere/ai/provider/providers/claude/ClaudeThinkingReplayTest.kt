@@ -10,12 +10,20 @@ import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.stream.SseEvent
+import me.rerere.ai.ui.ClaudeReasoningMetadata
+import me.rerere.ai.ui.GoogleThoughtMetadata
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import me.rerere.ai.core.MessageRole
 
 /**
  * 思考块要原样回传：解析、合并、落盘再构造请求之后，每一块的文本、签名和顺序都不能变。
@@ -163,6 +171,92 @@ class ClaudeThinkingReplayTest {
                 {"type":"text","text":"answer"}
             ]"""
             ).toList(),
+            assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))),
+        )
+    }
+
+    @Test
+    fun `unsigned reasoning should not be replayed as thinking`() {
+        val message = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning(reasoning = "Thought from another provider"),
+                UIMessagePart.Text("answer"),
+            ),
+        )
+
+        assertEquals(
+            blocks("""[{"type":"text","text":"answer"}]""").toList(),
+            assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))),
+        )
+    }
+
+    @Test
+    fun `blank claude signature should not be replayed as thinking`() {
+        val message = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning(
+                    reasoning = "Interrupted thought",
+                    metadata = ClaudeReasoningMetadata(signature = "").toMetadata(),
+                ),
+                UIMessagePart.Text("answer"),
+            ),
+        )
+
+        assertEquals(
+            blocks("""[{"type":"text","text":"answer"}]""").toList(),
+            assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))),
+        )
+    }
+
+    @Test
+    fun `other provider reasoning metadata should not be replayed as claude thinking`() {
+        val message = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning(
+                    reasoning = "Gemini thought",
+                    metadata = GoogleThoughtMetadata(thoughtSignature = "google-sig").toMetadata(),
+                ),
+                UIMessagePart.Text("answer"),
+            ),
+        )
+
+        assertEquals(
+            blocks("""[{"type":"text","text":"answer"}]""").toList(),
+            assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))),
+        )
+    }
+
+    @Test
+    fun `interrupted thinking stream without signature should not be replayed`() {
+        val message = stream(
+            "content_block_start" to """{"index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}""",
+            "content_block_delta" to """{"index":0,"delta":{"type":"thinking_delta","thinking":"partial thought"}}""",
+            "message_stop" to "{}",
+        )
+
+        assertTrue(
+            assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))).isEmpty()
+        )
+    }
+
+    @Test
+    fun `parseMessage should not persist blank signatures`() {
+        val message = provider.parseMessage(
+            blocks(
+                """[
+                {"type":"thinking","thinking":"partial thought","signature":""},
+                {"type":"text","text":"answer"}
+            ]"""
+            )
+        )
+
+        val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+        assertNull(reasoning.metadataAs<ClaudeReasoningMetadata>())
+        assertEquals(
+            blocks("""[{"type":"text","text":"answer"}]""").toList(),
             assistantBlocks(listOf(UIMessage.user("first"), message, UIMessage.user("second"))),
         )
     }

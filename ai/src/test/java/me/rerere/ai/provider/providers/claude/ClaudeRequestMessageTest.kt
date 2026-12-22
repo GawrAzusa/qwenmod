@@ -160,7 +160,10 @@ class ClaudeRequestMessageTest {
         val assistantMessage = UIMessage(
             role = MessageRole.ASSISTANT,
             parts = listOf(
-                UIMessagePart.Reasoning(reasoning = "Let me think about this..."),
+                UIMessagePart.Reasoning(
+                    reasoning = "Let me think about this...",
+                    metadata = ClaudeReasoningMetadata(signature = "sig-1").toMetadata(),
+                ),
                 UIMessagePart.Text("Here is my response")
             )
         )
