@@ -58,9 +58,10 @@ import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
-import me.rerere.rikkahub.utils.SharedFileIntentPolicy
+import me.rerere.rikkahub.utils.SharedFileGrants
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.UpdateChecker
+import me.rerere.rikkahub.utils.isAllowedSharedFileUri
 import me.rerere.rikkahub.web.ApiException
 import java.util.Locale
 import kotlin.uuid.Uuid
@@ -188,10 +189,12 @@ class ChatVM(
         return buildList {
             files.forEach { uri ->
                 // MOD r27 (F-CXG2-2): 只接受系统分享授权的 content://，拒绝 file:// 或本应用自身 provider
-                if (!SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, context.packageName)) {
+                if (!context.isAllowedSharedFileUri(uri)) {
                     return@forEach
                 }
                 val localFile = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull() ?: return@forEach
+                // MOD: 快捷方式拍的照片已复制进会话，收回进程内的放行
+                SharedFileGrants.process.release(uri.toString())
                 val type = filesManager.getFileMimeType(uri) ?: filesManager.getFileMimeType(localFile)
                 when {
                     type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = localFile.toString()))
