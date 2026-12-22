@@ -1,0 +1,136 @@
+package me.rerere.rikkahub.assistant
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import me.rerere.ai.ui.UIMessagePart
+import org.junit.Assert.*
+import org.junit.Test
+
+class AssistantScreenProvidersTest {
+    private val writes = mutableListOf<List<Byte>>()
+    private val discarded = mutableListOf<String>()
+    private val store = ScreenStore(
+        save = { writes.add(it.toList()); "file:///screen${writes.size}.jpg" },
+        delete = { discarded.add(it) },
+    )
+    private var hidden = false
+    private val hide: HideAssistantOverlay = { capture ->
+        hidden = true
+        try { capture() } finally { hidden = false }
+    }
+
+    @Test fun systemFirstThenRetakeHidesOverlayAndClearDiscardsUnsentOnly() = runTest {
+        val clock = testScheduler
+        val manager = AssistantScreenContextManager(store) {
+            AccessibleScreen(
+                pixels = {
+                    assertTrue(hidden)
+                    assertEquals(60L, clock.currentTime)
+                    byteArrayOf(2)
+                },
+                text = { error("no text needed") },
+            )
+        }
+        manager.setSystemSource { byteArrayOf(1) }
+        assertEquals(ScreenCaptureStatus.ATTACHED, manager.captureSingleScreen(hide))
+        assertEquals("file:///screen1.jpg", manager.attachedScreen.value?.thumbnailUri)
+        assertEquals(0L, clock.currentTime)
+        manager.setSystemSource { byteArrayOf(3) }
+        assertEquals(ScreenCaptureStatus.ATTACHED, manager.retake(hide))
+        assertFalse(hidden)
+        assertEquals(listOf(listOf<Byte>(1), listOf<Byte>(2)), writes)
+        assertEquals(listOf("file:///screen1.jpg"), discarded)
+        val payload = manager.providePayloadForTurn()
+        assertEquals(UIMessagePart.Image(url = "file:///screen2.jpg"), payload?.part)
+        manager.clear()
+        assertNull(manager.attachedScreen.value)
+        assertNull(manager.providePayloadForTurn())
+        assertEquals(1, discarded.size)
+    }
+
+    @Test fun rateLimitFallsBackToTextAndSecureOrMissingScreensAreDistinct() = runTest {
+        var text = "app: hello"
+        var error = "Screenshot requested too frequently."
+        var connected = true
+        val manager = AssistantScreenContextManager(store) {
+            if (connected) AccessibleScreen({ error(error) }, { text }) else null
+        }
+        manager.setSystemSource { null }
+        assertEquals(ScreenCaptureStatus.ATTACHED, manager.captureSingleScreen(hide))
+        assertTrue(manager.attachedScreen.value!!.isTextFallback)
+        assertTrue((manager.providePayloadForTurn()!!.part as UIMessagePart.Text).text.contains(text))
+        text = ""
+        assertEquals(ScreenCaptureStatus.CAPTURE_FAILED, manager.retake(hide))
+        error = "Screenshot failed (code 6)."
+        assertEquals(ScreenCaptureStatus.PROTECTED_SCREEN, manager.retake(hide))
+        connected = false
+        assertEquals(ScreenCaptureStatus.NO_PERMISSION, manager.retake(hide))
+        assertNull(manager.attachedScreen.value)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun clearedPendingCaptureCannotReattach() = runTest {
+        val manager = AssistantScreenContextManager(store) { AccessibleScreen({ byteArrayOf(8) }, { "" }) }
+        val pending = async { manager.captureSingleScreen(hide) }
+        runCurrent()
+        manager.clear()
+        pending.await()
+        assertNull(manager.attachedScreen.value)
+        assertEquals(ScreenCaptureStatus.IDLE, manager.status.value)
+    }
+
+    @Test fun sharedFramesStayInRamUntilTurnAndStopWipesAndRejectsLateFrames() = runTest {
+        val share = AssistantScreenShareController(store) {}
+        var released = 0
+        val session = share.beginSession { released++ }
+        val old = byteArrayOf(1)
+        session.publish(old)
+        session.publish(byteArrayOf(1))
+        assertSame(old, share.latestFrame.value!!.jpeg)
+        val latest = byteArrayOf(2)
+        session.publish(latest)
+        assertArrayEquals(byteArrayOf(0), old)
+        assertTrue(writes.isEmpty())
+        assertTrue(share.isSharing.value)
+        assertEquals(UIMessagePart.Image(url = "file:///screen1.jpg"), share.providePayloadForTurn()?.part)
+        assertEquals(listOf(listOf<Byte>(2)), writes)
+        share.stopSharing()
+        share.stopSharing()
+        assertEquals(1, released)
+        assertFalse(share.isSharing.value)
+        assertArrayEquals(byteArrayOf(0), latest)
+        assertNull(share.latestFrame.value)
+        assertNull(share.providePayloadForTurn())
+        share.beginSession { released++ }
+        session.publish(byteArrayOf(5))
+        assertNull(share.latestFrame.value)
+        share.stopSharing()
+    }
+
+    @Test fun singleShotOverridesOnlyOneSharedTurn() = runTest {
+        val share = AssistantScreenShareController(store) {}
+        val manager = AssistantScreenContextManager(store) { null }
+        share.beginSession {}.publish(byteArrayOf(7))
+        manager.setSystemSource { byteArrayOf(4) }
+        manager.captureSingleScreen(hide)
+        assertNotNull(manager.providePayloadForTurn(share))
+        assertEquals(1, writes.size)
+        assertNotNull(manager.providePayloadForTurn(share))
+        assertEquals(listOf(listOf<Byte>(4), listOf<Byte>(7)), writes)
+        share.stopSharing()
+    }
+
+    @Test fun stopDuringMaterializationRevokesUnsentFile() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val share = AssistantScreenShareController(ScreenStore({ gate.await(); "file:///pending" }, { discarded.add(it) })) {}
+        share.beginSession {}.publish(byteArrayOf(6))
+        val pending = async { share.providePayloadForTurn() }
+        runCurrent()
+        share.stopSharing()
+        gate.complete(Unit)
+        assertNull(pending.await())
+        assertEquals(listOf("file:///pending"), discarded)
+    }
+}

@@ -14,6 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Modality
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantShareConsent
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import org.koin.android.ext.android.inject
@@ -27,7 +28,10 @@ class CompanionDanmakuPermissionActivity : ComponentActivity() {
     private val settingsStore: SettingsStore by inject()
 
     private val captureLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+        val request = intent.getStringExtra(AssistantShareConsent.REQUEST_ID)
+        if (request != null) {
+            AssistantShareConsent.result(this, request, result.resultCode, result.data)
+        } else if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             CompanionDanmakuService.start(this, result.resultCode, result.data!!)
         } else {
             Toast.makeText(this, "已取消屏幕录制授权", Toast.LENGTH_SHORT).show()
@@ -35,8 +39,35 @@ class CompanionDanmakuPermissionActivity : ComponentActivity() {
         finish()
     }
 
+    // singleTask: never route the old consent result to a second requester.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(AssistantShareConsent.REQUEST_ID)?.let {
+            AssistantShareConsent.reject(it, "请先完成当前的屏幕录制授权")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val request = intent.getStringExtra(AssistantShareConsent.REQUEST_ID)
+        if (request != null) {
+            if (!AssistantShareConsent.matches(request)) {
+                finish()
+            } else if (savedInstanceState == null) {
+                try {
+                    captureLauncher.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+                } catch (_: Exception) {
+                    AssistantShareConsent.reject(request, "无法打开系统屏幕录制授权")
+                    finish()
+                }
+            }
+            return
+        }
+        if (CompanionDanmakuService.assistantSharing) {
+            Toast.makeText(this, "请先停止助手屏幕共享", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         if (CompanionDanmakuService.isRunning) {
             Toast.makeText(this, "AI 陪看已经在运行，可在通知栏暂停或停止", Toast.LENGTH_SHORT).show()
             finish()

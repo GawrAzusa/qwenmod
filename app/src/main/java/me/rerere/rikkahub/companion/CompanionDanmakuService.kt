@@ -59,6 +59,9 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantScreenShareController
+import me.rerere.rikkahub.assistant.AssistantShareConsent
+import me.rerere.rikkahub.assistant.assistantJpeg
 import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.UsageSource
 import me.rerere.rikkahub.data.ai.UsageTag
@@ -94,7 +97,9 @@ class CompanionDanmakuService : Service() {
         private const val ACTION_PAUSE = "me.rerere.rikkahub.action.COMPANION_DANMAKU_PAUSE"
         private const val ACTION_RESUME = "me.rerere.rikkahub.action.COMPANION_DANMAKU_RESUME"
         private const val EXTRA_RESULT_CODE = "result_code"
-        private const val EXTRA_RESULT_DATA = "result_data"
+        internal const val EXTRA_RESULT_DATA = "result_data"
+        internal var assistantSharing = false
+            private set
         private const val CAPTURE_INTERVAL_MS = 3_000L
         private const val FIRST_CAPTURE_DELAY_MS = 1_200L
         private const val LLM_TIMEOUT_MS = 15_000L
@@ -158,6 +163,8 @@ class CompanionDanmakuService : Service() {
     private var captureJob: Job? = null
     private var summaryJob: Job? = null
     private var foregroundStarted = false
+    private var shareSession: AssistantScreenShareController.Session? = null
+    private var shareId: String? = null
     @Volatile
     private var running = false
     @Volatile
@@ -211,6 +218,10 @@ class CompanionDanmakuService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
+    }
+
+    private fun prepareDanmaku() {
+        if (overlay != null) return
         // OCR 只是视觉模型的附加信息：即使 ML Kit 初始化异常也降级为纯视觉，不让服务在 onCreate 崩溃
         recognizer = runCatching {
             TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -221,8 +232,25 @@ class CompanionDanmakuService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val id = intent?.getStringExtra(AssistantShareConsent.REQUEST_ID)
+        if (intent?.action == AssistantShareConsent.START) {
+            val owner = AssistantShareConsent.take(id)
+            when {
+                running || stopping -> owner?.failed("请先结束当前屏幕共享或 AI 陪看")
+                owner == null || id == null -> stopSelf(startId)
+                else -> startAssistantShare(intent, id, owner)
+            }
+            return START_NOT_STICKY
+        }
+        if (shareSession != null) {
+            if (intent?.action == AssistantShareConsent.STOP && id == shareId) stopSelfCleanly()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
-            ACTION_START -> handleStart(intent)
+            ACTION_START -> {
+                prepareDanmaku()
+                handleStart(intent)
+            }
             ACTION_STOP -> {
                 Log.i(TAG, "stop requested")
                 if (running) {
@@ -272,22 +300,8 @@ class CompanionDanmakuService : Service() {
         super.onDestroy()
     }
 
-    private fun handleStart(intent: Intent) {
-        sessionToken += 1
-        stopping = false
-        config = CompanionDanmakuConfig.load(this)
-        paused = false
-        lastAttemptAt = 0L
-        previousThumb = null
-        synchronized(stateLock) {
-            recentComments.clear()
-            recentOcr.clear()
-            watchEntries.clear()
-        }
-        sessionStartedAtElapsed = SystemClock.uptimeMillis()
-
-        val notification = buildNotification()
-        val entered = runCatching {
+    private fun enterForeground(notification: Notification): Boolean {
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceCompat.startForeground(
                     this,
@@ -302,7 +316,54 @@ class CompanionDanmakuService : Service() {
         }.onFailure {
             Log.e(TAG, "startForeground failed", it)
         }.isSuccess
-        if (!entered) {
+    }
+
+    // Separate mode: reuse the capture resources only, never the overlay, OCR, model or summary.
+    private fun startAssistantShare(intent: Intent, id: String, owner: AssistantScreenShareController) {
+        try {
+            check(enterForeground(AssistantShareConsent.notification(this, CHANNEL_ID, id)))
+            val data = checkNotNull(getResultData(intent))
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            val current = checkNotNull(manager.getMediaProjection(android.app.Activity.RESULT_OK, data))
+            projection = current
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (projection === current) stopSelfCleanly()
+                }
+            }
+            projectionCallback = callback
+            current.registerCallback(callback, mainHandler)
+            sessionToken++
+            shareId = id
+            check(createCaptureResources())
+            getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, mainHandler)
+            displayListenerRegistered = true
+            running = true
+            assistantSharing = true
+            shareSession = owner.beginSession { if (projection === current) stopSelfCleanly() }
+            startCaptureLoop(shareSession)
+        } catch (e: Exception) {
+            Log.w(TAG, "Assistant projection failed", e)
+            owner.failed("无法启动屏幕共享，请重新授权")
+            stopSelfCleanly()
+        }
+    }
+
+    private fun handleStart(intent: Intent) {
+        sessionToken += 1
+        stopping = false
+        config = CompanionDanmakuConfig.load(this)
+        paused = false
+        lastAttemptAt = 0L
+        previousThumb = null
+        synchronized(stateLock) {
+            recentComments.clear()
+            recentOcr.clear()
+            watchEntries.clear()
+        }
+        sessionStartedAtElapsed = SystemClock.uptimeMillis()
+
+        if (!enterForeground(buildNotification())) {
             stopSelf()
             return
         }
@@ -408,8 +469,11 @@ class CompanionDanmakuService : Service() {
 
     private fun createCaptureResources(): Boolean {
         val mediaProjection = projection ?: return false
-        val (width, height) = currentDisplayBounds()
-        if (width <= 0 || height <= 0) return false
+        val (screenWidth, screenHeight) = currentDisplayBounds()
+        if (screenWidth <= 0 || screenHeight <= 0) return false
+        val scale = if (shareId == null) 1f else minOf(1f, 1440f / maxOf(screenWidth, screenHeight))
+        val width = (screenWidth * scale).toInt().coerceAtLeast(1)
+        val height = (screenHeight * scale).toInt().coerceAtLeast(1)
         val densityDpi = resources.displayMetrics.densityDpi
         val newReader = runCatching {
             ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
@@ -455,8 +519,8 @@ class CompanionDanmakuService : Service() {
             }
         }
         if (!adopted) return false
-        lastDisplayWidth = width
-        lastDisplayHeight = height
+        lastDisplayWidth = screenWidth
+        lastDisplayHeight = screenHeight
         Log.i(TAG, "virtual display ready ${width}x$height")
         return true
     }
@@ -470,13 +534,13 @@ class CompanionDanmakuService : Service() {
             .onFailure { Log.e(TAG, "resize virtual display failed", it) }
     }
 
-    private fun startCaptureLoop() {
+    private fun startCaptureLoop(share: AssistantScreenShareController.Session? = null) {
         captureJob?.cancel()
         val token = sessionToken
         captureJob = serviceScope.launch(Dispatchers.Default) {
             var first = true
             while (isActive && running && token == sessionToken) {
-                delay(if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
+                delay(if (share != null) 400L else if (first) FIRST_CAPTURE_DELAY_MS else CAPTURE_INTERVAL_MS)
                 first = false
                 if (!running || token != sessionToken) break
                 if (paused) continue
@@ -497,6 +561,10 @@ class CompanionDanmakuService : Service() {
                     }
                 } ?: continue
                 try {
+                    if (share != null) {
+                        frame.assistantJpeg()?.let(share::publish)
+                        continue
+                    }
                     // MOD r18.1: 全屏采集下自身弹幕会进画面，送 OCR/视觉模型前按弹幕层坐标抹掉
                     maskOwnDanmaku(frame)
                     processFrame(frame, token)
@@ -1068,6 +1136,10 @@ class CompanionDanmakuService : Service() {
         mainHandler.removeCallbacks(displayChangeRunnable)
         captureJob?.cancel()
         captureJob = null
+        shareSession?.ended()
+        shareSession = null
+        shareId = null
+        assistantSharing = false
         if (displayListenerRegistered) {
             runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
             displayListenerRegistered = false
