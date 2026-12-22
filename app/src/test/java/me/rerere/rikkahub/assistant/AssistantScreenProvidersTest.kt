@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -69,6 +70,54 @@ class AssistantScreenProvidersTest {
         assertEquals(ScreenCaptureStatus.NO_PERMISSION, manager.retake(hide))
         assertNull(manager.attachedScreen.value)
         assertTrue(writes.isEmpty())
+    }
+
+    @Test fun failedRetakeKeepsPreviousFileAndReportsFailure() = runTest {
+        val manager = AssistantScreenContextManager(store) { AccessibleScreen({ throw SecurityException() }, { "" }) }
+        manager.setSystemSource { byteArrayOf(1) }
+        manager.captureSingleScreen(hide)
+        val previous = checkNotNull(manager.attachedScreen.value)
+        val retake = async { manager.retake(hide) }
+        runCurrent()
+        assertEquals(ScreenCaptureStatus.CAPTURING, manager.status.value)
+        assertSame(previous, manager.attachedScreen.value)
+        assertEquals(ScreenCaptureStatus.NO_PERMISSION, retake.await())
+        assertSame(previous, manager.attachedScreen.value)
+        assertTrue(discarded.isEmpty())
+        assertEquals(previous.payload, manager.providePayloadForTurn())
+    }
+
+    @Test fun floatingAndNativeWindowsYieldTogetherEvenOnFailureAndCancellation() = runTest {
+        val phone = PhoneUseManager()
+        for (outcome in listOf("success", "denied", "cancel")) {
+            val events = mutableListOf<String>()
+            val manager = AssistantScreenContextManager(store) {
+                AccessibleScreen(
+                    pixels = {
+                        assertTrue(phone.acting.value && hidden)
+                        events.add("pixels")
+                        if (outcome == "denied") throw SecurityException()
+                        byteArrayOf(1)
+                    },
+                    text = { error("unexpected fallback") },
+                    setActing = { events.add("acting=$it"); phone.setActing(it) },
+                )
+            }
+            val pending = async { manager.captureSingleScreen(hide) }
+            runCurrent()
+            assertTrue(phone.acting.value && hidden)
+            if (outcome == "cancel") {
+                pending.cancel()
+                pending.join()
+                assertEquals(listOf("acting=true", "acting=false"), events)
+            } else {
+                val expected = if (outcome == "denied") ScreenCaptureStatus.NO_PERMISSION else ScreenCaptureStatus.ATTACHED
+                assertEquals(expected, pending.await())
+                assertEquals(listOf("acting=true", "pixels", "acting=false"), events)
+            }
+            assertFalse(phone.acting.value)
+            assertFalse(hidden)
+        }
     }
 
     @Test fun clearedPendingCaptureCannotReattach() = runTest {

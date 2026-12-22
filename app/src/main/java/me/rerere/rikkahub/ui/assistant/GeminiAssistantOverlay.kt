@@ -92,6 +92,9 @@ internal fun GeminiAssistantOverlay(
     LaunchedEffect(hasActivity) {
         if (hasActivity && panel.mode == AssistantMode.LISTENING_CAPSULE) panel = panel.expand()
     }
+    LaunchedEffect(state.awaitingScreenDecision) {
+        if (state.awaitingScreenDecision) panel = panel.expand()
+    }
     val pill = panel.mode == AssistantMode.MINIMIZED_PILL
     val expanded = panel.mode == AssistantMode.EXPANDED_CARD
     val entrance = remember { Animatable(0f) }
@@ -112,7 +115,8 @@ internal fun GeminiAssistantOverlay(
         var panelSize by remember { mutableStateOf(IntSize.Zero) }
         var position by remember { mutableStateOf<Offset?>(null) }
         var dragging by remember { mutableStateOf(false) }
-        val target = space.release(position?.round() ?: space.bottomCenter(panelSize), panelSize, pill && !dragging)
+        val origin = position?.round() ?: space.bottomCenter(panelSize)
+        val target = if (dragging) space.clamp(origin, panelSize) else space.release(origin, panelSize, pill)
         val animated by animateIntOffsetAsState(
             target, if (dragging || position == null && !pill) snap() else spring(0.8f, 420f), label = "snap",
         )
@@ -127,7 +131,9 @@ internal fun GeminiAssistantOverlay(
                 onDragCancel = { dragging = false },
             ) { change, delta ->
                 change.consume()
-                position = space.clamp((requireNotNull(position) + delta).round(), panelSize).toOffset()
+                val next = requireNotNull(position) + delta
+                val rounded = next.round()
+                position = next + (space.clamp(rounded, panelSize) - rounded).toOffset()
             }
         }
         val radius = if (pill) 30.dp else 32.dp
@@ -135,7 +141,7 @@ internal fun GeminiAssistantOverlay(
         val lift = ((1f - bloom) * (panelSize.height + bars.getBottom(density) + margin)).toInt()
         Box(
             Modifier.absoluteOffset { current + IntOffset(0, lift) }
-                .widthIn(max = with(density) { space.width.toDp() }.coerceAtMost(480.dp))
+                .width(with(density) { space.surfaceWidth(panel.mode, this.density).toDp() })
                 .heightIn(max = with(density) { space.height.toDp() })
                 .onSizeChanged { panelSize = it }
                 .graphicsLayer(scaleX = 0.88f + 0.12f * bloom, scaleY = 0.88f + 0.12f * bloom, alpha = bloom.coerceIn(0f, 1f))
@@ -150,7 +156,7 @@ internal fun GeminiAssistantOverlay(
         ) {
             if (pill) {
                 Row(
-                    drag.clickable { panel = panel.restore() }.padding(horizontal = 18.dp).height(52.dp),
+                    drag.fillMaxWidth().clickable { panel = panel.restore() }.padding(horizontal = 18.dp).height(52.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -192,6 +198,14 @@ internal fun GeminiAssistantOverlay(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                FilterChip(
+                                    selected = state.ttsEnabled,
+                                    onClick = {
+                                        tts.stop()
+                                        driver.setTtsEnabled(!state.ttsEnabled)
+                                    },
+                                    label = { Text(if (state.ttsEnabled) "语音回复开" else "语音回复关") },
+                                )
                                 FilledTonalButton(onClick = {
                                     panel = panel.expand()
                                     driver.captureScreen(false)
@@ -230,11 +244,16 @@ internal fun GeminiAssistantOverlay(
                                                 }
                                             }
                                         },
-                                        enabled = playing || (!state.generating && body.isNotBlank()),
+                                        enabled = playing || (!state.generating && state.error == null && body.isNotBlank()),
                                     ) {
                                         Icon(if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh, if (playing) "停止朗读" else "朗读")
                                     }
-                                    if (state.generating) TextButton(onClick = driver::stopGeneration) { Text("停止生成") }
+                                    if (state.voicePhase == AssistantVoicePhase.THINKING_STREAMING) {
+                                        TextButton(onClick = driver::stopGeneration) { Text("停止生成") }
+                                    }
+                                    if (state.voicePhase == AssistantVoicePhase.ERROR) {
+                                        TextButton(onClick = driver::listen) { Text("重新提问") }
+                                    }
                                 }
                             }
                         }
@@ -281,6 +300,7 @@ private fun GeminiAssistantUiState.status(ready: Boolean): String = when {
     voicePhase == AssistantVoicePhase.FINALIZING_ASR -> stringResource(R.string.assistant_wake_finalizing)
     phase == AssistantPhase.LISTENING -> "正在聆听…"
     pendingTools.isNotEmpty() -> "等待你的确认"
+    awaitingScreenDecision -> "等待截屏确认"
     phase == AssistantPhase.THINKING -> "正在思考…"
     phase == AssistantPhase.STREAMING -> "正在回答…"
     phase == AssistantPhase.SPEAKING -> "正在朗读…"
@@ -340,6 +360,12 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
         else -> null
     }
     statusMessage?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
+    if (state.awaitingScreenDecision) {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            TextButton(onClick = { driver.captureScreen(true) }) { Text("重试看屏幕") }
+            TextButton(onClick = driver::sendTextOnly) { Text("仅发送文字") }
+        }
+    }
     AnimatedContent(targetState = state.attachedScreen, label = "screenshot") { attachment ->
         if (attachment != null) {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -353,7 +379,7 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
                     TextButton(onClick = driver::removeScreenshot, enabled = !state.sending) { Text("移除") }
                 }
             }
-        } else if (state.captureStatus == ScreenCaptureStatus.CAPTURE_FAILED) {
+        } else if (!state.awaitingScreenDecision && state.captureStatus == ScreenCaptureStatus.CAPTURE_FAILED) {
             TextButton(onClick = { driver.captureScreen(true) }) { Text("无障碍重截") }
         }
     }

@@ -2,6 +2,8 @@ package me.rerere.rikkahub.assistant
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceTimeBy
@@ -13,8 +15,10 @@ import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.ASRVoiceTurn
 import me.rerere.asr.calculateRmsAmplitude
+import me.rerere.rikkahub.service.VoiceTurnHandle
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class AssistantVoiceCoordinatorTest {
     private class Recorder : ASRController {
@@ -36,12 +40,13 @@ class AssistantVoiceCoordinatorTest {
         }
     }
 
-    private class Rig(scope: CoroutineScope, realtime: Boolean = true) {
+    private class Rig(scope: CoroutineScope, realtime: Boolean = true, autoPlay: Boolean = false) {
         val recorder = Recorder()
         val sent = mutableListOf<List<UIMessagePart>>()
         val reply = CompletableDeferred<String?>()
         var permission = true
         var interrupted = false
+        val spoken = mutableListOf<String>()
         var playbackStopped = false
         var payload: AssistantScreenPayload? = null
         var requested = 0
@@ -50,15 +55,79 @@ class AssistantVoiceCoordinatorTest {
             hasPermission = { permission },
             createCapture = { AssistantCapture(recorder, realtime) },
             screenContextSupplier = { requested++; payload },
-            send = { sent.add(it); reply.await() },
-            stopGeneration = { interrupted = true },
-            speak = { try { awaitCancellation() } finally { playbackStopped = true } },
+            send = {
+                sent.add(it)
+                VoiceTurnHandle(Uuid.random(), reply) { interrupted = true }
+            },
+            autoPlay = { autoPlay },
+            speak = { spoken.add(it); try { awaitCancellation() } finally { playbackStopped = true } },
             noSpeechTimeoutMs = 1_000,
         )
     }
 
-    @Test fun vadWaitsForFinalAndSendsImageExactlyOnce() = runTest {
+    @Test fun defaultKeyboardAndVoiceStaySilent() = runTest {
+        for (typed in listOf(true, false)) {
+            val r = Rig(backgroundScope)
+            if (typed) r.voice.submitText("keyboard") else {
+                r.voice.startListening()
+                runCurrent()
+                r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "voice"))
+            }
+            r.reply.complete("answer")
+            runCurrent()
+            assertEquals(1, r.sent.size)
+            assertTrue(r.spoken.isEmpty())
+            assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        }
+    }
+
+    @Test fun sessionOptInIsVoiceOnlyAndMutingStopsAndPreventsPlayback() = runTest {
         val r = Rig(this)
+        assertFalse(r.voice.ttsEnabled.value)
+        r.voice.setTtsEnabled(true)
+        r.reply.complete("answer")
+        r.voice.submitText("typed")
+        runCurrent()
+        assertTrue(r.spoken.isEmpty())
+        for (i in 1..2) {
+            r.voice.startListening()
+            runCurrent()
+            r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "voice"))
+            runCurrent()
+            assertEquals(listOf("answer"), r.spoken)
+            r.voice.setTtsEnabled(false)
+            runCurrent()
+            assertTrue(r.playbackStopped)
+            assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        }
+        assertEquals(3, r.sent.size)
+    }
+
+    @Test fun cancelledGenerationIsNotSpokenOrReportedAsSuccessfulText() = runTest {
+        val r = Rig(this, autoPlay = true)
+        r.voice.submitText("question")
+        runCurrent()
+        r.reply.cancel()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        assertNull(r.voice.errorMessage.value)
+        assertTrue(r.spoken.isEmpty())
+    }
+
+    @Test fun synchronousCancellationAndScopeTeardownTargetTheSubmittedTurn() = runTest {
+        for (interrupt in listOf(true, false)) {
+            val job = Job()
+            val r = Rig(CoroutineScope(job + UnconfinedTestDispatcher(testScheduler)))
+            r.voice.submitText("voice")
+            assertEquals(1, r.sent.size)
+            if (interrupt) r.voice.interruptResponse() else job.cancel()
+            assertTrue(r.interrupted)
+            job.cancel()
+        }
+    }
+
+    @Test fun vadWaitsForFinalAndSendsImageExactlyOnce() = runTest {
+        val r = Rig(this, autoPlay = true)
         val image = UIMessagePart.Image(url = "file:///screen.jpg")
         r.payload = AssistantScreenPayload(image)
         r.voice.startListening()

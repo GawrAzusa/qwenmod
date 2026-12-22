@@ -10,6 +10,7 @@ import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.ui.OpenAIReasoningMetadata
+import me.rerere.ai.ui.PNG_PIXEL
 import me.rerere.ai.ui.ReasoningType
 import me.rerere.ai.ui.ServerToolMetadata
 import me.rerere.ai.ui.ServerToolStatus
@@ -17,6 +18,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.WEBP_PIXEL
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.json
@@ -206,7 +208,7 @@ class ResponseApiStreamDecoderTest {
         put("id", "ig_1")
         put("output_format", "webp")
         put("status", "completed")
-        put("result", "ZmluYWw=")
+        put("result", WEBP_PIXEL)
     }
 
     private fun assertImageParts(parts: List<UIMessagePart>) {
@@ -215,8 +217,12 @@ class ResponseApiStreamDecoderTest {
         assertEquals("ig_1", tool.toolCallId)
         assertEquals("image_generation", tool.toolName)
         assertEquals(ServerToolStatus.COMPLETED, tool.status)
-        assertFalse(tool.toString().contains("ZmluYWw="))
-        assertEquals("data:image/webp;base64,ZmluYWw=", (parts[1] as UIMessagePart.Image).url)
+        assertFalse(tool.toString().contains(WEBP_PIXEL))
+        val uri = (parts[1] as UIMessagePart.Image).url
+        assertEquals("data:image/webp;base64,$WEBP_PIXEL", uri)
+        val bytes = java.util.Base64.getDecoder().decode(uri.substringAfter(','))
+        assertEquals("RIFF", bytes.decodeToString(0, 4))
+        assertEquals("WEBP", bytes.decodeToString(8, 12))
     }
 
     @Test
@@ -225,10 +231,11 @@ class ResponseApiStreamDecoderTest {
         val handler = StreamChunkHandler(Model())
         val chunks = listOf(
             """{"type":"response.output_item.added","item":{"type":"image_generation_call","id":"ig_1"}}""",
-            """{"type":"response.image_generation_call.partial_image","item_id":"ig_1","output_format":"webp","partial_image_b64":"cHJldmlldw=="}""",
+            """{"type":"response.image_generation_call.partial_image","item_id":"ig_1","partial_image_b64":"$PNG_PIXEL"}""",
             """{"type":"response.output_item.done","item":$imageItem}""",
             """{"type":"response.completed","response":{"output":[$imageItem]}}""",
         ).flatMap { decoder.accept(SseEvent(data = it)).chunks }
+        assertEquals("image/png", chunks.filterIsInstance<StreamChunk.ImageStart>().single().mimeType)
         assertEquals(2, chunks.filterIsInstance<StreamChunk.ImageSnapshot>().size)
         assertImageParts(chunks.fold(listOf(UIMessage.user("画")), handler::handle).last().parts)
     }

@@ -5,6 +5,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AssistantDragPhysicsTest {
@@ -24,11 +25,36 @@ class AssistantDragPhysicsTest {
     }
 
     @Test
-    fun onlyPillSnapsToNearestEdge() {
+    fun portraitSurfacesHaveRealTwoDimensionalTravelAndStableAnchors() {
+        for (dp in listOf(360, 411)) for (scale in listOf(1, 3)) {
+            val phone = AssistantDragPhysics(
+                IntSize(dp * scale, 800 * scale), IntRect(10 * scale, 32 * scale, 10 * scale, 24 * scale), 0,
+            )
+            for (mode in AssistantMode.entries) {
+                val size = IntSize(phone.surfaceWidth(mode, scale.toFloat()), 100 * scale)
+                val left = phone.clamp(IntOffset.Zero, size)
+                val right = phone.clamp(IntOffset(dp * scale, 800 * scale), size)
+                val center = phone.bottomCenter(size)
+                val pill = mode == AssistantMode.MINIMIZED_PILL
+                assertTrue("$dp $mode", right.x - left.x >= 45 * scale)
+                assertTrue(right.y > left.y)
+                assertEquals((left.x + right.x) / 2, center.x)
+                assertEquals(right.y, center.y)
+                assertEquals(left, phone.release(left.copy(x = left.x + scale), size, pill))
+                assertEquals(right, phone.release(right.copy(x = right.x - scale), size, pill))
+                val middle = center.copy(y = 250 * scale)
+                assertEquals(middle, phone.clamp(middle, size))
+                if (!pill) assertEquals(middle, phone.release(middle.copy(x = middle.x + scale), size, false))
+            }
+        }
+    }
+
+    @Test
+    fun pillSnapsToEdgesAndLargerCardsAlsoSnapToCenter() {
         val pill = IntSize(120, 80)
         assertEquals(IntOffset(30, 180), space.release(IntOffset(430, 180), pill, true))
         assertEquals(IntOffset(940, 1200), space.release(IntOffset(520, 1900), pill, true))
-        assertEquals(IntOffset(520, 260), space.release(IntOffset(520, 260), pill, false))
+        assertEquals(IntOffset(485, 260), space.release(IntOffset(520, 260), pill, false))
     }
 
     @Test

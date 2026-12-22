@@ -31,6 +31,52 @@ import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
     @Test
+    fun `background wake keeps global selection while opening chat follows its owner`() = runTest {
+        val owner = Uuid.random()
+        val conversation = Conversation.ofId(Uuid.random(), assistantId = owner)
+        val session = ConversationSession(conversation.id, conversation, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { conversation })
+        val selections = mutableListOf<Uuid>()
+        session.syncAssistantSelection(syncGlobalAssistantSelection = false) { selections.add(it) }
+        assertTrue(selections.isEmpty())
+        session.syncAssistantSelection(syncGlobalAssistantSelection = true) { selections.add(it) }
+        assertEquals(listOf(owner), selections)
+    }
+
+    @Test
+    fun `voice handle withdraws only its queued item and never cancels an unrelated job`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val other = backgroundScope.launch { awaitCancellation() }
+        session.setJob(other, turnId = Uuid.random())
+        val parts = listOf(UIMessagePart.Image("file:///screen.jpg"), UIMessagePart.Text("voice"))
+        val discarded = mutableListOf<QueuedMessage>()
+        val queued = session.enqueueVoiceTurn(parts) { discarded.add(it) }
+        val own = session.enqueueVoiceTurn(parts) { error("already dispatched") }
+        queued.cancel()
+        assertEquals(queued.turnId, discarded.single().id)
+        assertNull(queued.completion.await())
+        assertTrue(other.isActive)
+        assertFalse(own.completion.isCompleted)
+        other.cancel()
+        runCurrent()
+        val dispatched = (session.inbox.takeNext() as InboxTurn.Message).message
+        assertEquals(own.turnId, dispatched.id)
+        assertEquals(parts, dispatched.parts)
+        val job = backgroundScope.launch { awaitCancellation() }
+        session.setJob(job, turnId = dispatched.id)
+        queued.cancel()
+        assertTrue(job.isActive)
+        own.cancel()
+        assertTrue(job.isCancelled)
+        val successor = backgroundScope.launch { awaitCancellation() }
+        session.setJob(successor)
+        own.cancel()
+        assertTrue(successor.isActive)
+        assertFalse(session.inbox.state.value.paused)
+    }
+
+    @Test
     fun `metadata edits survive reopening and final generation save`() = runBlocking {
         val id = Uuid.random()
         val oldAssistant = Uuid.random()

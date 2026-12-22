@@ -63,7 +63,11 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
     }
 }
 
-internal class AccessibleScreen(val pixels: suspend () -> ByteArray, val text: suspend () -> String)
+internal class AccessibleScreen(
+    val pixels: suspend () -> ByteArray,
+    val text: suspend () -> String,
+    val setActing: (Boolean) -> Unit = {},
+)
 
 /** One instance per assistant wake. Call clear on dismissal to drop any unsubmitted image. */
 class AssistantScreenContextManager internal constructor(
@@ -75,6 +79,7 @@ class AssistantScreenContextManager internal constructor(
             AccessibleScreen(
                 pixels = { controller.screenshot(maxSide = 1600) },
                 text = { controller.captureScreen().assistantText() },
+                setActing = phoneUseManager::setActing,
             )
         }
     })
@@ -112,17 +117,23 @@ class AssistantScreenContextManager internal constructor(
         forceFresh: Boolean = false,
     ): ScreenCaptureStatus {
         val source = systemSource.takeUnless { forceFresh }
-        clear()
-        val request = revision
+        systemSource = null
+        val request = ++revision
         captureStatus.value = ScreenCaptureStatus.CAPTURING
         fun finish(result: ScreenCaptureStatus): ScreenCaptureStatus {
             if (request == revision) captureStatus.value = result
             return captureStatus.value
         }
+        fun replace(payload: AssistantScreenPayload) {
+            val previous = attachment.value?.thumbnailUri
+            val next = AttachedScreenSnapshot(payload)
+            attachment.value = next
+            if (previous != null && previous != next.thumbnailUri) store.delete(previous)
+        }
         suspend fun attach(jpeg: ByteArray?): Boolean {
             if (jpeg == null || jpeg.isEmpty() || request != revision) return false
             val payload = store.persist(jpeg) { request == revision } ?: return false
-            attachment.value = AttachedScreenSnapshot(payload)
+            replace(payload)
             return true
         }
         try {
@@ -130,9 +141,14 @@ class AssistantScreenContextManager internal constructor(
             if (request != revision) return status.value
             val screen = accessible() ?: return finish(ScreenCaptureStatus.NO_PERMISSION)
             val bytes = try {
-                hideOverlayDuringCapture {
-                    delay(60)
-                    if (request == revision) screen.pixels() else null
+                screen.setActing(true)
+                try {
+                    hideOverlayDuringCapture {
+                        delay(60)
+                        if (request == revision) screen.pixels() else null
+                    }
+                } finally {
+                    screen.setActing(false)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -160,10 +176,10 @@ class AssistantScreenContextManager internal constructor(
             if (request != revision) return status.value
             if (text.isEmpty()) return finish(ScreenCaptureStatus.CAPTURE_FAILED)
             val part = UIMessagePart.Text("[屏幕内容，仅作参考]\n$text")
-            attachment.value = AttachedScreenSnapshot(AssistantScreenPayload(part))
+            replace(AssistantScreenPayload(part))
             return finish(ScreenCaptureStatus.ATTACHED)
         } catch (e: CancellationException) {
-            finish(ScreenCaptureStatus.IDLE)
+            finish(if (attachment.value == null) ScreenCaptureStatus.IDLE else ScreenCaptureStatus.ATTACHED)
             throw e
         }
     }

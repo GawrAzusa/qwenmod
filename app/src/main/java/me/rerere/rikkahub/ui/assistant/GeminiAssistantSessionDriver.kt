@@ -2,7 +2,9 @@ package me.rerere.rikkahub.ui.assistant
 
 import android.app.assist.AssistStructure
 import android.graphics.Bitmap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,8 +39,10 @@ interface GeminiAssistantSessionDriver {
     fun onShow(fromKeyguard: Boolean)
     fun onHide()
     fun listen()
+    fun setTtsEnabled(enabled: Boolean)
     fun cancelListening()
     fun captureScreen(retake: Boolean)
+    fun sendTextOnly()
     fun removeScreenshot()
     fun setSharing(enabled: Boolean)
     fun send(text: String, onSent: () -> Unit)
@@ -64,11 +68,12 @@ internal class WakeSessionDriver(
     private val screenManager: AssistantScreenContextManager,
     private val shareController: AssistantScreenShareController,
     conversation: Flow<GeminiAssistantUiState>,
-    private val stopChat: () -> Unit,
     private val toolApproval: (String, Boolean) -> Unit,
     createVoice: (suspend () -> AssistantScreenPayload?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
     private val microphoneRequired = MutableStateFlow(false)
+    private enum class ScreenChoice { RETRY, TEXT_ONLY }
+    private val pendingChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
     private val voice = createVoice {
         // A VAD endpoint can race a retake. Do not silently submit without that attachment.
         screenManager.status.first { it != ScreenCaptureStatus.CAPTURING }
@@ -81,7 +86,23 @@ internal class WakeSessionDriver(
             }
             check(ready == true) { frameTimeoutMessage }
         }
-        screenManager.providePayloadForTurn(shareController)
+        var payload = screenManager.providePayloadForTurn(shareController)
+        while (payload == null && screenManager.status.value in captureFailures) {
+            val choice = CompletableDeferred<ScreenChoice>()
+            pendingChoice.value = choice
+            val decision = try {
+                choice.await()
+            } finally {
+                pendingChoice.value = null
+            }
+            if (decision == ScreenChoice.TEXT_ONLY) {
+                screenManager.clear()
+                break
+            }
+            screenManager.retake(hideOverlay)
+            payload = screenManager.providePayloadForTurn(shareController)
+        }
+        payload
     }
 
     init {
@@ -91,7 +112,10 @@ internal class WakeSessionDriver(
     }
 
     private val chatState = combine(
-        conversation,
+        combine(conversation, voice.submittedTurnId) { chat, turnId ->
+            if (turnId == null || chat.userMessageId == turnId) chat
+            else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), error = null)
+        },
         screenManager.attachedScreen,
         screenManager.status,
         shareController.isSharing,
@@ -110,6 +134,7 @@ internal class WakeSessionDriver(
     ) { chat, voicePhase, transcript, error, permission ->
         chat.copy(
             phase = when {
+                voicePhase == AssistantVoicePhase.ERROR -> AssistantPhase.IDLE
                 chat.generating -> chat.phase
                 voicePhase == AssistantVoicePhase.SPEAKING_TTS -> AssistantPhase.SPEAKING
                 voicePhase == AssistantVoicePhase.THINKING_STREAMING -> AssistantPhase.THINKING
@@ -124,8 +149,16 @@ internal class WakeSessionDriver(
         )
     }
 
-    override val state = combine(turnState, voice.audioLevel, voice.partialTranscript) { turn, level, partial ->
-        turn.copy(audioLevel = level, partialTranscript = partial)
+    override val state = combine(
+        turnState, voice.audioLevel, voice.partialTranscript, voice.ttsEnabled, pendingChoice,
+    ) { turn, level, partial, speaker, pending ->
+        turn.copy(
+            audioLevel = level,
+            partialTranscript = partial,
+            ttsEnabled = speaker,
+            awaitingScreenDecision = pending != null,
+            reply = if (pending != null) emptyList() else turn.reply,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
@@ -146,11 +179,23 @@ internal class WakeSessionDriver(
         }
     }
 
+    override fun setTtsEnabled(enabled: Boolean) = voice.setTtsEnabled(enabled)
+
     override fun cancelListening() = voice.cancelListening()
 
     override fun captureScreen(retake: Boolean) {
         if (screenManager.status.value == ScreenCaptureStatus.CAPTURING) return
-        scope.launch { screenManager.captureSingleScreen(hideOverlay, forceFresh = retake) }
+        pendingChoice.value?.let {
+            it.complete(ScreenChoice.RETRY)
+            return
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            screenManager.captureSingleScreen(hideOverlay, forceFresh = retake)
+        }
+    }
+
+    override fun sendTextOnly() {
+        pendingChoice.value?.complete(ScreenChoice.TEXT_ONLY)
     }
 
     override fun removeScreenshot() = screenManager.clear()
@@ -163,11 +208,7 @@ internal class WakeSessionDriver(
         voice.submitText(text, allowAttachmentOnly = screenManager.attachedScreen.value != null, onSent = onSent)
     }
 
-    override fun stopGeneration() {
-        val owned = voice.voicePhase.value == AssistantVoicePhase.THINKING_STREAMING
-        voice.interruptResponse()
-        if (!owned && state.value.generating) stopChat()
-    }
+    override fun stopGeneration() = voice.interruptResponse()
 
     override fun approve(toolCallId: String, approved: Boolean) = toolApproval(toolCallId, approved)
 
@@ -177,6 +218,10 @@ internal class WakeSessionDriver(
         screenManager.clear()
     }
 }
+
+private val captureFailures = setOf(
+    ScreenCaptureStatus.NO_PERMISSION, ScreenCaptureStatus.PROTECTED_SCREEN, ScreenCaptureStatus.CAPTURE_FAILED,
+)
 
 internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUiState> = combine(
     getConversationFlow(id),
@@ -189,6 +234,7 @@ internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUi
         conversation.getMessageNodeByMessageId(key)?.messages?.firstOrNull { it.id == key }
     }
     val parts = reply?.parts.orEmpty().assistantReplyParts()
+    val user = conversation.currentMessages.lastOrNull { it.role == MessageRole.USER && !it.isNoticeOnly }
     val error = started?.let { since -> errors.lastOrNull { it.conversationId == id && it.timestamp >= since } }
     GeminiAssistantUiState(
         phase = when {
@@ -196,9 +242,8 @@ internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUi
             parts.isEmpty() -> AssistantPhase.THINKING
             else -> AssistantPhase.STREAMING
         },
-        transcript = conversation.currentMessages.lastOrNull {
-            it.role == MessageRole.USER && !it.isNoticeOnly
-        }?.toText()?.trim().orEmpty(),
+        transcript = user?.toText()?.trim().orEmpty(),
+        userMessageId = user?.id,
         reply = parts,
         pendingTools = conversation.pendingToolCalls,
         error = error?.let { it.title ?: it.error.message ?: "回复失败" },

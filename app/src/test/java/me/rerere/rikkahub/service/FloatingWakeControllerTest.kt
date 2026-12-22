@@ -12,8 +12,22 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class FloatingWakeControllerTest {
+    @Test
+    fun legacyVolumeWakeStillOpensSameConversationAfterPersistenceFailure() = runTest {
+        val id = Uuid.random()
+        val events = mutableListOf<String>()
+        wakeLegacyConversation(
+            conversationId = id,
+            initialize = { assertEquals(id, it); error("write failed") },
+            onFailure = { events.add(it.message.orEmpty()) },
+            wake = { events.add(it.toString()) },
+        )
+        assertEquals(listOf("write failed", id.toString()), events)
+    }
+
     @Test
     fun coldAssistantWakeWaitsForDiskEvenWithFloatingChatDisabled() = runTest {
         val store = MutableStateFlow(Settings.dummy())

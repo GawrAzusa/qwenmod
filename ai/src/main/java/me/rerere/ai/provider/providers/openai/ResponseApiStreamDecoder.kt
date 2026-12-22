@@ -336,7 +336,8 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                 interruptTexts()
                 add(StreamChunk.ImageStart(id, item.imageMimeType()))
             }
-            add(StreamChunk.ImageSnapshot(id, data))
+            val mime = item["output_format"]?.jsonPrimitive?.contentOrNull?.let { item.imageMimeType() }
+            add(StreamChunk.ImageSnapshot(id, data, mimeType = mime))
         }
 
         fun finishImage(id: String, item: JsonObject): List<StreamChunk> = buildList {

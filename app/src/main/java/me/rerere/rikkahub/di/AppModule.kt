@@ -2,7 +2,6 @@ package me.rerere.rikkahub.di
 
 import android.content.Context
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -75,7 +74,6 @@ val appModule = module {
                 screenManager = get(),
                 shareController = get(),
                 conversation = chat.assistantConversation(id),
-                stopChat = { scope.launch { chat.stopGeneration(id) } },
                 toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved) },
                 createVoice = { supplier ->
                     AssistantVoiceCoordinator(

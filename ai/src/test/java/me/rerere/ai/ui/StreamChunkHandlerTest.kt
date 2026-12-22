@@ -12,6 +12,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
 
+internal const val PNG_PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+internal const val WEBP_PIXEL = "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA"
+
 class StreamChunkHandlerTest {
     private val model = Model(modelId = "test-model")
 
@@ -87,13 +90,17 @@ class StreamChunkHandlerTest {
         val handler = StreamChunkHandler(model)
 
         messages = handler.handle(messages, StreamChunk.ImageStart("image-1"))
-        messages = handler.handle(messages, StreamChunk.ImageSnapshot("image-1", "partial-1"))
-        messages = handler.handle(messages, StreamChunk.ImageSnapshot("image-1", "partial-2"))
-        messages = handler.handle(messages, StreamChunk.ImageSnapshot("image-1", "final"))
+        messages = handler.handle(messages, StreamChunk.ImageSnapshot("image-1", PNG_PIXEL))
+        val preview = messages.last().parts.single() as UIMessagePart.Image
+        assertEquals("data:image/png;base64,$PNG_PIXEL", preview.url)
+        messages = handler.handle(messages, StreamChunk.ImageSnapshot("image-1", WEBP_PIXEL, mimeType = "image/webp"))
         messages = handler.handle(messages, StreamChunk.ImageEnd("image-1"))
 
         val image = messages.last().parts.single() as UIMessagePart.Image
-        assertEquals("data:image/png;base64,final", image.url)
+        assertEquals("data:image/webp;base64,$WEBP_PIXEL", image.url)
+        val bytes = java.util.Base64.getDecoder().decode(image.url.substringAfter(','))
+        assertEquals("RIFF", bytes.decodeToString(0, 4))
+        assertEquals("WEBP", bytes.decodeToString(8, 12))
     }
 
     @Test

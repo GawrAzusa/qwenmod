@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
@@ -27,8 +26,8 @@ import me.rerere.asr.ASRStatus
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
-import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.VoiceTurnHandle
 import me.rerere.rikkahub.ui.pages.chat.createVoiceAsr
 import me.rerere.rikkahub.utils.extractQuotedContentAsText
 import me.rerere.rikkahub.utils.removeBracketedContent
@@ -48,11 +47,10 @@ class AssistantVoiceCoordinator internal constructor(
     private val hasPermission: () -> Boolean,
     private val createCapture: suspend () -> AssistantCapture,
     private val screenContextSupplier: suspend () -> AssistantScreenPayload?,
-    private val send: suspend (List<UIMessagePart>) -> String?,
-    private val stopGeneration: suspend () -> Unit,
+    private val send: (List<UIMessagePart>) -> VoiceTurnHandle,
     private val speak: suspend (String) -> Unit,
     private val noSpeechTimeoutMs: Long,
-    private val prepare: suspend () -> Unit = {},
+    private val autoPlay: () -> Boolean = { false },
 ) {
     constructor(
         context: Context,
@@ -77,14 +75,8 @@ class AssistantVoiceCoordinator internal constructor(
             )
         },
         screenContextSupplier = screenContextSupplier,
-        prepare = {
-            chatService.initializeConversation(conversationId)
-            check(!chatService.getConversationFlow(conversationId).value.isAwaitingToolApproval) { "请先处理工具审批" }
-            check(chatService.getInboxFlow(conversationId).value.messages.isEmpty()) { "请先处理排队消息" }
-            check(chatService.getGenerationJobStateFlow(conversationId).first() == null) { "请先中断当前回复" }
-        },
-        send = { parts -> chatService.sendAssistantTurn(conversationId, parts) },
-        stopGeneration = { chatService.stopGeneration(conversationId) },
+        autoPlay = { settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration },
+        send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts) },
         speak = { reply ->
             val settings = settingsStore.awaitLoaded()
             val provider = settings.getSelectedTTSProvider()
@@ -110,6 +102,14 @@ class AssistantVoiceCoordinator internal constructor(
         noSpeechTimeoutMs = noSpeechTimeoutMs,
     )
 
+    private val speaker = MutableStateFlow(autoPlay())
+    val ttsEnabled = speaker.asStateFlow()
+
+    fun setTtsEnabled(enabled: Boolean) {
+        speaker.value = enabled
+        if (!enabled && phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
+    }
+
     private val phase = MutableStateFlow(AssistantVoicePhase.IDLE)
     val voicePhase = phase.asStateFlow()
     private val partial = MutableStateFlow("")
@@ -121,6 +121,9 @@ class AssistantVoiceCoordinator internal constructor(
     private val failure = MutableStateFlow<String?>(null)
     val errorMessage = failure.asStateFlow()
     private var turn: Job? = null
+    private var active: VoiceTurnHandle? = null
+    private val submitted = MutableStateFlow<Uuid?>(null)
+    val submittedTurnId = submitted.asStateFlow()
     private var finish = MutableStateFlow<Endpoint?>(null)
     private enum class Endpoint { SERVER, FLUSH, EMPTY }
 
@@ -156,11 +159,7 @@ class AssistantVoiceCoordinator internal constructor(
         }
     }
 
-    fun interruptResponse() {
-        val generating = phase.value == AssistantVoicePhase.THINKING_STREAMING
-        reset()
-        if (generating) scope.launch(start = CoroutineStart.UNDISPATCHED) { stopGeneration() }
-    }
+    fun interruptResponse() = reset()
 
     // Dismissing the voice UI must not cancel unrelated work in a retained chat.
     fun close() {
@@ -169,7 +168,10 @@ class AssistantVoiceCoordinator internal constructor(
     }
 
     private fun reset() {
+        val owned = active
+        active = null
         turn?.cancel()
+        owned?.cancel()
         partial.value = ""
         failure.value = null
         level.value = 0f
@@ -179,6 +181,7 @@ class AssistantVoiceCoordinator internal constructor(
     private fun runTurn(typed: String?, onSent: () -> Unit = {}) {
         failure.value = null
         partial.value = ""
+        submitted.value = null
         val previous = turn
         val endpoint = finish
         turn = scope.launch(start = CoroutineStart.LAZY) {
@@ -187,18 +190,29 @@ class AssistantVoiceCoordinator internal constructor(
                 val text = typed ?: listen(endpoint).trim()
                 if (typed != null || text.isNotEmpty()) {
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
-                    prepare()
+                    last.value = text
                     val screen = screenContextSupplier()
                     currentCoroutineContext().ensureActive()
                     val parts =
                         listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
-                    if (parts.isNotEmpty()) {
-                        last.value = text
+                    val reply = if (parts.isEmpty()) null else {
+                        val handle = send(parts)
+                        active = handle
+                        submitted.value = handle.turnId
                         onSent()
+                        try {
+                            handle.completion.await()
+                        } catch (e: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            null // Only the owned generation was cancelled, not the wake scope.
+                        } finally {
+                            // The host may cancel the wake scope directly, without an explicit interrupt.
+                            if (!isActive && active === handle) handle.cancel()
+                            active = null
+                        }
                     }
-                    val reply = if (parts.isEmpty()) null else send(parts)
                     currentCoroutineContext().ensureActive()
-                    if (!reply.isNullOrBlank()) {
+                    if (!reply.isNullOrBlank() && speaker.value && (typed == null || autoPlay())) {
                         phase.value = AssistantVoicePhase.SPEAKING_TTS
                         speak(reply)
                     }
@@ -295,22 +309,4 @@ class AssistantVoiceCoordinator internal constructor(
 
 private fun ASRState.checkError() {
     check(errorMessage == null && status != ASRStatus.Error) { errorMessage ?: "语音识别失败" }
-}
-
-/** sendMessage installs the generation job synchronously, but has no per-item reply Deferred. */
-private suspend fun ChatService.sendAssistantTurn(id: Uuid, parts: List<UIMessagePart>): String? {
-    val conversation = getConversationFlow(id)
-    val previous = conversation.value.currentMessages.mapTo(hashSetOf()) { it.id }
-    val knownErrors = errors.value.mapTo(hashSetOf()) { it.id }
-    sendMessage(id, parts)
-    val job = getGenerationJobStateFlow(id).first()
-    job?.join()
-    if (job?.isCancelled == true || conversation.value.isAwaitingToolApproval) return null
-    val replies = conversation.value.currentMessages.filter { it.id !in previous && it.role == MessageRole.ASSISTANT }
-    if (replies.isEmpty()) {
-        errors.value.lastOrNull { it.conversationId == id && it.id !in knownErrors }?.let {
-            error(it.error.message ?: "助手回复失败")
-        }
-    }
-    return replies.joinToString("\n") { it.toText() }
 }

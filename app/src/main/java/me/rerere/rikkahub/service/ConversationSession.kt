@@ -2,7 +2,9 @@ package me.rerere.rikkahub.service
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -13,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
@@ -235,6 +238,7 @@ class ConversationSession(
 
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
+    private var activeTurnId: Uuid? = null
     private val activeJobs = mutableSetOf<Job>()
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
@@ -270,11 +274,17 @@ class ConversationSession(
     }
 
     @Synchronized
-    fun setJob(job: Job?, cancelPrevious: Boolean = true, activity: SessionActivity = SessionActivity.Generating) {
+    fun setJob(
+        job: Job?,
+        cancelPrevious: Boolean = true,
+        activity: SessionActivity = SessionActivity.Generating,
+        turnId: Uuid? = null,
+    ) {
         val previous = _generationJob.value
         if (job != null) generationStartedAt.value = System.currentTimeMillis()
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
+        activeTurnId = turnId
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()
         if (job != null) activeJobs.add(job)
@@ -285,6 +295,7 @@ class ConversationSession(
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
                 if (_generationJob.compareAndSet(job, null)) {
+                    activeTurnId = null
                     _activity.value = null
                     onGenerationFinished(id, cause)
                     if (refCount.get() <= 0) scheduleIdleCheck()
@@ -295,6 +306,28 @@ class ConversationSession(
     }
 
     fun getJob(): Job? = _generationJob.value
+
+    @Synchronized
+    internal fun enqueueVoiceTurn(parts: List<UIMessagePart>, onRemoved: (QueuedMessage) -> Unit): VoiceTurnHandle {
+        val reply = CompletableDeferred<String?>()
+        val id = requireNotNull(inbox.enqueue(parts, reply = reply))
+        return VoiceTurnHandle(id, reply) {
+            // Dispatch moves an item from the inbox into the job slot under this same lock.
+            val removed = synchronized(this) {
+                if (activeTurnId == id) {
+                    getJob()?.cancel()
+                    null
+                } else {
+                    inbox.remove(id) as? QueuedMessage
+                }
+            }
+            if (removed != null) onRemoved(removed)
+        }
+    }
+
+    internal suspend fun syncAssistantSelection(syncGlobalAssistantSelection: Boolean, select: suspend (Uuid) -> Unit) {
+        if (syncGlobalAssistantSelection) select(state.value.assistantId)
+    }
 
     /** 占着任务槽的任务中途换了在做的事（生成回复的中途压缩上下文）；槽空着时不改 */
     @Synchronized
@@ -342,8 +375,15 @@ class ConversationSession(
     }
 }
 
-/** Serialize approval saves without cancelling earlier decisions; stopping cancels the whole chain. */
-/** 会话任务槽里的任务类型 */
+/** Success carries only this item's text; withdrawal returns null and generation failures throw. */
+internal class VoiceTurnHandle(
+    val turnId: Uuid,
+    val completion: Deferred<String?>,
+    private val cancelTurn: () -> Unit,
+) {
+    fun cancel() = cancelTurn()
+}
+
 enum class SessionActivity {
     /** 生成回复：发送、重新生成、审批后继续 */
     Generating,
@@ -352,6 +392,7 @@ enum class SessionActivity {
     Compressing,
 }
 
+/** Serialize approval saves without cancelling earlier decisions; stopping cancels the whole chain. */
 internal suspend fun afterPreviousGeneration(previous: Job?, block: suspend () -> Unit) {
     try {
         previous?.join()

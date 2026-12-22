@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -11,6 +12,15 @@ import kotlin.math.floor
 internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect, val imeBottom: Int) {
     val width = (window.width - bars.left - bars.right).coerceAtLeast(0)
     val height = (window.height - bars.top - maxOf(bars.bottom, imeBottom)).coerceAtLeast(0)
+
+    fun surfaceWidth(mode: AssistantMode, density: Float): Int {
+        val maxPx = when (mode) {
+            AssistantMode.LISTENING_CAPSULE -> minOf(296 * density, width * 0.78f)
+            AssistantMode.EXPANDED_CARD -> minOf(340 * density, width * 0.86f)
+            AssistantMode.MINIMIZED_PILL -> minOf(160 * density, width.toFloat())
+        }
+        return maxPx.toInt()
+    }
 
     fun bottomCenter(size: IntSize) = IntOffset(
         bars.left + (width - size.width) / 2,
@@ -24,9 +34,10 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
 
     fun release(position: IntOffset, size: IntSize, minimized: Boolean): IntOffset {
         val p = clamp(position, size)
-        if (!minimized) return p
         val end = bars.left + (width - size.width).coerceAtLeast(0)
-        return p.copy(x = if (p.x - bars.left < end - p.x) bars.left else end)
+        val edge = if (p.x - bars.left < end - p.x) bars.left else end
+        val center = bars.left + (end - bars.left) / 2
+        return p.copy(x = if (!minimized && abs(p.x - center) < abs(p.x - edge)) center else edge)
     }
 }
 

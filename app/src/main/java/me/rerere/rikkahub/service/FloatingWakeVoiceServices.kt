@@ -174,7 +174,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 chat.addConversationReference(id)
                 try {
                     // Acquiring a reference alone does not load saved pending approvals.
-                    chat.initializeConversation(id)
+                    chat.initializeConversation(id, syncGlobalAssistantSelection = false)
                     check(context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != true) {
                         "请先解锁，再点重试"
                     }

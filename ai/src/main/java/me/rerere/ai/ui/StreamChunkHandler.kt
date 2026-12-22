@@ -290,25 +290,18 @@ class StreamChunkHandler(private val model: Model? = null) {
 
             is StreamChunk.ImageSnapshot -> {
                 val index = imagePartIndexes[chunk.id]
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Image) {
-                    copy(
-                        parts = parts + UIMessagePart.Image(
-                            url = "data:image/png;base64,${chunk.data}",
-                            metadata = chunk.metadata,
-                        )
-                    ).also { imagePartIndexes[chunk.id] = parts.size }
+                val previous = index?.let { parts.getOrNull(it) as? UIMessagePart.Image }
+                val prefix = chunk.mimeType?.let { "data:$it;base64" }
+                    ?: previous?.url?.substringBefore(',')?.takeIf { it.startsWith("data:") }
+                    ?: "data:image/png;base64"
+                val snapshot = UIMessagePart.Image(
+                    url = "$prefix,${chunk.data}",
+                    metadata = chunk.metadata ?: previous?.metadata,
+                )
+                if (index == null || previous == null) {
+                    copy(parts = parts + snapshot).also { imagePartIndexes[chunk.id] = parts.size }
                 } else {
-                    copy(parts = parts.toMutableList().apply {
-                        val image = get(index) as UIMessagePart.Image
-                        // Snapshot 是一张完整的可渲染图片，只替换 data URL 的数据部分；
-                        // 与 ImageDelta 不同，它不会把数据追加到上一帧之后。
-                        val dataUrlPrefix = image.url.substringBefore(",").takeIf { it.startsWith("data:") }
-                            ?: "data:image/png;base64"
-                        set(index, image.copy(
-                            url = "$dataUrlPrefix,${chunk.data}",
-                            metadata = chunk.metadata ?: image.metadata,
-                        ))
-                    })
+                    copy(parts = parts.toMutableList().apply { set(index, snapshot) })
                 }
             }
 

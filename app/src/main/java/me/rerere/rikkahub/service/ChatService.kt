@@ -127,6 +127,25 @@ enum class ChatErrorSolution {
     CheckFastModelSettings,
 }
 
+internal sealed interface TurnResult {
+    data class Finished(val reason: AgentFinishReason) : TurnResult
+    data class Failed(val error: Exception) : TurnResult
+}
+
+internal fun CompletableDeferred<String?>.completeVoiceReply(
+    result: TurnResult,
+    approvalMessage: () -> String,
+    text: () -> String,
+) {
+    when (result) {
+        is TurnResult.Failed -> completeExceptionally(result.error)
+        is TurnResult.Finished -> completeWith(runCatching {
+            check(result.reason !is AgentFinishReason.AwaitingApproval, approvalMessage)
+            text()
+        })
+    }
+}
+
 class ChatService(
     private val context: Application,
     private val appScope: AppScope,
@@ -166,14 +185,6 @@ class ChatService(
             else -> Uuid.random()
         }
         return ReplyTarget(history, nodeId)
-    }
-
-    /** 一轮生成的结果 */
-    private sealed interface TurnResult {
-        data class Finished(val reason: AgentFinishReason) : TurnResult
-
-        /** 没能完成：错误已经报告给用户，消息队列也已暂停 */
-        data object Failed : TurnResult
     }
 
     private val conversationStore = object : ConversationStore {
@@ -339,12 +350,16 @@ class ChatService(
         sessionManager.snapshot().firstOrNull { it.id == conversationId }?.existsInDatabase ?: true
 
     /**
-     * 加载会话并把当前助手切成会话所属的助手。
+     * 加载会话；后台唤醒时保留主界面选中的助手。
      * 会话还不存在时用 [assistantId] 新建（为空则用当前助手）：显式传入，避免其他会话初始化时并发改了当前助手。
      */
-    suspend fun initializeConversation(conversationId: Uuid, assistantId: Uuid? = null) {
+    suspend fun initializeConversation(
+        conversationId: Uuid,
+        assistantId: Uuid? = null,
+        syncGlobalAssistantSelection: Boolean = true,
+    ) {
         withLoadedSession(conversationId, newConversationAssistantId = assistantId) { session ->
-            settingsStore.selectAssistant(session.state.value.assistantId)
+            session.syncAssistantSelection(syncGlobalAssistantSelection, settingsStore::selectAssistant)
         }
     }
 
@@ -501,11 +516,13 @@ class ChatService(
     }
 
     /** Enqueue immediately; the result belongs to this item even after edits or later turns. */
-    fun enqueueVoiceMessage(conversationId: Uuid, text: String): Deferred<String?> {
+    fun enqueueVoiceMessage(conversationId: Uuid, text: String): Deferred<String?> =
+        enqueueVoiceMessage(conversationId, listOf(UIMessagePart.Text(text))).completion
+
+    internal fun enqueueVoiceMessage(conversationId: Uuid, parts: List<UIMessagePart>): VoiceTurnHandle {
         val session = sessionManager.getOrCreate(conversationId)
-        val reply = CompletableDeferred<String?>()
-        synchronized(session) {
-            check(text.isNotBlank()) { context.getString(R.string.chat_page_voice_empty) }
+        return synchronized(session) {
+            check(!parts.isEmptyInputMessage()) { context.getString(R.string.chat_page_voice_empty) }
             check(!session.inbox.state.value.paused || session.inbox.state.value.messages.isEmpty()) {
                 context.getString(R.string.chat_page_voice_resume_queue)
             }
@@ -513,10 +530,13 @@ class ChatService(
                 context.getString(R.string.chat_page_voice_tools_before_resume)
             }
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            session.inbox.enqueue(listOf(UIMessagePart.Text(text)), reply = reply)
+            val handle = session.enqueueVoiceTurn(parts) { removed ->
+                cleanupQueuedAttachments(removed)
+                dispatchInbox(conversationId)
+            }
             dispatchInbox(conversationId)
+            handle
         }
-        return reply
     }
 
     /**
@@ -621,6 +641,7 @@ class ChatService(
                             ) +
                             UIMessage(
                                 role = MessageRole.USER,
+                                id = queued.id,
                                 parts = processedContent,
                             ).toMessageNode(),
                     )
@@ -630,15 +651,14 @@ class ChatService(
 
                 val result = if (queued.answer) runTurn(session) else null
 
-                queued.reply?.completeWith(runCatching {
-                    check(result != TurnResult.Failed) { context.getString(R.string.chat_page_voice_generation_failed) }
-                    check((result as? TurnResult.Finished)?.reason !is AgentFinishReason.AwaitingApproval) {
-                        context.getString(R.string.chat_page_voice_tool_approval)
-                    }
+                queued.reply?.completeVoiceReply(
+                    result = checkNotNull(result),
+                    approvalMessage = { context.getString(R.string.chat_page_voice_tool_approval) },
+                ) {
                     session.state.value.currentMessages
                         .filter { it.id !in previousIds && it.role == MessageRole.ASSISTANT }
                         .joinToString("\n") { it.toText() }
-                })
+                }
                 // Voice owns playback, including when its observer has already left the page.
                 // The ordinary autoplay collector must not read a late voice reply again.
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
@@ -654,7 +674,7 @@ class ChatService(
                 if (session.submittingMessage?.id == queued.id) session.submittingMessage = null
             }
         }
-        session.setJob(job)
+        session.setJob(job, turnId = queued.id)
         return job
     }
 
@@ -1083,13 +1103,11 @@ class ChatService(
             throw e
         } catch (e: InvalidMcpServerNamesException) {
             session.inbox.pause()
-            addError(
-                error = IllegalStateException(
-                    context.getString(R.string.error_mcp_invalid_server_name, e.names.joinToString(", "))
-                ),
-                conversationId = conversationId,
+            val failure = IllegalStateException(
+                context.getString(R.string.error_mcp_invalid_server_name, e.names.joinToString(", "))
             )
-            return TurnResult.Failed
+            addError(failure, conversationId)
+            return TurnResult.Failed(failure)
         } catch (e: Exception) {
             // 兜底取消 Live Update 通知（生成开始前失败时上面的 finally 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
@@ -1098,7 +1116,7 @@ class ChatService(
             addError(e, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "runTurn: $e")
             Logging.log(TAG, e.stackTraceToString())
-            return TurnResult.Failed
+            return TurnResult.Failed(e)
         } catch (e: OutOfMemoryError) {
             // 组装请求体时一次性分配上百 MB（多张大图的 base64）会 OOM。它不是 Exception，
             // 不接住就只会落到 AppScope 打日志，界面看不到任何错误 (#2365)。
@@ -1107,16 +1125,13 @@ class ChatService(
             session.inbox.pause()
             Log.e(TAG, "runTurn: out of memory", e)
             Logging.log(TAG, "runTurn: $e")
-            addError(
-                IllegalStateException(
-                    "Out of memory while building the request. The conversation likely contains too many " +
-                        "or too large images; remove some of them or start a new conversation.",
-                    e
-                ),
-                conversationId,
-                title = context.getString(R.string.error_title_generation)
+            val failure = IllegalStateException(
+                "Out of memory while building the request. The conversation likely contains too many " +
+                    "or too large images; remove some of them or start a new conversation.",
+                e,
             )
-            return TurnResult.Failed
+            addError(failure, conversationId, title = context.getString(R.string.error_title_generation))
+            return TurnResult.Failed(failure)
         }
     }
 

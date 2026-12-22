@@ -271,15 +271,14 @@ class FloatingWakeController(
     /** Native assistant windows need neither FloatingX nor the volume chord or overlay permission. */
     suspend fun triggerFromAssistant(): Uuid {
         check(FloatingWakePrefs.isSystemAssistantEnabled(context)) { "已关闭系统数字助理入口" }
-        return wakeConversation(awaitWakeSettings(settingsStore::awaitLoaded))
+        val settings = awaitWakeSettings(settingsStore::awaitLoaded)
+        return FloatingWakePrefs.customConversationId(context) ?: defaultConversationId(settings).also {
+            chatService.ensureFloatingWakeConversation(it, DEFAULT_WAKE_TITLE)
+        }
     }
 
-    private suspend fun wakeConversation(settings: AppSettings): Uuid {
-        FloatingWakePrefs.customConversationId(context)?.let { return it }
-        val id = FloatingWakePrefs.autoConversationId(context, settings.getCurrentAssistant().id)
-        chatService.ensureFloatingWakeConversation(id, DEFAULT_WAKE_TITLE)
-        return id
-    }
+    private fun defaultConversationId(settings: AppSettings) =
+        FloatingWakePrefs.autoConversationId(context, settings.getCurrentAssistant().id)
 
     fun trigger() {
         if (!FloatingWakePrefs.isEnabled(context)) return
@@ -290,7 +289,13 @@ class FloatingWakeController(
                     Toast.makeText(context, R.string.floating_wake_need_window, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                tracker.wake(wakeConversation(settings))
+                val custom = FloatingWakePrefs.customConversationId(context)
+                wakeLegacyConversation(
+                    conversationId = custom ?: defaultConversationId(settings),
+                    initialize = { if (custom == null) chatService.ensureFloatingWakeConversation(it, DEFAULT_WAKE_TITLE) },
+                    onFailure = { Log.w(TAG, "Failed to initialize default wake conversation", it) },
+                    wake = tracker::wake,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -299,6 +304,22 @@ class FloatingWakeController(
             }
         }
     }
+}
+
+internal suspend fun wakeLegacyConversation(
+    conversationId: Uuid,
+    initialize: suspend (Uuid) -> Unit,
+    onFailure: (Exception) -> Unit,
+    wake: (Uuid) -> Unit,
+) {
+    try {
+        initialize(conversationId)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onFailure(e)
+    }
+    wake(conversationId)
 }
 
 internal suspend fun awaitWakeSettings(awaitLoaded: suspend () -> AppSettings): AppSettings =

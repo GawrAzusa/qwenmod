@@ -4,6 +4,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.AttachedScreenSnapshot
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
+import kotlin.uuid.Uuid
 
 internal enum class AssistantMode { LISTENING_CAPSULE, EXPANDED_CARD, MINIMIZED_PILL }
 
@@ -25,10 +26,13 @@ data class GeminiAssistantUiState(
     val audioLevel: Float = 0f,
     val partialTranscript: String = "",
     val transcript: String = "",
+    val userMessageId: Uuid? = null,
     val reply: List<UIMessagePart> = emptyList(),
     val voicePhase: AssistantVoicePhase = AssistantVoicePhase.IDLE,
+    val ttsEnabled: Boolean = false,
     val microphoneRequired: Boolean = false,
     val attachedScreen: AttachedScreenSnapshot? = null,
+    val awaitingScreenDecision: Boolean = false,
     val captureStatus: ScreenCaptureStatus = ScreenCaptureStatus.IDLE,
     val isSharing: Boolean = false,
     val pendingTools: List<UIMessagePart.Tool> = emptyList(),
