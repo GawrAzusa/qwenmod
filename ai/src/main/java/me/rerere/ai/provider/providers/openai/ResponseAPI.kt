@@ -151,7 +151,8 @@ class ResponseAPI(
     internal fun streamText(
         endpoint: ResponsesEndpoint,
         messages: List<UIMessage>,
-        params: TextGenerationParams
+        params: TextGenerationParams,
+        onHttpFailure: (Int) -> Unit = {},
     ): Flow<StreamChunk> = callbackFlow {
         val requestBody = buildRequestBody(
             capabilities = endpoint.capabilities,
@@ -196,6 +197,7 @@ class ResponseAPI(
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
+                response?.code?.let(onHttpFailure)
                 val exception = parseStreamFailure(t, response)
 
                 println("[onFailure] 发生错误: $exception / $response")
@@ -494,6 +496,8 @@ class ResponseAPI(
     }
 
     private fun JsonArrayBuilder.addServerToolItem(tool: UIMessagePart.ServerTool) {
+        // 生成的图片已由相邻 Image 作为输入回传，不再重放不含 result 的展示用工具卡。
+        if (tool.toolName == "image_generation") return
         val metadata = tool.metadataAs<ServerToolMetadata>()
         val protocol = metadata?.protocol
         if (protocol != null && protocol != ServerToolProtocol.OPENAI_RESPONSES) return
@@ -669,6 +673,13 @@ class ResponseAPI(
                     }
                 }
 
+                "image_generation_call" -> {
+                    parts.add(output.imageTool())
+                    output.imageResult()?.let { data ->
+                        parts.add(UIMessagePart.Image(url = "data:${output.imageMimeType()};base64,$data"))
+                    }
+                }
+
                 else -> if (isOpenAIServerToolCall(type)) {
                     parts.add(output.toOpenAIServerTool())
                 }
@@ -709,6 +720,25 @@ internal fun JsonObject.functionCallOutputText(): String = when (val output = ge
             ?.get("text")?.jsonPrimitive?.contentOrNull
     }.takeIf { it.isNotEmpty() }?.joinToString("\n") ?: output.toString()
     else -> output.toString()
+}
+
+internal fun JsonObject.imageMimeType(): String = when (get("output_format")?.jsonPrimitive?.contentOrNull) {
+    "jpeg", "jpg" -> "image/jpeg"
+    "webp" -> "image/webp"
+    else -> "image/png"
+}
+
+internal fun JsonObject.imageResult(): String? =
+    get("result")?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
+
+// 图像字节只存入 Image，避免把完整 base64 再写入工具输出及元数据。
+internal fun JsonObject.imageTool(): UIMessagePart.ServerTool {
+    val tool = JsonObject(this - "result" - "output").toOpenAIServerTool()
+    return if (tool.status == ServerToolStatus.IN_PROGRESS && imageResult() != null) {
+        tool.copy(status = ServerToolStatus.COMPLETED)
+    } else {
+        tool
+    }
 }
 
 internal fun isOpenAIServerToolCall(type: String): Boolean =

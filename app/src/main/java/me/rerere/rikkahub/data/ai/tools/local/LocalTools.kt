@@ -10,6 +10,7 @@ import me.rerere.rikkahub.phoneuse.isFloatingChatWindowOn
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
 import me.rerere.rikkahub.vscreen.VirtualScreenManager
 import me.rerere.tts.provider.TTSManager
+import org.koin.java.KoinJavaComponent.getKoin
 import kotlin.uuid.Uuid
 
 class LocalTools(
@@ -20,6 +21,7 @@ class LocalTools(
     private val phoneUseManager: PhoneUseManager,
     private val filesManager: FilesManager,
     private val virtualScreenManager: VirtualScreenManager,
+    private val preferredModelIdProvider: () -> String? = { null },
 ) {
     val javascriptTool by lazy { buildJavascriptTool() }
 
@@ -88,6 +90,22 @@ class LocalTools(
 
     val fileSearchTool by lazy { buildFileSearchTool(context) }
 
+    val imageGenerationTool by lazy {
+        buildImageGenerationTool(
+            providers = { settingsStore.awaitLoaded().mediaGenerationProviders },
+            preferredModelIdProvider = preferredModelIdProvider,
+            manager = getKoin().get(),
+            client = getKoin().get(),
+            saveImage = { bytes, mimeType ->
+                filesManager.createChatFilesByByteArrays(
+                    byteArrays = listOf(bytes),
+                    displayName = "generated",
+                    mimeType = mimeType,
+                ).single().toString()
+            },
+        )
+    }
+
     fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
@@ -136,6 +154,9 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.FileSearch)) {
             tools.add(fileSearchTool)
+        }
+        if (options.contains(LocalToolOption.ImageGeneration)) {
+            tools.add(imageGenerationTool)
         }
         if (options.contains(LocalToolOption.Weather)) {
             tools.add(weatherTool)
