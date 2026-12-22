@@ -30,20 +30,27 @@ class S3Sync(
     }
 
     suspend fun backupToS3(config: S3Config) = withContext(Dispatchers.IO) {
-        val file = prepareBackupFile(config)
-        val client = getS3Client(config)
-        val key = "rikkahub_backups/${file.name}"
+        val file = backupManager.newArchiveFile()
+        try {
+            backupManager.createBackup(
+                archive = file,
+                includeDatabase = S3Config.BackupItem.DATABASE in config.items,
+                includeFiles = S3Config.BackupItem.FILES in config.items,
+            )
+            val client = getS3Client(config)
+            val key = "rikkahub_backups/${file.name}"
 
-        client.putObject(
-            key = key,
-            file = file,
-            contentType = "application/zip"
-        ).getOrThrow()
+            client.putObject(
+                key = key,
+                file = file,
+                contentType = "application/zip"
+            ).getOrThrow()
 
-        Log.i(TAG, "backupToS3: Uploaded ${file.name} (${file.length().fileSizeToString()})")
-
-        // Clean up temp file
-        file.delete()
+            Log.i(TAG, "backupToS3: Uploaded ${file.name} (${file.length().fileSizeToString()})")
+        } finally {
+            // Clean up temp file
+            file.delete()
+        }
     }
 
     suspend fun listBackupFiles(config: S3Config): List<S3BackupItem> = withContext(Dispatchers.IO) {
@@ -94,17 +101,11 @@ class S3Sync(
         Log.i(TAG, "deleteS3BackupFile: Deleted ${item.key}")
     }
 
-    suspend fun prepareBackupFile(config: S3Config): File = backupManager.createBackup(
-        includeDatabase = S3Config.BackupItem.DATABASE in config.items,
-        includeFiles = S3Config.BackupItem.FILES in config.items,
-    )
-
     private suspend fun restoreFromBackupFile(backupFile: File, config: S3Config) = backupManager.stageRestore(
         archive = backupFile,
         includeDatabase = S3Config.BackupItem.DATABASE in config.items,
         includeFiles = S3Config.BackupItem.FILES in config.items,
     )
-
 }
 
 data class S3BackupItem(

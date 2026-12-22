@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.backup
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.core.net.toUri
@@ -17,26 +18,41 @@ import me.rerere.rikkahub.data.datastore.WebDavConfig
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3BackupItem
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.importer.ChatboxImporter
 import me.rerere.rikkahub.data.sync.importer.CherryStudioProviderImporter
 import me.rerere.rikkahub.data.sync.importer.DeepSeekImportResult
 import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
+import me.rerere.rikkahub.data.sync.importer.withImportedAttachments
 import me.rerere.rikkahub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.utils.UiState
+import me.rerere.rikkahub.utils.deleteExportTarget
+import me.rerere.rikkahub.utils.exportViaTempFile
+import me.rerere.rikkahub.utils.openOutputStreamForOverwrite
 import java.io.File
 
 private const val TAG = "BackupVM"
 
+enum class LocalImportSource { BACKUP, CHATBOX, CHERRY_STUDIO, DEEPSEEK }
+
+/** 备份页的本地导出/导入操作，同一时间只允许一个 */
+sealed interface LocalBackupTask {
+    data object Export : LocalBackupTask
+    data class Import(val source: LocalImportSource) : LocalBackupTask
+}
+
 class BackupVM(
+    private val context: Context,
     private val settingsStore: SettingsStore,
     private val webDavSync: WebDavSync,
     private val s3Sync: S3Sync,
     private val conversationRepository: ConversationRepository,
     private val filesManager: FilesManager,
     private val deepSeekMigrator: DeepSeekMigrator,
+    private val backupManager: BackupManager,
 ) : ViewModel() {
     val settings = settingsStore.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -47,6 +63,11 @@ class BackupVM(
     val webDavBackupItems = MutableStateFlow<UiState<List<WebDavBackupItem>>>(UiState.Idle)
     val s3BackupItems = MutableStateFlow<UiState<List<S3BackupItem>>>(UiState.Idle)
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
+
+    // MOD: 本地导出/导入放在 VM 作用域里跑，切换标签页不会中断，复制和解析都在 IO 线程
+    private val localTaskRunner = SingleTaskRunner<LocalBackupTask, DeepSeekImportResult?>(viewModelScope)
+    val localTask = localTaskRunner.running
+    val localTaskOutcomes = localTaskRunner.outcomes
 
     init {
         loadBackupFileItems()
@@ -97,47 +118,98 @@ class BackupVM(
         webDavSync.deleteBackupFile(settings.value.webDavConfig, item)
     }
 
-    suspend fun exportToFile(): File {
-        val file = webDavSync.prepareBackupFile(
-            settings.value.webDavConfig.copy(items = localBackupItems.value)
-        )
-        recordBackupTime()
-        return file
+    /** 导出备份到用户选的位置；已有本地备份任务在进行时忽略（界面此时已禁用入口） */
+    fun startLocalExport(target: Uri) {
+        localTaskRunner.start(LocalBackupTask.Export) {
+            exportBackupTo(target)
+            null
+        }
     }
 
-    suspend fun restoreFromLocalFile(file: File) {
+    /** 从用户选的文件导入；DeepSeek 导入成功时结果里带统计，其余为 null */
+    fun startLocalImport(source: LocalImportSource, uri: Uri) {
+        localTaskRunner.start(LocalBackupTask.Import(source)) {
+            when (source) {
+                LocalImportSource.DEEPSEEK -> restoreFromDeepSeek(uri)
+                LocalImportSource.BACKUP -> {
+                    withTempCopy(uri, "temp_restore_") { restoreFromLocalFile(it) }
+                    null
+                }
+                LocalImportSource.CHATBOX -> {
+                    withTempCopy(uri, "temp_chatbox_") { restoreFromChatBox(it) }
+                    null
+                }
+                LocalImportSource.CHERRY_STUDIO -> {
+                    withTempCopy(uri, "temp_cherry_") { restoreFromCherryStudio(it) }
+                    null
+                }
+            }
+        }
+    }
+
+    private suspend fun exportBackupTo(target: Uri) {
+        val items = localBackupItems.value
+        exportViaTempFile(
+            newTempFile = backupManager::newArchiveFile,
+            fillTempFile = { archive ->
+                backupManager.createBackup(
+                    archive = archive,
+                    includeDatabase = WebDavConfig.BackupItem.DATABASE in items,
+                    includeFiles = WebDavConfig.BackupItem.FILES in items,
+                )
+            },
+            openTarget = { context.contentResolver.openOutputStreamForOverwrite(target) },
+            deleteTarget = { context.contentResolver.deleteExportTarget(target) },
+        )
+        recordBackupTime()
+    }
+
+    private suspend fun <T> withTempCopy(source: Uri, prefix: String, block: suspend (File) -> T): T = withTempCopy(
+        cacheDir = context.cacheDir,
+        prefix = prefix,
+        openSource = { context.contentResolver.openInputStream(source) },
+        ioDispatcher = Dispatchers.IO,
+        block = block,
+    )
+
+    private suspend fun restoreFromLocalFile(file: File) {
         webDavSync.restoreFromLocalFile(
             file,
             settings.value.webDavConfig.copy(items = localBackupItems.value),
         )
     }
 
-    suspend fun restoreFromChatBox(file: File): ChatboxRestoreResult = withContext(Dispatchers.IO) {
+    private suspend fun restoreFromChatBox(file: File): ChatboxRestoreResult = withContext(Dispatchers.IO) {
         val currentSettings = settings.value
         var importedConversations = 0
         var skippedExistingConversations = 0
-        val result = ChatboxImporter.importStreaming(
-            file = file,
-            assistantId = currentSettings.assistantId,
-            providers = currentSettings.providers,
-            shouldImportConversation = { conversationId ->
-                val exists = conversationRepository.existsConversationById(conversationId)
-                if (exists) skippedExistingConversations++
-                !exists
-            },
-            saveImage = { resource ->
-                val entity = filesManager.saveUploadFromBytes(
-                    bytes = resource.bytes,
-                    displayName = resource.fileName,
-                    mimeType = resource.mimeType,
-                )
-                filesManager.getFile(entity).toUri().toString()
-            },
-            onConversation = { conversation ->
-                conversationRepository.insertConversation(conversation)
-                importedConversations++
-            }
-        )
+        val result = withImportedAttachments(
+            deleteFiles = { urls -> filesManager.deleteChatFiles(urls.map { it.toUri() }) },
+        ) { attachments ->
+            ChatboxImporter.importStreaming(
+                file = file,
+                assistantId = currentSettings.assistantId,
+                providers = currentSettings.providers,
+                shouldImportConversation = { conversationId ->
+                    val exists = conversationRepository.existsConversationById(conversationId)
+                    if (exists) skippedExistingConversations++
+                    !exists
+                },
+                saveImage = { resource ->
+                    val entity = filesManager.saveUploadFromBytes(
+                        bytes = resource.bytes,
+                        displayName = resource.fileName,
+                        mimeType = resource.mimeType,
+                    )
+                    attachments.saved(filesManager.getFile(entity).toUri().toString())
+                },
+                onConversation = { conversation ->
+                    conversationRepository.insertConversation(conversation)
+                    attachments.committed(conversation)
+                    importedConversations++
+                }
+            )
+        }
 
         val targetAssistantId = currentSettings.assistantId
         settingsStore.update { latestSettings ->
@@ -174,18 +246,19 @@ class BackupVM(
         )
     }
 
-    suspend fun restoreFromDeepSeek(uri: Uri): DeepSeekImportResult = deepSeekMigrator.import(uri)
+    private suspend fun restoreFromDeepSeek(uri: Uri): DeepSeekImportResult = deepSeekMigrator.import(uri)
 
-    fun restoreFromCherryStudio(file: File) {
-        val importProviders = CherryStudioProviderImporter.importProviders(file)
+    private suspend fun restoreFromCherryStudio(file: File) {
+        val importProviders = withContext(Dispatchers.IO) { CherryStudioProviderImporter.importProviders(file) }
 
         if (importProviders.isEmpty()) {
             throw IllegalArgumentException("No importable providers found in Cherry Studio backup")
         }
 
-        Log.i(TAG, "restoreFromCherryStudio: import ${importProviders.size} providers: $importProviders")
+        // MOD: ProviderSetting 的 toString 带 apiKey，只记数量
+        Log.i(TAG, "restoreFromCherryStudio: import ${importProviders.size} providers")
 
-        updateSettings {
+        settingsStore.update {
             it.copy(
                 providers = importProviders + it.providers,
             )

@@ -20,6 +20,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.export.ExportSerializer
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.utils.exportToUri
+import me.rerere.ui.toast.ToasterState
 import java.io.File
 
 @Stable
@@ -28,6 +31,7 @@ class ExporterState<T>(
     private val serializer: ExportSerializer<T>,
     private val context: Context,
     private val scope: CoroutineScope,
+    private val toaster: ToasterState,
     private val createDocumentLauncher: ManagedActivityResultLauncher<String, Uri?>,
 ) {
     val value: String
@@ -64,12 +68,8 @@ class ExporterState<T>(
     }
 
     internal fun writeToUri(uri: Uri) {
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { output ->
-                    output.write(value.toByteArray())
-                }
-            }.onFailure { it.printStackTrace() }
+        scope.launch {
+            context.exportToUri(uri, toaster) { output -> output.write(value.toByteArray()) }
         }
     }
 }
@@ -81,6 +81,7 @@ fun <T> rememberExporter(
 ): ExporterState<T> {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
 
     var pendingState by remember { mutableStateOf<ExporterState<T>?>(null) }
 
@@ -96,6 +97,7 @@ fun <T> rememberExporter(
             serializer = serializer,
             context = context,
             scope = scope,
+            toaster = toaster,
             createDocumentLauncher = createDocumentLauncher,
         ).also { pendingState = it }
     }

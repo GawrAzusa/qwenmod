@@ -37,24 +37,30 @@ class DeepSeekMigrator(
 
     suspend fun import(file: File): DeepSeekImportResult = withContext(Dispatchers.IO) {
         val currentSettings = settingsStore.awaitLoaded()
-        DeepSeekImporter.importStreaming(
-            file = file,
-            assistantId = currentSettings.assistantId,
-            shouldImportConversation = { !conversationRepository.existsConversationById(it) },
-            formatMissingAttachment = { name ->
-                context.getString(R.string.backup_page_import_deepseek_missing_attachment, name)
-            },
-            saveAttachment = { resource ->
-                val entity = filesManager.saveUploadFromBytes(
-                    bytes = resource.bytes,
-                    displayName = resource.fileName,
-                    mimeType = resource.mimeType,
-                )
-                filesManager.getFile(entity).toUri().toString()
-            },
-            onConversation = { conversation ->
-                conversationRepository.insertConversation(conversation.bindConfig(currentSettings))
-            },
-        )
+        withImportedAttachments(
+            deleteFiles = { urls -> filesManager.deleteChatFiles(urls.map { it.toUri() }) },
+        ) { attachments ->
+            DeepSeekImporter.importStreaming(
+                file = file,
+                assistantId = currentSettings.assistantId,
+                shouldImportConversation = { !conversationRepository.existsConversationById(it) },
+                formatMissingAttachment = { name ->
+                    context.getString(R.string.backup_page_import_deepseek_missing_attachment, name)
+                },
+                saveAttachment = { resource ->
+                    val entity = filesManager.saveUploadFromBytes(
+                        bytes = resource.bytes,
+                        displayName = resource.fileName,
+                        mimeType = resource.mimeType,
+                    )
+                    attachments.saved(filesManager.getFile(entity).toUri().toString())
+                },
+                onConversation = { conversation ->
+                    val bound = conversation.bindConfig(currentSettings)
+                    conversationRepository.insertConversation(bound)
+                    attachments.committed(bound)
+                },
+            )
+        }
     }
 }
