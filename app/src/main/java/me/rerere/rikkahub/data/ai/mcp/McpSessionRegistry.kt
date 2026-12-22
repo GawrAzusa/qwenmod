@@ -1,42 +1,39 @@
 package me.rerere.rikkahub.data.ai.mcp
 
 import android.util.Log
-import io.ktor.client.HttpClient
-import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.util.StringValues
 import io.modelcontextprotocol.kotlin.sdk.client.Client
-import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
-import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
 import io.modelcontextprotocol.kotlin.sdk.shared.AbstractTransport
 import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
-import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -45,8 +42,16 @@ private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
 
+/**
+ * 一次建连的总时限，只用来兜 SDK 不设时限的步骤：SSE 等 endpoint 事件、发送 initialized 通知。
+ * 取值要留够自己有时限的各步（令牌刷新、探测新版协议、initialize、tools/list），并给前面两步剩出几分钟，照顾冷启动慢的服务器
+ */
+private val MCP_CONNECT_TIMEOUT = 5.minutes
+private val MCP_AUTH_PROBE_TIMEOUT = 15.seconds
+
 /** 单个 MCP Server 的全部运行时状态。 */
 private class McpSession(initialConfig: McpServerConfig) {
+    /** 最近一次从设置得到的配置，用来判断设置有没有变；建连和同步以 latestConfig 为准，不写这里 */
     @Volatile
     var config: McpServerConfig = initialConfig
 
@@ -63,41 +68,39 @@ private class McpSession(initialConfig: McpServerConfig) {
 
 private sealed interface ConnectResult {
     data object Success : ConnectResult
-    data object Stale : ConnectResult
+
+    /** 会话已被移除 */
+    data object Removed : ConnectResult
+
+    /** 连上了，但连接参数在建连期间变了 */
+    data object Outdated : ConnectResult
     data object NeedsAuthorization : ConnectResult
     data object Failed : ConnectResult
 }
 
 internal class McpClientUnavailableException(message: String) : IllegalStateException(message)
 
-internal class McpStatusStore {
-    private val _status = MutableStateFlow<Map<Uuid, McpStatus>>(emptyMap())
-    val status: StateFlow<Map<Uuid, McpStatus>> = _status.asStateFlow()
-
-    fun get(configId: Uuid): Flow<McpStatus> =
-        status.map { it[configId] ?: McpStatus.Idle }.distinctUntilChanged()
-
-    fun update(configId: Uuid, status: McpStatus) {
-        _status.update { current -> current + (configId to status) }
-    }
-
-    fun remove(configId: Uuid) {
-        _status.update { current -> current - configId }
-    }
-}
+/** 建连和授权探测的时限，以及断线重连的等待时间 */
+internal data class McpConnectionPolicy(
+    val connectTimeout: Duration = MCP_CONNECT_TIMEOUT,
+    val authProbeTimeout: Duration = MCP_AUTH_PROBE_TIMEOUT,
+    val reconnectDelay: (attempt: Int) -> Duration = ::reconnectBackoff,
+)
 
 /**
  * MCP 连接运行时注册表。
  *
- * 每个 serverId 对应一个 [McpSession]，该 Session 的连接、同步、关闭和重连通过同一把 Mutex 串行执行。
- * Client 只有在 connect 与首次工具同步都成功后才对外可见。
+ * 每个 serverId 对应一个 [McpSession]。连接与同步归会话所有：整段操作在 appScope 里持会话锁执行，
+ * 调用方只等待结果，调用方取消只停止等待，操作照常结束并写下真实状态。
+ * 连接是否可用只看 connectedConfig 是否为空。
  */
 internal class McpSessionRegistry(
     private val settingsStore: SettingsStore,
     private val appScope: AppScope,
-    private val httpClient: HttpClient,
+    private val transportFactory: McpTransportFactory,
     private val oauthCoordinator: McpOAuthCoordinator,
     private val statusStore: McpStatusStore,
+    private val policy: McpConnectionPolicy = McpConnectionPolicy(),
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
 
@@ -111,10 +114,7 @@ internal class McpSessionRegistry(
             .associateBy { it.id }
 
         (sessions.keys - activeConfigs.keys).forEach { configId ->
-            val detached = sessions.remove(configId) ?: return@forEach
-            oauthCoordinator.forget(configId)
-            statusStore.remove(configId)
-            appScope.launch { closeSession(detached) }
+            detach(configId)?.let { appScope.launch { closeSession(it) } }
         }
 
         activeConfigs.values.forEach { newConfig ->
@@ -138,15 +138,16 @@ internal class McpSessionRegistry(
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
-        val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
+        // 刷新会让旧的 refresh token 失效，不能因调用方取消而丢掉刚换来的令牌
+        val freshConfig = runDetached { oauthCoordinator.ensureFreshToken(session.config) }
         if (!hasSameConnectionParameters(session.connectedConfig, freshConfig)) {
-            session.config = freshConfig
             addClient(freshConfig)
         }
 
+        val config = session.connectedConfig
+            ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
         val sdkClient = session.client
             ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
-        val config = session.connectedConfig ?: session.config
         Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
         return try {
             sdkClient.callTool(
@@ -155,11 +156,17 @@ internal class McpSessionRegistry(
                 ),
                 options = RequestOptions(timeout = 120.seconds),
             )
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
-            if (oauthCoordinator.needsAuthorization(config, e)) {
-                statusStore.update(config.id, McpStatus.NeedsAuthorization)
+            currentCoroutineContext().ensureActive()
+            // 调用方仍在运行时的取消来自 SDK 内部断开，转成普通错误交给模型，生成不能就此静默结束
+            if (e is CancellationException) {
+                throw IOException("MCP connection closed while calling $toolName", e)
+            }
+            if (probeAuthorization(config, e)) {
+                // 探测期间可能已经重连成功，旧客户端的失败不能盖掉新连接的状态
+                statusStore.updateIf(serverId, McpStatus.NeedsAuthorization) {
+                    it != McpStatus.Authorizing && isRegistered(session) && session.client === sdkClient
+                }
             }
             throw e
         }
@@ -179,279 +186,297 @@ internal class McpSessionRegistry(
 
         val session = sessions.computeIfAbsent(desiredConfig.id) { McpSession(desiredConfig) }
         session.config = desiredConfig
-        connectSession(
-            session = session,
-            requestedConfig = desiredConfig,
-            cancelPendingReconnect = true,
-            forceReconnect = false,
-        )
+        connect(session)
+    }
+
+    /**
+     * 授权成功后重新建连。令牌可能与原来相同，此时参数没变，不会由配置变化触发，状态也没有别处来收尾；
+     * 配置变化触发的连接若已先完成，则沿用它
+     */
+    suspend fun connectAfterAuthorization(config: McpServerConfig) {
+        // 授权到此结束，之后的状态由建连写
+        statusStore.updateIf(config.id, McpStatus.Connecting) { it == McpStatus.Authorizing }
+        val session = sessions[config.id] ?: return addClient(config)
+        runDetached {
+            session.lifecycleMutex.withLock {
+                if (!statusStore.isConnected(config.id)) session.connectedConfig = null
+                connectLocked(session)
+            }
+        }
     }
 
     suspend fun removeClient(config: McpServerConfig) {
-        val session = sessions.remove(config.id)
-        oauthCoordinator.forget(config.id)
-        if (session != null) closeSession(session)
-        statusStore.remove(config.id)
+        val session = detach(config.id)
+        // 关闭要等进行中的操作结束，同样不随调用方取消
+        session?.let { runDetached { closeSession(it) } }
     }
 
     suspend fun syncAll() {
-        sessions.values.toList().forEach { session -> syncSession(session) }
-    }
-
-    private suspend fun connectSession(
-        session: McpSession,
-        requestedConfig: McpServerConfig,
-        cancelPendingReconnect: Boolean,
-        forceReconnect: Boolean,
-    ): ConnectResult = withContext(Dispatchers.IO) {
-        session.lifecycleMutex.withLock {
-            if (sessions[requestedConfig.id] !== session) return@withLock ConnectResult.Stale
-            if (!hasSameConnectionParameters(session.config, requestedConfig)) {
-                return@withLock ConnectResult.Stale
-            }
-
-            if (cancelPendingReconnect) {
-                session.reconnectJob?.cancel()
-                session.reconnectJob = null
-                session.reconnectAttempt = 0
-            }
-
-            val config = oauthCoordinator.ensureFreshToken(session.config)
-            session.config = config
-            if (!forceReconnect &&
-                session.client != null &&
-                hasSameConnectionParameters(session.connectedConfig, config)
-            ) {
-                return@withLock ConnectResult.Success
-            }
-
-            statusStore.update(config.id, McpStatus.Connecting)
-            val oldClient = session.client
-            session.client = null
-            session.connectedConfig = null
-            oldClient?.let { closeClient(it, config.commonOptions.name) }
-
-            val sdkClient = createSdkClient(config)
-            val transport = createTransport(config)
-            installTransportCallbacks(config, sdkClient, transport)
-
-            try {
-                sdkClient.connect(transport)
-                val syncedConfig = syncTools(session, sdkClient, config)
-                if (sessions[config.id] !== session ||
-                    !hasSameConnectionParameters(config, syncedConfig)
-                ) {
-                    closeClient(sdkClient, config.commonOptions.name)
-                    return@withLock ConnectResult.Stale
-                }
-
-                session.config = syncedConfig
-                session.connectedConfig = syncedConfig
-                session.client = sdkClient
-                session.reconnectAttempt = 0
-                statusStore.update(config.id, McpStatus.Connected)
-                Log.i(TAG, "Connected MCP server ${config.id} (${config.commonOptions.name})")
-                ConnectResult.Success
-            } catch (e: CancellationException) {
-                closeClient(sdkClient, config.commonOptions.name)
-                throw e
-            } catch (e: Exception) {
-                closeClient(sdkClient, config.commonOptions.name)
-                RedactedLog.e(TAG, "Failed to connect MCP server ${config.id}", e)
-                if (oauthCoordinator.needsAuthorization(config, e)) {
-                    statusStore.update(config.id, McpStatus.NeedsAuthorization)
-                    ConnectResult.NeedsAuthorization
-                } else {
-                    statusStore.update(config.id, McpStatus.Error.from(e))
-                    ConnectResult.Failed
-                }
+        coroutineScope {
+            sessions.values.toList().forEach { session ->
+                launch { runDetached { session.lifecycleMutex.withLock { syncLocked(session) } } }
             }
         }
     }
 
-    private suspend fun syncSession(session: McpSession) {
-        val config = session.config
-        if (session.client == null) {
-            addClient(config)
+    /**
+     * 先移出注册表并清掉状态，再由调用方排队 closeSession。进行中的操作持有会话锁，写状态都要求会话仍在表里，
+     * 结束时发现已被移除就关闭刚建的客户端；closeSession 随后拿到锁，关闭会话里留下的旧客户端
+     */
+    private fun detach(configId: Uuid): McpSession? {
+        val session = sessions.remove(configId)
+        oauthCoordinator.forget(configId)
+        statusStore.remove(configId)
+        return session
+    }
+
+    private suspend fun <T> runDetached(block: suspend () -> T): T =
+        appScope.async(Dispatchers.IO) { block() }.await()
+
+    private suspend fun connect(session: McpSession): ConnectResult = runDetached {
+        session.lifecycleMutex.withLock { connectLocked(session) }
+    }
+
+    private suspend fun connectLocked(session: McpSession): ConnectResult {
+        if (!isRegistered(session)) return ConnectResult.Removed
+        if (hasSameConnectionParameters(session.connectedConfig, latestConfig(session))) return ConnectResult.Success
+
+        writeProgress(session, McpStatus.Connecting)
+        // 先关旧连接再建新的，有的 SSE 服务器只允许一条连接
+        dropClient(session)
+        // 每次重来都对应一次外部的参数变化：attemptConnect 用的是刷新令牌之后的配置，自己刷新不算变化
+        while (true) {
+            val result = attemptConnect(session)
+            if (result != ConnectResult.Outdated) return result
+        }
+    }
+
+    private suspend fun attemptConnect(session: McpSession): ConnectResult {
+        var transport: AbstractTransport? = null
+        val closed = AtomicBoolean(false)
+        return try {
+            val (sdkClient, config) = withTimeoutOrNull(policy.connectTimeout) {
+                val config = oauthCoordinator.ensureFreshToken(latestConfig(session))
+                val sdkClient = createSdkClient(config)
+                val newTransport = transportFactory.create(config).also { transport = it }
+                installTransportCallbacks(config, sdkClient, newTransport, closed)
+                sdkClient.connect(newTransport)
+                syncTools(sdkClient, config)
+                sdkClient to config
+            } ?: throw IOException("连接超时：服务器在 ${policy.connectTimeout.inWholeSeconds} 秒内没有完成连接")
+
+            val latestConfig = latestConfig(session)
+            if (!isRegistered(session) || !hasSameConnectionParameters(config, latestConfig)) {
+                closeClient(sdkClient, config.commonOptions.name)
+                return if (isRegistered(session)) ConnectResult.Outdated else ConnectResult.Removed
+            }
+            // callTool 不持锁，先读 connectedConfig 再读 client，这里按相反顺序写
+            session.client = sdkClient
+            // 采用之后的断线由回调安排重连，采用之前的要在这里发现；先写 client 再检查，与回调的顺序相反，不会两边都漏
+            if (closed.get()) throw IOException("连接在建立完成前已断开")
+            session.connectedConfig = latestConfig
+            stopReconnect(session)
+            writeStatus(session, McpStatus.Connected)
+            Log.i(TAG, "Connected MCP server ${config.id} (${config.commonOptions.name})")
+            ConnectResult.Success
+        } catch (e: Exception) {
+            // 操作不随调用方取消，这里的任何异常（含 SDK 内部的取消和超时）都是连接失败
+            session.client = null
+            // 传输 start 完成前客户端还没持有它，关闭客户端关不到，所以直接关传输
+            transport?.let { closeTransport(it, session.config.commonOptions.name) }
+            currentCoroutineContext().ensureActive()
+            RedactedLog.e(TAG, "Failed to connect MCP server ${session.config.id}", e)
+            // 传输都没建出来（如请求头不合法）说明没联系过服务器，与授权无关
+            if (transport != null && probeAuthorization(latestConfig(session), e)) {
+                // 重试解决不了授权，留着计时会打断用户随后的授权
+                stopReconnect(session)
+                settleConnecting(session, McpStatus.NeedsAuthorization)
+                ConnectResult.NeedsAuthorization
+            } else {
+                settleConnecting(session, McpStatus.Error.from(e))
+                ConnectResult.Failed
+            }
+        }
+    }
+
+    /** 重新拉取工具列表；连接不可用，或同步后发现连接参数变了时改为重新建连。时限由 SDK 的请求超时保证 */
+    private suspend fun syncLocked(session: McpSession) {
+        if (!isRegistered(session)) return
+        val sdkClient = session.client
+        val connectedConfig = session.connectedConfig
+        if (sdkClient == null || connectedConfig == null) {
+            connectLocked(session)
             return
         }
 
-        var reconnectConfig: McpServerConfig? = null
-        withContext(Dispatchers.IO) {
-            session.lifecycleMutex.withLock {
-                val sdkClient = session.client ?: return@withLock
-                val connectedConfig = session.connectedConfig ?: return@withLock
-                statusStore.update(config.id, McpStatus.Connecting)
-                try {
-                    val syncedConfig = syncTools(session, sdkClient, session.config)
-                    session.config = syncedConfig
-                    if (hasSameConnectionParameters(connectedConfig, syncedConfig)) {
-                        session.connectedConfig = syncedConfig
-                        statusStore.update(config.id, McpStatus.Connected)
-                    } else {
-                        reconnectConfig = syncedConfig
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (oauthCoordinator.needsAuthorization(config, e)) {
-                        statusStore.update(config.id, McpStatus.NeedsAuthorization)
-                    } else {
-                        statusStore.update(config.id, McpStatus.Error.from(e))
-                    }
-                }
+        writeProgress(session, McpStatus.Connecting)
+        try {
+            syncTools(sdkClient, connectedConfig)
+            val latestConfig = latestConfig(session)
+            if (hasSameConnectionParameters(connectedConfig, latestConfig)) {
+                session.connectedConfig = latestConfig
+                settleConnecting(session, McpStatus.Connected)
+            } else {
+                connectLocked(session)
             }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            RedactedLog.e(TAG, "Failed to sync MCP server ${session.config.id}", e)
+            val needsAuthorization = probeAuthorization(connectedConfig, e)
+            settleConnecting(
+                session,
+                if (needsAuthorization) McpStatus.NeedsAuthorization else McpStatus.Error.from(e),
+            )
         }
-        reconnectConfig?.let { addClient(it) }
     }
 
-    private suspend fun syncTools(
-        session: McpSession,
-        sdkClient: Client,
-        connectionConfig: McpServerConfig,
-    ): McpServerConfig {
+    private suspend fun probeAuthorization(config: McpServerConfig, error: Throwable): Boolean =
+        withTimeoutOrNull(policy.authProbeTimeout) { oauthCoordinator.needsAuthorization(config, error) } == true
+
+    private fun isRegistered(session: McpSession): Boolean = sessions[session.config.id] === session
+
+    /** 设置里当前的配置，是建连和同步的依据；已从设置删除时退回会话最后见到的，会话随后会被移除 */
+    private fun latestConfig(session: McpSession): McpServerConfig =
+        settingsStore.settingsFlow.value.mcpServers.find { it.id == session.config.id } ?: session.config
+
+    private fun writeStatus(session: McpSession, status: McpStatus) {
+        statusStore.updateIf(session.config.id, status) { isRegistered(session) }
+    }
+
+    /** 写连上之前的状态。授权进行中不改写：Authorizing 只由授权流程结束，或因连接成功而结束 */
+    private fun writeProgress(session: McpSession, status: McpStatus) {
+        statusStore.updateIf(session.config.id, status) { current ->
+            current != McpStatus.Authorizing && isRegistered(session)
+        }
+    }
+
+    /** 结束本次写下的 Connecting；期间授权流程写入的状态（如取消授权）保持不动 */
+    private fun settleConnecting(session: McpSession, status: McpStatus) {
+        statusStore.updateIf(session.config.id, status) { current ->
+            current == McpStatus.Connecting && isRegistered(session)
+        }
+    }
+
+    /** 拉取工具列表写入设置。连接参数已变时不写，这些工具属于旧地址 */
+    private suspend fun syncTools(sdkClient: Client, connectionConfig: McpServerConfig) {
         val serverTools = sdkClient.listTools().tools
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
-        var updatedConfig = connectionConfig
         settingsStore.update { old ->
             old.copy(
                 mcpServers = old.mcpServers.map { storedConfig ->
-                    if (storedConfig.id != connectionConfig.id) return@map storedConfig
+                    if (storedConfig.id != connectionConfig.id ||
+                        !hasSameConnectionParameters(storedConfig, connectionConfig)
+                    ) {
+                        return@map storedConfig
+                    }
                     val tools = mergeTools(storedConfig.commonOptions.tools, serverTools)
                     storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
-                        .also { updatedConfig = it }
                 }
             )
         }
-        session.config = updatedConfig
-        return updatedConfig
     }
 
     private fun installTransportCallbacks(
         config: McpServerConfig,
         sdkClient: Client,
         transport: AbstractTransport,
+        closed: AtomicBoolean,
     ) {
         transport.onClose {
+            closed.set(true)
             Log.i(TAG, "Transport closed for ${config.id} (${config.commonOptions.name})")
             requestReconnect(config.id, sdkClient)
         }
         transport.onError { error ->
             RedactedLog.e(TAG, "Transport error for ${config.id}: ${error.message}")
-            if (!isSseStreamGiveUpError(error)) requestReconnect(config.id, sdkClient)
+            if (isConnectionLoss(error)) requestReconnect(config.id, sdkClient)
         }
     }
 
-    /** 合并重复的 onError/onClose 通知，并保证每个 Session 最多只有一个重连任务。 */
-    private fun requestReconnect(
-        configId: Uuid,
-        sourceClient: Client?,
-        retryAfterFailure: Boolean = false,
-    ) {
+    /**
+     * 断线时把连接标为不可用并安排重连。只管已被会话采用的客户端，且在回调发生时就判断：
+     * 建连期间的错误（如服务器拒绝新版协议探测）由建连操作自己决定成败，等拿到锁再看就会误当成连上之后的断线。
+     * 重复的 onError/onClose 通知只处理第一次；
+     * 客户端留到下次建连开始时再关，在那之前进行中的调用仍可能收到结果
+     */
+    private fun requestReconnect(configId: Uuid, sourceClient: Client) {
+        if (sessions[configId]?.client !== sourceClient) return
         appScope.launch {
             val session = sessions[configId] ?: return@launch
             session.lifecycleMutex.withLock {
-                if (sessions[configId] !== session) return@withLock
-                if (sourceClient != null && session.client !== sourceClient) return@withLock
-                if (!retryAfterFailure && statusStore.status.value[configId] != McpStatus.Connected) {
-                    return@withLock
-                }
-                if (session.reconnectJob?.isActive == true) return@withLock
-
-                val attempt = session.reconnectAttempt + 1
-                if (attempt > MAX_RECONNECT_ATTEMPTS) {
-                    val failedClient = session.client
-                    session.client = null
-                    session.connectedConfig = null
-                    failedClient?.let { closeClient(it, session.config.commonOptions.name) }
-                    statusStore.update(configId, McpStatus.Error("连接断开，已达最大重连次数"))
-                    return@withLock
-                }
-
-                session.reconnectAttempt = attempt
-                statusStore.update(configId, McpStatus.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS))
-                session.reconnectJob = appScope.launch {
-                    reconnectAfterDelay(session, calculateBackoffDelay(attempt))
-                }
+                if (sessions[configId] !== session || session.client !== sourceClient) return@withLock
+                if (session.connectedConfig == null) return@withLock
+                session.connectedConfig = null
+                scheduleReconnect(session)
             }
         }
     }
 
-    private suspend fun reconnectAfterDelay(session: McpSession, delayMs: Long) {
-        val runningJob = currentCoroutineContext().job
-        var retry = false
-        try {
-            delay(delayMs)
-            val latestConfig = settingsStore.settingsFlow.value.mcpServers.find {
-                it.id == session.config.id &&
-                    it.commonOptions.enable &&
-                    it.commonOptions.name.isNotBlank()
-            } ?: return
-            session.config = latestConfig
-            retry = connectSession(
-                session = session,
-                requestedConfig = latestConfig,
-                cancelPendingReconnect = false,
-                forceReconnect = true,
-            ) == ConnectResult.Failed
-        } catch (e: CancellationException) {
-            throw e
-        } finally {
-            withContext(NonCancellable) {
-                session.lifecycleMutex.withLock {
-                    if (session.reconnectJob === runningJob) session.reconnectJob = null
-                }
-            }
+    // 持会话锁调用。重连任务只负责计时：到点后发起连接操作并等待结果，取消任务只会取消等待
+    private suspend fun scheduleReconnect(session: McpSession) {
+        val attempt = session.reconnectAttempt + 1
+        if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            dropClient(session)
+            stopReconnect(session)
+            writeProgress(session, McpStatus.Error.from("连接断开，已达最大重连次数"))
+            return
         }
 
-        if (retry) requestReconnect(session.config.id, sourceClient = null, retryAfterFailure = true)
+        session.reconnectAttempt = attempt
+        writeProgress(session, McpStatus.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS))
+        session.reconnectJob?.cancel()
+        session.reconnectJob = appScope.launch {
+            delay(policy.reconnectDelay(attempt))
+            if (connect(session) != ConnectResult.Failed) return@launch
+            val timer = currentCoroutineContext().job
+            session.lifecycleMutex.withLock {
+                if (session.reconnectJob === timer && session.connectedConfig == null) scheduleReconnect(session)
+            }
+        }
+    }
+
+    // 持会话锁调用
+    private fun stopReconnect(session: McpSession) {
+        session.reconnectJob?.cancel()
+        session.reconnectJob = null
+        session.reconnectAttempt = 0
     }
 
     private suspend fun closeSession(session: McpSession) = withContext(Dispatchers.IO) {
         session.lifecycleMutex.withLock {
-            session.reconnectJob?.cancel()
-            session.reconnectJob = null
-            session.reconnectAttempt = 0
-            val sdkClient = session.client
-            session.client = null
-            session.connectedConfig = null
-            sdkClient?.let { closeClient(it, session.config.commonOptions.name) }
+            stopReconnect(session)
+            dropClient(session)
         }
     }
 
-    private suspend fun closeClient(client: Client, serverName: String) {
+    // 持会话锁调用
+    private suspend fun dropClient(session: McpSession) {
+        val sdkClient = session.client
+        session.connectedConfig = null
+        session.client = null
+        sdkClient?.let { closeClient(it, session.config.commonOptions.name) }
+    }
+
+    // 关闭常在失败或移除路径上执行，不能被取消打断
+    private suspend fun closeClient(client: Client, serverName: String) = withContext(NonCancellable) {
         runCatching { client.close() }
             .onFailure { RedactedLog.w(TAG, "Failed to close MCP client $serverName", it) }
     }
+
+    private suspend fun closeTransport(transport: AbstractTransport, serverName: String) =
+        withContext(NonCancellable) {
+            runCatching { transport.close() }
+                .onFailure { RedactedLog.w(TAG, "Failed to close MCP transport $serverName", it) }
+        }
 
     private fun createSdkClient(config: McpServerConfig): Client = Client(
         clientInfo = Implementation(name = config.commonOptions.name, version = "1.0")
     )
 
-    private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
-        is McpServerConfig.SseTransportServer -> SseClientTransport(
-            urlString = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
-
-        is McpServerConfig.StreamableHTTPServer -> StreamableHttpClientTransport(
-            url = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
-    }
-
-    private fun HttpRequestBuilder.appendResolvedHeaders(config: McpServerConfig) {
-        headers.appendAll(StringValues.build {
-            config.resolvedHeaders().forEach { (name, value) -> append(name, value) }
-        })
-    }
-
-    private fun calculateBackoffDelay(attempt: Int): Long {
-        val exponentialDelay = BASE_RECONNECT_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(10))
-        return exponentialDelay.coerceAtMost(MAX_RECONNECT_DELAY_MS)
-    }
+    // 解不出的消息（IllegalArgumentException，含它的子类 SerializationException）只影响它自己，连接仍在；
+    // 独立的 GET 事件流放弃重试时，请求仍可走 POST
+    private fun isConnectionLoss(error: Throwable): Boolean =
+        error !is IllegalArgumentException && !isSseStreamGiveUpError(error)
 
     private fun isSseStreamGiveUpError(error: Throwable): Boolean {
         val message = generateSequence(error) { it.cause }
@@ -461,52 +486,7 @@ internal class McpSessionRegistry(
     }
 }
 
-/** 只包含会影响实际连接的字段；工具开关和 Schema 变化不会触发重连。 */
-internal data class McpConnectionKey(
-    val transportType: String,
-    val serverUrl: String,
-    val clientName: String,
-    val headers: List<Pair<String, String>>,
-)
-
-internal fun McpServerConfig.connectionKey(): McpConnectionKey = McpConnectionKey(
-    transportType = when (this) {
-        is McpServerConfig.SseTransportServer -> "sse"
-        is McpServerConfig.StreamableHTTPServer -> "streamable_http"
-    },
-    serverUrl = serverUrl,
-    clientName = commonOptions.name,
-    headers = resolvedHeaders(),
-)
-
-private fun hasSameConnectionParameters(
-    left: McpServerConfig?,
-    right: McpServerConfig?,
-): Boolean = left != null && right != null && left.connectionKey() == right.connectionKey()
-
-private fun McpServerConfig.resolvedHeaders(): List<Pair<String, String>> {
-    // 设置页“添加请求头”后未填写会留下空名称，OkHttp 会直接抛出 "name is empty"
-    val base = commonOptions.headers.filter { it.first.isNotBlank() }
-    val token = commonOptions.oauth?.takeIf { it.enabled }?.accessToken
-    val hasAuthorization = base.any { it.first.equals("Authorization", ignoreCase = true) }
-    return if (!token.isNullOrBlank() && !hasAuthorization) {
-        base + ("Authorization" to "Bearer $token")
-    } else {
-        base
-    }
-}
-
-private fun mergeTools(storedTools: List<McpTool>, serverTools: List<Tool>): List<McpTool> {
-    val toolsByName = storedTools.associateBy { it.name }
-    return serverTools.map { serverTool ->
-        toolsByName[serverTool.name]?.copy(
-            description = serverTool.description,
-            inputSchema = serverTool.inputSchema.toSchema(),
-        ) ?: McpTool(
-            name = serverTool.name,
-            description = serverTool.description,
-            enable = true,
-            inputSchema = serverTool.inputSchema.toSchema(),
-        )
-    }
+private fun reconnectBackoff(attempt: Int): Duration {
+    val exponentialDelay = BASE_RECONNECT_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(10))
+    return exponentialDelay.coerceAtMost(MAX_RECONNECT_DELAY_MS).milliseconds
 }

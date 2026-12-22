@@ -1,22 +1,19 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import me.rerere.common.android.RedactedLog
-import okhttp3.Call
-import okhttp3.Callback
+import me.rerere.common.http.CredentialRedactor
+import me.rerere.common.http.awaitUse
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import java.io.IOException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 private const val TAG = "McpOAuthDiscovery"
 
@@ -27,6 +24,7 @@ internal class McpOAuthDiscoveryClient(
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        exceptionsWithDebugInfo = false
     }
 
     @Serializable
@@ -58,9 +56,12 @@ internal class McpOAuthDiscoveryClient(
                 addAll(wellKnownProtectedResourceUrls(serverUrl))
             }.distinct()
             for (url in candidates) {
-                val metadata = runCatching { getJson<ProtectedResourceMetadata>(url) }.getOrNull()
+                val metadata = runCatching { getJson<ProtectedResourceMetadata>(url) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
                 if (metadata != null && metadata.authorizationServers.isNotEmpty()) {
-                    RedactedLog.i(TAG, "Protected resource metadata: $url -> ${metadata.authorizationServers}")
+                    val redactedUrl = CredentialRedactor.redactUrl(url)
+                    Log.i(TAG, "Protected resource metadata: $redactedUrl -> ${metadata.authorizationServers}")
                     return@withContext metadata
                 }
             }
@@ -71,9 +72,11 @@ internal class McpOAuthDiscoveryClient(
     suspend fun discoverAuthorizationServer(issuer: String): AuthorizationServerMetadata =
         withContext(Dispatchers.IO) {
             for (url in wellKnownAuthorizationServerUrls(issuer)) {
-                val metadata = runCatching { getJson<AuthorizationServerMetadata>(url) }.getOrNull()
+                val metadata = runCatching { getJson<AuthorizationServerMetadata>(url) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
                 if (metadata?.authorizationEndpoint != null && metadata.tokenEndpoint != null) {
-                    RedactedLog.i(TAG, "Authorization server metadata: $url")
+                    Log.i(TAG, "Authorization server metadata: ${CredentialRedactor.redactUrl(url)}")
                     return@withContext metadata
                 }
             }
@@ -87,12 +90,12 @@ internal class McpOAuthDiscoveryClient(
             .get()
             .build()
         return runCatching {
-            executeRaw(request).use { response ->
+            httpClient.newCall(request).awaitUse { response ->
                 if (response.code != 401) return null
                 val header = response.header("WWW-Authenticate") ?: return null
                 RESOURCE_METADATA_REGEX.find(header)?.groupValues?.getOrNull(1)
             }
-        }.getOrNull()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 
     private fun wellKnownProtectedResourceUrls(serverUrl: String): List<String> {
@@ -138,29 +141,14 @@ internal class McpOAuthDiscoveryClient(
     }
 
     private suspend fun execute(request: Request): String {
-        executeRaw(request).use { response ->
+        httpClient.newCall(request).awaitUse { response ->
             val body = response.body.string()
             if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} for ${request.url}: ${body.take(300)}")
+                throw IOException("HTTP ${response.code} for ${request.url}")
             }
             return body
         }
     }
-
-    private suspend fun executeRaw(request: Request): Response =
-        suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (continuation.isActive) continuation.resume(response) else response.close()
-                }
-            })
-        }
 
     companion object {
         private val RESOURCE_METADATA_REGEX = Regex("resource_metadata=\"([^\"]+)\"")

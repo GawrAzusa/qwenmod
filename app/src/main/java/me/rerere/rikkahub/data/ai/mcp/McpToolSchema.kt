@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -37,7 +38,11 @@ private val SCHEMA_KEYWORDS = setOf(
 
 // 值为「名称 -> 子 Schema」映射的关键字
 private val SCHEMA_MAP_KEYWORDS = setOf(
-    "properties", "patternProperties", "dependentSchemas", "\$defs", "definitions",
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "\$defs",
+    "definitions",
 )
 
 private fun inlineSchemaMap(schemas: JsonObject, root: JsonObject, resolving: Set<String>): JsonObject =
@@ -85,5 +90,20 @@ private fun JsonObject.resolvePointer(ref: String): JsonElement? {
             is JsonArray -> token.toIntOrNull()?.let(current::getOrNull)
             else -> null
         }
+    }
+}
+
+internal fun mergeTools(storedTools: List<McpTool>, serverTools: List<Tool>): List<McpTool> {
+    val toolsByName = storedTools.associateBy { it.name }
+    return serverTools.map { serverTool ->
+        toolsByName[serverTool.name]?.copy(
+            description = serverTool.description,
+            inputSchema = serverTool.inputSchema.toSchema(),
+        ) ?: McpTool(
+            name = serverTool.name,
+            description = serverTool.description,
+            enable = true,
+            inputSchema = serverTool.inputSchema.toSchema(),
+        )
     }
 }

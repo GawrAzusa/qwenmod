@@ -358,6 +358,7 @@ dependencies {
 
     // tests
     testImplementation(libs.junit)
+    testImplementation(libs.modelcontextprotocol.kotlin.sdk.server)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
