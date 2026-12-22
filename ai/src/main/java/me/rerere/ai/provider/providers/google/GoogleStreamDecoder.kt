@@ -179,8 +179,6 @@ internal class GoogleStreamDecoder(
         private val openToolIds = linkedSetOf<String>()
 
         fun append(message: UIMessage, responseId: String): List<StreamChunk> = buildList {
-            val imageCount = message.parts.count { it is UIMessagePart.Image }
-            var emittedImages = 0
             message.parts.forEach { part ->
                 when (part) {
                     is UIMessagePart.Text -> when {
@@ -251,17 +249,17 @@ internal class GoogleStreamDecoder(
                         addAll(closeText())
                         addAll(closeReasoning())
                         addAll(closeTools())
-                        if (imageCount > 1 && emittedImages > 0) addAll(closeImage())
-                        val id = imageId ?: nextId(responseId, "image").also {
-                            imageId = it
-                            add(StreamChunk.ImageStart(
-                                id = it,
-                                mimeType = part.url.substringAfter("data:").substringBefore(";base64,"),
-                                metadata = part.metadata,
-                            ))
-                        }
+                        // 每个 inlineData 都是一张完整图片：同一事件多张或跨事件依次下发时，
+                        // 都必须先结束上一张，否则多张图片的 base64 会被拼进同一个块 (F-RAI-2)
+                        addAll(closeImage())
+                        val id = nextId(responseId, "image")
+                        imageId = id
+                        add(StreamChunk.ImageStart(
+                            id = id,
+                            mimeType = part.url.substringAfter("data:").substringBefore(";base64,"),
+                            metadata = part.metadata,
+                        ))
                         add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
-                        emittedImages++
                     }
                     else -> Unit
                 }

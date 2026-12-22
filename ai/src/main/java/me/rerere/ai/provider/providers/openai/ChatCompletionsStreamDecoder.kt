@@ -230,10 +230,11 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                         addAll(closeText())
                         addAll(closeReasoning())
                         addAll(closeTools())
-                        val id = imageId ?: nextId(sourceId, "image").also {
-                            imageId = it
-                            add(StreamChunk.ImageStart(it, metadata = part.metadata))
-                        }
+                        // 每个 Image part 都是一张完整图片：先关掉上一张，避免多张图片的 base64 拼进同一个块 (F-RAI-2)
+                        addAll(closeImage())
+                        val id = nextId(sourceId, "image")
+                        imageId = id
+                        add(StreamChunk.ImageStart(id, metadata = part.metadata))
                         add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
                     }
                     else -> Unit

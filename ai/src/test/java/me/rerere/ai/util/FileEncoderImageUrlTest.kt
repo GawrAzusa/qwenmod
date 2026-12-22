@@ -1,0 +1,70 @@
+package me.rerere.ai.util
+
+import me.rerere.ai.ui.UIMessagePart
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FileEncoderImageUrlTest {
+    @Test
+    fun `data url without prefix returns pure base64 and real mime`() {
+        val encoded = UIMessagePart.Image("data:image/jpeg;base64,QUJD")
+            .encodeBase64(withPrefix = false)
+            .getOrThrow()
+
+        assertEquals("QUJD", encoded.base64)
+        assertEquals("image/jpeg", encoded.mimeType)
+    }
+
+    @Test
+    fun `data url with prefix keeps full data uri`() {
+        val encoded = UIMessagePart.Image("data:image/png;charset=utf-8;base64,QUJD")
+            .encodeBase64(withPrefix = true)
+            .getOrThrow()
+
+        assertEquals("data:image/png;base64,QUJD", encoded.base64)
+        assertEquals("image/png", encoded.mimeType)
+    }
+
+    @Test
+    fun `non base64 data url still passes through when prefix requested`() {
+        val raw = "data:image/svg+xml;utf8,<svg/>"
+        val encoded = UIMessagePart.Image(raw)
+            .encodeBase64(withPrefix = true)
+            .getOrThrow()
+
+        assertEquals(raw, encoded.base64)
+        assertEquals("image/svg+xml", encoded.mimeType)
+    }
+
+    @Test
+    fun `non base64 or non image data url fails cleanly`() {
+        assertTrue(
+            UIMessagePart.Image("data:image/png,raw-text")
+                .encodeBase64(withPrefix = false)
+                .isFailure
+        )
+        assertTrue(
+            UIMessagePart.Image("data:text/plain;base64,QUJD")
+                .encodeBase64(withPrefix = false)
+                .isFailure
+        )
+        assertTrue(
+            UIMessagePart.Image("data:image/png;base64,")
+                .encodeBase64(withPrefix = false)
+                .isFailure
+        )
+    }
+
+    @Test
+    fun `http url stays url and guesses mime from path`() {
+        val encoded = UIMessagePart.Image("https://example.com/a.JPG?token=1")
+            .encodeBase64(withPrefix = false)
+            .getOrThrow()
+
+        assertEquals("https://example.com/a.JPG?token=1", encoded.base64)
+        assertEquals("image/jpeg", encoded.mimeType)
+        assertEquals("image/png", guessRemoteImageMimeType("https://example.com/signed-url"))
+        assertEquals("image/webp", guessRemoteImageMimeType("https://example.com/a.webp#x"))
+    }
+}

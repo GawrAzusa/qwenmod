@@ -44,6 +44,7 @@ import me.rerere.ai.provider.runQuotaQuery
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.google.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
+import me.rerere.ai.provider.providers.parseStreamFailure
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.GoogleThoughtMetadata
@@ -60,12 +61,13 @@ import me.rerere.ai.util.KeyRoulette
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.guessRemoteImageMimeType
+import me.rerere.ai.util.isRemoteImageUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.removeElements
-import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.logResponseContent
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -312,33 +314,12 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 t: Throwable?,
                 response: Response?
             ) {
-                var exception = t
-
                 t?.printStackTrace()
-                println("[onFailure] 发生错误: ${t?.message}")
+                val exception = parseStreamFailure(t, response)
 
-                try {
-                    if (t == null && response != null) {
-                        val bodyStr = response.body.stringSafe()
-                        if (!bodyStr.isNullOrEmpty()) {
-                            val bodyElement = json.parseToJsonElement(bodyStr)
-                            logResponseContent(TAG) { "onFailure: $bodyElement" }
-                            if (bodyElement is JsonObject) {
-                                exception = Exception(
-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                                        ?: "unknown"
-                                )
-                            }
-                        } else {
-                            exception = Exception("Unknown error: ${response.code}")
-                        }
-                    }
-                } catch (e: Throwable) {
-                    e.printStackTrace()
-                    exception = e
-                } finally {
-                    close(exception ?: Exception("Stream failed"))
-                }
+                println("[onFailure] 发生错误: $exception")
+                Log.e(TAG, "onFailure: $exception / $response")
+                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
@@ -794,14 +775,27 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         }
 
         is UIMessagePart.Image -> {
-            encodeBase64(false).getOrNull()?.let { encoded ->
+            if (isRemoteImageUrl()) {
+                // Gemini 原生支持 fileData 外部 HTTPS 文件输入；不能把 URL 当 inlineData.data 的 base64 (F-RAI-11)
                 buildJsonObject {
-                    put("inlineData", buildJsonObject {
-                        put("mimeType", encoded.mimeType)
-                        put("data", encoded.base64)
+                    put("fileData", buildJsonObject {
+                        put("mimeType", guessRemoteImageMimeType(url))
+                        put("fileUri", url)
                     })
                     metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
                         put("thoughtSignature", it)
+                    }
+                }
+            } else {
+                encodeBase64(false).getOrNull()?.let { encoded ->
+                    buildJsonObject {
+                        put("inlineData", buildJsonObject {
+                            put("mimeType", encoded.mimeType)
+                            put("data", encoded.base64)
+                        })
+                        metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
+                            put("thoughtSignature", it)
+                        }
                     }
                 }
             }

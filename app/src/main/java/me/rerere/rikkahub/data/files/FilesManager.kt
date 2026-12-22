@@ -192,21 +192,15 @@ class FilesManager(
     suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage =
         withContext(Dispatchers.IO) {
             message.copy(
-                parts = message.parts.map { part ->
+                parts = message.parts.mapNotNull { part ->
                     when (part) {
                         is UIMessagePart.Image -> {
-                            if (part.url.startsWith("data:image")) {
-                                val sourceByteArray = Base64.decode(part.url.substringAfter("base64,").toByteArray())
-                                val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size)
-                                val byteArray = FileUtils.compressBitmapToPng(bitmap)
-                                val urls = createChatFilesByByteArrays(listOf(byteArray))
-                                Log.i(
-                                    TAG,
-                                    "convertBase64ImagePartToLocalFile: convert base64 img to ${urls.joinToString(", ")}"
-                                )
-                                part.copy(
-                                    url = urls.first().toString(),
-                                )
+                            if (part.url.startsWith("data:", ignoreCase = true)) {
+                                // r29 (F-CXG1-1): 损坏/非法/无法解码的 data 图片直接剥离并记录日志，
+                                // 绝不能抛异常中断整条输出转换或把 data: 残留留给落库。
+                                runCatching { convertBase64ImagePartToLocalFile(part) }
+                                    .onFailure { Log.w(TAG, "convertBase64ImagePartToLocalFile: drop invalid base64 image", it) }
+                                    .getOrNull()
                             } else {
                                 part
                             }
@@ -217,6 +211,27 @@ class FilesManager(
                 }
             )
         }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun convertBase64ImagePartToLocalFile(part: UIMessagePart.Image): UIMessagePart.Image {
+        val parsed = parseBase64ImageDataUrl(part.url)
+            ?: throw IllegalArgumentException("Unsupported data image URL")
+        val sourceByteArray = Base64.decode(parsed.base64.toByteArray())
+        val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size)
+            ?: throw IllegalArgumentException("Failed to decode base64 image (${sourceByteArray.size} bytes)")
+        val byteArray = try {
+            FileUtils.compressBitmapToPng(bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+        val urls = createChatFilesByByteArrays(listOf(byteArray))
+        require(urls.isNotEmpty()) { "Failed to create chat file for base64 image" }
+        Log.i(
+            TAG,
+            "convertBase64ImagePartToLocalFile: convert base64 img to ${urls.joinToString(", ")}"
+        )
+        return part.copy(url = urls.first().toString())
+    }
 
     /**
      * MOD r25 (F-RDATA-20): 只允许删除本应用自己托管的文件。

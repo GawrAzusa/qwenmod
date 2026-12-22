@@ -33,6 +33,7 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
+import me.rerere.ai.provider.providers.parseStreamFailure
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.GoogleInteractionsMetadata
@@ -48,13 +49,12 @@ import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.isRemoteImageUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.ai.util.parseErrorDetail
-import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
@@ -154,20 +154,9 @@ internal class InteractionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
-
-                val bodyRaw = response?.body?.stringSafe()
-                try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        exception = json.parseToJsonElement(bodyRaw).parseErrorDetail()
-                    } else if (t == null && response != null) {
-                        exception = Exception("Unknown error: ${response.code}")
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
-                } finally {
-                    close(exception ?: Exception("Stream failed"))
-                }
+                val exception = parseStreamFailure(t, response)
+                Log.e(TAG, "onFailure: $exception / $response")
+                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
@@ -407,16 +396,17 @@ internal class InteractionsAPI(
             }
         }
 
-        is UIMessagePart.Image -> encodeBase64(false).getOrNull()?.let { encoded ->
+        is UIMessagePart.Image -> if (isRemoteImageUrl()) {
             buildJsonObject {
                 put("type", "image")
-                if (encoded.base64.startsWith("http")) {
-                    put("uri", encoded.base64)
-                } else {
-                    put("mime_type", encoded.mimeType)
-                    // data URL 会原样返回，这里只取 base64 数据部分
-                    put("data", encoded.base64.substringAfter(";base64,"))
-                }
+                put("uri", url)
+            }
+        } else encodeBase64(false).getOrNull()?.let { encoded ->
+            buildJsonObject {
+                put("type", "image")
+                put("mime_type", encoded.mimeType)
+                // encodeBase64(false) 已返回纯 base64 与真实 mime，不再把 data URL 整串塞进 data (F-RAI-11)
+                put("data", encoded.base64)
             }
         }
 

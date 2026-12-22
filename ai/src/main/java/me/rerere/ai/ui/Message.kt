@@ -85,7 +85,17 @@ data class UIMessage(
     }
 
     fun hasBase64Part(): Boolean = parts.any {
-        it is UIMessagePart.Image && it.url.startsWith("data:")
+        it is UIMessagePart.Image && it.url.startsWith("data:", ignoreCase = true)
+    }
+
+    /**
+     * 落库兜底 (F-CXG1-1)：剥离所有尚未转存成本地文件的 data: 图片，避免单张损坏图片
+     * 让整个会话无法保存。正常路径应在 onGenerationFinish 里转成 file://（见 FilesManager）。
+     */
+    fun withoutBase64ImageParts(): UIMessage = if (!hasBase64Part()) {
+        this
+    } else {
+        copy(parts = parts.filterNot { it is UIMessagePart.Image && it.url.startsWith("data:", ignoreCase = true) })
     }
 
     /**

@@ -69,17 +69,62 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
             )
         }
 
-        this.url.startsWith("data:") -> {
-            // 从 data URL 提取 mime type
-            val mimeType = url.substringAfter("data:").substringBefore(";")
-            EncodedImage(base64 = url, mimeType = mimeType)
+        this.url.startsWith("data:", ignoreCase = true) -> {
+            // data URL 里已经是完整 URI，withPrefix=false 时必须拆出纯 base64 与 mime，
+            // 否则 Claude/Gemini 会把整串 data:... 当成 base64 发出去导致 400 (F-RAI-11)。
+            // withPrefix=true 给 OpenAI 系列/导出用：合法 base64 图片正常归一化，非 base64 的 data URI 保持原样透传。
+            val parsed = runCatching { parseBase64ImageDataUrl(this.url) }.getOrNull()
+            if (parsed != null) {
+                val (mimeType, base64) = parsed
+                EncodedImage(
+                    base64 = if (withPrefix) "data:$mimeType;base64,$base64" else base64,
+                    mimeType = mimeType
+                )
+            } else if (withPrefix) {
+                val mimeType = this.url.substringAfter("data:", "")
+                    .substringBefore(',').substringBefore(';').trim().lowercase().ifBlank { "image/png" }
+                EncodedImage(base64 = this.url, mimeType = mimeType)
+            } else {
+                throw IllegalArgumentException("Unsupported data URL: expected base64 image data URL")
+            }
         }
-        this.url.startsWith("http") -> {
-            // HTTP URL 无法确定 mime type，默认使用 image/png
-            EncodedImage(base64 = url, mimeType = "image/png")
+        this.url.startsWith("http://") || this.url.startsWith("https://") -> {
+            // 远端 URL 不是 base64：OpenAI 系列/导出会直接把 URL 放进 image_url 或 Markdown，
+            // Claude/Gemini 需要走各自的 URL/fileData 字段，由调用方先判断 isRemoteImageUrl()
+            EncodedImage(base64 = this.url, mimeType = guessRemoteImageMimeType(this.url))
         }
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
+}
+
+internal fun UIMessagePart.Image.isRemoteImageUrl(): Boolean =
+    url.startsWith("http://") || url.startsWith("https://")
+
+internal fun guessRemoteImageMimeType(url: String): String {
+    val path = url.substringBefore('?').substringBefore('#').lowercase()
+    return when {
+        path.endsWith(".jpg") || path.endsWith(".jpeg") -> "image/jpeg"
+        path.endsWith(".png") -> "image/png"
+        path.endsWith(".webp") -> "image/webp"
+        path.endsWith(".gif") -> "image/gif"
+        path.endsWith(".bmp") -> "image/bmp"
+        else -> "image/png"
+    }
+}
+
+internal fun parseBase64ImageDataUrl(url: String): Pair<String, String> {
+    val commaIndex = url.indexOf(',')
+    require(commaIndex > "data:".length) { "Invalid data URL: missing payload separator" }
+    val metadata = url.substring("data:".length, commaIndex)
+    val tokens = metadata.split(';')
+    val mimeType = tokens.firstOrNull()?.trim()?.lowercase().orEmpty()
+    require(mimeType.startsWith("image/")) { "Unsupported data URL mime type: $mimeType" }
+    require(tokens.drop(1).any { it.trim().equals("base64", ignoreCase = true) }) {
+        "Unsupported data URL: not base64 encoded"
+    }
+    val base64 = url.substring(commaIndex + 1).trim()
+    require(base64.isNotEmpty()) { "Invalid data URL: empty payload" }
+    return mimeType to base64
 }
 
 fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {

@@ -341,13 +341,15 @@ class ConversationRepository(
     }
 
     suspend fun insertConversation(conversation: Conversation) {
+        // 转存/剥离 data: 图片会写文件与托管记录，放在数据库事务外执行，避免嵌套事务问题
+        val nodesForStorage = conversation.messageNodes.map { sanitizeNodeForStorage(it) }
         database.withTransaction {
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            saveMessageNodes(conversation.id.toString(), nodesForStorage)
         }
-        messageFtsManager.indexConversation(conversation)
+        messageFtsManager.indexConversation(conversation.copy(messageNodes = nodesForStorage))
     }
 
     /**
@@ -357,6 +359,7 @@ class ConversationRepository(
      */
     suspend fun updateConversation(conversation: Conversation, previous: Conversation? = null) {
         val conversationId = conversation.id.toString()
+        val nodesForStorage = conversation.messageNodes.map { sanitizeNodeForStorage(it) }
         database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
@@ -364,8 +367,8 @@ class ConversationRepository(
             if (previous == null) {
                 // 删除旧的节点，插入新的节点
                 messageNodeDAO.deleteByConversation(conversationId)
-                saveMessageNodes(conversationId, conversation.messageNodes)
-                messageFtsManager.indexConversation(conversation)
+                saveMessageNodes(conversationId, nodesForStorage)
+                messageFtsManager.indexConversation(conversation.copy(messageNodes = nodesForStorage))
                 return@withTransaction
             }
             val previousNodes = previous.messageNodes
@@ -399,15 +402,15 @@ class ConversationRepository(
                 }
             }
             if (changed.isNotEmpty()) {
-                val entities = changed.map { (index, node) ->
-                    nodeEntity(conversationId, index, node)
+                val entities = changed.map { (index, _) ->
+                    nodeEntity(conversationId, index, nodesForStorage[index])
                 }
                 messageNodeDAO.insertAll(entities)
             }
             if (changed.isNotEmpty() || removedIds.isNotEmpty()) {
                 messageFtsManager.indexNodes(
                     conversationId = conversationId,
-                    nodes = changed.map { it.second },
+                    nodes = changed.map { (index, _) -> nodesForStorage[index] },
                     removedNodeIds = removedIds,
                 )
             }
@@ -466,7 +469,8 @@ class ConversationRepository(
     }
 
     fun conversationToConversationEntity(conversation: Conversation): ConversationEntity {
-        require(conversation.messageNodes.none { it.messages.any { message -> message.hasBase64Part() } })
+        // r29 (F-CXG1-1): 不再用 require 硬拒绝带 data: 图片的会话（单张损坏图会让整个会话永久无法保存）。
+        // 节点落库前由 saveMessageNodes/updateConversation 的 sanitizeNodeForStorage 转存或剥离。
         return ConversationEntity(
             id = conversation.id.toString(),
             title = conversation.title,
@@ -643,6 +647,27 @@ class ConversationRepository(
             Log.e(TAG, "decodeNodeMessages: skip broken node ${entity.id}", e)
             return null
         }
+    }
+
+    /**
+     * r29 (F-CXG1-1): 落库前兜底清洗节点里的 data: 图片。
+     * 正常生成结束会由 Base64ImageToLocalFileTransformer 转存；这里覆盖中途停止/转换失败等残留：
+     * 能转存的转成本地文件，仍失败（或转换本身抛错）就剥离该图片 part，保证会话其余内容可以落库。
+     */
+    private suspend fun sanitizeNodeForStorage(node: MessageNode): MessageNode {
+        if (node.messages.none { it.hasBase64Part() }) return node
+        val sanitized = node.messages.map { message ->
+            if (!message.hasBase64Part()) {
+                message
+            } else {
+                runCatching { filesManager.convertBase64ImagePartToLocalFile(message) }
+                    .getOrElse { e ->
+                        Log.w(TAG, "sanitizeNodeForStorage: strip base64 image parts", e)
+                        message.withoutBase64ImageParts()
+                    }
+            }
+        }
+        return node.copy(messages = sanitized)
     }
 
     private fun nodeEntity(conversationId: String, index: Int, node: MessageNode) = MessageNodeEntity(
