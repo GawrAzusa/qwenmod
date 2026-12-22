@@ -1,6 +1,10 @@
 package me.rerere.ai.provider.providers.chatgpt
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -11,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.AccountCredentialProvider
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
@@ -29,6 +34,7 @@ import me.rerere.ai.provider.providers.withAccountAuthenticator
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.fetchBody
 import me.rerere.ai.util.json
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -80,7 +86,7 @@ class ChatGPTProvider(
             .apply { configureAuth(providerSetting) }
             .get()
             .build()
-        return parseCodexModels(client.fetchBody(request))
+        return parseCodexModels(client.fetchBody(request), providerSetting.models)
     }
 
     override suspend fun getQuota(providerSetting: ProviderSetting.ChatGPT): ProviderQuota {
@@ -96,18 +102,34 @@ class ChatGPTProvider(
         providerSetting: ProviderSetting.ChatGPT,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): Flow<StreamChunk> = responseAPI.streamText(
-        endpoint = ResponsesEndpoint(
+    ): Flow<StreamChunk> {
+        val endpoint = ResponsesEndpoint(
             url = "$CODEX_BASE_URL/responses",
             capabilities = CODEX_CAPABILITIES,
             configureRequest = {
                 configureAuth(providerSetting, params.customHeaders)
                 params.sessionId?.let { header("session-id", it) }
             },
-        ),
-        messages = messages,
-        params = params,
-    )
+        )
+        if (BuiltInTools.ImageGeneration !in params.model.tools) {
+            return responseAPI.streamText(endpoint, messages, params)
+        }
+        return flow {
+            var emitted = false
+            var httpStatus: Int? = null
+            responseAPI.streamText(endpoint, messages, params, onHttpFailure = { httpStatus = it })
+                .onEach { emitted = true }
+                .catch { error ->
+                    // SSE 的 error 事件没有 HTTP 错误码。已有输出后不能重放，否则会重复消息或工具调用。
+                    if (emitted || (httpStatus != null && httpStatus != 400) || !error.isImageToolRejection()) {
+                        throw error
+                    }
+                    val model = params.model.copy(tools = params.model.tools - BuiltInTools.ImageGeneration)
+                    emitAll(responseAPI.streamText(endpoint, messages, params.copy(model = model)))
+                }
+                .collect { emit(it) }
+        }
+    }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.ChatGPT,
@@ -140,8 +162,20 @@ class ChatGPTProvider(
     }
 }
 
+// 拒绝的对象必须是工具本身，而不是某个参数，或错误提示里列举的其他可用工具。
+private val imageToolRejection = Regex(
+    """(?ix)
+    \bimage_generation\b (?:\s+tool)? (?:\s+is)? \s+ (?:unsupported|not\s+(?:supported|allowed|available))\b
+    |\b(?:unsupported|unknown|invalid) (?:\s+(?:tool(?:\s+type)?|value))? [:\s]+ image_generation\b (?!\.\w)
+    |\b(?:does\s+not|doesnt)\s+support\s+(?:the\s+)?image_generation\b (?!\.\w)
+    """.trimIndent()
+)
+
+private fun Throwable.isImageToolRejection(): Boolean =
+    this is HttpException && imageToolRejection.containsMatchIn(message.orEmpty().replace(Regex("['\"`]"), ""))
+
 /** 解析 `GET /models` 的结果，只保留 Codex 选择器里可见的模型 */
-internal fun parseCodexModels(body: String): List<Model> {
+internal fun parseCodexModels(body: String, configured: List<Model> = emptyList()): List<Model> {
     val models = json.parseToJsonElement(body).jsonObject["models"]?.jsonArray.orEmpty()
         .map { it.jsonObject }
     val visible = models.filter { it.stringOrNull("visibility") == "list" }.ifEmpty { models }
@@ -162,6 +196,7 @@ internal fun parseCodexModels(body: String): List<Model> {
             modelId = slug,
             displayName = model.stringOrNull("display_name") ?: slug,
             inputModalities = inputModalities,
+            tools = configured.firstOrNull { it.modelId == slug }?.tools.orEmpty(),
             abilities = if (reasoning) listOf(ModelAbility.TOOL, ModelAbility.REASONING) else listOf(ModelAbility.TOOL),
             contextLength = model["context_window"]?.jsonPrimitiveOrNull?.intOrNull ?: Model().contextLength,
         )

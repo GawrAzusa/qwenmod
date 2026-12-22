@@ -201,6 +201,73 @@ class ResponseApiStreamDecoderTest {
         assertFalse(reasoningItem.containsKey("content"))
     }
 
+    private val imageItem = buildJsonObject {
+        put("type", "image_generation_call")
+        put("id", "ig_1")
+        put("output_format", "webp")
+        put("status", "completed")
+        put("result", "ZmluYWw=")
+    }
+
+    private fun assertImageParts(parts: List<UIMessagePart>) {
+        assertEquals(2, parts.size)
+        val tool = parts[0] as UIMessagePart.ServerTool
+        assertEquals("ig_1", tool.toolCallId)
+        assertEquals("image_generation", tool.toolName)
+        assertEquals(ServerToolStatus.COMPLETED, tool.status)
+        assertFalse(tool.toString().contains("ZmluYWw="))
+        assertEquals("data:image/webp;base64,ZmluYWw=", (parts[1] as UIMessagePart.Image).url)
+    }
+
+    @Test
+    fun `partial image is replaced and terminal output does not duplicate it`() {
+        val decoder = ResponseApiStreamDecoder()
+        val handler = StreamChunkHandler(Model())
+        val chunks = listOf(
+            """{"type":"response.output_item.added","item":{"type":"image_generation_call","id":"ig_1"}}""",
+            """{"type":"response.image_generation_call.partial_image","item_id":"ig_1","output_format":"webp","partial_image_b64":"cHJldmlldw=="}""",
+            """{"type":"response.output_item.done","item":$imageItem}""",
+            """{"type":"response.completed","response":{"output":[$imageItem]}}""",
+        ).flatMap { decoder.accept(SseEvent(data = it)).chunks }
+        assertEquals(2, chunks.filterIsInstance<StreamChunk.ImageSnapshot>().size)
+        assertImageParts(chunks.fold(listOf(UIMessage.user("画")), handler::handle).last().parts)
+    }
+
+    @Test
+    fun `terminal only and non streaming images both render without storing base64 in tool metadata`() {
+        val response = buildJsonObject {
+            put("id", "resp_1")
+            put("model", "test-model")
+            put("status", "completed")
+            put("output", buildJsonArray { add(imageItem) })
+        }
+        val chunks = ResponseApiStreamDecoder().decode(buildJsonObject {
+            put("type", "response.completed")
+            put("response", response)
+        })
+        assertImageParts(chunks.fold(listOf(UIMessage.user("画")), StreamChunkHandler(Model())::handle).last().parts)
+        assertImageParts(api.parseResponseOutput(response).message.parts)
+    }
+
+    @Test
+    fun `terminal result supplements item done without image bytes`() {
+        val decoder = ResponseApiStreamDecoder()
+        val chunks = listOf(
+            """{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"ig_1","status":"completed","result":null}}""",
+            """{"type":"response.completed","response":{"output":[$imageItem]}}""",
+        ).flatMap { decoder.accept(SseEvent(data = it)).chunks }
+        assertImageParts(chunks.fold(listOf(UIMessage.user("画")), StreamChunkHandler(Model())::handle).last().parts)
+    }
+
+    @Test
+    fun `failed image call does not render an empty image`() {
+        val chunks = ResponseApiStreamDecoder().accept(SseEvent(
+            data = """{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"ig_2","status":"failed","result":null}}""",
+        )).chunks
+        val message = chunks.fold(listOf(UIMessage.user("画")), StreamChunkHandler(Model())::handle).last()
+        assertEquals(ServerToolStatus.FAILED, (message.parts.single() as UIMessagePart.ServerTool).status)
+    }
+
     @Test
     fun `web search events should produce one completed server tool`() {
         val decoder = ResponseApiStreamDecoder()

@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.openai
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -98,7 +99,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                         )
                     }
                     "function_call_output" -> functionCallOutput(item)
-                    "image_generation_call" -> state.startImage(id)
+                    "image_generation_call" -> state.startServerTool(item.imageTool())
                     "reasoning" -> {
                         state.reasoningMetadata[id] = OpenAIReasoningMetadata(
                             reasoningId = id,
@@ -126,13 +127,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                         state.reasoningMetadata[id] = metadata
                         state.endReasoningItem(id, metadata)
                     }
-                    "image_generation_call" -> buildList {
-                        addAll(state.startImage(id))
-                        item["result"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotEmpty)?.let {
-                            add(StreamChunk.ImageSnapshot(id, it))
-                        }
-                        addAll(state.endImage(id))
-                    }
+                    "image_generation_call" -> state.finishImage(id, item)
                     "function_call" -> state.endTool(state.toolCallIdsByItemId.remove(id) ?: id)
                     "function_call_output" -> functionCallOutput(item)
                     else -> if (isOpenAIServerToolCall(type)) {
@@ -168,13 +163,8 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             }
             "response.image_generation_call.partial_image" -> {
                 val requiredItemId = itemId ?: error("item_id not found")
-                buildList {
-                    addAll(state.startImage(requiredItemId))
-                    add(StreamChunk.ImageSnapshot(
-                        requiredItemId,
-                        payload["partial_image_b64"]?.jsonPrimitive?.contentOrNull ?: "",
-                    ))
-                }
+                val data = payload["partial_image_b64"]?.jsonPrimitive?.contentOrNull
+                if (data.isNullOrBlank()) emptyList() else state.imageSnapshot(requiredItemId, data, payload)
             }
             "response.completed", "response.incomplete" -> parseTerminalResponse(payload)
             "response.failed" -> failWithResponseError(payload)
@@ -213,6 +203,13 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         }
 
         return buildList {
+            // 有些网关只在终态 output 下发最终图片，也有网关会重复 output_item.done。
+            (response?.get("output") as? JsonArray)?.forEach { output ->
+                val item = output as? JsonObject ?: return@forEach
+                if (item["type"]?.jsonPrimitive?.contentOrNull == "image_generation_call") {
+                    item.itemIdOrCallId()?.let { addAll(state.finishImage(it, item)) }
+                }
+            }
             parseUsage(response?.get("usage") as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
             addAll(state.finish(
                 finishReason = finishReason,
@@ -274,6 +271,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         private val interruptedTextIds = mutableSetOf<String>()
         private val openReasoningIds = linkedSetOf<String>()
         private val openImageIds = linkedSetOf<String>()
+        private val finishedImageIds = mutableSetOf<String>()
         private val openToolIds = linkedSetOf<String>()
         private val openServerToolIds = linkedSetOf<String>()
         private val knownServerToolIds = mutableSetOf<String>()
@@ -331,12 +329,33 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             return startReasoning(id, metadata, ReasoningType.REASONING_TEXT) + endReasoning(id, metadata)
         }
 
-        fun startImage(id: String) = if (openImageIds.add(id)) {
-            interruptTexts()
-            listOf(StreamChunk.ImageStart(id))
-        } else {
-            emptyList()
+        fun imageSnapshot(id: String, data: String, item: JsonObject): List<StreamChunk> = buildList {
+            if (id in finishedImageIds) return@buildList
+            addAll(startServerTool(id, "image_generation"))
+            if (openImageIds.add(id)) {
+                interruptTexts()
+                add(StreamChunk.ImageStart(id, item.imageMimeType()))
+            }
+            add(StreamChunk.ImageSnapshot(id, data))
         }
+
+        fun finishImage(id: String, item: JsonObject): List<StreamChunk> = buildList {
+            if (id in finishedImageIds) return@buildList
+            val tool = item.imageTool()
+            val result = item.imageResult()
+            if (result != null) {
+                addAll(imageSnapshot(id, result, item))
+            } else {
+                addAll(startServerTool(id, "image_generation"))
+            }
+            // done 不带 result 时保留预览的索引，终态 output 仍可能补齐原图。
+            if (result != null || tool.status == ServerToolStatus.FAILED) {
+                addAll(endImage(id))
+                finishedImageIds.add(id)
+            }
+            addAll(endServerTool(id, input = tool.input, status = tool.status, metadata = tool.metadata))
+        }
+
         fun endImage(id: String) = if (openImageIds.remove(id)) listOf(StreamChunk.ImageEnd(id)) else emptyList()
         fun startTool(id: String, name: String, initialInput: String): List<StreamChunk> = buildList {
             if (openToolIds.add(id)) {

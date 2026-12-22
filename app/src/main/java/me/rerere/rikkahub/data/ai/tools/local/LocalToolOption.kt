@@ -79,4 +79,8 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("file_search")
     data object FileSearch : LocalToolOption()
+
+    @Serializable
+    @SerialName("image_generation")
+    data object ImageGeneration : LocalToolOption()
 }
