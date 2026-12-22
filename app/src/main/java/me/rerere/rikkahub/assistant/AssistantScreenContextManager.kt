@@ -70,23 +70,26 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
 internal class AccessibleScreen(
     val pixels: suspend () -> ByteArray,
     val text: suspend () -> String,
-    val acquireActingLease: () -> AutoCloseable = { AutoCloseable {} },
 )
 
 /** One instance per assistant wake. Call clear on dismissal to drop any unsubmitted image. */
 class AssistantScreenContextManager internal constructor(
     private val store: ScreenStore,
+    private val acquireActingLease: () -> AutoCloseable = { AutoCloseable {} },
     private val accessible: () -> AccessibleScreen?,
 ) {
-    constructor(phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(ScreenStore(filesManager), {
-        phoneUseManager.controller.value?.let { controller ->
-            AccessibleScreen(
-                pixels = { controller.screenshot(maxSide = 1600) },
-                text = { controller.captureScreen().assistantText() },
-                acquireActingLease = phoneUseManager::acquireActingLease,
-            )
-        }
-    })
+    constructor(phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(
+        ScreenStore(filesManager),
+        phoneUseManager::acquireActingLease,
+        accessible = {
+            phoneUseManager.controller.value?.let { controller ->
+                AccessibleScreen(
+                    pixels = { controller.screenshot(maxSide = 1600) },
+                    text = { controller.captureScreen().assistantText() },
+                )
+            }
+        },
+    )
 
     private val attachment = MutableStateFlow<AttachedScreenSnapshot?>(null)
     val attachedScreen = attachment.asStateFlow()
@@ -145,7 +148,7 @@ class AssistantScreenContextManager internal constructor(
             if (request != revision) return status.value
             val screen = accessible() ?: return finish(ScreenCaptureStatus.NO_PERMISSION)
             val bytes = try {
-                screen.acquireActingLease().use {
+                acquireActingLease().use {
                     hideOverlayDuringCapture {
                         delay(60)
                         if (request == revision) screen.pixels() else null
@@ -191,9 +194,15 @@ class AssistantScreenContextManager internal constructor(
     }
 
     /** Preview remains owned here until enqueue returns a handle. */
-    suspend fun providePayloadForTurn(share: AssistantScreenShareController? = null): AssistantScreenPayload? {
+    suspend fun providePayloadForTurn(
+        share: AssistantScreenShareController?,
+        hideOverlayDuringCapture: HideAssistantOverlay,
+    ): AssistantScreenPayload? {
         check(status.value == ScreenCaptureStatus.ATTACHED || status.value == ScreenCaptureStatus.IDLE)
-        val single = attachment.value ?: return share?.providePayloadForTurn()
+        val single = attachment.value ?: return share?.providePayloadForTurn { capture ->
+            // FloatingX can be present even with no accessibility service connected.
+            acquireActingLease().use { hideOverlayDuringCapture(capture) }
+        }
         return AssistantScreenPayload(single.payload.part, commit = { consumeAttachment(single) })
     }
 

@@ -340,7 +340,12 @@ class CompanionDanmakuService : Service() {
             displayListenerRegistered = true
             running = true
             assistantSharing = true
-            shareSession = owner.beginSession { if (projection === current) stopSelfCleanly() }
+            val token = sessionToken
+            shareSession = owner.beginSession(
+                drain = { synchronized(captureLock) { imageReader?.acquireLatestImage()?.close() } },
+                readFrame = { readAssistantFrame(token) },
+                release = { if (projection === current) stopSelfCleanly() },
+            )
             startCaptureLoop(shareSession)
         } catch (e: Exception) {
             Log.w(TAG, "Assistant projection failed", e)
@@ -547,36 +552,42 @@ class CompanionDanmakuService : Service() {
                 val powerManager = getSystemService(PowerManager::class.java)
                 if (!powerManager.isInteractive) continue
 
-                // 图像读取与拷贝都放在锁内，避免旋转 resize 时旧 ImageReader 在 Image 尚未关闭时被关掉
-                val frame = synchronized(captureLock) {
-                    val reader = imageReader ?: return@synchronized null
-                    val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                        ?: return@synchronized null
-                    try {
-                        runCatching { imageToBitmap(image) }
-                            .onFailure { Log.w(TAG, "image convert failed", it) }
-                            .getOrNull()
-                    } finally {
-                        runCatching { image.close() }
-                    }
-                } ?: continue
                 try {
                     if (share != null) {
-                        frame.assistantJpeg()?.let(share::publish)
+                        share.sample()
                         continue
                     }
-                    // MOD r18.1: 全屏采集下自身弹幕会进画面，送 OCR/视觉模型前按弹幕层坐标抹掉
-                    maskOwnDanmaku(frame)
-                    processFrame(frame, token)
+                    val frame = readLatestBitmap(token) ?: continue
+                    try {
+                        // MOD r18.1: 全屏采集下自身弹幕会进画面，送 OCR/视觉模型前按弹幕层坐标抹掉
+                        maskOwnDanmaku(frame)
+                        processFrame(frame, token)
+                    } finally {
+                        if (!frame.isRecycled) frame.recycle()
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "process frame failed", e)
-                } finally {
-                    if (!frame.isRecycled) frame.recycle()
                 }
             }
         }
+    }
+
+    private fun readAssistantFrame(token: Int): ByteArray? {
+        val frame = readLatestBitmap(token) ?: return null
+        return try {
+            frame.assistantJpeg()
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    // Keep the Image under the resize/teardown lock, but never suspend or encode under it.
+    private fun readLatestBitmap(token: Int): Bitmap? = synchronized(captureLock) {
+        if (!running || token != sessionToken) return@synchronized null
+        // No image is held between reads, so maxImages=2 lets acquireLatestImage drop stale frames.
+        imageReader?.acquireLatestImage()?.use { imageToBitmap(it) }
     }
 
     private fun imageToBitmap(image: Image): Bitmap? {

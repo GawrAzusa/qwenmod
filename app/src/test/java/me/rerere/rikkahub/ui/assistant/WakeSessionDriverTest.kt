@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.assistant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -91,7 +92,7 @@ class WakeSessionDriverTest {
                 byteArrayOf(2)
             }, { "" })
         }
-        val share = AssistantScreenShareController(store) { consent = it }
+        val share = AssistantScreenShareController(store, Dispatchers.Unconfined) { consent = it }
         val driver: GeminiAssistantSessionDriver = WakeSessionDriver(
             scope, MutableStateFlow(AssistantScreenSnapshot()),
             hideOverlay = { capture ->
@@ -663,25 +664,39 @@ class WakeSessionDriverTest {
         assertEquals(1, rig.disposed)
 
         driver.setSharing(true)
-        val session = checkNotNull(AssistantShareConsent.take(rig.consent)).beginSession { rig.released = true }
+        var cleanFrame = 3
+        val session = checkNotNull(AssistantShareConsent.take(rig.consent)).beginSession(
+            readFrame = {
+                check(rig.hidden)
+                byteArrayOf(cleanFrame.toByte())
+            },
+            release = { rig.released = true },
+        )
         runCurrent()
         assertTrue(driver.state.value.isSharing)
         var accepted = false
         driver.send("文字") { accepted = true }
         runCurrent()
         assertFalse(accepted)
-        session.publish(byteArrayOf(3))
+        session.publish(byteArrayOf(8))
         runCurrent()
+        assertTrue(rig.hidden)
+        advanceTimeBy(41)
+        assertFalse(rig.hidden)
         assertTrue(accepted)
         assertEquals(listOf(UIMessagePart.Image("file:///3.jpg"), UIMessagePart.Text("文字")), rig.sent.last())
         driver.listen()
         runCurrent()
-        val latest = byteArrayOf(4)
+        cleanFrame = 4
+        val latest = byteArrayOf(9)
         session.publish(latest)
         driver.setTtsEnabled(true)
         rig.response = "回复"
         rig.finish("再看")
         runCurrent()
+        assertTrue(rig.hidden)
+        advanceTimeBy(41)
+        assertFalse(rig.hidden)
         assertEquals(3, rig.sent.size)
         assertEquals(listOf(UIMessagePart.Image("file:///4.jpg"), UIMessagePart.Text("再看")), rig.sent.last())
         assertEquals(AssistantPhase.SPEAKING, driver.state.value.phase)

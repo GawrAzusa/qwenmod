@@ -105,7 +105,7 @@ internal class WakeSessionDriver(
             }
             check(ready == true) { frameTimeoutMessage }
         }
-        screenManager.providePayloadForTurn(shareController)
+        screenManager.providePayloadForTurn(shareController, hideOverlay)
     }
 
     init {
