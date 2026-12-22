@@ -42,6 +42,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -72,6 +73,9 @@ import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.ui.components.richtext.MaterialMarkdown
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
+
+internal val GeminiAssistantUiState.voiceReplyLabel: String
+    get() = if (ttsEnabled) "语音回复：开" else "语音回复：关"
 
 @Composable
 internal fun GeminiAssistantOverlay(
@@ -139,8 +143,8 @@ internal fun GeminiAssistantOverlay(
         val radius = if (pill) 30.dp else 32.dp
         val bloom = entrance.value
         val lift = ((1f - bloom) * (panelSize.height + bars.getBottom(density) + margin)).toInt()
-        Box(
-            Modifier.absoluteOffset { current + IntOffset(0, lift) }
+        Surface(
+            modifier = Modifier.absoluteOffset { current + IntOffset(0, lift) }
                 .width(with(density) { space.surfaceWidth(panel.mode, this.density).toDp() })
                 .heightIn(max = with(density) { space.height.toDp() })
                 .onSizeChanged { panelSize = it }
@@ -149,14 +153,18 @@ internal fun GeminiAssistantOverlay(
                     val r = touchableBounds(coordinates.boundsInWindow(), false)
                     onTouchableBoundsChanged(Rect(r.left, r.top, r.right, r.bottom))
                 }
-                .geminiGlow(radius, state)
-                .clip(RoundedCornerShape(radius))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                .animateContentSize(spring(dampingRatio = 0.8f, stiffness = 420f)),
+                .geminiGlow(radius, state),
+            shape = RoundedCornerShape(radius),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 4.dp,
+            shadowElevation = 8.dp,
         ) {
+            // animateContentSize clips its child. Keep that clip inside the shadow and glow.
+            val contentSize = Modifier.animateContentSize(spring(dampingRatio = 0.8f, stiffness = 420f))
             if (pill) {
                 Row(
-                    drag.fillMaxWidth().clickable { panel = panel.restore() }.padding(horizontal = 18.dp).height(52.dp),
+                    contentSize.then(drag).fillMaxWidth().clickable { panel = panel.restore() }.padding(horizontal = 18.dp).height(52.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -164,9 +172,12 @@ internal fun GeminiAssistantOverlay(
                     ActivityIndicator(state)
                 }
             } else {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 10.dp)) {
+                Column(contentSize.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 10.dp)) {
                     Box(drag.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(40.dp, 5.dp).background(MaterialTheme.colorScheme.outlineVariant, CircleShape))
+                        Box(
+                            Modifier.size(40.dp, 5.dp)
+                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f), CircleShape),
+                        )
                     }
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -183,7 +194,9 @@ internal fun GeminiAssistantOverlay(
                                 ActivityIndicator(state)
                             }
                             TextButton(onClick = { keyboard?.hide(); panel = panel.minimize() }) { Text("收起") }
-                            IconButton(onClick = onClose) { Icon(HugeIcons.Cancel01, "关闭") }
+                            IconButton(onClick = onClose) {
+                                Icon(HugeIcons.Cancel01, "关闭", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                         (state.error ?: ttsError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (driver == null) {
@@ -198,29 +211,53 @@ internal fun GeminiAssistantOverlay(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                val actionSize = Modifier.height(36.dp)
+                                val actionPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                                 FilterChip(
+                                    modifier = actionSize,
+                                    shape = CircleShape,
                                     selected = state.ttsEnabled,
                                     onClick = {
                                         tts.stop()
                                         driver.setTtsEnabled(!state.ttsEnabled)
                                     },
-                                    label = { Text(if (state.ttsEnabled) "语音回复开" else "语音回复关") },
+                                    label = { Text(state.voiceReplyLabel) },
                                 )
-                                FilledTonalButton(onClick = {
-                                    panel = panel.expand()
-                                    driver.captureScreen(false)
-                                }, enabled = !state.sending) { Text("看屏幕") }
-                                FilledTonalButton(onClick = {
-                                    panel = panel.expand()
-                                    driver.setSharing(!state.isSharing)
-                                }) { Text(if (state.isSharing) "停止共享" else "共享屏幕") }
-                                FilledTonalButton(onClick = {
-                                    if (panel.keyboard) keyboard?.hide() else driver.cancelListening()
-                                    panel = panel.toggleKeyboard()
-                                }) { Text(if (panel.keyboard) "收键盘" else "键盘") }
+                                FilledTonalButton(
+                                    modifier = actionSize,
+                                    shape = CircleShape,
+                                    contentPadding = actionPadding,
+                                    onClick = {
+                                        panel = panel.expand()
+                                        driver.captureScreen(false)
+                                    },
+                                    enabled = !state.sending,
+                                ) { Text("看屏幕") }
+                                FilledTonalButton(
+                                    modifier = actionSize,
+                                    shape = CircleShape,
+                                    contentPadding = actionPadding,
+                                    onClick = {
+                                        panel = panel.expand()
+                                        driver.setSharing(!state.isSharing)
+                                    },
+                                ) { Text(if (state.isSharing) "停止共享" else "共享屏幕") }
+                                FilledTonalButton(
+                                    modifier = actionSize,
+                                    shape = CircleShape,
+                                    contentPadding = actionPadding,
+                                    onClick = {
+                                        if (panel.keyboard) keyboard?.hide() else driver.cancelListening()
+                                        panel = panel.toggleKeyboard()
+                                    },
+                                ) { Text(if (panel.keyboard) "收键盘" else "键盘") }
                             }
                             if (expanded) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     TextButton(onClick = {
                                         tts.stop()
                                         keyboard?.hide()
@@ -228,33 +265,57 @@ internal fun GeminiAssistantOverlay(
                                         driver.listen()
                                     }) {
                                         Icon(HugeIcons.Mic01, null, Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
                                         val listening = state.voicePhase == AssistantVoicePhase.LISTENING
-                                        Text(stringResource(if (listening) R.string.assistant_wake_finish_speech else R.string.assistant_wake_listen))
+                                        val label = when {
+                                            !listening -> stringResource(R.string.assistant_wake_listen)
+                                            LocalConfiguration.current.locales[0].language == "zh" -> "说完发送"
+                                            else -> stringResource(R.string.assistant_wake_finish_speech)
+                                        }
+                                        Text(label)
                                     }
                                     val body = state.reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
                                     val playing = speaking || state.phase == AssistantPhase.SPEAKING
-                                    IconButton(
-                                        onClick = {
-                                            when {
-                                                speaking -> tts.stop()
-                                                playing -> driver.stopGeneration()
-                                                else -> {
-                                                    driver.cancelListening()
-                                                    tts.speak(body)
-                                                }
-                                            }
-                                        },
-                                        enabled = playing || (!state.generating && state.error == null && body.isNotBlank()),
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh, if (playing) "停止朗读" else "朗读")
-                                    }
-                                    if (state.voicePhase == AssistantVoicePhase.THINKING_STREAMING) {
-                                        TextButton(onClick = driver::stopGeneration) {
-                                            Text(if (state.awaitingToolApproval) "取消本轮" else "停止生成")
+                                        if (state.voicePhase == AssistantVoicePhase.THINKING_STREAMING) {
+                                            TextButton(onClick = driver::stopGeneration) {
+                                                Text(if (state.awaitingToolApproval) "取消本轮" else "停止生成")
+                                            }
                                         }
-                                    }
-                                    if (state.voicePhase == AssistantVoicePhase.ERROR) {
-                                        TextButton(onClick = driver::listen) { Text("重新提问") }
+                                        if (state.voicePhase == AssistantVoicePhase.ERROR) {
+                                            TextButton(onClick = driver::listen) { Text("重新提问") }
+                                        }
+                                        TextButton(onClick = onOpenChat) {
+                                            Text(stringResource(R.string.floating_chat_open_conversation))
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                when {
+                                                    speaking -> tts.stop()
+                                                    playing -> driver.stopGeneration()
+                                                    else -> {
+                                                        driver.cancelListening()
+                                                        tts.speak(body)
+                                                    }
+                                                }
+                                            },
+                                            colors = IconButtonDefaults.iconButtonColors(
+                                                contentColor = if (playing) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                            ),
+                                            enabled = playing || (!state.generating && state.error == null && body.isNotBlank()),
+                                        ) {
+                                            Icon(
+                                                if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
+                                                if (playing) "停止朗读" else "朗读",
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -350,7 +411,12 @@ private fun TextInput(text: String, change: (String) -> Unit, state: GeminiAssis
 private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantSessionDriver, onOpenChat: () -> Unit) {
     val context = LocalContext.current
     if (state.isSharing) {
-        Surface(onClick = { driver.setSharing(false) }, shape = CircleShape, color = MaterialTheme.colorScheme.tertiaryContainer) {
+        Surface(
+            onClick = { driver.setSharing(false) },
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        ) {
             Text("正在共享屏幕 · 点击停止", Modifier.padding(12.dp))
         }
     }
@@ -375,7 +441,11 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
     }
     AnimatedContent(targetState = state.attachedScreen, label = "screenshot") { attachment ->
         if (attachment != null) {
-            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ) {
                 Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (attachment.isTextFallback) {
                         Text(stringResource(R.string.assistant_wake_screen_text), Modifier.weight(1f))
@@ -395,12 +465,17 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
         if (state.generating) scroll.scrollTo(scroll.maxValue)
     }
     Column(
-        Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(scroll).padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(scroll).padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (state.transcript.isNotBlank()) {
-            Surface(Modifier.align(Alignment.End), RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                Text(state.transcript, Modifier.padding(12.dp))
+            Surface(
+                modifier = Modifier.align(Alignment.End),
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ) {
+                Text(state.transcript, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
             }
         }
         state.reply.forEach { part ->
