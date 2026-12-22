@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.common.http.addCheckedHeader
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -65,10 +66,12 @@ suspend fun QuickJs.injectFetch(httpClient: OkHttpClient) {
 
         val parsedHeaders = if (!headersJson.isNullOrBlank() && headersJson != "null") {
             json.parseToJsonElement(headersJson).jsonObject
-        } else null
+        } else {
+            null
+        }
 
         parsedHeaders?.entries?.forEach { (key, value) ->
-            requestBuilder.addHeader(key, value.jsonPrimitive.content)
+            requestBuilder.addCheckedHeader(key, value.jsonPrimitive.content)
         }
 
         val contentType = try {

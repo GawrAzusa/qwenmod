@@ -17,6 +17,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.util.json
+import me.rerere.common.http.CredentialRedactor
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.TimeMark
@@ -338,7 +339,8 @@ internal class AgentLoop(
         // 取消必须向上传播，否则停止生成会被误报为工具执行错误
         throw e
     } catch (e: Throwable) {
-        errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
+        // 工具结果会发给模型并存进会话，异常里 URL 带的 key、OkHttp 报出的非法头值都要先遮掉
+        errorOutput(CredentialRedactor.redactText("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}"))
     }
 
     private fun findTool(name: String) = request.tools.find { it.name == name }

@@ -7,6 +7,7 @@ import android.util.Log
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
 import me.rerere.rikkahub.data.ai.tools.local.ReminderPreset
@@ -118,14 +119,16 @@ object ReminderWake {
                     text = text,
                     metadata = if (entry.preset == ReminderPreset.MORNING_BRIEF) {
                         buildJsonObject { put("morning_brief", "true") }
-                    } else null,
+                    } else {
+                        null
+                    },
                 ),
                 // MOD r12: 会话收件箱暂停时（上次生成出错或被停止）也要按时发出提醒
                 wakeWhenPaused = true,
             )
             Log.i(TAG, "wake posted for alarm #${entry.id} -> conversation $conversationId")
         } catch (e: Exception) {
-            Log.e(TAG, "wake failed for alarm #${entry.id}", e)
+            RedactedLog.e(TAG, "wake failed for alarm #${entry.id}", e)
         }
         // MOD r14: 早安简报到点后顺便排期当天 23:30 的催睡检查（每天只此一次，不轮询）
         if (entry.preset == ReminderPreset.MORNING_BRIEF) {
@@ -155,10 +158,16 @@ object ReminderWake {
             appendLine("现在是 $timeText。这不是用户发来的新消息，而是你之前和用户约定好的每日早安简报到点了。")
             appendLine()
             appendLine("请按下面步骤做，然后用你平时的人格（保持你设定里的说话方式）直接给用户发一条早安简报：")
-            appendLine("1. 如果 weather 工具在你的可用工具列表里，就调用它查询今天的天气。简报里需要包含：现在温度与体感、全天最高/最低温度、降水概率、风力、紫外线、日出和日落时间、今天天气概况。$cityHint 如果 weather 工具不可用、被关闭或调用报错，绝对不要猜测或编造天气数据，直接在简报里如实说这次没查到天气（并提醒用户可在「助手 → 本地工具 → 天气」里开启工具、填写默认城市）。")
-            appendLine("2. 如果 calendar_query 工具可用，就调用它查今天的日程（range=today）；有安排就顺带简短提一句，没有就不用提。如果 calendar_query 不可用或返回 NO_PERMISSION，就跳过日程部分，绝对不要编造日程。")
+            appendLine(
+                "1. 如果 weather 工具在你的可用工具列表里，就调用它查询今天的天气。简报里需要包含：现在温度与体感、全天最高/最低温度、降水概率、风力、紫外线、日出和日落时间、今天天气概况。$cityHint 如果 weather 工具不可用、被关闭或调用报错，绝对不要猜测或编造天气数据，直接在简报里如实说这次没查到天气（并提醒用户可在「助手 → 本地工具 → 天气」里开启工具、填写默认城市）。"
+            )
+            appendLine(
+                "2. 如果 calendar_query 工具可用，就调用它查今天的日程（range=today）；有安排就顺带简短提一句，没有就不用提。如果 calendar_query 不可用或返回 NO_PERMISSION，就跳过日程部分，绝对不要编造日程。"
+            )
             appendLine("3. 简报最后问一句用户有没有起床。")
-            appendLine("4. 这条早安简报会在你写完后由系统用选定的 TTS 音色合成语音，附在同一条消息里。所以正文要像当面说话：口语化、自然、别用 Markdown 列表或长段落，控制在 250 字以内；不要把思考过程或这段说明说出来。")
+            appendLine(
+                "4. 这条早安简报会在你写完后由系统用选定的 TTS 音色合成语音，附在同一条消息里。所以正文要像当面说话：口语化、自然、别用 Markdown 列表或长段落，控制在 250 字以内；不要把思考过程或这段说明说出来。"
+            )
             appendLine()
             append("不要复述这段说明，也不要重新设置提醒。")
         }

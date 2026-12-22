@@ -8,7 +8,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
-import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +30,8 @@ import me.rerere.asr.ASRStatus
 import me.rerere.asr.appendAmplitude
 import me.rerere.asr.calculateRmsAmplitude
 import me.rerere.asr.pcm16ToWav
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -124,8 +125,10 @@ class DeepSeekASRController(
                 flushJob?.join()
                 flushSegment()
                 _state.update { it.copy(status = ASRStatus.Idle) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Final flush failed", e)
+                RedactedLog.e(TAG, "Final flush failed", e)
                 setError(e.message ?: "DeepSeek ASR request failed")
             }
         }
@@ -184,7 +187,7 @@ class DeepSeekASRController(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                Log.e(TAG, "Audio recording failed", e)
+                RedactedLog.e(TAG, "Audio recording failed", e)
                 setError(e.message ?: "Audio recording failed")
             } finally {
                 runCatching { recorder.stop() }
@@ -199,7 +202,8 @@ class DeepSeekASRController(
         flushJob = scope.launch(Dispatchers.IO) {
             runCatching { flushSegment() }
                 .onFailure { e ->
-                    Log.e(TAG, "Segment flush failed", e)
+                    if (e is CancellationException) throw e
+                    RedactedLog.e(TAG, "Segment flush failed", e)
                     // 录音仍在继续, 只提示错误, 不切换状态
                     _state.update { it.copy(errorMessage = e.message ?: "DeepSeek ASR request failed") }
                 }
@@ -231,7 +235,7 @@ class DeepSeekASRController(
             .build()
 
         val text = withContext(Dispatchers.IO) {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).awaitUse { resp ->
                 val respBody = resp.body.string()
                 if (!resp.isSuccessful) {
                     throw IOException("DeepSeek ASR HTTP ${resp.code}: $respBody")

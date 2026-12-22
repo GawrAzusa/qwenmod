@@ -81,9 +81,7 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
                     mimeType = mimeType
                 )
             } else if (withPrefix) {
-                val mimeType = this.url.substringAfter("data:", "")
-                    .substringBefore(',').substringBefore(';').trim().lowercase().ifBlank { "image/png" }
-                EncodedImage(base64 = this.url, mimeType = mimeType)
+                EncodedImage(base64 = this.url, mimeType = imageMimeTypeOfDataUrl(this.url) ?: "image/png")
             } else {
                 throw IllegalArgumentException("Unsupported data URL: expected base64 image data URL")
             }
@@ -99,6 +97,30 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
 
 internal fun UIMessagePart.Image.isRemoteImageUrl(): Boolean =
     url.startsWith("http://") || url.startsWith("https://")
+
+/**
+ * 附件编码失败（文件已删除、data URI 不是 base64 图片等）时代替它发给模型的文字
+ *
+ * 不能发空文本块（Claude 直接 400），也不能整块丢掉（消息可能因此为空，模型也不知道这里少了附件），
+ * 否则历史里一个坏附件会让这个会话之后每轮都失败
+ */
+internal fun mediaEncodeFailedText(media: String): String = "Error: Failed to encode $media to base64"
+
+// MIME 类型写在 data: 地址开头，再往后是整张图片的数据
+private const val DATA_URL_HEADER_MAX_LENGTH = 128
+private val ImageMimeTypeRegex = Regex("image/[a-z0-9][a-z0-9.+-]*")
+
+/**
+ * data: 地址声明的图片 MIME 类型，不是 `image/xxx` 形式时为 null。
+ * 只看开头一小段：后面是整张图片的数据，不能为了取类型复制一份，也不能把它当成类型
+ */
+fun imageMimeTypeOfDataUrl(url: String): String? {
+    if (!url.startsWith("data:", ignoreCase = true)) return null
+    val header = url.substring("data:".length, minOf(url.length, "data:".length + DATA_URL_HEADER_MAX_LENGTH))
+    val end = header.indexOfFirst { it == ',' || it == ';' }
+    if (end == -1) return null
+    return header.substring(0, end).trim().lowercase().takeIf { ImageMimeTypeRegex.matches(it) }
+}
 
 internal fun guessRemoteImageMimeType(url: String): String {
     val path = url.substringBefore('?').substringBefore('#').lowercase()

@@ -1,7 +1,6 @@
 package me.rerere.ai.provider.providers.claude
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -67,11 +66,15 @@ import me.rerere.ai.util.isRemoteImageUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.mediaEncodeFailedText
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.addCheckedHeader
+import me.rerere.common.http.awaitUse
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
+import me.rerere.common.http.toRedactedLogString
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -246,29 +249,30 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             val request = Request.Builder()
                 .url("${providerSetting.baseUrl}/models")
                 .headers(providerSetting.mergeCustomHeaders())
-                .addHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
+                .addCheckedHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
                 .addHeader("anthropic-version", ANTHROPIC_VERSION)
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                error("Failed to get models: ${response.code} ${response.body?.string()}")
-            }
+            client.newCall(request).awaitUse { response ->
+                if (!response.isSuccessful) {
+                    error("Failed to get models: ${response.code} ${response.body?.string()}")
+                }
 
-            val bodyStr = response.body?.string() ?: ""
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-            val data = bodyJson["data"]?.jsonArray ?: return@withContext emptyList()
+                val bodyStr = response.body?.string() ?: ""
+                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                val data = bodyJson["data"]?.jsonArray ?: return@withContext emptyList()
 
-            data.mapNotNull { modelJson ->
-                val modelObj = modelJson.jsonObject
-                val id = modelObj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val displayName = modelObj["display_name"]?.jsonPrimitive?.contentOrNull ?: id
+                data.mapNotNull { modelJson ->
+                    val modelObj = modelJson.jsonObject
+                    val id = modelObj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val displayName = modelObj["display_name"]?.jsonPrimitive?.contentOrNull ?: id
 
-                Model(
-                    modelId = id,
-                    displayName = displayName,
-                )
+                    Model(
+                        modelId = id,
+                        displayName = displayName,
+                    )
+                }
             }
         }
 
@@ -299,7 +303,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
+            .addCheckedHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
@@ -307,28 +311,29 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
         logRequestBody(TAG, "generateText") { json.encodeToString(requestBody) }
 
-        val response = client.newCall(request).await()
-        if (!response.isSuccessful) {
-            throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+        client.newCall(request).awaitUse { response ->
+            if (!response.isSuccessful) {
+                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+            }
+
+            val bodyStr = response.body?.string() ?: ""
+            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+            // 从 JsonObject 中提取必要的信息
+            val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+            val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+            val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
+            val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+            val usage = parseTokenUsage(bodyJson)
+
+            return TextGenerationResult(
+                id = id,
+                model = model,
+                message = parseMessage(content),
+                finishReason = stopReason,
+                usage = usage
+            )
         }
-
-        val bodyStr = response.body?.string() ?: ""
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-        // 从 JsonObject 中提取必要的信息
-        val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
-        val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-        val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
-        val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-        val usage = parseTokenUsage(bodyJson)
-
-        return TextGenerationResult(
-            id = id,
-            model = model,
-            message = parseMessage(content),
-            finishReason = stopReason,
-            usage = usage
-        )
     }
 
     override suspend fun streamText(
@@ -349,7 +354,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
+            .addCheckedHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .addHeader("Content-Type", "application/json")
             .configureReferHeaders(providerSetting.baseUrl)
@@ -368,7 +373,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
                 trySend(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    RedactedLog.w(TAG, "onEvent: chunk dropped (${e?.message})")
                 }
             }
         }
@@ -391,10 +396,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                t?.printStackTrace()
                 val exception = parseStreamFailure(t, response)
 
-                Log.e(TAG, "onFailure: $exception / $response")
+                RedactedLog.e(TAG, "onFailure: $exception / ${response?.toRedactedLogString()}", t)
                 close(exception)
             }
 
@@ -407,7 +411,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         val eventSource = client.newEventSource(request, listener)
 
         awaitClose {
-            Log.d(TAG, "Closing eventSource")
+            RedactedLog.d(TAG, "Closing eventSource")
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
@@ -742,18 +746,20 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                         put("url", url)
                     })
                 }
-            } else buildJsonObject {
-                encodeBase64(withPrefix = false).onSuccess { encoded ->
-                    put("type", "image")
-                    put("source", buildJsonObject {
-                        put("type", "base64")
-                        put("media_type", encoded.mimeType)
-                        put("data", encoded.base64)
-                    })
-                }.onFailure {
-                    Log.w(TAG, "encode image failed: $url", it)
-                    put("type", "text")
-                    put("text", "")
+            } else {
+                buildJsonObject {
+                    encodeBase64(withPrefix = false).onSuccess { encoded ->
+                        put("type", "image")
+                        put("source", buildJsonObject {
+                            put("type", "base64")
+                            put("media_type", encoded.mimeType)
+                            put("data", encoded.base64)
+                        })
+                    }.onFailure {
+                        RedactedLog.w(TAG, "encode image failed", it)
+                        put("type", "text")
+                        put("text", mediaEncodeFailedText("image"))
+                    }
                 }
             }
         }

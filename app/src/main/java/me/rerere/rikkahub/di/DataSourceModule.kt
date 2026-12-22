@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.common.http.AcceptLanguageBuilder
+import me.rerere.common.http.CredentialRedactingLogger
 import me.rerere.mediagen.provider.MediaGenerationManager
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.BuildConfig
@@ -233,8 +234,8 @@ val dataSourceModule = module {
             }
             .addNetworkInterceptor(RequestLoggingInterceptor())
             .addInterceptor(AIRequestInterceptor())
-            .addInterceptor(HttpLoggingInterceptor().apply {
-                redactHeader("Proxy-Authorization")
+            // 发布版也保留头部日志便于排查，凭证在输出前脱敏
+            .addInterceptor(HttpLoggingInterceptor(CredentialRedactingLogger()).apply {
                 level = HttpLoggingInterceptor.Level.HEADERS
             })
             .build()

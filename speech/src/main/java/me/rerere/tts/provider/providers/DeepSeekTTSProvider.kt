@@ -1,13 +1,14 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
 import me.rerere.tts.model.TTSRequest
@@ -49,7 +50,7 @@ class DeepSeekTTSProvider : TTSProvider<TTSProviderSetting.DeepSeek> {
             put("format", "pcm")
         }
 
-        Log.i(TAG, "generateSpeech: voice=${providerSetting.voiceId} length=${request.text.length}")
+        RedactedLog.i(TAG, "generateSpeech: voice=${providerSetting.voiceId} length=${request.text.length}")
 
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl.trimEnd('/')}/v1/tools/tts")
@@ -57,7 +58,7 @@ class DeepSeekTTSProvider : TTSProvider<TTSProviderSetting.DeepSeek> {
             .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val audioBytes = httpClient.newCall(httpRequest).execute().use { response ->
+        val audioBytes = httpClient.newCall(httpRequest).awaitUse { response ->
             if (!response.isSuccessful) {
                 val errorBody = runCatching { response.body.string() }.getOrNull().orEmpty()
                 throw TTSProviderException(

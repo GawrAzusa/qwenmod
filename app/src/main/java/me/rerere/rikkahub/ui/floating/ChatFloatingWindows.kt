@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.http.CredentialRedactor
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.data.model.Conversation
@@ -96,7 +97,7 @@ class ChatFloatingWindows(
             try {
                 context.startActivity(intent)
             } catch (e: ActivityNotFoundException) {
-                Log.w(TAG, "openUri: no activity for $uri", e)
+                Log.w(TAG, "openUri: no activity for ${CredentialRedactor.redactUrl(uri)}", e)
             }
         }
     }

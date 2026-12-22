@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.registry.ModelsDevCatalog
+import me.rerere.common.android.RedactedLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -37,7 +38,7 @@ class ModelsDevUpdater(
         val hasCache = loadLocal()
         if (System.currentTimeMillis() - etagFile.lastModified() >= REFRESH_INTERVAL.inWholeMilliseconds) {
             runCatching { refresh(useEtag = hasCache) }
-                .onFailure { Log.w(TAG, "refresh failed", it) }
+                .onFailure { RedactedLog.w(TAG, "refresh failed", it) }
         }
     }
 

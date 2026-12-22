@@ -17,8 +17,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import me.rerere.ui.toast.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
@@ -32,6 +33,9 @@ import me.rerere.rikkahub.ui.pages.backup.components.BackupFilesSheet
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupLayout
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupStatus
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
+import me.rerere.ui.toast.ToastType
+
+private const val TAG = "WebDavTab"
 
 @Composable
 fun WebDavTab(
@@ -63,7 +67,8 @@ fun WebDavTab(
                         type = ToastType.Success
                     )
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    if (e is CancellationException) throw e
+                    RedactedLog.w(TAG, "WebDAV connection test failed", e)
                     toaster.show(
                         context.getString(
                             R.string.backup_page_connection_failed,
@@ -85,7 +90,8 @@ fun WebDavTab(
                         type = ToastType.Success
                     )
                 }.onFailure {
-                    it.printStackTrace()
+                    if (it is CancellationException) throw it
+                    RedactedLog.w(TAG, "WebDAV backup failed", it)
                     toaster.show(
                         it.message ?: context.getString(R.string.backup_page_unknown_error),
                         type = ToastType.Error
@@ -190,7 +196,8 @@ fun WebDavTab(
                         )
                         vm.loadBackupFileItems()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        if (err is CancellationException) throw err
+                        RedactedLog.w(TAG, "Delete WebDAV backup failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_delete_failed,
@@ -213,7 +220,8 @@ fun WebDavTab(
                         showBackupFiles = false
                         onShowRestartDialog()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        if (err is CancellationException) throw err
+                        RedactedLog.w(TAG, "Restore WebDAV backup failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_restore_failed,

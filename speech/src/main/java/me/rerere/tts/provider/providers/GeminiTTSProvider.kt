@@ -2,11 +2,13 @@ package me.rerere.tts.provider.providers
 
 import android.content.Context
 import android.util.Base64
-import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.addCheckedHeader
+import me.rerere.common.http.awaitUse
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
 import me.rerere.tts.model.TTSRequest
@@ -85,28 +87,27 @@ class GeminiTTSProvider : TTSProvider<TTSProviderSetting.Gemini> {
             put("model", providerSetting.model)
         }
 
-        Log.i(TAG, "generateSpeech: $requestBody")
+        RedactedLog.i(TAG, "generateSpeech: $requestBody")
 
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl}/models/${providerSetting.model}:generateContent")
-            .addHeader("x-goog-api-key", providerSetting.apiKey)
+            .addCheckedHeader("x-goog-api-key", providerSetting.apiKey)
             .addHeader("Content-Type", "application/json")
             .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val response = httpClient.newCall(httpRequest).execute()
+        val responseJson = httpClient.newCall(httpRequest).awaitUse { response ->
+            if (!response.isSuccessful) {
+                val statusCode = response.code
+                val statusMessage = response.message
+                throw TTSProviderException(
+                    message = "Gemini TTS request failed: $statusCode $statusMessage",
+                    statusCode = statusCode
+                )
+            }
 
-        if (!response.isSuccessful) {
-            val statusCode = response.code
-            val statusMessage = response.message
-            response.close()
-            throw TTSProviderException(
-                message = "Gemini TTS request failed: $statusCode $statusMessage",
-                statusCode = statusCode
-            )
+            response.body.string()
         }
-
-        val responseJson = response.body.string()
         val geminiResponse = json.decodeFromString<GeminiTTSResponse>(responseJson)
 
         if (geminiResponse.candidates.isEmpty() ||

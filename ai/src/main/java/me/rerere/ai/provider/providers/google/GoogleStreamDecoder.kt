@@ -7,7 +7,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
@@ -17,7 +16,6 @@ import me.rerere.ai.ui.ServerToolMetadata
 import me.rerere.ai.ui.ServerToolProtocol
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
-import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
@@ -48,8 +46,12 @@ internal class GoogleStreamDecoder(
             val candidate = jsonData["candidates"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@buildList
             candidate["finishReason"]?.jsonPrimitive?.contentOrNull?.let { finishReason = it }
             val content = candidate["content"]?.jsonObject ?: return@buildList
-            val message = parseMessage(content, candidate["groundingMetadata"] as? JsonObject)
-            addAll(streamState.append(message, responseId))
+            val parts = content["parts"]?.jsonArray?.mapIndexedNotNull { index, part ->
+                parsePart(part.jsonObject, index)
+            }.orEmpty()
+            addAll(streamState.append(parts, responseId))
+            val annotations = parseAnnotations(candidate["groundingMetadata"] as? JsonObject)
+            if (annotations.isNotEmpty()) add(StreamChunk.Annotations(annotations))
         }
         return DecodeResult(chunks)
     }
@@ -62,22 +64,14 @@ internal class GoogleStreamDecoder(
         return streamState.finish(finishReason, responseId, model)
     }
 
-    private fun parseMessage(content: JsonObject, groundingMetadata: JsonObject?): UIMessage = UIMessage(
-        role = MessageRole.ASSISTANT,
-        parts = content["parts"]?.jsonArray?.mapIndexedNotNull { index, part ->
-            parsePart(part.jsonObject, index)
-        }.orEmpty(),
-        annotations = parseAnnotations(groundingMetadata),
-    )
-
-    private fun parsePart(part: JsonObject, index: Int): UIMessagePart? = when {
+    private fun parsePart(part: JsonObject, index: Int): GooglePart? = when {
         part.containsKey("text") -> {
             val text = part["text"]?.jsonPrimitive?.contentOrNull ?: ""
             val metadata = part.toGoogleThoughtMetadata()
             if (part["thought"]?.jsonPrimitive?.booleanOrNull == true) {
-                UIMessagePart.Reasoning(text, Clock.System.now(), null, metadata)
+                UIMessagePart.Reasoning(text, Clock.System.now(), null, metadata).wrap()
             } else {
-                UIMessagePart.Text(text, metadata)
+                UIMessagePart.Text(text, metadata).wrap()
             }
         }
         part.containsKey("functionCall") -> {
@@ -92,7 +86,7 @@ internal class GoogleStreamDecoder(
                 metadata = GoogleThoughtMetadata(
                     thoughtSignature = part["thoughtSignature"]?.jsonPrimitive?.contentOrNull,
                 ).toMetadata(),
-            )
+            ).wrap()
         }
 
         part.containsKey("toolCall") -> {
@@ -108,7 +102,7 @@ internal class GoogleStreamDecoder(
                     call = part,
                     callIndex = index,
                 ).toMetadata(),
-            )
+            ).wrap()
         }
 
         part.containsKey("toolResponse") -> {
@@ -124,23 +118,24 @@ internal class GoogleStreamDecoder(
                     result = part,
                     resultIndex = index,
                 ).toMetadata(),
-            )
+            ).wrap()
         }
         part.containsKey("inlineData") -> {
             val inlineData = part["inlineData"]!!.jsonObject
             val mimeType = inlineData["mimeType"]?.jsonPrimitive?.contentOrNull ?: "image/png"
             require(mimeType.startsWith("image/")) { "Only image mime type is supported" }
             if (part["thought"]?.jsonPrimitive?.booleanOrNull == true) {
-                UIMessagePart.Reasoning("[Draft Image]\n", Clock.System.now(), null)
+                UIMessagePart.Reasoning("[Draft Image]\n", Clock.System.now(), null).wrap()
             } else {
-                UIMessagePart.Image(
-                    url = "data:$mimeType;base64,${inlineData["data"]?.jsonPrimitive?.contentOrNull ?: ""}",
+                GooglePart.InlineImage(
+                    mimeType = mimeType,
+                    data = inlineData["data"]?.jsonPrimitive?.contentOrNull ?: "",
                     metadata = part.toGoogleThoughtMetadata(),
                 )
             }
         }
         // Gemini 可能单独下发只含 thoughtSignature 的 part，按空文本处理，由 GoogleStreamState 挂到相邻 part 上
-        part.containsKey("thoughtSignature") -> UIMessagePart.Text("", part.toGoogleThoughtMetadata())
+        part.containsKey("thoughtSignature") -> UIMessagePart.Text("", part.toGoogleThoughtMetadata()).wrap()
 
         // 未知 part 不中断整个流，直接跳过
         else -> null
@@ -169,6 +164,14 @@ internal class GoogleStreamDecoder(
         )
     }
 
+    /** inlineData 图片直接带解析出的 mime 和原始 base64，不拼成 data URL 再拆开，省掉整段数据的复制 */
+    private sealed interface GooglePart {
+        data class Ui(val part: UIMessagePart) : GooglePart
+        data class InlineImage(val mimeType: String, val data: String, val metadata: JsonObject?) : GooglePart
+    }
+
+    private fun UIMessagePart.wrap(): GooglePart = GooglePart.Ui(this)
+
     private class GoogleStreamState {
         private var sequence = 0
         private var textId: String? = null
@@ -178,8 +181,15 @@ internal class GoogleStreamDecoder(
         private var imageId: String? = null
         private val openToolIds = linkedSetOf<String>()
 
-        fun append(message: UIMessage, responseId: String): List<StreamChunk> = buildList {
-            message.parts.forEach { part ->
+        fun append(parts: List<GooglePart>, responseId: String): List<StreamChunk> = buildList {
+            parts.forEach { decoded ->
+                val part = when (decoded) {
+                    is GooglePart.Ui -> decoded.part
+                    is GooglePart.InlineImage -> {
+                        addAll(appendImage(decoded, responseId))
+                        return@forEach
+                    }
+                }
                 when (part) {
                     is UIMessagePart.Text -> when {
                         part.text.isNotEmpty() -> {
@@ -245,26 +255,22 @@ internal class GoogleStreamDecoder(
                             )
                         }
                     }
-                    is UIMessagePart.Image -> {
-                        addAll(closeText())
-                        addAll(closeReasoning())
-                        addAll(closeTools())
-                        // 每个 inlineData 都是一张完整图片：同一事件多张或跨事件依次下发时，
-                        // 都必须先结束上一张，否则多张图片的 base64 会被拼进同一个块 (F-RAI-2)
-                        addAll(closeImage())
-                        val id = nextId(responseId, "image")
-                        imageId = id
-                        add(StreamChunk.ImageStart(
-                            id = id,
-                            mimeType = part.url.substringAfter("data:").substringBefore(";base64,"),
-                            metadata = part.metadata,
-                        ))
-                        add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
-                    }
                     else -> Unit
                 }
             }
-            if (message.annotations.isNotEmpty()) add(StreamChunk.Annotations(message.annotations))
+        }
+
+        private fun appendImage(image: GooglePart.InlineImage, responseId: String): List<StreamChunk> = buildList {
+            addAll(closeText())
+            addAll(closeReasoning())
+            addAll(closeTools())
+            // 每个 inlineData 都是一张完整图片：同一事件多张或跨事件依次下发时，
+            // 都必须先结束上一张，否则多张图片的 base64 会被拼进同一个块 (F-RAI-2)
+            addAll(closeImage())
+            val id = nextId(responseId, "image")
+            imageId = id
+            add(StreamChunk.ImageStart(id = id, mimeType = image.mimeType, metadata = image.metadata))
+            add(StreamChunk.ImageDelta(id, image.data, image.metadata))
         }
 
         fun finish(reason: String?, responseId: String, model: String): List<StreamChunk> = buildList {

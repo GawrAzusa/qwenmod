@@ -1,6 +1,5 @@
 package me.rerere.ai.provider.providers.openai
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -58,12 +57,15 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.mediaEncodeFailedText
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
+import me.rerere.common.http.toRedactedLogString
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -135,8 +137,7 @@ class ResponseAPI(
 
         logRequestBody(TAG, "generateText") { json.encodeToString(requestBody) }
 
-        // await() waits for the response headers; reading the body can still block.
-        client.newCall(request).await().use { response ->
+        client.newCall(request).awaitUse { response ->
             if (!response.isSuccessful) {
                 throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
             }
@@ -172,7 +173,7 @@ class ResponseAPI(
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
                 trySend(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    RedactedLog.w(TAG, "onEvent: chunk dropped (${e?.message})")
                 }
             }
         }
@@ -195,11 +196,9 @@ class ResponseAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                t?.printStackTrace()
                 val exception = parseStreamFailure(t, response)
 
-                println("[onFailure] 发生错误: $exception / $response")
-                Log.i(TAG, "onFailure: $exception")
+                RedactedLog.e(TAG, "onFailure: $exception / ${response?.toRedactedLogString()}", t)
                 close(exception)
             }
 
@@ -212,7 +211,6 @@ class ResponseAPI(
         val eventSource = client.newEventSource(request, listener)
 
         awaitClose {
-            println("[awaitClose] 关闭eventSource ")
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
@@ -461,9 +459,9 @@ class ResponseAPI(
                                                     put("type", "input_image")
                                                     put("image_url", encoded.base64)
                                                 }.onFailure {
-                                                    it.printStackTrace()
+                                                    RedactedLog.w(TAG, "encode image failed", it)
                                                     put("type", "input_text")
-                                                    put("text", "Error: Failed to encode image to base64")
+                                                    put("text", mediaEncodeFailedText("image"))
                                                 }
                                             })
                                             is UIMessagePart.Text -> add(buildJsonObject {
@@ -553,9 +551,9 @@ class ResponseAPI(
                                         put("type", "input_image")
                                         put("image_url", encodedImage.base64)
                                     }.onFailure {
-                                        it.printStackTrace()
+                                        RedactedLog.w(TAG, "encode image failed", it)
                                         put("type", "input_text")
-                                        put("text", "Error: Failed to encode image to base64")
+                                        put("text", mediaEncodeFailedText("image"))
                                     }
                                 })
                             }

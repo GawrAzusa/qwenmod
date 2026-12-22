@@ -3,14 +3,14 @@ package me.rerere.rikkahub
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.tooling.ComposeStackTraceMode
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import me.rerere.common.android.RedactedLog
 import me.rerere.common.android.appTempFolder
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -57,6 +58,7 @@ import java.io.File
 import java.util.Locale
 
 private const val TAG = "RikkaHubApp"
+
 // r13: 通知渠道配置版本+语言都没变时跳过重复创建（省掉冷启动 7 次系统 binder 调用）
 private const val NOTIFICATION_CHANNELS_VERSION = 1
 
@@ -165,7 +167,7 @@ class RikkaHubApp : Application() {
             runCatching {
                 get<MediaCreationService>().resumePending()
             }.onFailure {
-                Log.e(TAG, "resumeMediaCreations failed", it)
+                RedactedLog.e(TAG, "resumeMediaCreations failed", it)
             }
         }
     }
@@ -401,6 +403,6 @@ class AppScope : CoroutineScope by CoroutineScope(
         Dispatchers.Main +
         CoroutineName("AppScope") +
         CoroutineExceptionHandler { _, e ->
-            Log.e(TAG, "AppScope exception", e)
+            RedactedLog.e(TAG, "AppScope exception", e)
         }
 )

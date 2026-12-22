@@ -10,8 +10,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import me.rerere.ui.toast.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.sync.s3.S3Config
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -23,6 +24,9 @@ import me.rerere.rikkahub.ui.pages.backup.components.BackupFilesSheet
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupLayout
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupStatus
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
+import me.rerere.ui.toast.ToastType
+
+private const val TAG = "S3Tab"
 
 @Composable
 fun S3Tab(
@@ -54,7 +58,8 @@ fun S3Tab(
                         type = ToastType.Success
                     )
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    if (e is CancellationException) throw e
+                    RedactedLog.w(TAG, "S3 connection test failed", e)
                     toaster.show(
                         context.getString(
                             R.string.backup_page_connection_failed,
@@ -76,7 +81,8 @@ fun S3Tab(
                         type = ToastType.Success
                     )
                 }.onFailure {
-                    it.printStackTrace()
+                    if (it is CancellationException) throw it
+                    RedactedLog.w(TAG, "S3 backup failed", it)
                     toaster.show(
                         it.message ?: context.getString(R.string.backup_page_unknown_error),
                         type = ToastType.Error
@@ -129,7 +135,8 @@ fun S3Tab(
                         )
                         vm.loadS3BackupFileItems()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        if (err is CancellationException) throw err
+                        RedactedLog.w(TAG, "Delete S3 backup failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_delete_failed,
@@ -152,7 +159,8 @@ fun S3Tab(
                         showBackupFiles = false
                         onShowRestartDialog()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        if (err is CancellationException) throw err
+                        RedactedLog.w(TAG, "Restore S3 backup failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_restore_failed,

@@ -3,6 +3,8 @@ package me.rerere.ai.util
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.ProviderSetting
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RequestHeadersTest {
@@ -45,5 +47,17 @@ class RequestHeadersTest {
         )
 
         assertEquals(0, provider.mergeCustomHeaders().size)
+    }
+
+    @Test
+    fun `custom header with an invalid value fails without echoing the value`() {
+        val provider = ProviderSetting.OpenAI(
+            customHeaders = listOf(CustomHeader("X-Relay-Key", "relay-SECRET，second")),
+        )
+
+        val error = runCatching { provider.mergeCustomHeaders() }.exceptionOrNull()
+
+        assertTrue("$error", error is IllegalArgumentException)
+        assertFalse(error!!.stackTraceToString(), error.stackTraceToString().contains("SECRET"))
     }
 }

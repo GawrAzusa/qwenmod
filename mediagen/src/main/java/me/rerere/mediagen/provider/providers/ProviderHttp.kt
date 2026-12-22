@@ -10,7 +10,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import me.rerere.common.http.await
+import me.rerere.common.http.awaitUse
+import me.rerere.common.http.setCheckedHeader
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -32,7 +33,7 @@ internal fun Request.withCustomHeaders(setting: MediaGenerationProviderSetting):
     val headers = setting.customHeaders.filter { it.name.isNotBlank() }
     if (headers.isEmpty()) return this
     return newBuilder().apply {
-        headers.forEach { header(it.name, it.value) }
+        headers.forEach { setCheckedHeader(it.name, it.value) }
     }.build()
 }
 
@@ -43,7 +44,7 @@ internal suspend fun OkHttpClient.executeJson(
     provider: String,
 ): JsonObject =
     withContext(Dispatchers.IO) {
-        newCall(request.withCustomHeaders(setting)).await().use { response ->
+        newCall(request.withCustomHeaders(setting)).awaitUse { response ->
             val text = response.body.string()
             val body = runCatching { mediaGenerationJson.parseToJsonElement(text).jsonObject }
                 .getOrElse { JsonObject(emptyMap()) }

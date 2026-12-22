@@ -62,13 +62,6 @@ class RequestLoggingInterceptor : Interceptor {
         return response
     }
 
-    private fun okhttp3.Headers.toMap(): Map<String, String> {
-        return names().associateWith { name ->
-            if (name.equals("Proxy-Authorization", ignoreCase = true)) {
-                "██"
-            } else {
-                get(name) ?: ""
-            }
-        }
-    }
+    // 脱敏在 Logging.logRequest 入口统一做
+    private fun okhttp3.Headers.toMap(): Map<String, String> = names().associateWith { name -> get(name) ?: "" }
 }

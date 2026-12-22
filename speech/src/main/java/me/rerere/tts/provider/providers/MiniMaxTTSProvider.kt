@@ -1,13 +1,13 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.common.android.RedactedLog
 import me.rerere.common.http.SseEvent
 import me.rerere.common.http.sseFlow
 import me.rerere.tts.model.AudioChunk
@@ -65,7 +65,7 @@ class MiniMaxTTSProvider : TTSProvider<TTSProviderSetting.MiniMax> {
             })
         }
 
-        Log.i(TAG, "generateSpeech: $requestBody")
+        RedactedLog.i(TAG, "generateSpeech: $requestBody")
 
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl}/t2a_v2")
@@ -78,14 +78,18 @@ class MiniMaxTTSProvider : TTSProvider<TTSProviderSetting.MiniMax> {
 
         httpClient.sseFlow(httpRequest).collect {
             when (it) {
-                is SseEvent.Open -> Log.i(TAG, "SSE connection opened")
+                is SseEvent.Open -> RedactedLog.i(TAG, "SSE connection opened")
                 is SseEvent.Event -> {
-                    try {
+                    // 只把解析失败当成坏块跳过；emit 抛出的取消必须向外传播，不能被这里吞掉继续收流
+                    val decoded = try {
                         val data = json.decodeFromString<MiniMaxResponse>(it.data)
-
-                        // Convert hex string to bytes
-                        val audioBytes = hexStringToBytes(data.data.audio)
-
+                        data to hexStringToBytes(data.data.audio)
+                    } catch (e: Exception) {
+                        RedactedLog.e(TAG, "Failed to process audio chunk", e)
+                        null
+                    }
+                    if (decoded != null) {
+                        val (data, audioBytes) = decoded
                         emit(
                             AudioChunk(
                                 data = audioBytes,
@@ -102,13 +106,11 @@ class MiniMaxTTSProvider : TTSProvider<TTSProviderSetting.MiniMax> {
                             )
                         )
                         hasEmittedAudio = true
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to process audio chunk", e)
                     }
                 }
 
                 is SseEvent.Closed -> {
-                    Log.i(TAG, "SSE connection closed")
+                    RedactedLog.i(TAG, "SSE connection closed")
                     // Emit final chunk if we haven't already
                     if (hasEmittedAudio) {
                         emit(
@@ -124,7 +126,7 @@ class MiniMaxTTSProvider : TTSProvider<TTSProviderSetting.MiniMax> {
                 }
 
                 is SseEvent.Failure -> {
-                    Log.e(TAG, "SSE connection failed", it.throwable)
+                    RedactedLog.e(TAG, "SSE connection failed", it.throwable)
                     val statusCode = it.response?.code
                     if (statusCode != null) {
                         throw TTSProviderException(

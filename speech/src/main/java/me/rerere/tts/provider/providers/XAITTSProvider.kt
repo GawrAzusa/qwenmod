@@ -1,9 +1,10 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
 import me.rerere.tts.model.TTSRequest
@@ -35,7 +36,7 @@ class XAITTSProvider : TTSProvider<TTSProviderSetting.XAI> {
             put("language", providerSetting.language)
         }
 
-        Log.i(TAG, "generateSpeech: $requestBody")
+        RedactedLog.i(TAG, "generateSpeech: $requestBody")
 
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl}/tts")
@@ -44,19 +45,19 @@ class XAITTSProvider : TTSProvider<TTSProviderSetting.XAI> {
             .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val response = httpClient.newCall(httpRequest).execute()
+        val audioData = httpClient.newCall(httpRequest).awaitUse { response ->
+            if (!response.isSuccessful) {
+                val errorBody = response.body?.string()
+                RedactedLog.e(TAG, "generateSpeech: ${response.code} ${response.message}")
+                RedactedLog.e(TAG, "generateSpeech: $errorBody")
+                throw TTSProviderException(
+                    message = "xAI TTS request failed: ${response.code} ${response.message}",
+                    statusCode = response.code
+                )
+            }
 
-        if (!response.isSuccessful) {
-            val errorBody = response.body?.string()
-            Log.e(TAG, "generateSpeech: ${response.code} ${response.message}")
-            Log.e(TAG, "generateSpeech: $errorBody")
-            throw TTSProviderException(
-                message = "xAI TTS request failed: ${response.code} ${response.message}",
-                statusCode = response.code
-            )
+            response.body.bytes()
         }
-
-        val audioData = response.body.bytes()
 
         emit(
             AudioChunk(

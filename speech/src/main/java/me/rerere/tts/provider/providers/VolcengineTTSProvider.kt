@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.common.http.SseEvent
+import me.rerere.common.http.setCheckedHeader
 import me.rerere.common.http.sseFlow
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
@@ -59,7 +60,7 @@ internal fun buildVolcengineTTSRequest(
         .header("Accept", "text/event-stream")
         .header("X-Api-Resource-Id", setting.resourceId.trim())
         .header("X-Api-Request-Id", Uuid.random().toString())
-        .header("X-Api-Key", setting.apiKey.trim())
+        .setCheckedHeader("X-Api-Key", setting.apiKey.trim())
         .post(body.toString().toRequestBody("application/json".toMediaType()))
         .build()
 }
@@ -79,12 +80,16 @@ internal class VolcengineTTSStreamProcessor {
             hasAudio = hasAudio || audio.isNotEmpty()
             val finished = response.code == 20000000
             if (finished) check(hasAudio) { "Volcengine TTS returned no audio" }
-            if (audio.isEmpty() && !finished) null else AudioChunk(
-                data = audio,
-                format = AudioFormat.MP3,
-                isLast = finished,
-                metadata = mapOf("provider" to "volcengine"),
-            )
+            if (audio.isEmpty() && !finished) {
+                null
+            } else {
+                AudioChunk(
+                    data = audio,
+                    format = AudioFormat.MP3,
+                    isLast = finished,
+                    metadata = mapOf("provider" to "volcengine"),
+                )
+            }
         }
         SseEvent.Closed -> error("Volcengine TTS stream closed before synthesis completed")
         is SseEvent.Failure -> throw TTSProviderException(
