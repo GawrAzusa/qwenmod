@@ -37,9 +37,9 @@ import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
-import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -403,7 +403,8 @@ class ChatService(
         }
 
     // 只删上次落库时引用、这次落库不再引用的文件；只在内存里出现过的文件宁可漏删也不误删
-    private fun deleteUnreferencedFiles(previous: Conversation, current: Conversation) {
+    // 必须在本次落库之后调用：仓库还要确认没有别的会话引用同一文件
+    private suspend fun deleteUnreferencedFiles(previous: Conversation, current: Conversation) {
         val session = sessionManager.get(current.id)
         val queuedFiles = (session?.inbox?.state?.value?.messages.orEmpty() +
             listOfNotNull(session?.submittingMessage))
@@ -411,8 +412,7 @@ class ChatService(
         val retainedFiles = (current.files + queuedFiles).toSet()
         val deletedFiles = previous.files.filter { it !in retainedFiles }
         if (deletedFiles.isNotEmpty()) {
-            filesManager.deleteChatFiles(deletedFiles)
-            Log.w(TAG, "deleteUnreferencedFiles: $deletedFiles")
+            conversationRepo.deleteUnreferencedChatFiles(deletedFiles)
         }
     }
 
@@ -449,8 +449,7 @@ class ChatService(
         appScope.launch {
             try {
                 // 未打开的会话及未选中的分支也可能引用同一附件。
-                val persistedReferences =
-                    candidates.filter { conversationRepo.hasFileReference(it) }.toSet()
+                val persistedReferences = conversationRepo.findReferencedFileUrls(candidates)
                 // 数据库查询挂起期间队列可能已推进，删除前重新读取内存引用。
                 val currentSessions = sessionManager.snapshot()
                 val unusedFiles = unreferencedQueuedAttachmentUrls(
@@ -613,7 +612,12 @@ class ChatService(
                         messageNodes = it.messageNodes +
                             listOfNotNull(
                                 notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode(),
-                                resumeNotice?.let { notice -> UIMessage(role = MessageRole.USER, parts = listOf(notice)).toMessageNode() },
+                                resumeNotice?.let { notice ->
+                                    UIMessage(
+                                        role = MessageRole.USER,
+                                        parts = listOf(notice)
+                                    ).toMessageNode()
+                                },
                             ) +
                             UIMessage(
                                 role = MessageRole.USER,
@@ -734,7 +738,8 @@ class ChatService(
             metadata = buildJsonObject { put("paused_task", "true") },
         )
         session.update {
-            it.copy(messageNodes = it.messageNodes + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(notice)).toMessageNode())
+            it.copy(messageNodes =
+                it.messageNodes + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(notice)).toMessageNode())
         }
         session.flush()
     }
@@ -1654,26 +1659,12 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         discardQueuedMessages(session)
         session.replace(newConversation(conversationId), existsInDatabase = false) { previous ->
-            conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
-            // 数据库那份不知道只在内存里出现过的附件
+            val persisted = conversationRepo.getConversationById(conversationId)
+            persisted?.let { conversationRepo.deleteConversation(it) }
+            // 数据库那份不知道只在内存里出现过的附件，同样要确认没有别的会话引用
             previous?.let { prev ->
-                // MOD r25 (F-RDATA-21): Chatbox 导入和复制助手会让多个会话共用同一个文件，
-                // 删除前必须确认没有别的会话还在引用，否则会连带删掉别人的附件。
-                val files = prev.files
-                if (files.isNotEmpty()) {
-                    val stillReferenced = buildSet {
-                        files.forEach { uri ->
-                            val referenced = runCatching {
-                                conversationRepo.hasFileReference(uri.toString())
-                            }.getOrDefault(true) // 查不到就按"还在被引用"处理，宁可留垃圾也不误删
-                            if (referenced) add(uri)
-                        }
-                    }
-                    val deletable = files.filterNot { it in stillReferenced }
-                    if (deletable.isNotEmpty()) {
-                        filesManager.deleteChatFiles(deletable)
-                    }
-                }
+                val persistedFiles = persisted?.files.orEmpty().toSet()
+                conversationRepo.deleteUnreferencedChatFiles(prev.files.filterNot { it in persistedFiles })
             }
         }
         sessionManager.removeIfIdle(session)

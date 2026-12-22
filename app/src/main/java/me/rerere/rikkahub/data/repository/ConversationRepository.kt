@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -48,8 +50,28 @@ class ConversationRepository(
         private const val INITIAL_LOAD_SIZE = 40
     }
 
-    suspend fun hasFileReference(fileUrl: String): Boolean =
-        messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
+    /** [fileUrls] 中仍被某个已落库会话（任一分支）引用的那些 */
+    suspend fun findReferencedFileUrls(fileUrls: Collection<String>): Set<String> =
+        messageNodeDAO.findReferencedFileUrls(fileUrls)
+
+    /**
+     * 删除 [files] 中已没有任何已落库会话引用的文件
+     *
+     * Chatbox 导入、复制失败回退的分叉会话等会让多个会话共用同一个文件，所以删除前要查全库；
+     * 调用方必须先把自己不再引用这些文件的改动写进数据库，否则会被自己的旧引用挡住而漏删
+     */
+    suspend fun deleteUnreferencedChatFiles(files: Collection<Uri>) {
+        if (files.isEmpty()) return
+        try {
+            deleteUnreferencedFileUrls(messageNodeDAO, files.map { it.toString() }) { urls ->
+                filesManager.deleteChatFiles(urls.map { it.toUri() })
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // 查不到引用就保留文件，宁可留垃圾也不误删
+            Log.w(TAG, "deleteUnreferencedChatFiles: reference check failed, keeping ${files.size} files", e)
+        }
+    }
 
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
         return conversationDAO.getRecentConversationsOfAssistant(
@@ -431,7 +453,7 @@ class ConversationRepository(
                 conversationToConversationEntity(conversation)
             )
         }
-        filesManager.deleteChatFiles(fullConversation.files)
+        deleteUnreferencedChatFiles(fullConversation.files)
     }
 
     /** 删除这些节点的收藏，节点从会话里移除后调用 */
@@ -657,6 +679,25 @@ class ConversationRepository(
         val entities = nodes.mapIndexed { index, node -> nodeEntity(conversationId, index, node) }
         messageNodeDAO.insertAll(entities)
     }
+}
+
+internal suspend fun MessageNodeDAO.findReferencedFileUrls(fileUrls: Collection<String>): Set<String> {
+    if (fileUrls.isEmpty()) return emptySet()
+    // messages 列里的 URL 是 JSON 字符串形式，按同样的编码去匹配
+    val urlByEncoded = fileUrls.associateBy { JsonInstant.encodeToString(it) }
+    return findReferencedFiles(JsonInstant.encodeToString(urlByEncoded.keys.toList()))
+        .mapNotNullTo(HashSet()) { urlByEncoded[it] }
+}
+
+internal suspend fun deleteUnreferencedFileUrls(
+    messageNodeDAO: MessageNodeDAO,
+    fileUrls: Collection<String>,
+    deleteFiles: (List<String>) -> Unit,
+) {
+    val candidates = fileUrls.distinct()
+    val referenced = messageNodeDAO.findReferencedFileUrls(candidates)
+    val deletable = candidates.filterNot { it in referenced }
+    if (deletable.isNotEmpty()) deleteFiles(deletable)
 }
 
 /**
