@@ -6,17 +6,20 @@ import android.net.Uri
 import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
-import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.imageMimeTypeOfDataUrl
 import me.rerere.common.android.Logging
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.CredentialRedactor
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.repository.FilesRepository
@@ -24,6 +27,10 @@ import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
 import me.rerere.workspace.SafeDelete
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.coroutines.CoroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -57,17 +64,19 @@ class FilesManager(
         val resolvedName = displayName ?: getFileNameFromUri(uri) ?: "file"
         val resolvedMime = mimeType ?: getFileMimeType(uri) ?: "application/octet-stream"
         val target = createTargetFile(folder, resolvedName, resolvedMime)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output ->
-                input.copyTo(output)
+        target.deleteOnFailure {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
             }
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = resolvedName,
+                mimeType = resolvedMime,
+            )
         }
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = resolvedName,
-            mimeType = resolvedMime,
-        )
     }
 
     suspend fun saveManagedFromBytes(
@@ -77,13 +86,15 @@ class FilesManager(
         mimeType: String = "application/octet-stream",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeBytes(bytes)
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = displayName,
-            mimeType = mimeType,
-        )
+        target.deleteOnFailure {
+            target.writeBytes(bytes)
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = displayName,
+                mimeType = mimeType,
+            )
+        }
     }
 
     suspend fun saveManagedText(
@@ -93,13 +104,15 @@ class FilesManager(
         mimeType: String = "text/plain",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeText(text)
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = displayName,
-            mimeType = mimeType,
-        )
+        target.deleteOnFailure {
+            target.writeText(text)
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = displayName,
+                mimeType = mimeType,
+            )
+        }
     }
 
     fun observe(folder: String = FileFolders.UPLOAD): Flow<List<ManagedFileEntity>> =
@@ -122,11 +135,13 @@ class FilesManager(
             dir.mkdirs()
         }
         uris.forEach { uri ->
+            var target: File? = null
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
+                target = file
                 if (!file.exists()) {
                     file.createNewFile()
                 }
@@ -146,8 +161,9 @@ class FilesManager(
                 )
                 newUris.add(file.toUri())
             }.onFailure {
-                it.printStackTrace()
-                Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
+                // 目标文件已经建好时删掉，否则留下没人引用的空文件或半截文件
+                target?.delete()
+                RedactedLog.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
                 Logging.log(
                     TAG,
                     "createChatFilesByContents: Failed to save file from $uri ${it.message} | ${it.stackTraceToString()}"
@@ -162,58 +178,46 @@ class FilesManager(
         displayName: String = "image.png",
         mimeType: String = "image/png",
     ): List<Uri> {
-        val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
             dir.mkdirs()
         }
-        byteArrays.forEach { byteArray ->
-            val fileName = buildUuidFileName(displayName = displayName, mimeType = mimeType)
-            val file = dir.resolve(fileName)
-            if (!file.exists()) {
-                file.createNewFile()
-            }
-            val newUri = file.toUri()
-            file.outputStream().use { outputStream ->
-                outputStream.write(byteArray)
-            }
+        val files = writeNewFilesOrCleanup(
+            items = byteArrays,
+            newFile = { dir.resolve(buildUuidFileName(displayName = displayName, mimeType = mimeType)) },
+            write = { file, bytes -> file.writeBytes(bytes) },
+        )
+        return files.map { file ->
             trackManagedFile(
                 folder = FileFolders.UPLOAD,
                 file = file,
                 displayName = displayName,
                 mimeType = mimeType
             )
-            newUris.add(newUri)
+            file.toUri()
         }
-        return newUris
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
-    suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage =
-        withContext(Dispatchers.IO) {
-            message.copy(
-                parts = message.parts.mapNotNull { part ->
-                    when (part) {
-                        is UIMessagePart.Image -> {
-                            if (part.url.startsWith("data:", ignoreCase = true)) {
-                                // r29 (F-CXG1-1): 损坏/非法/无法解码的 data 图片直接剥离并记录日志，
-                                // 绝不能抛异常中断整条输出转换或把 data: 残留留给落库。
-                                runCatching { convertBase64ImagePartToLocalFile(part) }
-                                    .onFailure { Log.w(TAG, "convertBase64ImagePartToLocalFile: drop invalid base64 image", it) }
-                                    .getOrNull()
-                            } else {
-                                part
-                            }
-                        }
-
-                        else -> part
-                    }
-                }
-            )
-        }
+    /**
+     * 把这些消息里的 data: 图片转存成本地文件，转存失败的换成文字占位。
+     * 正常返回时新文件归调用方；抛出（包括取消）时这次生成的文件已经全部删掉
+     */
+    suspend fun convertBase64ImagesToLocalFiles(messages: List<UIMessage>): List<UIMessage> =
+        messages.convertBase64Images(
+            context = Dispatchers.IO,
+            convert = ::convertBase64ImagePartToLocalFile,
+            discard = { urls -> deleteChatFiles(urls.map { it.toUri() }) },
+            onFailure = {
+                RedactedLog.w(
+                    TAG,
+                    "convertBase64ImagesToLocalFiles: keep a placeholder for an unsaved image",
+                    it
+                )
+            },
+        )
 
     @OptIn(ExperimentalEncodingApi::class)
-    private suspend fun convertBase64ImagePartToLocalFile(part: UIMessagePart.Image): UIMessagePart.Image {
+    private fun convertBase64ImagePartToLocalFile(part: UIMessagePart.Image): UIMessagePart.Image {
         val parsed = parseBase64ImageDataUrl(part.url)
             ?: throw IllegalArgumentException("Unsupported data image URL")
         val sourceByteArray = Base64.decode(parsed.base64.toByteArray())
@@ -299,9 +303,11 @@ class FilesManager(
         if (!dir.exists()) {
             dir.mkdirs()
         }
-        val fileName = buildUuidFileName(displayName = "pasted_text.txt", mimeType = "text/plain")
-        val file = dir.resolve(fileName)
-        file.writeText(text)
+        val file = writeNewFilesOrCleanup(
+            items = listOf(text),
+            newFile = { dir.resolve(buildUuidFileName(displayName = "pasted_text.txt", mimeType = "text/plain")) },
+            write = { file, content -> file.writeText(content) },
+        ).single()
         trackManagedFile(
             folder = FileFolders.UPLOAD,
             file = file,
@@ -334,7 +340,7 @@ class FilesManager(
         val byteArray = Base64.decode(data.toByteArray())
         val file = File(filePath)
         file.parentFile?.mkdirs()
-        file.writeBytes(byteArray)
+        file.deleteOnFailure { file.writeBytes(byteArray) }
         return file
     }
 
@@ -377,7 +383,8 @@ class FilesManager(
                     } else {
                         Log.e(
                             TAG,
-                            "saveMessageImage: Failed to download image from $image, response code: ${connection.responseCode}"
+                            "saveMessageImage: Failed to download image from ${CredentialRedactor.redactUrl(image)}, " +
+                                "response code: ${connection.responseCode}"
                         )
                     }
                 }.getOrNull()
@@ -400,7 +407,7 @@ class FilesManager(
         var inserted = 0
         val diskRelativePaths = HashSet<String>()
         diskFiles.forEach { file ->
-            val relativePath = "${folder}/${file.name}"
+            val relativePath = "$folder/${file.name}"
             diskRelativePaths.add(relativePath)
             val existing = repository.getByPath(relativePath)
             if (existing == null) {
@@ -545,7 +552,7 @@ class FilesManager(
                     )
                 )
             }.onFailure {
-                Log.e(TAG, "trackManagedFile: Failed to track file ${file.absolutePath}", it)
+                RedactedLog.e(TAG, "trackManagedFile: Failed to track file ${file.absolutePath}", it)
                 Logging.log(
                     TAG,
                     "trackManagedFile: Failed to track file ${file.absolutePath} ${it.message} | ${it.stackTraceToString()}"
@@ -617,3 +624,91 @@ suspend fun FilesManager.saveUploadText(
     displayName = displayName,
     mimeType = mimeType,
 )
+
+/**
+ * 逐个转存消息里的 data: 图片，[convert] 在 [context] 里执行。
+ * 转存失败的换成文字占位，让用户知道这里原来有一张没能保存的图：原数据既不能落库，也不能留在内存里让每次落库都重试。
+ *
+ * 正常返回时新文件归调用方；抛出（包括取消，以及结果已经算完、回到调用方时才发现被取消）时，
+ * 这次生成的文件都交给 [discard] 删掉，调用方拿不到的文件不会变成孤儿
+ */
+internal suspend fun List<UIMessage>.convertBase64Images(
+    context: CoroutineContext,
+    convert: (UIMessagePart.Image) -> UIMessagePart.Image,
+    discard: (List<String>) -> Unit,
+    onFailure: (Throwable) -> Unit,
+): List<UIMessage> {
+    if (none { it.hasBase64Part() }) return this
+    val created = mutableListOf<String>()
+    try {
+        return withContext(context) {
+            map { message -> message.convertBase64Images(convert, onFailure, onCreated = { created += it }) }
+        }
+    } catch (e: Throwable) {
+        if (created.isNotEmpty()) discard(created.toList())
+        throw e
+    }
+}
+
+private suspend fun UIMessage.convertBase64Images(
+    convert: (UIMessagePart.Image) -> UIMessagePart.Image,
+    onFailure: (Throwable) -> Unit,
+    onCreated: (String) -> Unit,
+): UIMessage {
+    if (!hasBase64Part()) return this
+    return copy(
+        parts = parts.map { part ->
+            if (part !is UIMessagePart.Image || !part.url.startsWith("data:", ignoreCase = true)) return@map part
+            currentCoroutineContext().ensureActive()
+            try {
+                convert(part).also { onCreated(it.url) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 超大图解码会内存不足，同样只影响这一张
+                onFailure(e)
+                unsavedImagePlaceholder(part.url)
+            }
+        }
+    )
+}
+
+// 和模型不支持图片时的占位写法一致
+internal fun unsavedImagePlaceholder(dataUrl: String): UIMessagePart.Text {
+    val mimeType = imageMimeTypeOfDataUrl(dataUrl) ?: "unknown type"
+    return UIMessagePart.Text("[Image could not be saved: $mimeType]")
+}
+
+/**
+ * MOD: 执行 [block]（写入这个文件、登记托管记录等），失败或取消时删掉文件再抛出，
+ * 调用方拿不到它，留下来就是没人引用的半截文件
+ */
+internal inline fun <T> File.deleteOnFailure(block: () -> T): T = try {
+    block()
+} catch (error: Throwable) {
+    delete()
+    throw error
+}
+
+/**
+ * MOD: 依次为 [items] 新建文件并写入；任何一个失败就删掉这次已建的全部文件再抛出，
+ * 调用方拿不到这些文件，留下来就成了没人引用的半截文件
+ */
+internal fun <T> writeNewFilesOrCleanup(
+    items: List<T>,
+    newFile: (T) -> File,
+    write: (File, T) -> Unit,
+): List<File> {
+    val written = mutableListOf<File>()
+    try {
+        items.forEach { item ->
+            val file = newFile(item)
+            written += file
+            write(file, item)
+        }
+    } catch (error: Throwable) {
+        written.forEach { it.delete() }
+        throw error
+    }
+    return written
+}

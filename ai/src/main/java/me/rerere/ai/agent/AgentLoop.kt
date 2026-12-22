@@ -120,11 +120,11 @@ internal class AgentLoop(
         if (interrupted) {
             // 保留被打断前已经流出的半截内容，丢弃这批没跑完的工具调用（否则下一轮会去执行它们）；
             // 下轮把插话拼进来重新请求。已执行完的历史工具调用保留。
+            // 半截内容同样做这一步的收尾处理（比如把 data: 图片转存成文件）：之后的步骤不会再处理这些 part
             val cleaned = generated.copy(
                 parts = generated.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
-                finishedAt = null,
             )
-            update(cleaned)
+            update(hooks.finishStep(cleaned, newPartsFrom = base.parts.size).copy(finishedAt = null))
             return true
         }
         update(hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now()))

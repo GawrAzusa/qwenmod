@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
@@ -31,8 +32,13 @@ interface ConversationStore {
      */
     suspend fun prepareWrite(): (Conversation) -> Conversation
 
-    /** [previous] 是上次落库或加载时的状态，从未落库的新会话为 null */
-    suspend fun write(previous: Conversation?, current: Conversation)
+    /**
+     * 落库并返回实际写入的内容；抛出异常时必须是没有写入。
+     * [previous] 是上次落库或加载时的状态，从未落库的新会话为 null。
+     * 写入时可以把 part 换成存储用的形式（比如 data: 图片转存成本地文件），只能在同一条消息里一对一替换，
+     * 会话据此把内存里的这些 part 也换掉，之后内存和数据库一致，不会每次落库都重新转换
+     */
+    suspend fun write(previous: Conversation?, current: Conversation): Conversation
 }
 
 /**
@@ -122,10 +128,23 @@ class ConversationSession(
                 return@withLock latest
             }
             val current = update(store.prepareWrite())
-            store.write(previous = lastWritten.takeIf { existsInDatabase }, current = current)
-            lastWritten = current
-            existsInDatabase = true
-            current
+            // 写库和把写入结果换进内存一旦开始就执行到底，调用方取消也不会停在写了库、内存还是旧状态的中间
+            withContext(NonCancellable) {
+                val stored = store.write(previous = lastWritten.takeIf { existsInDatabase }, current = current)
+                adoptStored(written = current, stored = stored)
+                lastWritten = stored
+                existsInDatabase = true
+                stored
+            }
+        }
+    }
+
+    // 落库期间会话可能又被修改（比如还在流式生成），这时只按消息 id 换掉写入时转换过的 part
+    private fun adoptStored(written: Conversation, stored: Conversation) {
+        if (stored === written) return
+        synchronized(this) {
+            val latest = _state.value
+            _state.value = if (latest === written) stored else latest.withStoredParts(written, stored)
         }
     }
 
@@ -339,6 +358,44 @@ class ConversationSession(
         cancelJobs()
         idleCheckJob?.cancel()
         idleCheckJob = null
+    }
+}
+
+/**
+ * 把 [stored] 相对 [written] 换掉的 part 同样换进这个会话：按消息 id 找到同一条消息，替换内容相同的 part。
+ * 这条消息在 [written] 之后被删掉时不处理
+ */
+internal fun Conversation.withStoredParts(written: Conversation, stored: Conversation): Conversation {
+    val replacements = storedPartReplacements(written, stored)
+    if (replacements.isEmpty()) return this
+    return copy(
+        messageNodes = messageNodes.map { node ->
+            if (node.messages.none { it.id in replacements }) return@map node
+            node.copy(
+                messages = node.messages.map { message ->
+                    val byPart = replacements[message.id] ?: return@map message
+                    message.copy(parts = message.parts.map { byPart[it] ?: it })
+                }
+            )
+        }
+    )
+}
+
+private fun storedPartReplacements(
+    written: Conversation,
+    stored: Conversation,
+): Map<Uuid, Map<UIMessagePart, UIMessagePart>> = buildMap {
+    val writtenNodes = written.messageNodes.associateBy { it.id }
+    stored.messageNodes.forEach { storedNode ->
+        val writtenNode = writtenNodes[storedNode.id] ?: return@forEach
+        if (writtenNode === storedNode) return@forEach
+        val writtenMessages = writtenNode.messages.associateBy { it.id }
+        storedNode.messages.forEach { storedMessage ->
+            val writtenMessage = writtenMessages[storedMessage.id] ?: return@forEach
+            if (writtenMessage.parts.size != storedMessage.parts.size) return@forEach
+            val changed = writtenMessage.parts.zip(storedMessage.parts).filter { (before, after) -> before != after }
+            if (changed.isNotEmpty()) put(storedMessage.id, changed.toMap())
+        }
     }
 }
 

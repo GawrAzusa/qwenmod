@@ -312,6 +312,9 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // 创建分支要先复制附件，完成之前再点不再建第二个；失败或取消后任务结束，可以再点。
+    // 界面不显示它，不需要触发重组
+    val forkTask = remember { object { var job: Job? = null } }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
@@ -485,9 +488,11 @@ private fun ChatPageContent(
                     inputState.setContents(it.parts)
                 },
                 onForkMessage = {
-                    scope.launch {
-                        val fork = vm.forkMessage(message = it)
-                        navigateToChatPage(navController, chatId = fork.id)
+                    if (forkTask.job?.isActive != true) {
+                        forkTask.job = scope.launch {
+                            val fork = vm.forkMessage(message = it) ?: return@launch
+                            navigateToChatPage(navController, chatId = fork.id)
+                        }
                     }
                 },
                 onDelete = {

@@ -14,6 +14,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -118,7 +119,7 @@ class ChatVM(
 
     @OptIn(FlowPreview::class)
     private fun launchDraftSync() = viewModelScope.launch {
-        chatService.initializeConversation(_conversationId, assistantId?.let { Uuid.parse(it) })
+        chatService.openConversation(_conversationId, assistantId?.let { Uuid.parse(it) })
         draftRestored.complete(restoreDraft())
         launch {
             chatService.conversationDeletedFlow.collect { id ->
@@ -387,8 +388,14 @@ class ChatVM(
         }
     }
 
-    suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
+    /** 失败时在聊天页报告错误并返回 null */
+    suspend fun forkMessage(message: UIMessage): Conversation? = try {
+        chatService.forkConversationAtMessage(_conversationId, message.id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        chatService.addError(e, _conversationId, title = context.getString(R.string.error_title_operation))
+        null
     }
 
     fun deleteMessage(message: UIMessage) {

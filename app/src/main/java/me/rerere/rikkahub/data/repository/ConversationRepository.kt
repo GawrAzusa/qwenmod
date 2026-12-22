@@ -11,9 +11,10 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
@@ -29,10 +30,12 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.computePreview
+import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import me.rerere.rikkahub.utils.splitSqliteMergedSurrogates
 import java.time.Instant
+import java.util.IdentityHashMap
 import kotlin.uuid.Uuid
 
 private const val TAG = "ConversationRepository"
@@ -57,7 +60,7 @@ class ConversationRepository(
     /**
      * 删除 [files] 中已没有任何已落库会话引用的文件
      *
-     * Chatbox 导入、复制失败回退的分叉会话等会让多个会话共用同一个文件，所以删除前要查全库；
+     * Chatbox 导入、源附件已不存在时保留原引用的分支会话等会让多个会话共用同一个文件，所以删除前要查全库；
      * 调用方必须先把自己不再引用这些文件的改动写进数据库，否则会被自己的旧引用挡住而漏删
      */
     suspend fun deleteUnreferencedChatFiles(files: Collection<Uri>) {
@@ -362,26 +365,41 @@ class ConversationRepository(
         }.toMap()
     }
 
-    suspend fun insertConversation(conversation: Conversation) {
-        // 转存/剥离 data: 图片会写文件与托管记录，放在数据库事务外执行，避免嵌套事务问题
-        val nodesForStorage = conversation.messageNodes.map { sanitizeNodeForStorage(it) }
-        database.withTransaction {
-            conversationDAO.insert(
-                conversationToConversationEntity(conversation)
-            )
-            saveMessageNodes(conversation.id.toString(), nodesForStorage)
-        }
-        messageFtsManager.indexConversation(conversation.copy(messageNodes = nodesForStorage))
-    }
+    /**
+     * 新建会话，返回实际写入的内容：data: 图片已转存成本地文件。
+     * 不可取消，抛出异常时一定没有写入，见 [persistStorageForm]
+     */
+    suspend fun insertConversation(conversation: Conversation): Conversation =
+        conversation.persistStorageForm(
+            previous = null,
+            convertMessages = filesManager::convertBase64ImagesToLocalFiles,
+            write = { stored ->
+                database.withTransaction {
+                    conversationDAO.insert(conversationToConversationEntity(stored))
+                    saveMessageNodes(stored.id.toString(), stored.messageNodes)
+                    messageFtsManager.indexConversation(stored)
+                }
+            },
+            discardFiles = ::discardFiles,
+        )
 
     /**
      * r13: 增量保存会话。传入上一次落库的 [previous] 时只更新新增/内容变化的节点、
      * 只调整顺序变化节点的 node_index、删除已移除节点，并只重算这些节点的全文索引；
      * [previous] 为空（边界情况）时退回“整会话重写”，保证结果与旧行为一致。
+     * 返回实际写入的内容：新增或改动节点里的 data: 图片已转存成本地文件。
+     * 不可取消，抛出异常时一定没有写入，见 [persistStorageForm]
      */
-    suspend fun updateConversation(conversation: Conversation, previous: Conversation? = null) {
+    suspend fun updateConversation(conversation: Conversation, previous: Conversation? = null): Conversation =
+        conversation.persistStorageForm(
+            previous = previous,
+            convertMessages = filesManager::convertBase64ImagesToLocalFiles,
+            write = { stored -> writeConversationUpdate(stored, previous) },
+            discardFiles = ::discardFiles,
+        )
+
+    private suspend fun writeConversationUpdate(conversation: Conversation, previous: Conversation?) {
         val conversationId = conversation.id.toString()
-        val nodesForStorage = conversation.messageNodes.map { sanitizeNodeForStorage(it) }
         database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
@@ -389,8 +407,8 @@ class ConversationRepository(
             if (previous == null) {
                 // 删除旧的节点，插入新的节点
                 messageNodeDAO.deleteByConversation(conversationId)
-                saveMessageNodes(conversationId, nodesForStorage)
-                messageFtsManager.indexConversation(conversation.copy(messageNodes = nodesForStorage))
+                saveMessageNodes(conversationId, conversation.messageNodes)
+                messageFtsManager.indexConversation(conversation)
                 return@withTransaction
             }
             val previousNodes = previous.messageNodes
@@ -424,15 +442,13 @@ class ConversationRepository(
                 }
             }
             if (changed.isNotEmpty()) {
-                val entities = changed.map { (index, _) ->
-                    nodeEntity(conversationId, index, nodesForStorage[index])
-                }
+                val entities = changed.map { (index, node) -> nodeEntity(conversationId, index, node) }
                 messageNodeDAO.insertAll(entities)
             }
             if (changed.isNotEmpty() || removedIds.isNotEmpty()) {
                 messageFtsManager.indexNodes(
                     conversationId = conversationId,
-                    nodes = changed.map { (index, _) -> nodesForStorage[index] },
+                    nodes = changed.map { (_, node) -> node },
                     removedNodeIds = removedIds,
                 )
             }
@@ -492,7 +508,7 @@ class ConversationRepository(
 
     fun conversationToConversationEntity(conversation: Conversation): ConversationEntity {
         // r29 (F-CXG1-1): 不再用 require 硬拒绝带 data: 图片的会话（单张损坏图会让整个会话永久无法保存）。
-        // 节点落库前由 saveMessageNodes/updateConversation 的 sanitizeNodeForStorage 转存或剥离。
+        // 节点落库前由 toStorageForm 转存，转存失败的换成文字占位。
         return ConversationEntity(
             id = conversation.id.toString(),
             title = conversation.title,
@@ -671,26 +687,7 @@ class ConversationRepository(
         }
     }
 
-    /**
-     * r29 (F-CXG1-1): 落库前兜底清洗节点里的 data: 图片。
-     * 正常生成结束会由 Base64ImageToLocalFileTransformer 转存；这里覆盖中途停止/转换失败等残留：
-     * 能转存的转成本地文件，仍失败（或转换本身抛错）就剥离该图片 part，保证会话其余内容可以落库。
-     */
-    private suspend fun sanitizeNodeForStorage(node: MessageNode): MessageNode {
-        if (node.messages.none { it.hasBase64Part() }) return node
-        val sanitized = node.messages.map { message ->
-            if (!message.hasBase64Part()) {
-                message
-            } else {
-                runCatching { filesManager.convertBase64ImagePartToLocalFile(message) }
-                    .getOrElse { e ->
-                        Log.w(TAG, "sanitizeNodeForStorage: strip base64 image parts", e)
-                        message.withoutBase64ImageParts()
-                    }
-            }
-        }
-        return node.copy(messages = sanitized)
-    }
+    private fun discardFiles(urls: List<String>) = filesManager.deleteChatFiles(urls.map { it.toUri() })
 
     private fun nodeEntity(conversationId: String, index: Int, node: MessageNode) = MessageNodeEntity(
         id = node.id.toString(),
@@ -704,6 +701,56 @@ class ConversationRepository(
         val entities = nodes.mapIndexed { index, node -> nodeEntity(conversationId, index, node) }
         messageNodeDAO.insertAll(entities)
     }
+}
+
+/** 落库用的会话，[createdFiles] 是这次转存 data: 图片新生成的文件 */
+internal class ConversationStorageForm(val conversation: Conversation, val createdFiles: List<String>)
+
+/**
+ * 转存新增或改动节点里的 data: 图片；和 [previous] 相比没变的节点上次落库时已经转存过，不再处理。
+ * 要转存的消息一次交给 [convertMessages]，它抛出时自己删掉已经生成的文件。
+ * 没有要转存的内容时返回的就是这个实例
+ */
+internal suspend fun Conversation.toStorageForm(
+    previous: Conversation?,
+    convertMessages: suspend (List<UIMessage>) -> List<UIMessage>,
+): ConversationStorageForm {
+    val previousById = previous?.messageNodes?.associateBy { it.id }.orEmpty()
+    val pending = messageNodes
+        .filter { node -> previousById[node.id]?.messages != node.messages }
+        .flatMap { node -> node.messages.filter { it.hasBase64Part() } }
+    if (pending.isEmpty()) return ConversationStorageForm(this, emptyList())
+    val converted = IdentityHashMap<UIMessage, UIMessage>()
+    pending.zip(convertMessages(pending)).forEach { (before, after) -> converted[before] = after }
+    val createdFiles = converted.flatMap { (before, after) ->
+        after.parts.localFileUrls() - before.parts.localFileUrls()
+    }
+    val nodes = messageNodes.map { node ->
+        if (node.messages.none { it in converted }) return@map node
+        node.copy(messages = node.messages.map { converted[it] ?: it })
+    }
+    return ConversationStorageForm(copy(messageNodes = nodes), createdFiles)
+}
+
+/**
+ * 转存 data: 图片后用 [write] 落库，整个过程不可取消，调用方取消时也执行到底。
+ * 所以 [write] 抛出异常就一定没有提交（Room 的事务被取消时会先抛出、之后照样提交，这里不会发生），
+ * 这时这次转存出来的文件没有任何地方引用，交给 [discardFiles] 删掉。转存本身失败时由 [convertMessages] 自己清理
+ */
+internal suspend fun Conversation.persistStorageForm(
+    previous: Conversation?,
+    convertMessages: suspend (List<UIMessage>) -> List<UIMessage>,
+    write: suspend (stored: Conversation) -> Unit,
+    discardFiles: (List<String>) -> Unit,
+): Conversation = withContext(NonCancellable) {
+    val storage = toStorageForm(previous, convertMessages)
+    try {
+        write(storage.conversation)
+    } catch (e: Throwable) {
+        if (storage.createdFiles.isNotEmpty()) discardFiles(storage.createdFiles)
+        throw e
+    }
+    storage.conversation
 }
 
 internal suspend fun MessageNodeDAO.findReferencedFileUrls(fileUrls: Collection<String>): Set<String> {

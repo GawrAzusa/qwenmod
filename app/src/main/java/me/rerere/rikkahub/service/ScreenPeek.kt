@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.phoneuse.PhoneKey
@@ -56,8 +57,11 @@ object ScreenPeekNotifier {
         val notification = buildNotification(
             context = context,
             title = "千千 · 点一下看当前屏幕",
-            text = if (controller != null) "下拉通知栏点这里：吐槽、分析，或开启 AI 陪看弹幕"
-            else "点一下试试；需要先在系统无障碍里开启「Phone Use」服务",
+            text = if (controller != null) {
+                "下拉通知栏点这里：吐槽、分析，或开启 AI 陪看弹幕"
+            } else {
+                "点一下试试；需要先在系统无障碍里开启「Phone Use」服务"
+            },
             ongoing = true,
         )
         return runCatching { manager.notify(NOTIFICATION_ID, notification) }
@@ -112,7 +116,9 @@ object ScreenPeekNotifier {
                 putExtra(EXTRA_MODE, mode)
             }
             return PendingIntent.getBroadcast(
-                context, requestCode, intent,
+                context,
+                requestCode,
+                intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
@@ -149,7 +155,9 @@ object ScreenPeekNotifier {
         ensureChannel(context)
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { intent ->
             PendingIntent.getActivity(
-                context, 0, intent,
+                context,
+                0,
+                intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
@@ -268,10 +276,12 @@ class ScreenPeekReceiver : BroadcastReceiver() {
 
                 // 用户消息只保留一句“吐槽一下/认真分析”，不再把整段指令和读屏文字塞进对话
                 val brief = if (mode == MODE_ANALYZE) "认真分析" else "吐槽一下"
-                val prompt = if (imageUrl == null) buildString {
-                    append(brief)
-                    append("\n（这次截图失败，只能看下面的无障碍文字）\n")
-                    append(screenText)
+                val prompt = if (imageUrl == null) {
+                    buildString {
+                        append(brief)
+                        append("\n（这次截图失败，只能看下面的无障碍文字）\n")
+                        append(screenText)
+                    }
                 } else {
                     brief
                 }
@@ -282,11 +292,11 @@ class ScreenPeekReceiver : BroadcastReceiver() {
 
                 val chatService = koin.get<ChatService>()
                 val conversationId = ScreenPeekPrefs.conversationId(appContext)
-                chatService.initializeConversation(conversationId)
+                chatService.ensureConversationLoaded(conversationId)
                 chatService.sendMessage(conversationId, parts, answer = true)
                 Log.i(TAG, "screen peek sent ($mode) to $conversationId (image=${imageUrl != null})")
             } catch (e: Exception) {
-                Log.w(TAG, "screen peek failed", e)
+                RedactedLog.w(TAG, "screen peek failed", e)
                 ScreenPeekNotifier.notifyFailure(appContext, "读屏失败：${e.message ?: "未知错误"}")
             } finally {
                 if (keepQuickEntry) {

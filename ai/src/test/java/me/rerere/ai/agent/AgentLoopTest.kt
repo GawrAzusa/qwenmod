@@ -282,6 +282,34 @@ class AgentLoopTest {
     }
 
     @Test
+    fun `tool failure text sent to the model hides credentials in urls`() = runTest {
+        val tools = listOf(
+            tool("mcp_search") {
+                throw IOException(
+                    "Connect timeout has expired [url=http://mcp.example.com/mcp?key=SECRET-123, connect_timeout=unknown ms]",
+                    IllegalStateException("retry https://user:hunter2@example.com/api?token=SECRET-456"),
+                )
+            }
+        )
+        provider.stream {
+            toolCall("call-1", "mcp_search")
+            finish()
+        }
+        provider.stream {
+            text("sorry")
+            finish()
+        }
+
+        val output = runToEnd(request(tools = tools)).finished().message.tool("call-1").outputText()
+
+        assertFalse(output, output.contains("SECRET"))
+        assertFalse(output, output.contains("hunter2"))
+        assertTrue(output, output.contains("java.io.IOException"))
+        assertTrue(output, output.contains("Connect timeout has expired"))
+        assertTrue(output, output.contains("mcp.example.com/mcp?key="))
+    }
+
+    @Test
     fun `invalid arguments and unknown tools are reported instead of executed`() = runTest {
         var executed = false
         val tools = listOf(tool("search") {
@@ -607,6 +635,43 @@ class AgentLoopTest {
 
         assertEquals(0, noticeHooks.calls)
         assertTrue(message.parts.none { it is UIMessagePart.Notice })
+    }
+
+    @Test
+    fun `a step interrupted by the user is finished once and later steps keep the result`() = runTest {
+        val redirected = CompletableDeferred<Unit>()
+        var redirects = 0
+        var steerTaken = false
+        val steerHooks = object : AgentHooks by suffixHooks {
+            override suspend fun awaitRedirect() {
+                if (redirects++ == 0) redirected.await() else awaitCancellation()
+            }
+
+            override suspend fun pendingParts(): List<UIMessagePart> {
+                if (!redirected.isCompleted || steerTaken) return emptyList()
+                steerTaken = true
+                return listOf(notice("steer"))
+            }
+        }
+        provider.stream {
+            text("partial")
+            redirected.complete(Unit)
+            awaitCancellation()
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+
+        val events = runToEnd(hooks = steerHooks)
+
+        // 打断后发出的消息已经处理过，调用方写进会话的就是处理后的内容
+        val afterInterrupt = events.filterIsInstance<AgentEvent.MessageUpdated>()
+            .map { it.message.texts() }
+            .first { "partial!" in it }
+        assertEquals(listOf("partial!"), afterInterrupt)
+        assertEquals(listOf("partial!", "done!"), events.finished().message.texts())
+        assertEquals(listOf("partial!"), provider.requests[1].messages.last().texts())
     }
 }
 
