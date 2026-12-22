@@ -170,6 +170,7 @@ class PhoneUseManager {
     private val _controller = MutableStateFlow<PhoneController?>(null)
     val controller: StateFlow<PhoneController?> = _controller.asStateFlow()
 
+    private val actingOwners = mutableSetOf<Any>()
     private val _acting = MutableStateFlow(false)
 
     /** 正在截图或执行手势，这期间悬浮窗要让出屏幕：不能出现在截图里，也不能挡住点击 */
@@ -183,7 +184,17 @@ class PhoneUseManager {
         _controller.compareAndSet(controller, null)
     }
 
-    fun setActing(acting: Boolean) {
-        _acting.value = acting
+    fun setActing(acting: Boolean) = updateActing("legacy_default", acting)
+
+    fun acquireActingLease(): AutoCloseable {
+        val owner = Any()
+        updateActing(owner, true)
+        return AutoCloseable { updateActing(owner, false) }
+    }
+
+    @Synchronized
+    private fun updateActing(owner: Any, active: Boolean) {
+        if (active) actingOwners.add(owner) else actingOwners.remove(owner)
+        _acting.value = actingOwners.isNotEmpty()
     }
 }

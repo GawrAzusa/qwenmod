@@ -23,7 +23,11 @@ typealias HideAssistantOverlay = suspend (suspend () -> ByteArray?) -> ByteArray
 
 enum class ScreenCaptureStatus { IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED }
 
-data class AssistantScreenPayload(val part: UIMessagePart) {
+class AssistantScreenPayload(
+    val part: UIMessagePart,
+    internal val commit: () -> Unit = {},
+    internal val rollback: () -> Unit = {},
+) {
     init {
         require(part is UIMessagePart.Image || part is UIMessagePart.Text)
     }
@@ -49,11 +53,11 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
     )
 
     // Keep ownership of a newly written file even when the caller is cancelled during I/O.
-    suspend fun persist(jpeg: ByteArray, current: () -> Boolean): AssistantScreenPayload? {
+    suspend fun persist(jpeg: ByteArray, current: () -> Boolean): String? {
         val uri = withContext(NonCancellable) { save(jpeg) }
         try {
             currentCoroutineContext().ensureActive()
-            if (current()) return AssistantScreenPayload(UIMessagePart.Image(url = uri))
+            if (current()) return uri
         } catch (cancelled: CancellationException) {
             delete(uri)
             throw cancelled
@@ -66,7 +70,7 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
 internal class AccessibleScreen(
     val pixels: suspend () -> ByteArray,
     val text: suspend () -> String,
-    val setActing: (Boolean) -> Unit = {},
+    val acquireActingLease: () -> AutoCloseable = { AutoCloseable {} },
 )
 
 /** One instance per assistant wake. Call clear on dismissal to drop any unsubmitted image. */
@@ -79,7 +83,7 @@ class AssistantScreenContextManager internal constructor(
             AccessibleScreen(
                 pixels = { controller.screenshot(maxSide = 1600) },
                 text = { controller.captureScreen().assistantText() },
-                setActing = phoneUseManager::setActing,
+                acquireActingLease = phoneUseManager::acquireActingLease,
             )
         }
     })
@@ -132,8 +136,8 @@ class AssistantScreenContextManager internal constructor(
         }
         suspend fun attach(jpeg: ByteArray?): Boolean {
             if (jpeg == null || jpeg.isEmpty() || request != revision) return false
-            val payload = store.persist(jpeg) { request == revision } ?: return false
-            replace(payload)
+            val uri = store.persist(jpeg) { request == revision } ?: return false
+            replace(AssistantScreenPayload(UIMessagePart.Image(uri)))
             return true
         }
         try {
@@ -141,14 +145,11 @@ class AssistantScreenContextManager internal constructor(
             if (request != revision) return status.value
             val screen = accessible() ?: return finish(ScreenCaptureStatus.NO_PERMISSION)
             val bytes = try {
-                screen.setActing(true)
-                try {
+                screen.acquireActingLease().use {
                     hideOverlayDuringCapture {
                         delay(60)
                         if (request == revision) screen.pixels() else null
                     }
-                } finally {
-                    screen.setActing(false)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -184,12 +185,22 @@ class AssistantScreenContextManager internal constructor(
         }
     }
 
-    /** A submitted URI now belongs to ChatService; never delete it on the next clear. */
+    internal fun confirmExistingAttachment() {
+        checkNotNull(attachment.value)
+        captureStatus.value = ScreenCaptureStatus.ATTACHED
+    }
+
+    /** Preview remains owned here until enqueue returns a handle. */
     suspend fun providePayloadForTurn(share: AssistantScreenShareController? = null): AssistantScreenPayload? {
+        check(status.value == ScreenCaptureStatus.ATTACHED || status.value == ScreenCaptureStatus.IDLE)
         val single = attachment.value ?: return share?.providePayloadForTurn()
+        return AssistantScreenPayload(single.payload.part, commit = { consumeAttachment(single) })
+    }
+
+    private fun consumeAttachment(single: AttachedScreenSnapshot) {
+        if (attachment.value !== single) return
         attachment.value = null
         captureStatus.value = ScreenCaptureStatus.IDLE
-        return single.payload
     }
 }
 

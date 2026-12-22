@@ -27,8 +27,10 @@ import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
+import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.isVoiceTurnInput
 import kotlin.uuid.Uuid
 
 /** Memory only. Receiving context never attaches, persists or sends it. */
@@ -42,6 +44,7 @@ interface GeminiAssistantSessionDriver {
     fun setTtsEnabled(enabled: Boolean)
     fun cancelListening()
     fun captureScreen(retake: Boolean)
+    fun sendExistingScreen()
     fun sendTextOnly()
     fun removeScreenshot()
     fun setSharing(enabled: Boolean)
@@ -72,11 +75,27 @@ internal class WakeSessionDriver(
     createVoice: (suspend () -> AssistantScreenPayload?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
     private val microphoneRequired = MutableStateFlow(false)
-    private enum class ScreenChoice { RETRY, TEXT_ONLY }
+    private enum class ScreenChoice { RETRY, EXISTING, TEXT_ONLY }
     private val pendingScreenChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
-    private val voice = createVoice {
-        // A VAD endpoint can race a retake. Do not silently submit without that attachment.
-        screenManager.status.first { it != ScreenCaptureStatus.CAPTURING }
+    private val voice = createVoice payload@{
+        // A failed retake keeps the previous preview, but does not authorize sending it.
+        while (screenManager.status.first { it != ScreenCaptureStatus.CAPTURING } in captureFailures) {
+            val choice = CompletableDeferred<ScreenChoice>()
+            pendingScreenChoice.value = choice
+            val decision = try {
+                choice.await()
+            } finally {
+                pendingScreenChoice.value = null
+            }
+            when (decision) {
+                ScreenChoice.RETRY -> screenManager.retake(hideOverlay)
+                ScreenChoice.EXISTING -> screenManager.confirmExistingAttachment()
+                ScreenChoice.TEXT_ONLY -> {
+                    screenManager.clear()
+                    return@payload null
+                }
+            }
+        }
         if (screenManager.attachedScreen.value == null && shareController.isSharing.value) {
             // Consent can finish before the projection worker publishes its first frame.
             val ready = withTimeoutOrNull(5_000) {
@@ -86,23 +105,7 @@ internal class WakeSessionDriver(
             }
             check(ready == true) { frameTimeoutMessage }
         }
-        var payload = screenManager.providePayloadForTurn(shareController)
-        while (payload == null && screenManager.status.value in captureFailures) {
-            val choice = CompletableDeferred<ScreenChoice>()
-            pendingScreenChoice.value = choice
-            val decision = try {
-                choice.await()
-            } finally {
-                pendingScreenChoice.value = null
-            }
-            if (decision == ScreenChoice.TEXT_ONLY) {
-                screenManager.clear()
-                break
-            }
-            screenManager.retake(hideOverlay)
-            payload = screenManager.providePayloadForTurn(shareController)
-        }
-        payload
+        screenManager.providePayloadForTurn(shareController)
     }
 
     init {
@@ -114,7 +117,7 @@ internal class WakeSessionDriver(
     private val chatState = combine(
         combine(conversation, voice.submittedTurnId) { chat, turnId ->
             if (turnId == null || chat.userMessageId == turnId) chat
-            else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), error = null)
+            else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), pendingTools = emptyList(), error = null)
         },
         screenManager.attachedScreen,
         screenManager.status,
@@ -197,6 +200,10 @@ internal class WakeSessionDriver(
         }
     }
 
+    override fun sendExistingScreen() {
+        if (screenManager.attachedScreen.value != null) pendingScreenChoice.value?.complete(ScreenChoice.EXISTING)
+    }
+
     override fun sendTextOnly() {
         pendingScreenChoice.value?.complete(ScreenChoice.TEXT_ONLY)
     }
@@ -233,25 +240,42 @@ internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUi
     getGenerationStartedAtFlow(id),
     errors,
 ) { conversation, replyId, job, started, errors ->
-    val reply = replyId?.let { key ->
-        conversation.getMessageNodeByMessageId(key)?.messages?.firstOrNull { it.id == key }
-    }
-    val parts = reply?.parts.orEmpty().assistantReplyParts()
-    val user = conversation.currentMessages.lastOrNull { it.role == MessageRole.USER && !it.isNoticeOnly }
     val error = started?.let { since -> errors.lastOrNull { it.conversationId == id && it.timestamp >= since } }
-    GeminiAssistantUiState(
+    conversation.assistantState(replyId, job != null, error?.let { it.title ?: it.error.message ?: "回复失败" })
+}.flowOn(Dispatchers.Default)
+
+internal fun Conversation.assistantState(
+    replyId: Uuid?,
+    generating: Boolean,
+    error: String? = null,
+): GeminiAssistantUiState {
+    val messages = currentMessages
+    val userIndex = messages.indexOfLast { it.isVoiceTurnInput }
+    val user = messages.getOrNull(userIndex)
+    // Compression can split one answer across several assistant nodes. Never include a previous turn.
+    val end = when {
+        replyId != null -> messages.indexOfLast { it.id == replyId }
+        messages.lastOrNull()?.isContextCheckpoint == true -> messages.lastIndex
+        else -> -1
+    }
+    val parts = if (user == null || end <= userIndex) emptyList() else {
+        messages.subList(userIndex + 1, end + 1)
+            .filter { it.role == MessageRole.ASSISTANT && !it.isNoticeOnly && !it.isContextCheckpoint }
+            .flatMap { it.parts.assistantReplyParts() }
+    }
+    return GeminiAssistantUiState(
         phase = when {
-            job == null -> AssistantPhase.IDLE
+            !generating -> AssistantPhase.IDLE
             parts.isEmpty() -> AssistantPhase.THINKING
             else -> AssistantPhase.STREAMING
         },
         transcript = user?.toText()?.trim().orEmpty(),
         userMessageId = user?.id,
         reply = parts,
-        pendingTools = conversation.pendingToolCalls,
-        error = error?.let { it.title ?: it.error.message ?: "回复失败" },
+        pendingTools = pendingToolCalls,
+        error = error,
     )
-}.flowOn(Dispatchers.Default)
+}
 
 internal fun List<UIMessagePart>.assistantReplyParts() = flatMap { part ->
     when (part) {

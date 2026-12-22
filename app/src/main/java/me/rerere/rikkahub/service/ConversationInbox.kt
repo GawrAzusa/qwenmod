@@ -27,6 +27,8 @@ data class QueuedMessage(
     val isEditing: Boolean = false,
     // Optional in-memory observer; null result means the queued message was withdrawn.
     val reply: CompletableDeferred<String?>? = null,
+    // Only a wake session owns a cancellable handle across tool approvals.
+    val assistantOwned: Boolean = false,
 ) : InboxItem
 
 /**
@@ -161,12 +163,15 @@ class ConversationInbox {
         parts: List<UIMessagePart>,
         answer: Boolean = true,
         reply: CompletableDeferred<String?>? = null,
+        assistantOwned: Boolean = false,
     ): Uuid? {
         if (parts.isEmptyInputMessage()) {
             reply?.complete(null)
             return null
         }
-        val message = QueuedMessage(parts = parts.toList(), answer = answer, reply = reply)
+        val message = QueuedMessage(
+            parts = parts.toList(), answer = answer, reply = reply, assistantOwned = assistantOwned,
+        )
         mutableState.value = state.value.copy(items = state.value.items + message)
         return message.id
     }

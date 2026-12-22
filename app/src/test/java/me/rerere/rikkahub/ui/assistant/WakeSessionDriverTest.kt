@@ -2,11 +2,20 @@ package me.rerere.rikkahub.ui.assistant
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
@@ -18,12 +27,19 @@ import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantShareConsent
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
+import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenStore
-import me.rerere.rikkahub.assistant.AssistantVoicePhase
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.service.ConversationSession
+import me.rerere.rikkahub.service.FakeConversationStore
+import me.rerere.rikkahub.service.InboxTurn
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.VoiceTurnHandle
+import me.rerere.rikkahub.service.checkVoiceAdmission
 import me.rerere.rikkahub.service.completeVoiceReply
+import me.rerere.rikkahub.service.deliverTurnResult
+import me.rerere.rikkahub.service.launchToolApproval
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,7 +48,13 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class WakeSessionDriverTest {
-    private class Rig(scope: CoroutineScope) : ASRController {
+    private class Rig(
+        scope: CoroutineScope,
+        conversation: Flow<GeminiAssistantUiState>? = null,
+        approval: (String, Boolean) -> Unit = { _, _ -> error("unexpected approval") },
+        enqueue: ((List<UIMessagePart>) -> VoiceTurnHandle)? = null,
+        checkAdmission: () -> Unit = {},
+    ) : ASRController {
         override val state = MutableStateFlow(ASRState())
         var permission = true
         var recordings = 0
@@ -49,7 +71,11 @@ class WakeSessionDriverTest {
         val sent = mutableListOf<List<UIMessagePart>>()
         val discarded = mutableListOf<String>()
         val chat = MutableStateFlow(GeminiAssistantUiState())
-        val store = ScreenStore({ bytes -> "file:///${bytes.single()}.jpg" }, { discarded.add(it) })
+        val saved = mutableListOf<String>()
+        val store = ScreenStore(
+            save = { bytes -> "file:///${bytes.single()}.jpg".also { saved.add(it) } },
+            delete = { discarded.add(it) },
+        )
         var screenshotError: Exception? = null
         val screen = AssistantScreenContextManager(store) {
             AccessibleScreen({
@@ -72,15 +98,17 @@ class WakeSessionDriverTest {
             frameTimeoutMessage = "frame timeout",
             screenManager = screen,
             shareController = share,
-            conversation = chat,
-            toolApproval = { _, _ -> error("unexpected approval") },
+            conversation = conversation ?: chat,
+            toolApproval = approval,
             createVoice = { supplier ->
                 AssistantVoiceCoordinator(
                     scope = scope,
                     hasPermission = { permission },
                     createCapture = { AssistantCapture(this, true) },
                     screenContextSupplier = supplier,
-                    send = {
+                    checkAdmission = checkAdmission,
+                    send = enqueue ?: {
+                        checkAdmission()
                         sent.add(it)
                         VoiceTurnHandle(id, completion ?: CompletableDeferred(response)) { interrupted = true }
                     },
@@ -141,6 +169,184 @@ class WakeSessionDriverTest {
     }
 
     @Test
+    fun compressionCheckpointsDoNotReplaceTheSubmittedUserDuringOrAfterStreaming() = runTest {
+        val rig = Rig(backgroundScope)
+        val completion = CompletableDeferred<String?>()
+        rig.completion = completion
+        rig.driver.send("mine") {}
+        runCurrent()
+        val user = UIMessage.user("mine").copy(id = rig.id)
+        val reply = UIMessage.assistant("part")
+        val checkpoint = UIMessage.user("checkpoint").copy(isContextCheckpoint = true)
+        val conversation = Conversation.ofId(Uuid.random()).updateCurrentMessages(listOf(user, reply, checkpoint))
+        rig.chat.value = conversation.assistantState(reply.id, generating = true)
+        runCurrent()
+        assertEquals(reply.parts, rig.driver.state.value.reply)
+        assertEquals(AssistantPhase.STREAMING, rig.driver.state.value.phase)
+        rig.chat.value = conversation.assistantState(null, generating = true)
+        runCurrent()
+        assertEquals(reply.parts, rig.driver.state.value.reply)
+        val rest = UIMessage.assistant("two")
+        val finished = conversation.updateCurrentMessages(
+            conversation.currentMessages + rest + checkpoint.copy(id = Uuid.random()),
+        )
+        rig.chat.value = finished.assistantState(rest.id, generating = false)
+        completion.complete("part two")
+        runCurrent()
+        assertEquals(user.id, rig.driver.state.value.userMessageId)
+        assertEquals(reply.parts + rest.parts, rig.driver.state.value.reply)
+        assertEquals(AssistantPhase.IDLE, rig.driver.state.value.phase)
+    }
+
+    // Exercise ChatService's production dispatch/approval functions with a real inbox and job slot.
+    // Only the Android launcher, persistence and model stream are substituted.
+    private class ApprovalTurn(scope: CoroutineScope) {
+        private val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, scope, FakeConversationStore(), {})
+        val globalPlayback = MutableSharedFlow<Uuid>(replay = 1)
+        val result = CompletableDeferred<TurnResult>()
+        lateinit var handle: VoiceTurnHandle
+        private val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        private val reply = UIMessage.assistant("").copy(parts = listOf(tool))
+        val rig = Rig(
+            scope,
+            conversation = combine(session.state, session.generationJob) { conversation, job ->
+                conversation.assistantState(session.replyMessageId.value, job != null)
+            },
+            enqueue = { parts ->
+                handle = session.enqueueVoiceTurn(parts) { error("already dispatched") }
+                val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    session.initialize(load = { initial })
+                    val user = UIMessage.user("question").copy(id = queued.id, parts = queued.parts)
+                    session.replyMessageId.value = reply.id
+                    session.update { it.updateCurrentMessages(listOf(user, reply)) }
+                    session.deliverTurnResult(
+                        queued, TurnResult.Finished(AgentFinishReason.AwaitingApproval(setOf("tool"))), globalPlayback,
+                    )
+                }
+                session.setJob(job, message = queued)
+                handle
+            },
+            approval = { key, approved ->
+                session.launchToolApproval(
+                    key, if (approved) ToolApprovalState.Approved else ToolApprovalState.Denied("no"), globalPlayback,
+                    createJob = { _, block -> scope.launch(start = CoroutineStart.LAZY) { block() } },
+                    initialize = { check(session.isInitialized) },
+                    continueTurn = {
+                        updateReply("stream")
+                        val outcome = result.await()
+                        if (outcome is TurnResult.Finished) updateReply("final answer")
+                        outcome
+                    },
+                    onFailure = { throw it },
+                )
+            },
+        )
+        val driver get() = rig.driver
+
+        private fun updateReply(text: String) {
+            session.update { it.upsertMessage(it.messageNodes.last().id, UIMessage.assistant(text).copy(id = reply.id)) }
+        }
+    }
+
+    private fun TestScope.pauseForApproval(): ApprovalTurn {
+        val turn = ApprovalTurn(backgroundScope)
+        turn.driver.onShow(false)
+        runCurrent()
+        turn.rig.finish("question")
+        runCurrent()
+        assertNull(turn.session.getJob())
+        assertFalse(turn.handle.completion.isCompleted)
+        assertEquals(turn.handle.turnId, turn.driver.state.value.userMessageId)
+        assertTrue(turn.driver.state.value.awaitingToolApproval)
+        assertNull(turn.driver.state.value.error)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+        return turn
+    }
+
+    @Test
+    fun ordinaryApprovalStillNotifiesChatPage() = runTest {
+        val turn = ApprovalTurn(backgroundScope)
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        val conversation = Conversation.ofId(turn.session.id).updateCurrentMessages(
+            listOf(UIMessage.user("chat"), UIMessage.assistant("").copy(parts = listOf(tool))),
+        )
+        turn.session.initialize(load = { conversation })
+        turn.driver.approve("tool", true)
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
+        assertTrue(turn.rig.spoken.isEmpty())
+    }
+
+    @Test
+    fun approvedContinuationUsesOnlySessionPlaybackPolicy() = runTest {
+        for (enabled in listOf(false, true)) {
+            val turn = pauseForApproval()
+            turn.driver.setTtsEnabled(enabled)
+            turn.driver.approve("tool", true)
+            runCurrent()
+            assertEquals(AssistantPhase.STREAMING, turn.driver.state.value.phase)
+            assertEquals(turn.handle.turnId, turn.session.assistantTurn?.id)
+            assertFalse(turn.handle.completion.isCompleted)
+            turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+            runCurrent()
+            assertEquals("final answer", turn.handle.completion.await())
+            assertNull(turn.session.assistantTurn)
+            assertEquals(if (enabled) listOf("final answer") else emptyList(), turn.rig.spoken)
+            assertTrue(turn.globalPlayback.replayCache.isEmpty())
+            turn.driver.onHide()
+        }
+    }
+
+    @Test
+    fun stopInterruptsTheOwnedApprovalContinuation() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val continuation = checkNotNull(turn.session.getJob())
+        assertTrue(continuation.isActive)
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, turn.driver.state.value.voicePhase)
+        turn.driver.stopGeneration()
+        runCurrent()
+        assertTrue(continuation.isCancelled)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertEquals(AssistantPhase.IDLE, turn.driver.state.value.phase)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
+    fun stopOrCloseRevokesPendingApprovalAndIgnoresLateTap() = runTest {
+        for (close in listOf(false, true)) {
+            val turn = pauseForApproval()
+            if (close) turn.driver.onHide() else turn.driver.stopGeneration()
+            runCurrent()
+            assertTrue(turn.handle.completion.isCancelled)
+            assertTrue(turn.driver.state.value.pendingTools.isEmpty())
+            turn.driver.approve("tool", true)
+            runCurrent()
+            assertNull(turn.session.getJob())
+            assertTrue(turn.globalPlayback.replayCache.isEmpty())
+        }
+    }
+
+    @Test
+    fun denialContinuationReportsFailureWithoutSpeakingPartialText() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.setTtsEnabled(true)
+        turn.driver.approve("tool", false)
+        runCurrent()
+        assertEquals(turn.handle.turnId, turn.session.assistantTurn?.id)
+        turn.result.complete(TurnResult.Failed(IllegalStateException("continuation failed")))
+        runCurrent()
+        assertEquals("continuation failed", turn.driver.state.value.error)
+        assertEquals(AssistantVoicePhase.ERROR, turn.driver.state.value.voicePhase)
+        assertTrue(turn.rig.spoken.isEmpty())
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
     fun failedStreamPreservesPartialButNeverSpeaksIt() = runTest {
         val rig = Rig(backgroundScope)
         val reply = CompletableDeferred<String?>()
@@ -154,7 +360,7 @@ class WakeSessionDriverTest {
         rig.chat.value = GeminiAssistantUiState(phase = AssistantPhase.STREAMING, userMessageId = rig.id, reply = partial)
         runCurrent()
         assertEquals(partial, rig.driver.state.value.reply)
-        reply.completeVoiceReply(TurnResult.Failed(IllegalStateException("stream broke")), { "approval" }) { "incomplete" }
+        reply.completeVoiceReply(TurnResult.Failed(IllegalStateException("stream broke"))) { "incomplete" }
         runCurrent()
         assertEquals(AssistantVoicePhase.ERROR, rig.driver.state.value.voicePhase)
         assertEquals("stream broke", rig.driver.state.value.error)
@@ -197,6 +403,108 @@ class WakeSessionDriverTest {
                 assertEquals(listOf(UIMessagePart.Image("file:///2.jpg"), text), rig.sent.single())
             }
             assertFalse(driver.state.value.awaitingScreenDecision)
+            driver.onHide()
+        }
+    }
+
+    @Test
+    fun admissionRejectionKeepsPreviewAndRollsBackOnlyNewSharedFiles() = runTest {
+        val conversation = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(conversation.id, conversation, backgroundScope, FakeConversationStore(), {})
+        session.inbox.enqueue(listOf(UIMessagePart.Text("queued")))
+        session.inbox.pause()
+        var rejectOnSend = false
+        var checks = 0
+        val rig = Rig(backgroundScope) {
+            if (rejectOnSend && ++checks == 2) session.inbox.pause()
+            session.checkVoiceAdmission { "blocked" }
+        }
+        val driver = rig.driver
+        runCurrent()
+        rig.screen.setSystemSource { byteArrayOf(1) }
+        driver.captureScreen(false)
+        runCurrent()
+        driver.send("first") { error("not accepted") }
+        runCurrent()
+        assertEquals("file:///1.jpg", driver.state.value.attachedScreen?.thumbnailUri)
+        assertTrue(rig.discarded.isEmpty())
+        session.inbox.resume()
+        rejectOnSend = true
+        driver.send("race") { error("not accepted") }
+        runCurrent()
+        assertEquals("file:///1.jpg", driver.state.value.attachedScreen?.thumbnailUri)
+        assertTrue(rig.sent.isEmpty())
+        rejectOnSend = false
+        session.inbox.resume()
+        driver.send("retry") {}
+        runCurrent()
+        assertEquals(UIMessagePart.Image("file:///1.jpg"), rig.sent.single().first())
+        assertNull(driver.state.value.attachedScreen)
+        rig.share.beginSession {}.publish(byteArrayOf(2))
+        session.inbox.pause()
+        driver.send("blocked") { error("not accepted") }
+        runCurrent()
+        assertEquals(listOf("file:///1.jpg"), rig.saved)
+        session.inbox.resume()
+        rejectOnSend = true
+        checks = 0
+        driver.send("race") { error("not accepted") }
+        runCurrent()
+        assertEquals(listOf("file:///1.jpg", "file:///2.jpg"), rig.saved)
+        assertEquals(listOf("file:///2.jpg"), rig.discarded)
+        assertEquals(1, rig.sent.size)
+        driver.onHide()
+    }
+
+    @Test
+    fun failedRetakeAtEndpointRequiresExplicitChoiceBeforeSending() = runTest {
+        for (action in listOf("retry", "existing", "text")) {
+            val rig = Rig(backgroundScope)
+            val driver = rig.driver
+            driver.onShow(false)
+            runCurrent()
+            rig.screen.setSystemSource { byteArrayOf(1) }
+            driver.captureScreen(false)
+            runCurrent()
+            val original = checkNotNull(driver.state.value.attachedScreen)
+            rig.screenshotError = when (action) {
+                "retry" -> SecurityException()
+                "existing" -> IllegalStateException("Screenshot failed (code 6).")
+                else -> IllegalStateException("unavailable")
+            }
+            driver.captureScreen(true)
+            rig.finish("read this")
+            runCurrent()
+            assertEquals(ScreenCaptureStatus.CAPTURING, driver.state.value.captureStatus)
+            advanceTimeBy(61)
+            runCurrent()
+            assertTrue(rig.sent.isEmpty())
+            assertTrue(rig.discarded.isEmpty())
+            assertEquals(original, driver.state.value.attachedScreen)
+            assertTrue(driver.state.value.awaitingScreenDecision)
+            val text = UIMessagePart.Text("read this")
+            val expected = when (action) {
+                "retry" -> {
+                    rig.screenshotError = null
+                    driver.captureScreen(true)
+                    advanceTimeBy(61)
+                    listOf(UIMessagePart.Image("file:///2.jpg"), text)
+                }
+                "existing" -> {
+                    driver.sendExistingScreen()
+                    listOf(original.payload.part, text)
+                }
+                else -> {
+                    driver.sendTextOnly()
+                    listOf(text)
+                }
+            }
+            runCurrent()
+            assertEquals(expected, rig.sent.single())
+            assertFalse(driver.state.value.awaitingScreenDecision)
+            assertEquals(ScreenCaptureStatus.IDLE, driver.state.value.captureStatus)
+            assertNull(driver.state.value.attachedScreen)
+            assertEquals(if (action == "existing") emptyList() else listOf("file:///1.jpg"), rig.discarded)
             driver.onHide()
         }
     }

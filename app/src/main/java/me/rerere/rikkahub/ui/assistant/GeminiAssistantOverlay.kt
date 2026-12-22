@@ -249,7 +249,9 @@ internal fun GeminiAssistantOverlay(
                                         Icon(if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh, if (playing) "停止朗读" else "朗读")
                                     }
                                     if (state.voicePhase == AssistantVoicePhase.THINKING_STREAMING) {
-                                        TextButton(onClick = driver::stopGeneration) { Text("停止生成") }
+                                        TextButton(onClick = driver::stopGeneration) {
+                                            Text(if (state.awaitingToolApproval) "取消本轮" else "停止生成")
+                                        }
                                     }
                                     if (state.voicePhase == AssistantVoicePhase.ERROR) {
                                         TextButton(onClick = driver::listen) { Text("重新提问") }
@@ -362,7 +364,12 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
     statusMessage?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
     if (state.awaitingScreenDecision) {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            TextButton(onClick = { driver.captureScreen(true) }) { Text("重试看屏幕") }
+            TextButton(onClick = { driver.captureScreen(true) }) { Text("重试截屏") }
+            state.attachedScreen?.let { previous ->
+                TextButton(onClick = driver::sendExistingScreen) {
+                    Text(if (previous.isTextFallback) "使用已有屏幕文字发送" else "使用已有截图发送")
+                }
+            }
             TextButton(onClick = driver::sendTextOnly) { Text("仅发送文字") }
         }
     }

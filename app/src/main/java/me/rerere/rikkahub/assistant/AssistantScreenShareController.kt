@@ -9,6 +9,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity
 import me.rerere.rikkahub.companion.CompanionDanmakuService
@@ -98,7 +99,8 @@ class AssistantScreenShareController internal constructor(
             owner to (frame.value?.jpeg?.copyOf() ?: return null)
         }
         return try {
-            store.persist(copy) { synchronized(this) { active === session } }
+            val uri = store.persist(copy) { synchronized(this) { active === session } } ?: return null
+            AssistantScreenPayload(UIMessagePart.Image(uri), rollback = { store.delete(uri) })
         } finally {
             copy.fill(0)
         }

@@ -38,6 +38,7 @@ data class GeminiAssistantUiState(
     val pendingTools: List<UIMessagePart.Tool> = emptyList(),
     val error: String? = null,
 ) {
+    val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
     val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
     val generating get() = phase == AssistantPhase.THINKING || phase == AssistantPhase.STREAMING
 }

@@ -15,9 +15,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.cancelInterruptedTools
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -239,6 +242,10 @@ class ConversationSession(
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     private var activeTurnId: Uuid? = null
+    // The job slot is empty between an approval request and its decision; ownership is not.
+    @Volatile
+    internal var assistantTurn: QueuedMessage? = null
+        private set
     private val activeJobs = mutableSetOf<Job>()
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
@@ -259,7 +266,7 @@ class ConversationSession(
     var autoCompressedReplyId: Uuid? = null
 
     val isInUse: Boolean
-        get() = refCount.get() > 0 || _generationJob.value != null ||
+        get() = refCount.get() > 0 || _generationJob.value != null || assistantTurn != null ||
             inbox.state.value.items.isNotEmpty()
 
     // 空闲检查任务
@@ -279,12 +286,16 @@ class ConversationSession(
         cancelPrevious: Boolean = true,
         activity: SessionActivity = SessionActivity.Generating,
         turnId: Uuid? = null,
+        message: QueuedMessage? = null,
     ) {
         val previous = _generationJob.value
         if (job != null) generationStartedAt.value = System.currentTimeMillis()
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
-        activeTurnId = turnId
+        val owner = message?.takeIf { it.assistantOwned }
+        if (assistantTurn !== owner) assistantTurn?.reply?.cancel()
+        assistantTurn = owner
+        activeTurnId = message?.id ?: turnId
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()
         if (job != null) activeJobs.add(job)
@@ -297,31 +308,66 @@ class ConversationSession(
                 if (_generationJob.compareAndSet(job, null)) {
                     activeTurnId = null
                     _activity.value = null
-                    onGenerationFinished(id, cause)
-                    if (refCount.get() <= 0) scheduleIdleCheck()
+                    if (owner != null) {
+                        val reply = checkNotNull(owner.reply)
+                        when {
+                            cause is CancellationException -> cancelAssistantTurn()
+                            cause != null -> reply.completeExceptionally(cause)
+                            reply.isActive && !state.value.isAwaitingToolApproval -> reply.complete(null)
+                        }
+                        if (reply.isCompleted) assistantTurn = null
+                    }
+                    notifyGenerationFinished(cause)
                 }
             }
         }
         job?.start()
     }
 
+    private fun notifyGenerationFinished(cause: Throwable?) {
+        onGenerationFinished(id, cause)
+        if (refCount.get() <= 0) scheduleIdleCheck()
+    }
+
     fun getJob(): Job? = _generationJob.value
 
     @Synchronized
-    internal fun enqueueVoiceTurn(parts: List<UIMessagePart>, onRemoved: (QueuedMessage) -> Unit): VoiceTurnHandle {
+    internal fun enqueueVoiceTurn(
+        parts: List<UIMessagePart>,
+        assistantOwned: Boolean = true,
+        onRemoved: (QueuedMessage) -> Unit,
+    ): VoiceTurnHandle {
         val reply = CompletableDeferred<String?>()
-        val id = requireNotNull(inbox.enqueue(parts, reply = reply))
+        val id = requireNotNull(inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned))
         return VoiceTurnHandle(id, reply) {
             // Dispatch moves an item from the inbox into the job slot under this same lock.
             val removed = synchronized(this) {
-                if (activeTurnId == id) {
-                    getJob()?.cancel()
-                    null
-                } else {
-                    inbox.remove(id) as? QueuedMessage
+                when (id) {
+                    activeTurnId -> {
+                        getJob()?.cancel()
+                        null
+                    }
+                    assistantTurn?.id -> {
+                        cancelAssistantTurn()
+                        notifyGenerationFinished(CancellationException())
+                        null
+                    }
+                    else -> inbox.remove(id) as? QueuedMessage
                 }
             }
             if (removed != null) onRemoved(removed)
+        }
+    }
+
+    // Called under the job-slot lock. Revoke pending actions before a late approval can resume them.
+    private fun cancelAssistantTurn() {
+        val owner = assistantTurn ?: return
+        assistantTurn = null
+        owner.reply?.cancel()
+        if (!isInitialized) return
+        val user = state.value.currentMessages.lastOrNull { it.isVoiceTurnInput }
+        if (user?.id == owner.id && tryUpdate { it.cancelInterruptedTools() } != null) {
+            scope.launch { flush() }
         }
     }
 
@@ -337,6 +383,7 @@ class ConversationSession(
 
     @Synchronized
     fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
+        if (getJob() == null) cancelAssistantTurn()
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }
@@ -374,6 +421,10 @@ class ConversationSession(
         idleCheckJob = null
     }
 }
+
+/** Notices and compression checkpoints use the user role but do not begin a new voice turn. */
+internal val UIMessage.isVoiceTurnInput: Boolean
+    get() = role == MessageRole.USER && !isNoticeOnly && !isContextCheckpoint
 
 /** Success carries only this item's text; withdrawal returns null and generation failures throw. */
 internal class VoiceTurnHandle(

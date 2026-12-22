@@ -398,15 +398,11 @@ private class PhoneUseSession(
         return text("$name done.\n" + describeCurrent(controller))
     }
 
-    private suspend fun <T> hidingOverlays(block: suspend () -> T): T {
-        manager.setActing(true)
-        try {
+    private suspend fun <T> hidingOverlays(block: suspend () -> T): T =
+        manager.acquireActingLease().use {
             delay(OVERLAY_HIDE_MS)
-            return block()
-        } finally {
-            manager.setActing(false)
+            block()
         }
-    }
 
     private suspend fun capture(controller: PhoneController): PhoneScreen =
         controller.captureScreen().also { lastScreen = it }

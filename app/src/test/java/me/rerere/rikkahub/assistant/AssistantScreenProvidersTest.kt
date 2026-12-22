@@ -45,6 +45,7 @@ class AssistantScreenProvidersTest {
         assertEquals(listOf("file:///screen1.jpg"), discarded)
         val payload = manager.providePayloadForTurn()
         assertEquals(UIMessagePart.Image(url = "file:///screen2.jpg"), payload?.part)
+        checkNotNull(payload).commit()
         manager.clear()
         assertNull(manager.attachedScreen.value)
         assertNull(manager.providePayloadForTurn())
@@ -61,7 +62,9 @@ class AssistantScreenProvidersTest {
         manager.setSystemSource { null }
         assertEquals(ScreenCaptureStatus.ATTACHED, manager.captureSingleScreen(hide))
         assertTrue(manager.attachedScreen.value!!.isTextFallback)
-        assertTrue((manager.providePayloadForTurn()!!.part as UIMessagePart.Text).text.contains(text))
+        val payload = checkNotNull(manager.providePayloadForTurn())
+        assertTrue((payload.part as UIMessagePart.Text).text.contains(text))
+        payload.commit()
         text = ""
         assertEquals(ScreenCaptureStatus.CAPTURE_FAILED, manager.retake(hide))
         error = "Screenshot failed (code 6)."
@@ -84,7 +87,32 @@ class AssistantScreenProvidersTest {
         assertEquals(ScreenCaptureStatus.NO_PERMISSION, retake.await())
         assertSame(previous, manager.attachedScreen.value)
         assertTrue(discarded.isEmpty())
-        assertEquals(previous.payload, manager.providePayloadForTurn())
+        manager.confirmExistingAttachment()
+        assertEquals(previous.payload.part, manager.providePayloadForTurn()?.part)
+    }
+
+    @Test fun overlappingPhoneUseAndCaptureKeepOverlaysHiddenUntilLastRelease() = runTest {
+        val phone = PhoneUseManager()
+        val manager = AssistantScreenContextManager(store) {
+            AccessibleScreen({ byteArrayOf(1) }, { "" }, phone::acquireActingLease)
+        }
+        phone.setActing(true)
+        val capture = async { manager.captureSingleScreen(hide) }
+        runCurrent()
+        assertTrue(hidden)
+        phone.setActing(false)
+        assertTrue(phone.acting.value)
+        assertEquals(ScreenCaptureStatus.ATTACHED, capture.await())
+        assertFalse(phone.acting.value)
+
+        val action = phone.acquireActingLease()
+        val second = phone.acquireActingLease()
+        action.close()
+        action.close()
+        assertEquals(ScreenCaptureStatus.ATTACHED, manager.retake(hide))
+        assertTrue(phone.acting.value)
+        second.close()
+        assertFalse(phone.acting.value)
     }
 
     @Test fun floatingAndNativeWindowsYieldTogetherEvenOnFailureAndCancellation() = runTest {
@@ -100,7 +128,14 @@ class AssistantScreenProvidersTest {
                         byteArrayOf(1)
                     },
                     text = { error("unexpected fallback") },
-                    setActing = { events.add("acting=$it"); phone.setActing(it) },
+                    acquireActingLease = {
+                        val lease = phone.acquireActingLease()
+                        events.add("acting=${phone.acting.value}")
+                        AutoCloseable {
+                            lease.close()
+                            events.add("acting=${phone.acting.value}")
+                        }
+                    },
                 )
             }
             val pending = async { manager.captureSingleScreen(hide) }
@@ -164,7 +199,7 @@ class AssistantScreenProvidersTest {
         share.beginSession {}.publish(byteArrayOf(7))
         manager.setSystemSource { byteArrayOf(4) }
         manager.captureSingleScreen(hide)
-        assertNotNull(manager.providePayloadForTurn(share))
+        checkNotNull(manager.providePayloadForTurn(share)).commit()
         assertEquals(1, writes.size)
         assertNotNull(manager.providePayloadForTurn(share))
         assertEquals(listOf(listOf<Byte>(4), listOf<Byte>(7)), writes)

@@ -78,6 +78,7 @@ import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.localFileUrls
+import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.data.model.replaceUserRegexes
 import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.data.model.toMessageNode
@@ -132,18 +133,73 @@ internal sealed interface TurnResult {
     data class Failed(val error: Exception) : TurnResult
 }
 
-internal fun CompletableDeferred<String?>.completeVoiceReply(
-    result: TurnResult,
-    approvalMessage: () -> String,
-    text: () -> String,
-) {
+internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult, text: () -> String) {
     when (result) {
         is TurnResult.Failed -> completeExceptionally(result.error)
-        is TurnResult.Finished -> completeWith(runCatching {
-            check(result.reason !is AgentFinishReason.AwaitingApproval, approvalMessage)
-            text()
-        })
+        is TurnResult.Finished -> if (result.reason !is AgentFinishReason.AwaitingApproval) {
+            completeWith(runCatching(text))
+        }
     }
+}
+
+/** One playback route for both the initial job and every continuation. */
+internal suspend fun ConversationSession.deliverTurnResult(
+    message: QueuedMessage?,
+    result: TurnResult?,
+    generationDone: MutableSharedFlow<Uuid>,
+) {
+    val reply = message?.reply
+    if (reply == null) {
+        generationDone.emit(id)
+        return
+    }
+    reply.completeVoiceReply(checkNotNull(result)) {
+        state.value.currentMessages.asSequence()
+            .dropWhile { it.id != message.id }.drop(1)
+            .takeWhile { !it.isVoiceTurnInput }
+            .filter { it.role == MessageRole.ASSISTANT && !it.isNoticeOnly }
+            .joinToString("\n") { it.toText() }.trim()
+    }
+}
+
+/** Bind before starting: an approval can arrive while the previous job is still flushing. */
+internal fun ConversationSession.launchToolApproval(
+    toolCallId: String,
+    decision: ToolApprovalState,
+    generationDone: MutableSharedFlow<Uuid>,
+    createJob: (Boolean, suspend () -> Unit) -> Job,
+    initialize: suspend () -> Unit,
+    continueTurn: suspend () -> TurnResult,
+    onFailure: (Exception) -> Unit,
+) = synchronized(this) {
+    val previous = getJob()
+    val owner = assistantTurn
+    val hasOtherPendingTools = state.value.pendingToolCalls.any { it.toolCallId != toolCallId }
+    val job = createJob(!hasOtherPendingTools) {
+        try {
+            afterPreviousGeneration(previous) {
+                initialize()
+                val updated = tryUpdate { it.withToolApproval(toolCallId, decision) }
+                    ?: return@afterPreviousGeneration
+                flush()
+                if (!updated.isAwaitingToolApproval) {
+                    deliverTurnResult(owner, continueTurn(), generationDone)
+                } else if (owner == null) {
+                    generationDone.emit(id)
+                }
+            }
+        } catch (e: Exception) {
+            owner?.reply?.completeExceptionally(e)
+            onFailure(e)
+        }
+    }
+    setJob(job, cancelPrevious = false, message = owner)
+}
+
+internal fun ConversationSession.checkVoiceAdmission(message: (Int) -> String) {
+    val queue = inbox.state.value
+    check(!queue.paused || queue.messages.isEmpty()) { message(R.string.chat_page_voice_resume_queue) }
+    check(!state.value.isAwaitingToolApproval) { message(R.string.chat_page_voice_tools_before_resume) }
 }
 
 class ChatService(
@@ -515,22 +571,26 @@ class ChatService(
         }
     }
 
+    internal fun checkVoiceAdmission(conversationId: Uuid) {
+        sessionManager.getOrCreate(conversationId).checkVoiceAdmission(context::getString)
+    }
+
     /** Enqueue immediately; the result belongs to this item even after edits or later turns. */
     fun enqueueVoiceMessage(conversationId: Uuid, text: String): Deferred<String?> =
-        enqueueVoiceMessage(conversationId, listOf(UIMessagePart.Text(text))).completion
+        enqueueVoiceMessage(conversationId, listOf(UIMessagePart.Text(text)), assistantOwned = false).completion
 
-    internal fun enqueueVoiceMessage(conversationId: Uuid, parts: List<UIMessagePart>): VoiceTurnHandle {
+    internal fun enqueueVoiceMessage(
+        conversationId: Uuid,
+        parts: List<UIMessagePart>,
+        assistantOwned: Boolean = true,
+    ): VoiceTurnHandle {
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
             check(!parts.isEmptyInputMessage()) { context.getString(R.string.chat_page_voice_empty) }
-            check(!session.inbox.state.value.paused || session.inbox.state.value.messages.isEmpty()) {
-                context.getString(R.string.chat_page_voice_resume_queue)
-            }
-            check(!session.state.value.isAwaitingToolApproval) {
-                context.getString(R.string.chat_page_voice_tools_before_resume)
-            }
+            // Check again under the dispatch lock: preparing a shared frame may have suspended.
+            session.checkVoiceAdmission(context::getString)
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            val handle = session.enqueueVoiceTurn(parts) { removed ->
+            val handle = session.enqueueVoiceTurn(parts, assistantOwned) { removed ->
                 cleanupQueuedAttachments(removed)
                 dispatchInbox(conversationId)
             }
@@ -620,7 +680,6 @@ class ChatService(
                 val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
                 val processedContent = queued.parts.replaceUserRegexes(assistant)
 
-                val previousIds = session.state.value.currentMessages.mapTo(HashSet()) { it.id }
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
                 val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
@@ -651,17 +710,15 @@ class ChatService(
 
                 val result = if (queued.answer) runTurn(session) else null
 
-                queued.reply?.completeVoiceReply(
-                    result = checkNotNull(result),
-                    approvalMessage = { context.getString(R.string.chat_page_voice_tool_approval) },
+                if (!queued.assistantOwned && queued.reply != null && result is TurnResult.Finished &&
+                    result.reason is AgentFinishReason.AwaitingApproval
                 ) {
-                    session.state.value.currentMessages
-                        .filter { it.id !in previousIds && it.role == MessageRole.ASSISTANT }
-                        .joinToString("\n") { it.toText() }
+                    // The chat-page voice observer has no wake overlay to manage approvals.
+                    val message = context.getString(R.string.chat_page_voice_tool_approval)
+                    queued.reply.completeExceptionally(IllegalStateException(message))
+                } else {
+                    session.deliverTurnResult(queued, result, _generationDoneFlow)
                 }
-                // Voice owns playback, including when its observer has already left the page.
-                // The ordinary autoplay collector must not read a late voice reply again.
-                if (queued.reply == null) _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 queued.reply?.completeExceptionally(e)
                 e.printStackTrace()
@@ -674,7 +731,7 @@ class ChatService(
                 if (session.submittingMessage?.id == queued.id) session.submittingMessage = null
             }
         }
-        session.setJob(job, turnId = queued.id)
+        session.setJob(job, message = queued)
         return job
     }
 
@@ -819,44 +876,18 @@ class ChatService(
         answer: String? = null,
     ) {
         val session = sessionManager.getOrCreate(conversationId)
-        synchronized(session) {
-            val previousJob = session.getJob()
-
-            val hasOtherPendingTools = session.state.value.currentMessages.any { message ->
-                message.getTools().any { it.isPending && it.toolCallId != toolCallId }
-            }
-
-            val job = launchGenerationJob(
-                conversationId = conversationId,
-                keepAliveInBackground = !hasOtherPendingTools,
-            ) {
-                try {
-                    afterPreviousGeneration(previousJob) {
-                        ensureInitialized(session)
-                        val newApprovalState = when {
-                            answer != null -> ToolApprovalState.Answered(answer)
-                            approved -> ToolApprovalState.Approved
-                            else -> ToolApprovalState.Denied(reason)
-                        }
-
-                        val updated = session.tryUpdate { it.withToolApproval(toolCallId, newApprovalState) }
-                            ?: return@afterPreviousGeneration
-                        session.flush()
-
-                        // Only continue generation when all pending tools are handled
-                        if (!updated.isAwaitingToolApproval) {
-                            runTurn(session)
-                        }
-
-                        _generationDoneFlow.emit(conversationId)
-                    }
-                } catch (e: Exception) {
-                    reportFailure(session, e, R.string.error_title_tool_approval)
-                }
-            }
-
-            session.setJob(job, cancelPrevious = false)
+        val decision = when {
+            answer != null -> ToolApprovalState.Answered(answer)
+            approved -> ToolApprovalState.Approved
+            else -> ToolApprovalState.Denied(reason)
         }
+        session.launchToolApproval(
+            toolCallId, decision, _generationDoneFlow,
+            createJob = { keepAlive, block -> launchGenerationJob(conversationId, keepAlive, block = block) },
+            initialize = { ensureInitialized(session) },
+            continueTurn = { runTurn(session) },
+            onFailure = { reportFailure(session, it, R.string.error_title_tool_approval) },
+        )
     }
 
     // ---- 生成回复 ----

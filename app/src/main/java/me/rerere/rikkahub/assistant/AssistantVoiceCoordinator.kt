@@ -49,6 +49,7 @@ class AssistantVoiceCoordinator internal constructor(
     private val send: (List<UIMessagePart>) -> VoiceTurnHandle,
     private val speak: suspend (String) -> Unit,
     private val noSpeechTimeoutMs: Long,
+    private val checkAdmission: () -> Unit = {},
     private val autoPlay: () -> Boolean = { false },
 ) {
     constructor(
@@ -75,6 +76,7 @@ class AssistantVoiceCoordinator internal constructor(
         },
         screenContextSupplier = screenContextSupplier,
         autoPlay = { settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration },
+        checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
         send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts) },
         speak = { reply ->
             val settings = settingsStore.awaitLoaded()
@@ -190,12 +192,8 @@ class AssistantVoiceCoordinator internal constructor(
                 if (typed != null || text.isNotEmpty()) {
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
                     last.value = text
-                    val screen = screenContextSupplier()
-                    currentCoroutineContext().ensureActive()
-                    val parts =
-                        listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
-                    val reply = if (parts.isEmpty()) null else {
-                        val handle = send(parts)
+                    val handle = enqueue(text)
+                    val reply = if (handle == null) null else {
                         inFlightTurn = handle
                         submitted.value = handle.turnId
                         onSent()
@@ -224,6 +222,22 @@ class AssistantVoiceCoordinator internal constructor(
             }
         }
         turn?.start()
+    }
+
+    private suspend fun enqueue(text: String): VoiceTurnHandle? {
+        checkAdmission()
+        val screen = screenContextSupplier()
+        val handle = try {
+            currentCoroutineContext().ensureActive()
+            val parts = listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
+            if (parts.isEmpty()) return null
+            send(parts)
+        } catch (e: Exception) {
+            screen?.rollback?.invoke()
+            throw e
+        }
+        screen?.commit?.invoke()
+        return handle
     }
 
     private suspend fun listen(endpoint: MutableStateFlow<Endpoint?>): String {
