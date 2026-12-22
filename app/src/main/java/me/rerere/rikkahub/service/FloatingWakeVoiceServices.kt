@@ -1,45 +1,254 @@
 package me.rerere.rikkahub.service
 
+import android.app.KeyguardManager
+import android.app.assist.AssistContent
+import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
-import android.speech.RecognitionService
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
+import android.speech.RecognitionService
 import android.util.Log
+import android.view.View
+import android.view.WindowManager.LayoutParams
+import android.widget.FrameLayout
+import androidx.annotation.RequiresApi
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import me.rerere.rikkahub.conversationIntent
+import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.TextSessionDriver
+import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import org.koin.java.KoinJavaComponent
+import kotlin.uuid.Uuid
 
-private const val VOICE_TAG = "FloatingWakeVoice"
-
-/**
- * MOD r18.6: 注册为系统「默认数字助理」。
- * 用户把本应用设为默认数字助理、且系统「按住电源按钮」选择「数字助理」后，长按电源键会拉起
- * FloatingWakeVoiceSessionService；会话不显示自己的界面，直接触发现有悬浮小窗并立刻结束。
- */
-class FloatingWakeVoiceInteractionService : VoiceInteractionService()
-
-class FloatingWakeVoiceSessionService : VoiceInteractionSessionService() {
-    override fun onNewSession(args: Bundle?): VoiceInteractionSession {
-        return FloatingWakeVoiceSession(this)
+class FloatingWakeVoiceInteractionService : VoiceInteractionService() {
+    override fun onLaunchVoiceAssistFromKeyguard() {
+        showSession(
+            Bundle().apply { putBoolean("from_keyguard", true) },
+            VoiceInteractionSession.SHOW_WITH_ASSIST or VoiceInteractionSession.SHOW_WITH_SCREENSHOT,
+        )
     }
 }
 
-private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSession(context) {
-    override fun onCreate() {
-        // 会话只为触发悬浮小窗，不画全屏界面，尽量透明避免闪屏
+class FloatingWakeVoiceSessionService : VoiceInteractionSessionService() {
+    override fun onNewSession(args: Bundle?): VoiceInteractionSession = FloatingWakeVoiceSession(this)
+}
+
+private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSession(context),
+    SavedStateRegistryOwner, ViewModelStoreOwner {
+    override val lifecycle = LifecycleRegistry(this)
+    override val viewModelStore = ViewModelStore()
+    private val savedState = SavedStateRegistryController.create(this)
+    override val savedStateRegistry get() = savedState.savedStateRegistry
+
+    private var compose: ComposeView? = null
+    private var scope by mutableStateOf<CoroutineScope?>(null)
+    private var driver by mutableStateOf<GeminiAssistantSessionDriver?>(null)
+    private var ui by mutableStateOf(GeminiAssistantUiState())
+    private var conversationId: Uuid? = null
+    private var fromKeyguard = false
+    private var screen = MutableStateFlow(AssistantScreenSnapshot())
+    private val touchable = Rect()
+    private var hidden = false
+
+    private var acceptingContext = true
+
+    init {
         setTheme(android.R.style.Theme_Translucent_NoTitleBar)
+    }
+
+    override fun onCreate() {
         super.onCreate()
+        savedState.performAttach()
+        savedState.performRestore(null)
+        lifecycle.currentState = Lifecycle.State.CREATED
+    }
+
+    override fun onCreateContentView(): View {
+        val host = requireNotNull(window.window)
+        host.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        host.setSoftInputMode(LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        WindowCompat.setDecorFitsSystemWindows(host, false)
+        // The window recomposer looks up owners above the ComposeView, at the decor root.
+        host.decorView.apply {
+            setViewTreeLifecycleOwner(this@FloatingWakeVoiceSession)
+            setViewTreeSavedStateRegistryOwner(this@FloatingWakeVoiceSession)
+            setViewTreeViewModelStoreOwner(this@FloatingWakeVoiceSession)
+        }
+        val content = ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        }
+        content.setContent {
+            if (scope == null) return@setContent
+            RikkahubTheme {
+                GeminiAssistantOverlay(
+                    state = ui,
+                    driver = driver,
+                    onRetry = ::startWake,
+                    onClose = ::finish,
+                    onOpenChat = {
+                        conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
+                    },
+                    onTouchableBoundsChanged = { bounds ->
+                        if (!hidden && touchable != bounds) {
+                            touchable.set(bounds)
+                            window.window?.decorView?.requestApplyInsets()
+                        }
+                    },
+                )
+            }
+        }
+        compose = content
+        return FrameLayout(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            addView(content, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        }
+    }
+
+    override fun onPrepareShow(args: Bundle?, showFlags: Int) {
+        super.onPrepareShow(args, showFlags)
+        if (scope != null) endWake()
+        acceptingContext = true
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        runCatching {
-            KoinJavaComponent.getKoin().get<FloatingWakeController>().triggerFromAssistant()
-        }.onFailure {
-            Log.w(VOICE_TAG, "trigger floating wake from assistant failed", it)
+        lifecycle.currentState = Lifecycle.State.RESUMED
+        fromKeyguard = args?.getBoolean("from_keyguard") == true
+        startWake()
+        // A retained, already attached view was explicitly disposed on hide.
+        compose?.takeIf { it.isAttachedToWindow }?.createComposition()
+    }
+
+    private fun startWake() {
+        scope?.cancel()
+        ui = GeminiAssistantUiState()
+        val wake = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        scope = wake
+        wake.launch {
+            try {
+                check(context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != true) {
+                    "请先解锁，再点重试"
+                }
+                val koin = KoinJavaComponent.getKoin()
+                val id = koin.get<FloatingWakeController>().triggerFromAssistant()
+                val chat = koin.get<ChatService>()
+                chat.addConversationReference(id)
+                try {
+                    conversationId = id
+                    val text = TextSessionDriver(wake, id, screen, chat, koin.get(), koin.get())
+                    val active = koin.getOrNull<GeminiAssistantSessionDriver.Factory>()
+                        ?.create(wake, id, screen, text) ?: text
+                    driver = active
+                    active.onShow(fromKeyguard)
+                    active.state.collect {
+                        setCaptureHidden(it.isTemporarilyHiddenForCapture)
+                        ui = it
+                    }
+                } finally {
+                    chat.removeConversationReference(id)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("FloatingWakeVoice", "Assistant startup failed", e)
+                driver?.onHide()
+                driver = null
+                ui = GeminiAssistantUiState(error = e.message ?: "助手启动失败")
+                wake.cancel()
+            }
         }
-        finish()
+    }
+
+    private fun setCaptureHidden(value: Boolean) {
+        if (hidden == value) return
+        hidden = value
+        val host = requireNotNull(window.window)
+        host.attributes = host.attributes.apply { alpha = if (value) 0f else 1f }
+        host.decorView.requestApplyInsets()
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        outInsets.contentInsets.setEmpty()
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        if (hidden || scope == null) outInsets.touchableRegion.setEmpty()
+        else outInsets.touchableRegion.set(touchable)
+    }
+
+    override fun onHandleScreenshot(screenshot: Bitmap?) {
+        if (acceptingContext) screen.value = screen.value.copy(screenshot = screenshot)
+    }
+
+    @RequiresApi(29)
+    override fun onHandleAssist(state: AssistState) {
+        if (state.isFocused && acceptingContext) screen.value = screen.value.copy(structure = state.assistStructure)
+    }
+
+    @Deprecated("Called on Android 8 and 9")
+    override fun onHandleAssist(data: Bundle?, structure: AssistStructure?, content: AssistContent?) {
+        if (acceptingContext) screen.value = screen.value.copy(structure = structure)
+    }
+
+    private fun endWake() {
+        acceptingContext = false
+        driver?.onHide()
+        scope?.cancel()
+        scope = null
+        driver = null
+        conversationId = null
+        ui = GeminiAssistantUiState()
+        screen.value = AssistantScreenSnapshot()
+        screen = MutableStateFlow(AssistantScreenSnapshot())
+        touchable.setEmpty()
+        setCaptureHidden(false)
+        compose?.disposeComposition()
+    }
+
+    override fun onHide() {
+        endWake()
+        lifecycle.currentState = Lifecycle.State.CREATED
+        super.onHide()
+    }
+
+    override fun onDestroy() {
+        endWake()
+        lifecycle.currentState = Lifecycle.State.DESTROYED
+        viewModelStore.clear()
+        compose = null
+        super.onDestroy()
     }
 }
 

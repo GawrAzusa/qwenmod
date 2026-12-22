@@ -1,0 +1,43 @@
+package me.rerere.rikkahub.service
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.datastore.Settings
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FloatingWakeControllerTest {
+    @Test
+    fun coldAssistantWakeWaitsForDiskEvenWithFloatingChatDisabled() = runTest {
+        val store = MutableStateFlow(Settings.dummy())
+        assertTrue(store.value.init)
+        assertFalse(store.value.displaySetting.enableFloatingChatWindow)
+        val wake = async { awaitWakeSettings { store.first { !it.init } } }
+        runCurrent()
+        assertFalse(wake.isCompleted)
+        val loaded = Settings()
+        store.value = loaded
+        assertSame(loaded, wake.await())
+    }
+
+    @Test
+    fun loadedSettingsReturnImmediately() = runTest {
+        val loaded = Settings()
+        assertSame(loaded, awaitWakeSettings { loaded })
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun readFailureIsVisibleAndBoundedInsteadOfUsingDummy() = runTest {
+        val result = runCatching { awaitWakeSettings { awaitCancellation() } }
+        assertTrue(result.exceptionOrNull() is IllegalStateException)
+        assertEquals(3_000L, testScheduler.currentTime)
+    }
+}
