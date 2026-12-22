@@ -111,11 +111,17 @@ class ConversationSession(
         val updated = transform(_state.value) ?: return null
         require(updated.id == id)
         _state.value = updated
-        val waiting = awaitingAssistantTurn
-        if (waiting != null && !updated.hasPendingApprovalFor(waiting.id)) {
-            // The new branch may have tools of its own. Only withdraw the old waiter.
-            assistantTurn = null
-            waiting.reply?.cancel()
+        val owner = assistantTurn
+        val replyId = assistantReplyMessageId
+        if (owner != null && replyId != null) {
+            // A queued approval already owns the slot, but not a replacement branch's tools.
+            val reply = updated.voiceTurnReplies(owner.id).firstOrNull { it.id == replyId }
+            val continuation = getJob()?.takeIf { activeSlot?.owner === owner }
+            if (reply == null || (continuation == null && reply.getTools().none { it.isPending })) {
+                assistantTurn = null
+                owner.reply?.cancel()
+                continuation?.cancel()
+            }
         }
         return updated
     }
@@ -247,25 +253,48 @@ class ConversationSession(
 
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
-    private var activeTurnId: Uuid? = null
+
+    // Unlike the streaming preview, this binding survives compression and the wait for a job slot.
+    private var assistantReplyMessageId: Uuid? = null
 
     @Volatile
     internal var assistantTurn: QueuedMessage? = null
-        private set
-
-    // Guarded by the session lock. Approval binds activeTurnId before changing the tool state;
-    // a standalone compression occupies the job slot but never owns the paused turn.
-    private val awaitingAssistantTurn: QueuedMessage?
-        get() = assistantTurn?.takeUnless { it.id == activeTurnId }
-
-    private fun Conversation.hasPendingApprovalFor(turnId: Uuid): Boolean {
-        val replyId = replyMessageId.value
-        return voiceTurnReplies(turnId).any { message ->
-            (replyId == null || message.id == replyId) && message.getTools().any { it.isPending }
+        private set(value) {
+            if (field !== value) assistantReplyMessageId = null
+            field = value
         }
+
+    private val awaitingAssistantTurn: QueuedMessage?
+        get() = assistantTurn?.takeUnless { activeSlot?.owner === it }
+
+    // Both the suspended waiter and the never-started job must use the same ownership decision.
+    internal fun sharesCancellationWith(owner: QueuedMessage?): Boolean = owner == null || activeSlot?.owner === owner
+
+    private fun pendingReplyId(owner: QueuedMessage): Uuid? {
+        val replyId = replyMessageId.value
+        return state.value.voiceTurnReplies(owner.id).firstOrNull { message ->
+            (replyId == null || message.id == replyId) && message.getTools().any { it.isPending }
+        }?.id
     }
 
-    private val activeJobs = mutableSetOf<Job>()
+    // A tap can arrive before the generating job finishes its final save.
+    internal fun bindAssistantApproval(owner: QueuedMessage, toolCallId: String): Uuid? {
+        val replyId = assistantReplyMessageId ?: pendingReplyId(owner) ?: return null
+        val reply = state.value.voiceTurnReplies(owner.id).firstOrNull { it.id == replyId } ?: return null
+        if (reply.getTools().none { it.toolCallId == toolCallId && it.isPending }) return null
+        assistantReplyMessageId = replyId
+        return replyId
+    }
+
+    private class JobSlot(
+        val turnId: Uuid?,
+        val owner: QueuedMessage?,
+        var activity: SessionActivity,
+        val startedAt: Long = System.currentTimeMillis(),
+    )
+
+    private val activeJobs = mutableMapOf<Job, JobSlot>()
+    private val activeSlot get() = getJob()?.let(activeJobs::get)
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
 
@@ -308,38 +337,49 @@ class ConversationSession(
         message: QueuedMessage? = null,
     ) {
         val previous = _generationJob.value
-        if (job != null) generationStartedAt.value = System.currentTimeMillis()
+        val owner = message?.takeIf { it.assistantOwned }
+        val chained = !cancelPrevious && sharesCancellationWith(owner)
+        if (job != null) {
+            val slot = JobSlot(message?.id ?: turnId, owner, activity)
+            activeJobs[job] = slot
+            generationStartedAt.value = slot.startedAt
+        }
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
-        val owner = message?.takeIf { it.assistantOwned }
         val keepWaiting = activity == SessionActivity.Compressing && awaitingAssistantTurn != null
         if (!keepWaiting && assistantTurn !== owner) {
             assistantTurn?.reply?.cancel()
             assistantTurn = owner
         }
-        activeTurnId = message?.id ?: turnId
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()
-        if (job != null) activeJobs.add(job)
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
                 // Also propagate cancellation when a queued coroutine never entered its body.
-                if (!cancelPrevious && cause is CancellationException) previous?.cancel()
+                if (chained && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
-                if (_generationJob.compareAndSet(job, null)) {
-                    activeTurnId = null
-                    _activity.value = null
+                if (_generationJob.value === job) {
+                    // Withdrawing an approval must not advertise an idle session during compression.
+                    val retained = if (!cancelPrevious && owner != null && cause is CancellationException) {
+                        activeJobs.entries.lastOrNull { it.key.isActive && it.value.owner !== owner }
+                    } else null
+                    _activity.value = retained?.value?.activity
+                    if (retained != null) generationStartedAt.value = retained.value.startedAt
+                    _generationJob.value = retained?.key
                     if (owner != null) {
                         val reply = checkNotNull(owner.reply)
                         when {
                             cause is CancellationException -> cancelAssistantTurn()
                             cause != null -> reply.completeExceptionally(cause)
-                            reply.isActive && !state.value.hasPendingApprovalFor(owner.id) -> reply.cancel()
+                            reply.isActive -> {
+                                assistantReplyMessageId = pendingReplyId(owner)
+                                if (assistantReplyMessageId == null) reply.cancel()
+                            }
                         }
                         if (reply.isCompleted) assistantTurn = null
                     }
-                    notifyGenerationFinished(cause)
+                    if (retained == null) notifyGenerationFinished(cause)
                 }
             }
         }
@@ -365,7 +405,7 @@ class ConversationSession(
             // Dispatch moves an item from the inbox into the job slot under this same lock.
             val removed = synchronized(this) {
                 when (id) {
-                    activeTurnId -> {
+                    activeSlot?.turnId -> {
                         getJob()?.cancel()
                         null
                     }
@@ -384,11 +424,12 @@ class ConversationSession(
     // Called under the job-slot lock. Revoke pending actions before a late approval can resume them.
     private fun cancelAssistantTurn() {
         val owner = assistantTurn ?: return
+        val replyId = assistantReplyMessageId ?: replyMessageId.value
         assistantTurn = null
         owner.reply?.cancel()
-        if (!isInitialized) return
-        val user = state.value.currentMessages.lastOrNull { it.isVoiceTurnInput }
-        if (user?.id == owner.id && tryUpdate { it.cancelInterruptedTools() } != null) {
+        if (!isInitialized || replyId == null) return
+        if (state.value.voiceTurnReplies(owner.id).none { it.id == replyId }) return
+        if (tryUpdate { it.editApprovalReply(replyId, Conversation::cancelInterruptedTools) } != null) {
             scope.launch { flush() }
         }
     }
@@ -400,11 +441,13 @@ class ConversationSession(
     /** 占着任务槽的任务中途换了在做的事（生成回复的中途压缩上下文）；槽空着时不改 */
     @Synchronized
     fun setActivity(activity: SessionActivity) {
-        if (_generationJob.value != null) _activity.value = activity
+        val slot = activeSlot ?: return
+        slot.activity = activity
+        _activity.value = activity
     }
 
     @Synchronized
-    fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
+    fun cancelJobs(): List<Job> = activeJobs.keys.toList().also { jobs ->
         if (getJob() == null || awaitingAssistantTurn != null) cancelAssistantTurn()
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
@@ -444,6 +487,13 @@ class ConversationSession(
     }
 }
 
+/** A decision matches by tool ID and interruption edits the last message. Limit both to one selected reply. */
+internal fun Conversation.editApprovalReply(replyId: Uuid, edit: (Conversation) -> Conversation?): Conversation? {
+    val node = messageNodes.firstOrNull { it.currentMessage.id == replyId } ?: return null
+    val edited = edit(copy(messageNodes = listOf(node))) ?: return null
+    return upsertMessage(node.id, edited.messageNodes.single().currentMessage)
+}
+
 /** Notices and compression checkpoints use the user role but do not begin a new voice turn. */
 internal val UIMessage.isVoiceTurnInput: Boolean
     get() = role == MessageRole.USER && !isNoticeOnly && !isContextCheckpoint
@@ -470,14 +520,20 @@ enum class SessionActivity {
     Compressing,
 }
 
-/** Serialize approval saves without cancelling earlier decisions; stopping cancels the whole chain. */
-internal suspend fun afterPreviousGeneration(previous: Job?, block: suspend () -> Unit) {
+/** Only approvals in the same chain share cancellation. A foreign job is a wait barrier. */
+internal suspend fun afterPreviousGeneration(
+    previous: Job?,
+    cancelOnStop: Boolean = true,
+    block: suspend () -> Unit,
+) {
     try {
         previous?.join()
         block()
     } catch (e: CancellationException) {
-        previous?.cancel()
-        withContext(NonCancellable) { previous?.join() }
+        if (cancelOnStop) {
+            previous?.cancel()
+            withContext(NonCancellable) { previous?.join() }
+        }
         throw e
     }
 }

@@ -8,10 +8,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -570,8 +572,7 @@ class ConversationSessionTest {
         ),
     )
 
-    @Test
-    fun `switching to another pending reply during compression only cancels the old waiter`() = runTest {
+    private suspend fun TestScope.pauseForApproval(): Pair<ConversationSession, VoiceTurnHandle> {
         val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
         session.initialize(load = { initial })
@@ -585,6 +586,44 @@ class ConversationSessionTest {
         session.replyMessageId.value = reply.id
         session.update { it.updateCurrentMessages(listOf(user, reply)) }
         generation.complete(Unit)
+        return session to handle
+    }
+
+    @Test
+    fun `switching replies withdraws queued approval without cancelling compression or the replacement`() = runTest {
+        val (session, handle) = pauseForApproval()
+        val compression = CompletableDeferred<Unit>()
+        session.setJob(compression, activity = SessionActivity.Compressing)
+        session.launchToolApproval(
+            "first", ToolApprovalState.Approved, MutableSharedFlow(),
+            createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
+            initialize = { check(session.isInitialized) },
+            continueTurn = { error("withdrawn approval must not run") },
+            onFailure = { throw it },
+        )
+        val approval = checkNotNull(session.getJob())
+        assertTrue(approval !== compression && approval.isActive)
+        // Switch before the waiter even enters its body. The same tool ID is not the same reply.
+        val alternate = session.state.value.currentMessages.last().copy(id = Uuid.random())
+        session.update { it.upsertMessage(it.messageNodes.last().id, alternate) }
+        assertTrue(handle.completion.isCancelled)
+        assertNull(session.assistantTurn)
+        handle.cancel()
+        runCurrent()
+        assertTrue(approval.isCancelled)
+        assertTrue(compression.isActive)
+        assertSame(compression, session.getJob())
+        assertTrue(compression.complete(Unit))
+        runCurrent()
+        assertNull(session.getJob())
+        assertEquals(alternate, session.state.value.currentMessages.last())
+        assertEquals("first", session.state.value.pendingToolCalls.single().toolCallId)
+    }
+
+    @Test
+    fun `switching to another pending reply during compression only cancels the old waiter`() = runTest {
+        val (session, handle) = pauseForApproval()
+        val tool = session.state.value.pendingToolCalls.single()
 
         val compression = CompletableDeferred<Unit>()
         session.setJob(compression, activity = SessionActivity.Compressing)

@@ -33,6 +33,7 @@ import me.rerere.rikkahub.assistant.ScreenStore
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.deleteMessage
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
+import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
@@ -294,6 +295,41 @@ class WakeSessionDriverTest {
         assertEquals(AssistantPhase.STREAMING, turn.driver.state.value.phase)
         assertSame(turn.handle.completion, session.assistantTurn?.reply)
         return turn
+    }
+
+    @Test
+    fun dismissingQueuedApprovalLeavesManualCompressionRunning() = runTest {
+        val turn = pauseForApproval()
+        val session = turn.session
+        val summary = CompletableDeferred<String>()
+        val compression = backgroundScope.launch(start = CoroutineStart.LAZY) {
+            val text = summary.await()
+            session.update { checkNotNull(it.insertContextCheckpoint(it.messageNodes.first().id, text)) }
+        }
+        session.setJob(compression, activity = SessionActivity.Compressing)
+        runCurrent()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val approval = checkNotNull(session.getJob())
+        assertTrue(approval !== compression && approval.isActive)
+        assertTrue(turn.handle.completion.isActive)
+
+        turn.driver.onHide()
+        runCurrent()
+        assertTrue(approval.isCancelled)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertTrue(compression.isActive)
+        assertSame(compression, session.getJob())
+        assertEquals(SessionActivity.Compressing, session.activity.value)
+        assertNull(session.assistantTurn)
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+
+        summary.complete("summary")
+        runCurrent()
+        assertTrue(compression.isCompleted && !compression.isCancelled)
+        assertTrue(session.state.value.currentMessages.any { it.isContextCheckpoint })
+        assertNull(session.getJob())
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
     }
 
     @Test

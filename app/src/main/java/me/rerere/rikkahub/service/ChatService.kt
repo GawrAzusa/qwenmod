@@ -171,13 +171,18 @@ internal fun ConversationSession.launchToolApproval(
 ) = synchronized(this) {
     val previous = getJob()
     val owner = assistantTurn
+    val replyId = owner?.let { bindAssistantApproval(it, toolCallId) ?: return@synchronized }
+    val cancelOnStop = sharesCancellationWith(owner)
     val hasOtherPendingTools = state.value.pendingToolCalls.any { it.toolCallId != toolCallId }
     val job = createJob(!hasOtherPendingTools) {
         try {
-            afterPreviousGeneration(previous) {
+            afterPreviousGeneration(previous, cancelOnStop) {
                 initialize()
-                val updated = tryUpdate { it.withToolApproval(toolCallId, decision) }
-                    ?: return@afterPreviousGeneration
+                val updated = tryUpdate { current ->
+                    if (owner == null) return@tryUpdate current.withToolApproval(toolCallId, decision)
+                    if (assistantTurn !== owner || owner.reply?.isActive != true) return@tryUpdate null
+                    current.editApprovalReply(checkNotNull(replyId)) { it.withToolApproval(toolCallId, decision) }
+                } ?: return@afterPreviousGeneration
                 flush()
                 if (!updated.isAwaitingToolApproval) {
                     deliverTurnResult(owner, continueTurn(), generationDone)
