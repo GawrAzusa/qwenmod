@@ -16,11 +16,10 @@ export function WebAuthGate() {
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
+    // Several requests can hit 401 while the prompt is open; only open it, never reset what
+    // the user is typing or the last login error.
     return onWebAuthRequired(() => {
       setOpen(true);
-      setSubmitting(false);
-      setError(null);
-      setPassword("");
     });
   }, []);
 

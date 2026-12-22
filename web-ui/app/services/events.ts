@@ -1,11 +1,14 @@
-import { sse } from "~/services/api";
+import { ApiError, sse } from "~/services/api";
 
 /**
  * Multiplexed SSE client for `/api/events`.
  *
  * A single shared connection carries several event types (settings, conversation list
  * invalidation, ...). Consumers subscribe by event name; the connection is opened on the
- * first subscriber, reused by all, reconnected on drop, and closed when nobody listens.
+ * first subscriber, reused by all, reconnected on drop with exponential backoff, and closed
+ * when nobody listens. A 401 pauses the connection for the rest of the page's life; retrying it
+ * would only produce more 401s and keep re-triggering the login prompt. A successful login
+ * reloads the page (see WebAuthGate), which starts a fresh connection.
  *
  * @see app/src/main/java/me/rerere/rikkahub/web/routes/EventsRoutes.kt
  */
@@ -16,12 +19,15 @@ export const EVENT_FOLDERS = "folders";
 
 type EventListener = (data: unknown) => void;
 
-const RECONNECT_DELAY_MS = 1000;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
 
 const listeners = new Map<string, Set<EventListener>>();
 let abortController: AbortController | null = null;
 let running = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let pausedForAuth = false;
 
 function hasListeners(): boolean {
   for (const set of listeners.values()) {
@@ -44,14 +50,16 @@ function dispatch(event: string, data: unknown) {
 
 function scheduleReconnect() {
   if (reconnectTimer !== null) return;
+  const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt, RECONNECT_MAX_DELAY_MS);
+  reconnectAttempt++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startConnection();
-  }, RECONNECT_DELAY_MS);
+  }, delay);
 }
 
 function startConnection() {
-  if (running || !hasListeners()) return;
+  if (running || pausedForAuth || !hasListeners()) return;
   running = true;
 
   const controller = new AbortController();
@@ -60,10 +68,17 @@ function startConnection() {
   void sse<unknown>(
     "events",
     {
+      onOpen: () => {
+        reconnectAttempt = 0;
+      },
       onMessage: ({ event, data }) => {
         dispatch(event, data);
       },
       onError: (error) => {
+        if (error instanceof ApiError && error.code === 401) {
+          pausedForAuth = true;
+          return;
+        }
         console.error("Events SSE error:", error);
       },
       onClose: () => {
@@ -72,7 +87,7 @@ function startConnection() {
           abortController = null;
         }
         // Reconnect on unexpected drop while listeners remain; skip intentional aborts.
-        if (!controller.signal.aborted && hasListeners()) {
+        if (!controller.signal.aborted && !pausedForAuth && hasListeners()) {
           scheduleReconnect();
         }
       },
