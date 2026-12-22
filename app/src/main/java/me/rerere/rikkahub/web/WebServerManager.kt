@@ -77,7 +77,15 @@ class WebServerManager(
                     return@launch
                 }
                 server = startWebServer(port = port, host = host) {
-                    configureWebApi(context, chatService, conversationRepo, folderRepo, settingsStore, filesManager)
+                    configureWebApi(
+                        context = context,
+                        chatService = chatService,
+                        conversationRepo = conversationRepo,
+                        folderRepo = folderRepo,
+                        settingsStore = settingsStore,
+                        filesManager = filesManager,
+                        mdnsHostname = { _state.value.hostname },
+                    )
                 }.start(wait = false)
 
                 _state.value = baseState.copy(isRunning = true)

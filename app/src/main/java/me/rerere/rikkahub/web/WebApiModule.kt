@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.web
 
 import android.content.Context
+import android.util.Log
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -19,9 +20,6 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
-import java.net.NetworkInterface
-import java.security.MessageDigest
-import java.util.concurrent.atomic.AtomicInteger
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -38,6 +36,8 @@ import me.rerere.rikkahub.web.routes.eventsRoutes
 import me.rerere.rikkahub.web.routes.filesRoutes
 import me.rerere.rikkahub.web.routes.folderRoutes
 import me.rerere.rikkahub.web.routes.settingsRoutes
+import java.net.NetworkInterface
+import java.security.MessageDigest
 
 private const val WEB_JWT_ISSUER = "rikkahub-web"
 private const val WEB_JWT_AUDIENCE = "rikkahub-web-client"
@@ -50,6 +50,9 @@ private const val WEB_AUTH_PROVIDER = "auth-jwt"
 private const val AUTH_FAIL_WINDOW_MILLIS = 10L * 60 * 1000
 private const val AUTH_FAIL_LIMIT = 10
 private const val AUTH_LOCK_MILLIS = 5L * 60 * 1000
+private const val AUTH_RATE_LIMIT_MAX_ENTRIES = 1024
+
+private const val TAG = "WebApiModule"
 
 /**
  * Configure Web API for the Ktor application.
@@ -61,7 +64,8 @@ fun Application.configureWebApi(
     conversationRepo: ConversationRepository,
     folderRepo: FolderRepository,
     settingsStore: SettingsStore,
-    filesManager: FilesManager
+    filesManager: FilesManager,
+    mdnsHostname: () -> String?,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -83,8 +87,10 @@ fun Application.configureWebApi(
     }
 
     // MOD r25 (F-RWEB-1)：校验 Host 头，挡掉 DNS rebinding（域名解析到 127.0.0.1 后
-    // 以"同源"身份直接读 API）。只接受回环地址、本机网卡地址与 localhost。
-    installWebHostGuard()
+    // 以"同源"身份直接读 API），只接受回环地址、本机网卡地址、localhost 与当前注册的 mDNS 主机名
+    installWebHostGuard(mdnsHostname)
+
+    val authRateLimiter = WebAuthRateLimiter()
 
     // MOD r25 (F-RWEB-2)：认证不再在启动时定型。老实现把 jwtEnabled 读进局部变量，
     // 运行中打开认证不生效（restart() 没有任何调用方）；现在每个请求都读当前设置，
@@ -133,34 +139,46 @@ fun Application.configureWebApi(
         route("/api") {
             post("/auth/token") {
                 // MOD r25 (F-RWEB-5)：连续失败达到阈值后锁定一段时间，避免在线爆破
-                val lockRemaining = WebAuthRateLimiter.lockRemainingMillis()
-                if (lockRemaining > 0) {
+                // MOD: 按来源 IP 计数，单个主机输错不会把其他设备一起锁在外面；
+                // 名额在读请求体之前占好，并发请求不能一起绕过锁定
+                val clientAddress = call.request.local.remoteAddress
+                val decision = authRateLimiter.tryBeginAttempt(clientAddress)
+                if (decision is AuthAttemptDecision.Rejected) {
+                    val message = if (decision.retryAfterMillis > 0) {
+                        "Too many failed attempts, retry in ${decision.retryAfterMillis / 1000}s"
+                    } else {
+                        "Too many login attempts in progress"
+                    }
                     call.respond(
                         HttpStatusCode.TooManyRequests,
-                        ErrorResponse(
-                            "Too many failed attempts, retry in ${lockRemaining / 1000}s",
-                            HttpStatusCode.TooManyRequests.value
-                        )
+                        ErrorResponse(message, HttpStatusCode.TooManyRequests.value)
                     )
                     return@post
                 }
 
-                val settings = settingsStore.settingsFlow.value
-                if (!settings.webServerJwtEnabled) {
-                    throw BadRequestException("JWT auth is disabled")
-                }
+                var outcome = AuthAttemptOutcome.ABANDONED
+                val accessPassword = try {
+                    val settings = settingsStore.settingsFlow.value
+                    if (!settings.webServerJwtEnabled) {
+                        throw BadRequestException("JWT auth is disabled")
+                    }
 
-                val accessPassword = settings.webServerAccessPassword
-                if (accessPassword.isBlank()) {
-                    throw BadRequestException("Access password is not configured")
-                }
+                    val password = settings.webServerAccessPassword
+                    if (password.isBlank()) {
+                        throw BadRequestException("Access password is not configured")
+                    }
 
-                val request = call.receive<WebAuthTokenRequest>()
-                if (!secureEquals(request.password, accessPassword)) {
-                    WebAuthRateLimiter.recordFailure()
-                    throw UnauthorizedException("Invalid password")
+                    val request = call.receive<WebAuthTokenRequest>()
+                    if (!secureEquals(request.password, password)) {
+                        outcome = AuthAttemptOutcome.FAILED
+                        throw UnauthorizedException("Invalid password")
+                    }
+                    outcome = AuthAttemptOutcome.SUCCEEDED
+                    password
+                } finally {
+                    // 异常与取消也要归还名额，否则在途计数泄漏会把该地址永久锁住
+                    authRateLimiter.finishAttempt(clientAddress, outcome)
                 }
-                WebAuthRateLimiter.recordSuccess()
 
                 val (token, expiresAt) = createWebJwt(accessPassword)
                 call.respond(
@@ -190,14 +208,20 @@ fun Application.configureWebApi(
  * MOD r25 (F-RWEB-1)：Host 头白名单。
  *
  * 浏览器跨域虽然能被 CORS 挡住，但 DNS rebinding 之后恶意页面与本服务"同源"，
- * CORS 完全不参与，因此必须校验 Host。允许：localhost / 127.0.0.1 / [::1]
- * 以及本机网卡的地址（局域网访问习惯用法），其余一律 403。
+ * CORS 完全不参与，因此必须校验 Host，允许 localhost / 127.0.0.1 / [::1]、
+ * 本机网卡的地址（局域网访问习惯用法）以及设置页展示的 mDNS 主机名，其余一律 403
  */
-private fun Application.installWebHostGuard() {
+private fun Application.installWebHostGuard(mdnsHostname: () -> String?) {
+    val localAddresses = LocalAddressCache()
     install(createApplicationPlugin("WebHostGuard") {
         onCall { call ->
-            val hostHeader = call.request.headers[HttpHeaders.Host]
-            if (!WebHostAllowList.isAllowed(hostHeader)) {
+            val host = normalizeHostHeader(call.request.headers[HttpHeaders.Host])
+            val allowed = host != null && (
+                host in FIXED_ALLOWED_HOSTS ||
+                    host in localAddresses.get() ||
+                    host == mdnsHostname()?.let(::normalizeHostHeader)
+                )
+            if (!allowed) {
                 call.respond(
                     HttpStatusCode.Forbidden,
                     ErrorResponse("Invalid Host header", HttpStatusCode.Forbidden.value)
@@ -207,83 +231,135 @@ private fun Application.installWebHostGuard() {
     })
 }
 
-private object WebHostAllowList {
-    private val fixedHosts = setOf("localhost", "127.0.0.1", "::1", "0.0.0.0")
+private val FIXED_ALLOWED_HOSTS = setOf("localhost", "127.0.0.1", "::1", "0.0.0.0")
+private const val LOCAL_ADDRESS_CACHE_MILLIS = 30_000L
 
+/**
+ * 把 Host 头规整为可比较的主机名：去掉端口、IPv6 方括号与 zone id、FQDN 末尾的点并转小写，
+ * 空值或无法解析时返回 null
+ */
+internal fun normalizeHostHeader(hostHeader: String?): String? {
+    var host = hostHeader?.trim()?.lowercase() ?: return null
+    if (host.startsWith("[")) {
+        val end = host.indexOf(']')
+        if (end < 0) return null
+        host = host.substring(1, end)
+    } else if (host.count { it == ':' } == 1) {
+        host = host.substringBefore(':')
+    }
+    host = host.substringBefore('%').trimEnd('.')
+    return host.ifBlank { null }
+}
+
+private class LocalAddressCache {
     @Volatile
-    private var cachedLocalAddresses: Set<String> = emptySet()
+    private var cached: Set<String> = emptySet()
 
     @Volatile
     private var cachedAt: Long = 0L
 
-    fun isAllowed(hostHeader: String?): Boolean {
-        if (hostHeader.isNullOrBlank()) return false
-        val host = normalizeHost(hostHeader)
-        if (host.isBlank()) return false
-        if (host in fixedHosts) return true
-        return host in localAddresses()
-    }
-
-    /** 去掉端口与 IPv6 方括号，返回小写主机名 */
-    private fun normalizeHost(hostHeader: String): String {
-        var host = hostHeader.trim().lowercase()
-        if (host.startsWith("[")) {
-            val end = host.indexOf(']')
-            if (end > 0) host = host.substring(1, end)
-        } else if (host.count { it == ':' } == 1) {
-            host = host.substringBefore(':')
-        }
-        return host
-    }
-
-    private fun localAddresses(): Set<String> {
+    fun get(): Set<String> {
         val now = System.currentTimeMillis()
-        if (now - cachedAt < 30_000L) return cachedLocalAddresses
+        if (now - cachedAt < LOCAL_ADDRESS_CACHE_MILLIS) return cached
         val addresses = runCatching {
             NetworkInterface.getNetworkInterfaces().toList()
                 .filter { it.isUp && !it.isLoopback }
                 .flatMap { nic -> nic.inetAddresses.toList() }
                 .mapNotNull { addr -> addr.hostAddress?.substringBefore('%')?.lowercase() }
                 .toSet()
+        }.onFailure {
+            Log.w(TAG, "Failed to enumerate network interfaces", it)
         }.getOrDefault(emptySet())
-        cachedLocalAddresses = addresses
+        cached = addresses
         cachedAt = now
         return addresses
     }
 }
 
-/** MOD r25 (F-RWEB-5)：登录失败窗口计数，超过阈值锁定一段时间 */
-private object WebAuthRateLimiter {
-    private val failures = AtomicInteger(0)
+internal sealed interface AuthAttemptDecision {
+    data object Admitted : AuthAttemptDecision
 
-    @Volatile
-    private var windowStart: Long = 0L
+    /** retryAfterMillis 为 0 表示没有锁定，只是在途尝试已占满名额 */
+    data class Rejected(val retryAfterMillis: Long) : AuthAttemptDecision
+}
 
-    @Volatile
-    private var lockedUntil: Long = 0L
+internal enum class AuthAttemptOutcome { SUCCEEDED, FAILED, ABANDONED }
 
-    fun lockRemainingMillis(): Long {
-        val remaining = lockedUntil - System.currentTimeMillis()
-        return if (remaining > 0) remaining else 0L
+/**
+ * 按来源地址限制登录尝试：窗口内失败达到阈值后锁定该地址一段时间
+ *
+ * 每次尝试先用 [tryBeginAttempt] 占名额，结束时必须调用一次 [finishAttempt]
+ * 已失败次数加在途次数达到阈值就拒绝，所以并发请求也只能试阈值那么多次
+ * 条目数有上限，满了先清掉空闲且已过期的条目，仍满则淘汰最久未访问的条目，
+ * 防止大量来源地址撑爆内存；所有方法在同一把锁内执行
+ */
+internal class WebAuthRateLimiter(
+    private val failWindowMillis: Long = AUTH_FAIL_WINDOW_MILLIS,
+    private val failLimit: Int = AUTH_FAIL_LIMIT,
+    private val lockMillis: Long = AUTH_LOCK_MILLIS,
+    private val maxEntries: Int = AUTH_RATE_LIMIT_MAX_ENTRIES,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private class Entry(var windowStart: Long, var failures: Int, var inFlight: Int, var lockedUntil: Long)
+
+    // accessOrder = true：迭代顺序即最久未访问在前，供淘汰使用
+    private val entries = LinkedHashMap<String, Entry>(16, 0.75f, true)
+
+    @Synchronized
+    fun tryBeginAttempt(address: String): AuthAttemptDecision {
+        val now = clock()
+        val entry = entries[address]
+            ?: Entry(windowStart = now, failures = 0, inFlight = 0, lockedUntil = 0L).also { insert(address, it, now) }
+        if (entry.lockedUntil > now) return AuthAttemptDecision.Rejected(entry.lockedUntil - now)
+        if (now - entry.windowStart > failWindowMillis) {
+            entry.windowStart = now
+            entry.failures = 0
+        }
+        if (entry.failures + entry.inFlight >= failLimit) return AuthAttemptDecision.Rejected(0L)
+        entry.inFlight++
+        return AuthAttemptDecision.Admitted
     }
 
-    fun recordFailure() {
-        val now = System.currentTimeMillis()
-        if (now - windowStart > AUTH_FAIL_WINDOW_MILLIS) {
-            windowStart = now
-            failures.set(0)
-        }
-        if (failures.incrementAndGet() >= AUTH_FAIL_LIMIT) {
-            lockedUntil = now + AUTH_LOCK_MILLIS
-            failures.set(0)
-            windowStart = now
+    @Synchronized
+    fun finishAttempt(address: String, outcome: AuthAttemptOutcome) {
+        // 条目可能已被淘汰或因成功被移除，此时无需记账
+        val entry = entries[address] ?: return
+        entry.inFlight = (entry.inFlight - 1).coerceAtLeast(0)
+        when (outcome) {
+            AuthAttemptOutcome.SUCCEEDED -> entries.remove(address)
+            AuthAttemptOutcome.ABANDONED -> Unit
+            AuthAttemptOutcome.FAILED -> recordFailure(entry, clock())
         }
     }
 
-    fun recordSuccess() {
-        failures.set(0)
-        windowStart = System.currentTimeMillis()
-        lockedUntil = 0L
+    @Synchronized
+    fun trackedAddressCount(): Int = entries.size
+
+    private fun recordFailure(entry: Entry, now: Long) {
+        if (now - entry.windowStart > failWindowMillis) {
+            entry.windowStart = now
+            entry.failures = 0
+        }
+        entry.failures++
+        if (entry.failures >= failLimit) {
+            entry.lockedUntil = now + lockMillis
+            entry.failures = 0
+            entry.windowStart = now
+        }
+    }
+
+    private fun insert(address: String, entry: Entry, now: Long) {
+        if (entries.size >= maxEntries) {
+            entries.values.removeAll {
+                it.inFlight == 0 && it.lockedUntil <= now && now - it.windowStart > failWindowMillis
+            }
+        }
+        if (entries.size >= maxEntries) {
+            val eldest = entries.keys.iterator()
+            eldest.next()
+            eldest.remove()
+        }
+        entries[address] = entry
     }
 }
 

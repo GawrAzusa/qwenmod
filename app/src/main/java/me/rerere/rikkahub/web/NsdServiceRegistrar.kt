@@ -67,15 +67,17 @@ class NsdServiceRegistrar(
             )
             mdns.registerService(serviceInfo)
 
+            // JmDNS 会改写主机名里的非法字符并在冲突时协商改名，以它实际使用的主机名为准
+            val hostname = mdns.hostName.trimEnd('.')
             Log.i(
                 TAG,
-                "Service registered: $serviceName.$serviceType port=$port, hostname=$serviceName.local"
+                "Service registered: $serviceName.$serviceType port=$port, hostname=$hostname"
             )
 
             onRegistered?.invoke(
                 RegisteredServiceInfo(
                     serviceName = serviceName,
-                    hostname = "$serviceName.local",
+                    hostname = hostname,
                     port = port,
                     address = address
                 )
