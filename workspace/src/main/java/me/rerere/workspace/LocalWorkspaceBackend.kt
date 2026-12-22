@@ -12,7 +12,7 @@ class LocalWorkspaceBackend(
     /** 该工作区自己的挂载, 叠加在 [WorkspaceManager] 的全局挂载表之后 */
     private val extraMounts: List<WorkspaceBindMount> = emptyList(),
 ) : WorkspaceBackend {
-    override val layout: WorkspaceLayout = manager.layout(extraMounts)
+    override val layout: WorkspaceLayout = manager.layout(extraMounts, root)
 
     override fun shell(): String = manager.rootfsShell(root)
 

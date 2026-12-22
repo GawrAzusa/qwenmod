@@ -25,12 +25,24 @@ class WorkspaceManager(
      * [extraMounts] 是单个工作区自己的挂载 (如用户配置的外部存储目录), 叠加在全局挂载表之后;
      * 下面凡是带这个参数的方法, 调用方需传入同一份列表, 否则 PRoot 内外看到的路径会对不上。
      */
-    fun layout(extraMounts: List<WorkspaceBindMount> = emptyList()): WorkspaceLayout {
-        val (writable, approval) = mountsOf(extraMounts).partition { it.writable }
+    fun layout(
+        extraMounts: List<WorkspaceBindMount> = emptyList(),
+        root: String? = null,
+    ): WorkspaceLayout {
+        val mounts = mountsOf(extraMounts)
+        val (writable, approval) = mounts.partition { it.writable }
         return WorkspaceLayout(
             workspaceDir = ROOTFS_WORKSPACE_DIR,
             writableRoots = listOf(ROOTFS_WORKSPACE_DIR, "/tmp") + writable.map { it.target.trimEnd('/') },
             approvalRoots = approval.map { it.target.trimEnd('/') },
+            // MOD r28 (F-RTOOLS-21): 传入工作区名后按 PRoot 内挂载表解析软链, 审批判定不再只看词法路径
+            pathResolver = root?.let { rootName ->
+                GuestSymlinkResolver(
+                    rootfsDir = linuxDir(rootName),
+                    workspaceFilesDir = filesDir(rootName),
+                    bindMounts = mounts,
+                )
+            },
         )
     }
 

@@ -242,7 +242,7 @@ class WorkspaceRepository(
         if (workspace.isSsh()) {
             workspace.sshSettings()?.let { SshWorkspaceBackend.layoutOf(it.remoteDir) }
         } else {
-            manager.layout(workspace.extraBindMounts())
+            manager.layout(workspace.extraBindMounts(), workspace.root)
         }
     }
 

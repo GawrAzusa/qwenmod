@@ -75,6 +75,8 @@ data class WorkspaceLayout(
     val writableRoots: List<String>,
     /** AI 写入时需要审批的挂载目录; 嵌套在 [writableRoots] 里时以更深的那一层为准 */
     val approvalRoots: List<String> = emptyList(),
+    /** 本地 PRoot 工作区的软链解析器, 让审批判定按 PRoot 内真实落点走; 其他环境为 null */
+    val pathResolver: WorkspacePathResolver? = null,
 ) {
     /** 存储区内的相对路径转成环境内的绝对路径 */
     fun absolutePath(area: WorkspaceStorageArea, path: String): String {
@@ -89,9 +91,21 @@ data class WorkspaceLayout(
     fun relativeToWorkspace(path: String): String =
         path.removePrefix("$workspaceDir/").removePrefix(workspaceDir)
 
-    /** 按最长匹配的目录判断: 例如 /a 免审批、/a/b 需审批时, /a/b 下的路径需要审批 */
+    /**
+     * 按最长匹配的目录判断: 例如 /a 免审批、/a/b 需审批时, /a/b 下的路径需要审批。
+     *
+     * MOD r28 (F-RTOOLS-21): 词法路径和软链解析后的真实落点都必须可写才算免审批;
+     * 软链循环/解析失败按不可写处理，避免工作区里的软链把写入引到审批目录。
+     */
     fun isWritable(path: String): Boolean {
         val normalized = normalizeAbsolutePath(path) ?: return false
+        if (!isWritableNormalized(normalized)) return false
+        val resolver = pathResolver ?: return true
+        val resolved = resolver.resolve(normalized) ?: return false
+        return isWritableNormalized(resolved)
+    }
+
+    private fun isWritableNormalized(normalized: String): Boolean {
         fun List<String>.deepestMatch(): Int? = filter { root ->
             normalized == root || normalized.startsWith("$root/")
         }.maxOfOrNull { it.length }
