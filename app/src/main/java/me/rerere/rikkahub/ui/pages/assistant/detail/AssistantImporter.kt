@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import me.rerere.ui.toast.ToastType
 import me.rerere.ui.toast.ToasterState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,6 +39,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.ui.components.ai.importChatFiles
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.utils.ImageUtils
@@ -257,30 +259,36 @@ private suspend fun importAssistantFromUri(
 ) {
     try {
         val mime = withContext(Dispatchers.IO) { filesManager.getFileMimeType(uri) }
-        val (jsonString, backgroundStr) = withContext(Dispatchers.IO) {
+        val isCharacterCard = mime == "image/png"
+        val jsonString = withContext(Dispatchers.IO) {
             when (mime) {
                 "image/png" -> {
-                    val result = ImageUtils.getTavernCharacterMeta(context, uri)
-                    result.map { base64Data ->
-                        val json = String(Base64.decode(base64Data, Base64.DEFAULT))
-                        val bg = filesManager.createChatFilesByContents(listOf(uri)).first().toString()
-                        json to bg
-                    }.getOrElse { throw it }
+                    val base64Data = ImageUtils.getTavernCharacterMeta(context, uri).getOrThrow()
+                    String(Base64.decode(base64Data, Base64.DEFAULT))
                 }
 
                 "application/json" -> {
-                    val json = context.contentResolver.openInputStream(uri)?.bufferedReader()
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()
                         .use { it?.readText() }
                         ?: error(context.getString(R.string.assistant_importer_read_json_failed))
-                    json to null
                 }
 
                 else -> error(context.getString(R.string.assistant_importer_unsupported_file_type, mime ?: "unknown"))
             }
         }
         val json = Json.parseToJsonElement(jsonString).jsonObject
-        val assistant = parseAssistantFromJson(context = context, json = json, background = backgroundStr)
-        onImport(assistant)
+        // MOD: 先确认角色卡能解析再复制背景图，解析失败时不留下没人引用的图片；
+        // 复制走 IO 线程，离开页面取消时复制出的文件会被删掉，读不到图时给出可读的提示而不是 first() 的空列表异常
+        parseAssistantFromJson(context = context, json = json, background = null)
+        val background = if (isCharacterCard) {
+            filesManager.importChatFiles(listOf(uri)).firstOrNull()?.toString()
+                ?: error(context.getString(R.string.chat_input_attachment_read_failed))
+        } else {
+            null
+        }
+        onImport(parseAssistantFromJson(context = context, json = json, background = background))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (exception: Exception) {
         exception.printStackTrace()
         toaster.show(

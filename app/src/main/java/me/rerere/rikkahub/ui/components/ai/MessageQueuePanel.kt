@@ -22,6 +22,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,10 +36,12 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.service.QueuedNotice
 import me.rerere.rikkahub.ui.hooks.ChatInputState
+import org.koin.compose.koinInject
 
 @Composable
 internal fun MessageQueuePanel(
@@ -178,6 +181,11 @@ internal fun MessageQueuePanel(
                 setContents(message.parts)
             }
         }
+        // MOD: 这份输入状态属于对话框，在图片上画完的保存也归对话框的作用域，关掉对话框时取消并清理
+        val importScope = rememberCoroutineScope()
+        val filesManager: FilesManager = koinInject()
+        val importer = remember(input) { ChatAttachmentImporter(importScope, input, filesManager) }
+        ChatAttachmentImportEffects(importer)
         val finishEdit by rememberUpdatedState(onFinishEdit)
         // Leaving the page or dismissing the dialog must release the queue item.
         DisposableEffect(message.id) {
@@ -188,7 +196,7 @@ internal fun MessageQueuePanel(
             title = { Text(stringResource(R.string.chat_page_queue_edit_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (input.messageContent.isNotEmpty()) MediaFileInputRow(input)
+                    if (input.messageContent.isNotEmpty()) MediaFileInputRow(input, importer)
                     TextField(
                         state = input.textContent,
                         modifier = Modifier
@@ -203,7 +211,7 @@ internal fun MessageQueuePanel(
             },
             confirmButton = {
                 TextButton(
-                    enabled = !input.isEmpty(),
+                    enabled = !input.isEmpty() && !input.isImporting(),
                     onClick = {
                         onFinishEdit(message.id, input.getContents())
                         editing = null

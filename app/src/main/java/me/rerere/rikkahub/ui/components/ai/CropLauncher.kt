@@ -9,7 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.net.toUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,14 +21,15 @@ import me.rerere.ui.toast.ToastType
 import java.io.File
 
 /**
- * 返回一个打开裁剪对话框的函数。裁好的图片先写成临时的 JPEG 交给 [onCroppedImageReady]，回调结束后删除；
+ * 返回一个打开裁剪对话框的函数。裁好的图片先写成临时的 JPEG 交给 [onCroppedImageReady]，
+ * 文件从此归回调方所有，用完由它删除（复制可能在比对话框活得久的作用域里进行）；
  * 不管裁剪完成还是取消，最后都会调用 [onCleanup]。
  *
  * @param aspectRatio 固定的宽高比（宽 / 高），为空时可以自由裁剪
  */
 @Composable
 internal fun useCropLauncher(
-    onCroppedImageReady: (Uri) -> Unit,
+    onCroppedImageReady: (File) -> Unit,
     onCleanup: (() -> Unit)? = null,
     aspectRatio: Float? = null,
 ): (Uri) -> Unit {
@@ -54,21 +55,27 @@ internal fun useCropLauncher(
                 saving = true
                 scope.launch {
                     val outputFile = File(context.appTempFolder, "crop_output_${System.currentTimeMillis()}.jpg")
-                    runCatching {
+                    var handedOver = false
+                    try {
                         withContext(Dispatchers.IO) {
                             outputFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
                         }
-                        onCroppedImageReady(outputFile.toUri())
-                    }.onFailure { error ->
+                        handedOver = true
+                        onCroppedImageReady(outputFile)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
                         Logging.log("CropLauncher", "crop failed: ${error.message} | ${error.stackTraceToString()}")
                         toaster.show(
                             "Failed to crop image: ${error.message ?: "unknown error"}",
                             type = ToastType.Error
                         )
+                    } finally {
+                        // 没交出去（写失败或离开页面被取消）时自己删
+                        if (!handedOver) outputFile.delete()
+                        saving = false
+                        finish()
                     }
-                    outputFile.delete()
-                    saving = false
-                    finish()
                 }
             },
         )

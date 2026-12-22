@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,6 +43,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.BasicAlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -97,7 +99,6 @@ import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
-import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.service.InboxState
@@ -118,11 +119,14 @@ import me.rerere.rikkahub.utils.SoundEffectPlayer
 import org.koin.compose.koinInject
 import me.rerere.rikkahub.ui.pages.chat.VoicePhase
 import me.rerere.rikkahub.ui.pages.chat.VoiceSessionState
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
 @Composable
 fun ChatInput(
     state: ChatInputState,
+    // 输入框附件的导入入口，与 state 同属 ChatVM
+    attachmentImporter: ChatAttachmentImporter,
     loading: Boolean,
     settings: Settings,
     // 会话视角下的助手和模型：会话开始后以会话上固定的配置为准
@@ -167,17 +171,20 @@ fun ChatInput(
         type = ModelType.CHAT,
     )
 
-    fun sendMessage() {
+    // MOD: 附件还在复制时不发送，否则消息缺附件、附件随后落进下一条；停止生成不受影响
+    fun sendOrCancel(send: () -> Unit) {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        if (loading && state.isEmpty()) onCancelClick() else onSendClick()
+        when {
+            loading && state.isEmpty() -> onCancelClick()
+            state.isImporting() -> toaster.show(ATTACHMENT_IMPORTING_MESSAGE, type = ToastType.Info)
+            else -> send()
+        }
     }
 
-    fun sendMessageWithoutAnswer() {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        if (loading && state.isEmpty()) onCancelClick() else onLongSendClick()
-    }
+    fun sendMessage() = sendOrCancel(onSendClick)
+
+    fun sendMessageWithoutAnswer() = sendOrCancel(onLongSendClick)
 
     val asr = LocalASRState.current
     val asrState by asr.state.collectAsStateWithLifecycle()
@@ -269,11 +276,12 @@ fun ChatInput(
                         )
                     }
                     if (state.messageContent.isNotEmpty()) {
-                        MediaFileInputRow(state = state)
+                        MediaFileInputRow(state = state, importer = attachmentImporter)
                     }
 
                     TextInputRow(
                         state = state,
+                        importer = attachmentImporter,
                         assistant = assistant,
                         completionProviders = completionProviders,
                         onSendMessage = { sendMessage() },
@@ -371,6 +379,7 @@ fun ChatInput(
                             SendButton(
                                 loading = loading,
                                 empty = state.isEmpty(),
+                                importing = state.isImporting(),
                                 onClick = { sendMessage() },
                                 onLongClick = { sendMessageWithoutAnswer() },
                             )
@@ -388,10 +397,13 @@ fun ChatInput(
     )
 }
 
+private const val ATTACHMENT_IMPORTING_MESSAGE = "Attachments are still being added. Send again once they appear."
+
 @Composable
 private fun SendButton(
     loading: Boolean,
     empty: Boolean,
+    importing: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -414,7 +426,8 @@ private fun SendButton(
             .testTag("chat_send_button")
             .clip(CircleShape)
             .combinedClickable(
-                enabled = showStop || !empty,
+                // 导入中也可点，点了提示还在处理
+                enabled = showStop || !empty || importing,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
@@ -425,12 +438,20 @@ private fun SendButton(
             color = containerColor,
             content = {},
         )
-        Icon(
-            imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-            contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
-            tint = contentColor,
-            modifier = Modifier.size(18.dp)
-        )
+        if (importing && !showStop) {
+            CircularProgressIndicator(
+                color = contentColor,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(16.dp),
+            )
+        } else {
+            Icon(
+                imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
+                contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
+                tint = contentColor,
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 
@@ -480,12 +501,12 @@ private fun ActionIconButton(
 @Composable
 private fun TextInputRow(
     state: ChatInputState,
+    importer: ChatAttachmentImporter,
     assistant: Assistant,
     completionProviders: List<ChatCompletionProvider>,
     onSendMessage: () -> Unit,
 ) {
     val settings = LocalSettings.current
-    val filesManager: FilesManager = koinInject()
     val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
         settings.getQuickMessagesOfAssistant(assistant)
     }
@@ -527,30 +548,30 @@ private fun TextInputRow(
         var isFullScreen by remember { mutableStateOf(false) }
         var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
         val receiveContentListener = remember(
-            settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
+            importer, settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
         ) {
             ReceiveContentListener { transferableContent ->
                 when {
+                    // MOD: 回调要同步返回是否消费，复制交给导入入口异步完成，图片稍后出现在输入框
                     transferableContent.hasMediaType(MediaType.Image) -> {
-                        transferableContent.consume { item ->
-                            val uri = item.uri
-                            if (uri != null) {
-                                state.addImages(
-                                    filesManager.createChatFilesByContents(
-                                        listOf(uri)
-                                    )
-                                )
-                            }
-                            uri != null
+                        val uris = mutableListOf<Uri>()
+                        val remaining = transferableContent.consume { item ->
+                            val uri = item.uri ?: return@consume false
+                            uris += uri
+                            true
                         }
+                        // MOD: 键盘给的临时读权限随 TransferableContent 里的 InputContentInfo 被回收而撤销，
+                        // 复制完成前持有它，避免异步复制途中失去权限
+                        val grant = AtomicReference(transferableContent)
+                        importer.importImages(uris, release = { grant.set(null) })
+                        remaining
                     }
 
                     settings.displaySetting.pasteLongTextAsFile && transferableContent.hasMediaType(MediaType.Text) -> {
                         transferableContent.consume { item ->
                             val text = item.text?.toString()
                             if (text != null && text.length > settings.displaySetting.pasteLongTextThreshold) {
-                                val document = filesManager.createChatTextFile(text)
-                                state.addFiles(listOf(document))
+                                importer.importPastedText(text)
                                 true
                             } else {
                                 false

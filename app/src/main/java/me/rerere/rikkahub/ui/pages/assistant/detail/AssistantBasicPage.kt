@@ -142,13 +142,8 @@ internal fun AssistantBasicContent(
             UIAvatar(
                 value = assistant.avatar,
                 name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
-                onUpdate = { avatar ->
-                    onUpdate(
-                        assistant.copy(
-                            avatar = avatar
-                        )
-                    )
-                },
+                // MOD: 头像复制在后台完成，回调时页面手里的助手可能已过时，只改最新助手的这一项
+                onUpdate = { avatar -> vm.update { it.copy(avatar = avatar) } },
                 modifier = Modifier
                     .size(104.dp)
                     .heroAnimation("assistant_${assistant.id}")
@@ -466,13 +461,8 @@ internal fun AssistantBasicContent(
                     BackgroundPicker(
                         background = assistant.background,
                         backgroundOpacity = assistant.backgroundOpacity,
-                        onUpdate = { background ->
-                            onUpdate(
-                                assistant.copy(
-                                    background = background
-                                )
-                            )
-                        }
+                        // MOD: 背景图复制在后台完成，只改最新助手的这一项，不盖掉复制期间的其他修改
+                        onUpdate = { background -> vm.update { it.copy(background = background) } }
                     )
                 }
             }

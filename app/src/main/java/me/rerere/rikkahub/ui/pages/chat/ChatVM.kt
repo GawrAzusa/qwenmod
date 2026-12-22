@@ -1,22 +1,17 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
 import android.util.Log
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,7 +23,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -54,6 +48,7 @@ import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.IM_MODE_PREFERENCE
+import me.rerere.rikkahub.ui.components.ai.ChatAttachmentImporter
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
@@ -89,6 +84,9 @@ class ChatVM(
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()
+
+    // MOD: 输入框附件的唯一导入入口，和 inputState 同寿命：页面重组、旋转不中断，会话销毁时取消并清理已复制的文件
+    val attachmentImporter = ChatAttachmentImporter(viewModelScope, inputState, filesManager)
 
     // 草稿恢复完成前不保存，否则空输入框会覆盖掉磁盘上的草稿；值为是否恢复出了草稿
     private val draftRestored = CompletableDeferred<Boolean>()
@@ -174,51 +172,21 @@ class ChatVM(
     fun applyIncomingContent(files: List<Uri>, text: String?) {
         if (incomingContentHandled) return
         incomingContentHandled = true
-        if (files.isEmpty() && text.isNullOrEmpty()) return
-        viewModelScope.launch {
-            if (draftRestored.await()) return@launch
-            if (files.isNotEmpty()) {
-                inputState.messageContent = withContext(Dispatchers.IO) { createIncomingParts(files) }
-            }
-            if (!text.isNullOrEmpty()) inputState.setMessageText(text)
-        }
-    }
-
-    private fun createIncomingParts(files: List<Uri>): List<UIMessagePart> {
-        // MOD r20: 分享进来的文件逐个复制，支持图片/视频/音频，其余作为文档附件（含原始文件名与 MIME）
-        return buildList {
-            files.forEach { uri ->
-                // MOD r27 (F-CXG2-2): 只接受系统分享授权的 content://，拒绝 file:// 或本应用自身 provider
-                if (!context.isAllowedSharedFileUri(uri)) {
-                    return@forEach
-                }
-                val localFile = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull() ?: return@forEach
-                // MOD: 快捷方式拍的照片已复制进会话，收回进程内的放行
-                SharedFileGrants.process.release(uri.toString())
-                val type = filesManager.getFileMimeType(uri) ?: filesManager.getFileMimeType(localFile)
-                when {
-                    type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = localFile.toString()))
-                    type?.startsWith("video/") == true -> add(UIMessagePart.Video(url = localFile.toString()))
-                    type?.startsWith("audio/") == true -> add(UIMessagePart.Audio(url = localFile.toString()))
-                    else -> {
-                        val fileName = filesManager.getFileNameFromUri(uri)
-                            ?: localFile.lastPathSegment
-                            ?: "file"
-                        val mime = type ?: "application/octet-stream"
-                        // r21: 与文件选择器保持一致，只把可解析的文档类型作为文本附件发给模型
-                        if (me.rerere.rikkahub.utils.isAllowedFileType(fileName, mime)) {
-                            add(
-                                UIMessagePart.Document(
-                                    url = localFile.toString(),
-                                    fileName = fileName,
-                                    mime = mime,
-                                )
-                            )
-                        }
-                    }
-                }
+        if (!text.isNullOrEmpty()) {
+            viewModelScope.launch {
+                // 追加而不是覆盖：等草稿的这会儿用户可能已经输入了
+                if (!draftRestored.await()) inputState.appendText(text)
             }
         }
+        // 计数从等草稿时就开始，这段时间里也不能发送
+        attachmentImporter.importShared(
+            uris = files,
+            awaitReady = { !draftRestored.await() },
+            // MOD r27 (F-CXG2-2): 只接受系统分享授权的 content://，拒绝 file:// 或本应用自身 provider
+            isAllowed = { context.isAllowedSharedFileUri(it) },
+            // MOD: 快捷方式拍的照片已复制进会话，收回进程内的放行
+            onCopied = { SharedFileGrants.process.release(it.toString()) },
+        )
     }
 
     private suspend fun saveDraft(draft: ChatDraft) {

@@ -86,6 +86,7 @@ import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
+import me.rerere.rikkahub.ui.components.ai.ChatAttachmentImportEffects
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
@@ -318,10 +319,11 @@ private fun ChatPageContent(
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
-        inputState = inputState,
+        importer = vm.attachmentImporter,
         setting = setting,
-        onAttachmentAdded = { showFilesSheet = false },
     )
+    // 导入结果与失败提示；有附件加入时收起附件面板
+    ChatAttachmentImportEffects(vm.attachmentImporter, onAdded = { showFilesSheet = false })
     val allowAudioVideoAttachments =
         currentChatModel?.findProvider(setting.providers) is ProviderSetting.Google
 
@@ -409,6 +411,7 @@ private fun ChatPageContent(
                     voiceState = voiceState,
                     onStopVoiceMode = vm.voiceSession::stop,
                     state = inputState,
+                    attachmentImporter = vm.attachmentImporter,
                     messageQueue = messageQueue,
                     onRemoveQueuedMessage = vm::removeQueuedMessage,
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
