@@ -7,10 +7,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,12 +18,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -38,8 +33,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.round
-import androidx.compose.ui.unit.toOffset
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.ui.UIMessagePart
@@ -56,8 +49,8 @@ import me.rerere.rikkahub.ui.components.richtext.MaterialMarkdown
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
 
 private val AnchorSaver = listSaver<AssistantAnchor, Any>(
-    save = { listOf(it.horizontal.name, it.verticalBottomFraction) },
-    restore = { AssistantAnchor(HorizontalSnap.valueOf(it[0] as String), it[1] as Float) },
+    save = { listOf(it.horizontal.name, it.verticalBottomFraction, it.releasedTop, it.displayHeight) },
+    restore = { AssistantAnchor(HorizontalSnap.valueOf(it[0] as String), it[1] as Float, it[2] as Int, it[3] as Int) },
 )
 
 private val PanelSaver = listSaver<AssistantPanel, String>(
@@ -105,62 +98,59 @@ internal fun GeminiAssistantOverlay(
             withFrameNanos { view.rootView.requestApplyInsets() }
         }
         val keyboardOpen = ime > bars.getBottom(density)
+        // Keep the orb center clear of the system Back strip, even if exclusion is limited.
+        val edgeGap = if (pill) with(density) { 8.dp.roundToPx() } else 0
         val space = AssistantDragPhysics.fromInsets(
             IntSize(constraints.maxWidth, constraints.maxHeight),
             IntRect(
-                bars.getLeft(density, direction), bars.getTop(density),
-                bars.getRight(density, direction), bars.getBottom(density),
+                bars.getLeft(density, direction) + edgeGap, bars.getTop(density),
+                bars.getRight(density, direction) + edgeGap, bars.getBottom(density),
             ),
             ime, density.density,
         )
         val width = space.surfaceWidth(panel.mode, density.density)
         // Keep settled positions independent. Restoring an orb must not pin a centered card to its edge.
-        var cardAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(AssistantAnchor()) }
-        var orbAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(AssistantAnchor(HorizontalSnap.END)) }
-        val anchor = if (pill) orbAnchor else cardAnchor
-        var size by remember { mutableStateOf(IntSize.Zero) }
-        var dragging by remember(space, pill) { mutableStateOf<Offset?>(null) }
-        val targetX = dragging?.round()?.x ?: space.resolveAnchor(anchor, IntSize(width, 0), pill).x
-        val animatedX by animateIntAsState(targetX, if (dragging != null) snap() else spring(0.8f, 420f), label = "snap")
-        fun position(): IntOffset {
-            val settled = space.resolveAnchor(anchor, size, pill).copy(x = animatedX)
-            return space.clamp(dragging?.round() ?: settled, size)
+        var cardAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(WakeCardAnchor) }
+        var orbAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(MiniOrbAnchor) }
+        var dragging by remember(pill) { mutableStateOf<IntOffset?>(null) }
+        // Use a capturing lambda, not a local ::function reference: equality of the latter
+        // ignores its captured mode/insets, leaving rememberUpdatedState on the old card.
+        val position: (IntSize) -> IntOffset = { size ->
+            dragging?.let { space.clamp(it, size) }
+                ?: space.resolveAnchor(if (pill) orbAnchor else cardAnchor, size, pill)
         }
-        val startPosition by rememberUpdatedState(::position)
-        val drag = Modifier.pointerInput(space, pill) {
-            detectDragGestures(
-                onDragStart = { dragging = startPosition().toOffset() },
-                onDragEnd = {
-                    val released = space.captureAnchor(startPosition(), size, pill)
-                    if (pill) orbAnchor = released else cardAnchor = released
-                    dragging = null
-                },
-                onDragCancel = { dragging = null },
-            ) { change, delta ->
-                change.consume()
-                val next = requireNotNull(dragging) + delta
-                val rounded = next.round()
-                dragging = next + (space.clamp(rounded, size) - rounded).toOffset()
+
+        val restore = { panel = panel.restore() }
+        val drag = rememberAssistantDrag(
+            availableHeight = with(density) { space.height.toDp() },
+            position = position,
+            onMove = { point, size ->
+                dragging = point
+                val anchor = space.captureAnchor(point, size, pill)
+                if (pill) orbAnchor = anchor else cardAnchor = anchor
+            },
+            onRelease = { dragging = null },
+            onTap = if (pill) restore else null,
+        )
+        // Place against this pass's measured size, including the first frame and every resize.
+        val surface = Modifier.layout { measurable, constraints ->
+            val child = measurable.measure(constraints)
+            layout(child.width, child.height) {
+                child.place(position(IntSize(child.width, child.height)))
             }
-        }
-        val surface = Modifier.absoluteOffset {
-            // Read the measured height during placement: the tray and the IME can resize on every frame.
-            val lift = ((1f - entrance.value) * (size.height + space.bars.bottom)).toInt()
-            position() + IntOffset(0, lift)
         }.width(with(density) { width.toDp() })
             .heightIn(max = with(density) { space.height.toDp() })
-            .onSizeChanged { size = it }
             .graphicsLayer {
-                scaleX = 0.88f + 0.12f * entrance.value
-                scaleY = scaleX
                 alpha = entrance.value.coerceIn(0f, 1f)
+                scaleX = 0.88f + 0.12f * alpha
+                scaleY = scaleX
             }
             .onGloballyPositioned { coordinates ->
                 val r = touchableBounds(coordinates.boundsInWindow(), false)
                 onTouchableBoundsChanged(Rect(r.left, r.top, r.right, r.bottom))
             }
         if (pill) {
-            UnifiedFloatingMiniOrb(activity, onClick = { panel = panel.restore() }, modifier = surface.aspectRatio(1f).then(drag))
+            UnifiedFloatingMiniOrb(activity, onClick = restore, modifier = surface.aspectRatio(1f).then(drag))
             return@BoxWithConstraints
         }
         val expanded = panel.mode == AssistantMode.EXPANDED_CARD || state.needsCard || keyboardOpen || draft.isNotEmpty()
@@ -213,7 +203,7 @@ internal fun GeminiAssistantOverlay(
             },
             onStop = { driver?.stopGeneration() },
             onMinimize = { panel = panel.minimize() }, onClose = onClose,
-            modifier = surface, dragHandle = drag, compact = !expanded && driver != null && ttsError == null,
+            modifier = surface.then(drag), compact = !expanded && driver != null && ttsError == null,
             keyboardOpen = keyboardOpen, hasConversation = state.hasConversation,
             inputEnabled = driver != null,
             partialTranscript = state.partialTranscript,

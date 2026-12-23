@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.assistant
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -17,6 +18,79 @@ class AssistantDragPhysicsTest {
         imeBottom = 640,
     )
     private val card = IntSize(880, 480)
+
+    @Test
+    fun wakePresetsUseMeasuredHeightAndKeepBothSurfacesOffTheBottom() {
+        val orb = IntSize(180, 180)
+        for ((size, preset) in listOf(card to WakeCardAnchor, orb to MiniOrbAnchor)) {
+            val p = space.resolveAnchor(preset, size, size == orb)
+            assertEquals(p, space.clamp(p, size))
+            assertTrue(p.y in (space.bars.top + 1) until space.bottomCenter(size).y)
+        }
+        assertEquals(0.45f, MiniOrbAnchor.verticalBottomFraction, 0f)
+        assertEquals(HorizontalSnap.END, MiniOrbAnchor.horizontal)
+    }
+
+    @Test
+    fun dragUsesScreenDisplacementAcrossInsetChangesAndPinsReleasedTop() {
+        val open = space
+        val closed = open.copy(imeBottom = 0)
+        val drag = AssistantDragOrigin(closed.bottomCenter(card), Offset(540f, 1380f))
+        val pointer = Offset(540f, 620f)
+        val point = drag.position(pointer)
+        assertEquals(IntOffset(105, 590), point)
+        assertEquals(point, open.clamp(drag.position(pointer), card))
+        val released = open.captureAnchor(point, card, false)
+        for (frame in listOf(open, closed, open.copy(imeBottom = 1100), closed)) {
+            for (height in listOf(480, 660, 270)) {
+                val size = IntSize(card.width, height)
+                assertEquals(frame.clamp(point, size), frame.resolveAnchor(released, size, false))
+            }
+        }
+    }
+
+    @Test
+    fun orbGesturePreservesTheFingerOffsetOnAnOppositeEdgeRelease() {
+        val display = AssistantDragPhysics(IntSize(1344, 2992), IntRect(24, 151, 24, 108), 0)
+        val size = IntSize(180, 180)
+        val orb = display.resolveAnchor(MiniOrbAnchor, size, true)
+        val drag = AssistantDragOrigin(orb, Offset(orb.x + 90f, orb.y + 90f))
+        val moved = drag.position(Offset(151f, 718f))
+        assertEquals(IntOffset(24, 628), display.release(moved, size, true))
+    }
+
+    @Test
+    fun orbOnlySnapsHorizontallyAndRetainsReleasedYAfterImeAndRepeatDrags() {
+        val size = IntSize(180, 180)
+        var anchor = MiniOrbAnchor
+        for ((x, y) in listOf(100 to 233, 830 to 920, 130 to 360)) {
+            val start = space.resolveAnchor(anchor, size, true)
+            val drag = AssistantDragOrigin(start, Offset(start.x + 50f, start.y + 60f))
+            val point = drag.position(Offset(x + 50f, y + 60f))
+            anchor = space.captureAnchor(point, size, true)
+            val edge = if (x < 500) 30 else 880
+            assertEquals(IntOffset(edge, y), space.copy(imeBottom = 0).resolveAnchor(anchor, size, true))
+        }
+    }
+
+    @Test
+    fun floatingPanelRetainsDraggedOffsetsThroughStreamingAndTemporaryImeClamps() {
+        val display = PanelDisplayInsets(IntSize(1344, 2992), IntRect(0, 60, 0, 72), 0)
+        val closed = display.layout(3f)
+        val typing = display.copy(imeBottom = 1105).layout(3f)
+        val dragged = IntOffset(84, 1090)
+        assertEquals(Offset(0f, 108f), closed.offsets(null, 474))
+        for (layout in listOf(closed, typing, closed)) {
+            for (height in listOf(474, 630, 990, 474)) {
+                val offsets = layout.offsets(dragged, height)
+                assertEquals(36f, offsets.x, 0f)
+                val top = display.size.height - height - offsets.y.toInt()
+                assertEquals(minOf(dragged.y, display.size.height - layout.bottomOffsetPx - height), top)
+            }
+        }
+        assertEquals(IntOffset(96, 60), closed.position(IntOffset(1200, -40), 474))
+        assertEquals(dragged, closed.position(dragged, 474))
+    }
 
     @Test
     fun clampRespectsCutoutStatusNavigationAndKeyboard() {

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -46,6 +47,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -146,7 +149,6 @@ internal fun UnifiedAssistantOverlayCard(
     onMinimize: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
-    dragHandle: Modifier = Modifier,
     subtitle: String? = null,
     subtitleError: Boolean = false,
     hasAttachment: Boolean = false,
@@ -208,7 +210,7 @@ internal fun UnifiedAssistantOverlayCard(
                 Modifier.fillMaxWidth().then(sizeAnimation)
                     .padding(horizontal = 14.dp).padding(bottom = viewport.bottom),
             ) {
-                Box(dragHandle.fillMaxWidth().height(viewport.handleHeight), contentAlignment = Alignment.TopCenter) {
+                Box(Modifier.fillMaxWidth().height(viewport.handleHeight), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.padding(top = 6.dp).size(36.dp, 3.dp)
                         .background(colors.onSurfaceVariant.copy(alpha = 0.52f), CircleShape))
                 }
@@ -648,7 +650,7 @@ private val OrbShadow = Shadow(radius = 6.dp, offset = DpOffset(0.dp, 2.dp), alp
 /** The host controls the hit region (60dp on the wake window); never intercept its drag with Surface. */
 @Composable
 internal fun UnifiedFloatingMiniOrb(activity: OverlayActivity, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Box(modifier, contentAlignment = Alignment.Center) {
+    Box(modifier.systemGestureExclusion(), contentAlignment = Alignment.Center) {
         UnifiedAssistantMiniOrb(activity, onClick)
     }
 }
@@ -687,12 +689,18 @@ private fun UnifiedAssistantMiniOrb(activity: OverlayActivity, onClick: () -> Un
         else -> null
     }
     val description = stringResource(status ?: R.string.assistant_overlay_restore)
-    Box(Modifier.padding(6.dp).semantics(mergeDescendants = true) { contentDescription = description }) {
+    val restoreLabel = stringResource(R.string.assistant_overlay_restore)
+    // Touch belongs to the host (Compose on Power, FxGesture on FloatingX). Keep accessibility.
+    Box(Modifier.padding(6.dp).semantics(mergeDescendants = true) {
+        role = Role.Button
+        contentDescription = description
+        onClick(label = restoreLabel) { onClick(); true }
+    }) {
         Box(
             Modifier.requiredSize(52.dp)
                 // The window shadow cache retains each unique morph outline. Paint it directly instead.
                 .drawBehind { with(DropShadowPainter(shape, OrbShadow)) { draw(size) } }
-                .clip(shape).clickable(onClickLabel = stringResource(R.string.assistant_overlay_restore), onClick = onClick)
+                .clip(shape)
                 .drawAppLogo(layers),
         )
         if (status != null) {

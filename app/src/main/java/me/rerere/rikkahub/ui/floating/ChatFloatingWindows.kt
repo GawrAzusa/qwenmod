@@ -30,11 +30,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.core.content.ContextCompat
@@ -44,7 +47,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.petterp.floatingx.compose.compose
 import com.petterp.floatingx.core.FloatingX
 import com.petterp.floatingx.core.FxControl
+import com.petterp.floatingx.core.FxListener
 import com.petterp.floatingx.core.animation.FxAnimations
+import com.petterp.floatingx.core.gesture.FxChildPriority
 import com.petterp.floatingx.core.gesture.FxDrag
 import com.petterp.floatingx.core.gesture.FxGesture
 import com.petterp.floatingx.core.layout.FxAdsorb
@@ -92,6 +97,7 @@ import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.ui.assistant.AssistantDragPhysics
 import me.rerere.rikkahub.ui.assistant.AssistantMode
 import me.rerere.rikkahub.ui.assistant.assistantReplyParts
+import me.rerere.rikkahub.ui.assistant.rememberAssistantDrag
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
@@ -100,7 +106,7 @@ private const val TAG = "ChatFloatingWindows"
 private const val BUBBLE_TAG = "chat_floating_bubble"
 private const val PANEL_TAG = "chat_floating_panel"
 
-/** Both FloatingX hosts render the same conversation; only the bottom panel accepts focus. */
+/** Both FloatingX hosts render the same conversation; only the panel accepts focus. */
 class ChatFloatingWindows(
     private val context: Application,
     private val appScope: AppScope,
@@ -221,10 +227,25 @@ class ChatFloatingWindows(
         }
         anchor(FxGravity.CENTER_END, dy = -dp(96f))
         margin(left = dp(8f), right = dp(8f))
+        gesture(FxGesture(click = true, longPress = false, drag = FxDrag.IMMEDIATE, childPriority = FxChildPriority.PARENT))
         adsorb(FxAdsorb.horizontal())
         persist(FxSpStorage(context))
         animation(FxAnimations.scale())
-        systemHost(context) { permission(FxPermissionStrategy.skip()) }
+        systemHost(context) {
+            permission(FxPermissionStrategy.skip())
+            // FloatingX already accounts for safe insets. A second WM fit changes the Y
+            // origin when switching between CENTER during drag and TOP after snapping.
+            layoutParams {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    it.setFitInsetsTypes(0)
+                    it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+        }
+    }.also { control ->
+        control.addListener(object : FxListener {
+            override fun onClick(control: FxControl, view: View) = tracker.expand()
+        })
     }
 
     private fun View.windowContainer() = generateSequence(parent) { it.parent }
@@ -244,10 +265,10 @@ class ChatFloatingWindows(
                 key(state.conversationId) { PanelContent(state) }
             }
         }
-        // LocationFeature keeps this anchor through content resizes; PanelContent updates its offsets.
+        // Compose arbitrates panel drags against scrolling and typing; do not also drag the WM root.
         anchor(FxGravity.BOTTOM_CENTER)
         safeArea = false
-        gesture(FxGesture(click = false, longPress = false, drag = FxDrag.DISABLED))
+        gesture(FxGesture(click = false, longPress = false, drag = FxDrag.DISABLED, childPriority = FxChildPriority.CHILD))
         animation(FxAnimations.fade())
         systemHost(context) {
             permission(FxPermissionStrategy.skip())
@@ -357,7 +378,15 @@ class ChatFloatingWindows(
         val density = LocalDensity.current
         val view = LocalView.current
         val layout = rememberPanelLayout()
-        LaunchedEffect(view, layout.width, layout.horizontalShiftPx, layout.bottomOffsetPx) {
+        var dragged by remember(id) { mutableStateOf<IntOffset?>(null) }
+        var panelHeight by remember { mutableStateOf(0) }
+        val drag = rememberAssistantDrag(
+            availableHeight = with(density) { layout.maxHeight.toDp() },
+            position = { size -> layout.position(dragged, size.height) },
+            onMove = { point, size -> dragged = layout.position(point, size.height) },
+        )
+        val offsets = layout.offsets(dragged, panelHeight)
+        LaunchedEffect(view, layout.width, offsets) {
             val container = view.windowContainer()
             if (container != null && container.windowParams.width != layout.width) {
                 container.windowParams.width = layout.width
@@ -365,13 +394,13 @@ class ChatFloatingWindows(
             }
             // BOTTOM_CENTER resolves to center + dx, bottom - height - dy. Both offsets are px.
             panel?.update {
-                anchor(FxGravity.BOTTOM_CENTER, dx = layout.horizontalShiftPx, dy = layout.bottomOffsetPx.toFloat())
+                anchor(FxGravity.BOTTOM_CENTER, dx = offsets.x, dy = offsets.y)
             }
         }
         with(density) {
             ChatFloatingPanel(
                 state = state,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().onSizeChanged { panelHeight = it.height }.then(drag),
                 maxHeight = layout.maxHeight.toDp(),
                 keyboardOpen = layout.keyboardOpen,
                 autoFocusRequestId = window?.takeIf { it.conversationId == id }?.focusRequestId ?: 0L,
@@ -537,11 +566,25 @@ internal data class PanelDisplayInsets(val size: IntSize, val bars: IntRect, val
 
 internal data class FloatingPanelLayout(
     val width: Int,
-    val maxHeight: Int,
-    val horizontalShiftPx: Float,
-    val bottomOffsetPx: Int,
+    val space: AssistantDragPhysics,
     val keyboardOpen: Boolean,
-)
+) {
+    val maxHeight get() = space.height
+    val horizontalShiftPx get() = (space.bars.left - space.bars.right) / 2f
+    val bottomOffsetPx get() = space.bars.bottom
+
+    fun position(dragged: IntOffset?, height: Int): IntOffset {
+        val size = IntSize(width, height)
+        return if (dragged == null) space.bottomCenter(size) else space.clamp(dragged, size)
+    }
+
+    // A taller reply or an IME may temporarily clip the preferred top. Never write that
+    // projection back into the user's drag position during a layout/insets update.
+    fun offsets(dragged: IntOffset?, height: Int): Offset {
+        val delta = position(dragged, height) - space.bottomCenter(IntSize(width, height))
+        return Offset(horizontalShiftPx + delta.x, (bottomOffsetPx - delta.y).toFloat())
+    }
+}
 
 /** A resized frame already excludes the keyboard; only the clearance belongs inside it. */
 internal fun floatingPanelLayout(
@@ -556,9 +599,7 @@ internal fun floatingPanelLayout(
     val bottom = space.bars.bottom - consumed
     return FloatingPanelLayout(
         width = space.surfaceWidth(AssistantMode.EXPANDED_CARD, density),
-        maxHeight = if (resized) (window.height - bars.top - bottom).coerceAtLeast(0) else space.height,
-        horizontalShiftPx = (bars.left - bars.right) / 2f,
-        bottomOffsetPx = bottom,
+        space = if (resized) space.copy(bars = space.bars.copy(bottom = bottom), imeBottom = 0) else space,
         keyboardOpen = imeBottom > bars.bottom,
     )
 }

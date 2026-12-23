@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.floating
 
 import android.view.inputmethod.InputMethodManager
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,14 +16,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -148,15 +145,6 @@ fun ChatFloatingPanel(
         focus.clearFocus()
         keyboard?.hide()
     }
-    val collapse by rememberUpdatedState { onCancelListeningForTyping(); hideKeyboard(); onCollapse() }
-    val dragHandle = Modifier.pointerInput(Unit) {
-        var distance = 0f
-        detectVerticalDragGestures(
-            onDragStart = { distance = 0f },
-            onVerticalDrag = { change, delta -> change.consume(); distance += delta },
-            onDragEnd = { if (distance > 36.dp.toPx()) collapse() },
-        )
-    }
     val tts = rememberCustomTtsState()
     val speaking by tts.isSpeaking.collectAsStateWithLifecycle()
     val ttsError by tts.error.collectAsStateWithLifecycle()
@@ -204,9 +192,9 @@ fun ChatFloatingPanel(
         draft = draft, onDraftChange = { draft = it },
         canSend = canSend, hasAttachment = attachmentReady,
         onSend = { submit(textOnly = false) },
-        onStop = onStop, onMinimize = collapse,
+        onStop = onStop, onMinimize = { onCancelListeningForTyping(); hideKeyboard(); onCollapse() },
         onClose = { onCancelListeningForTyping(); hideKeyboard(); onDismiss() },
-        modifier = modifier.heightIn(max = maxHeight), dragHandle = dragHandle,
+        modifier = modifier.heightIn(max = maxHeight),
         panelMaxHeight = maxHeight,
         keyboardOpen = keyboardOpen,
         hasConversation = state.hasReply || state.generating || state.pendingTools.isNotEmpty(),

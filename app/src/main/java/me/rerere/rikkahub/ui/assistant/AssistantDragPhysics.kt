@@ -1,9 +1,11 @@
 package me.rerere.rikkahub.ui.assistant
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.round
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -27,7 +29,18 @@ internal enum class HorizontalSnap { START, CENTER, END }
 internal data class AssistantAnchor(
     val horizontal: HorizontalSnap = HorizontalSnap.CENTER,
     val verticalBottomFraction: Float = 0f,
+    // Presets use the fraction. A drag pins the top until rotation changes the display height.
+    val releasedTop: Int = 0,
+    val displayHeight: Int = 0,
 )
+
+internal val WakeCardAnchor = AssistantAnchor(verticalBottomFraction = 0.35f)
+internal val MiniOrbAnchor = AssistantAnchor(HorizontalSnap.END, verticalBottomFraction = 0.45f)
+
+/** Measure from DOWN, never from a previous local point on the moving surface. */
+internal class AssistantDragOrigin(private val surface: IntOffset, private val down: Offset) {
+    fun position(pointer: Offset) = surface + (pointer - down).round()
+}
 
 /** All coordinates are physical window pixels, including in RTL. bars holds inset widths. */
 internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect, val imeBottom: Int) {
@@ -73,7 +86,10 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
             p.x - bars.left < end - p.x -> HorizontalSnap.START
             else -> HorizontalSnap.END
         }
-        return AssistantAnchor(snap, (center.y - p.y).toFloat() / travelY(size).coerceAtLeast(1))
+        return AssistantAnchor(
+            snap, (center.y - p.y).toFloat() / travelY(size).coerceAtLeast(1),
+            releasedTop = p.y, displayHeight = window.height,
+        )
     }
 
     fun resolveAnchor(anchor: AssistantAnchor, size: IntSize, minimized: Boolean): IntOffset {
@@ -84,7 +100,12 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
             HorizontalSnap.END -> bars.left + travelX(size)
             HorizontalSnap.CENTER -> if (minimized) bars.left + travelX(size) else bottom.x
         }
-        return IntOffset(x, bottom.y - (travelY(size) * anchor.verticalBottomFraction.coerceIn(0f, 1f)).roundToInt())
+        val y = if (anchor.displayHeight > 0 && anchor.displayHeight == window.height) {
+            anchor.releasedTop
+        } else {
+            bottom.y - (travelY(size) * anchor.verticalBottomFraction.coerceIn(0f, 1f)).roundToInt()
+        }
+        return clamp(IntOffset(x, y), size)
     }
 
     fun release(position: IntOffset, size: IntSize, minimized: Boolean): IntOffset =
