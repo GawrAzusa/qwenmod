@@ -1,7 +1,15 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
   <string name="setting_asr_android_type">Pixel / Android 端侧识别</string>
-  <string name="setting_asr_android_language_desc">留空跟随系统语言，或输入 zh-CN、en-US 等语言标签。</string>
+  <string name="setting_asr_android_language_desc">留空跟随系统语言。Pixel GenAI 会把 zh-CN 自动映射为 cmn-Hans-CN，也可输入 en-US 等语言标签。</string>
+  <string name="setting_asr_android_prewarm">检查并预热本地 AI 模型</string>
+  <string name="setting_asr_android_checking">正在检查并预热…</string>
+  <string name="setting_asr_android_advanced_ready">Gemini Nano (Advanced · %1$s) 已预热</string>
+  <string name="setting_asr_android_basic_ready">ML Kit (Basic · %1$s) 已预热</string>
+  <string name="setting_asr_android_downloading">正在下载 %1$s · 已接收 %2$,d 字节</string>
+  <string name="setting_asr_android_missing">缺少语音模型。请开启自动下载后重试。</string>
+  <string name="setting_asr_android_unsupported">本地 AI 需要 Android 12 或更高版本，将改用 Android 语音识别。</string>
+  <string name="setting_asr_android_fallback">ML Kit 暂不可用，识别时将尝试 Android 语音服务。</string>
   <string name="setting_asr_android_genai">优先使用 Gemini Nano / ML Kit GenAI</string>
   <string name="setting_asr_android_genai_desc">在 Android 12 及以上版本先尝试高级模式，再尝试基础模式，最后使用系统语音服务。</string>
   <string name="setting_asr_android_download">自动下载语音模型</string>

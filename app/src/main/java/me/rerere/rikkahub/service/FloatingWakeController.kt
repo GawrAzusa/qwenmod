@@ -15,14 +15,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.asr.ASRProviderSetting
+import me.rerere.asr.providers.prepareAndroidOnDeviceModel
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings as AppSettings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
 import rikka.shizuku.Shizuku
 import kotlin.uuid.Uuid
@@ -241,6 +247,20 @@ class FloatingWakeController(
     init {
         VolumeChordWatcher.setTrigger(::trigger)
         appScope.launch(Dispatchers.IO) { watchShizuku() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) appScope.launch(Dispatchers.IO) {
+            settingsStore.awaitLoaded()
+            settingsStore.settingsFlow
+                .map { it.getSelectedASRProvider() as? ASRProviderSetting.AndroidOnDevice }
+                .distinctUntilChanged()
+                .collectLatest { provider ->
+                    if (provider?.preferGenAi == true) {
+                        runCatching { prepareAndroidOnDeviceModel(provider) }.onFailure {
+                            if (it is CancellationException) throw it
+                            Log.w(TAG, "Local speech prewarm failed", it)
+                        }
+                    }
+                }
+        }
     }
 
     private suspend fun watchShizuku() {

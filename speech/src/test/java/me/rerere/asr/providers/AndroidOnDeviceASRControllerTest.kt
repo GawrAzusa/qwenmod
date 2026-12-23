@@ -6,8 +6,10 @@ import com.google.mlkit.genai.speechrecognition.SpeechRecognizerResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -63,6 +65,27 @@ class AndroidOnDeviceASRControllerTest {
         assertEquals(Locale.US, recognitionLocale("en_US"))
     }
 
+    @Test fun mlKitPrefersSpeechTagsWithoutChangingPlatformLocales() {
+        fun tags(raw: String) = mlKitCandidateLocales(recognitionLocale(raw)).map(Locale::toLanguageTag)
+        for (raw in listOf("zh-CN", "zh", "zh_CN", "zh-Hans-CN", "cmn", "cmn-Hans-CN")) {
+            assertEquals(raw, listOf("cmn-Hans-CN", "zh-CN"), tags(raw))
+        }
+        for (raw in listOf("zh-TW", "zh-Hant", "cmn-Hant", "zh-Hant-TW")) {
+            assertEquals(listOf("cmn-Hant-TW", raw), tags(raw))
+        }
+        assertEquals(listOf("cmn-Hant-TW"), tags("cmn-Hant-TW"))
+        for (raw in listOf("zh-HK", "zh-MO", "zh-Hant-HK", "yue")) {
+            assertEquals(listOf("yue-Hant-HK", "cmn-Hant-TW", raw), tags(raw))
+        }
+        assertEquals(listOf("yue-Hant-HK", "cmn-Hant-TW"), tags("yue-Hant-HK"))
+        for (tag in listOf("en-US", "ja-JP", "ko-KR", "de-DE", "fr-FR", "es-ES", "it-IT", "pt-BR", "ru-RU", "hi-IN")) {
+            val bare = tag.substringBefore('-')
+            assertEquals(listOf(tag, bare), tags(bare))
+        }
+        assertEquals(listOf("en-GB"), tags("en-GB"))
+        assertEquals(listOf("nl"), tags("nl"))
+    }
+
     @Test fun platformAndPreferenceGates() {
         val provider = AndroidOnDevice()
         assertEquals(listOf(LocalEngine.System), provider.engines(30))
@@ -81,6 +104,235 @@ class AndroidOnDeviceASRControllerTest {
         })
     }
 
+    @Test fun alreadyDownloadingWaitsEvenWhenNewDownloadsDisabled() = runTest {
+        assertTrue(modelReady(FeatureStatus.DOWNLOADING, false) {
+            flow {
+                delay(900)
+                emit(DownloadStatus.DownloadCompleted)
+            }
+        })
+        assertEquals(900L, testScheduler.currentTime)
+    }
+
+    @Test fun incompleteDownloadObserverRechecksStatus() = runTest {
+        val statuses = ArrayDeque(listOf(FeatureStatus.DOWNLOADING, FeatureStatus.AVAILABLE))
+        assertTrue(modelReady(FeatureStatus.DOWNLOADING, true, { statuses.removeFirst() }) { emptyFlow() })
+        assertEquals(1_000L, testScheduler.currentTime)
+    }
+
+    private class FakeClient(
+        val status: suspend () -> Int = { FeatureStatus.AVAILABLE },
+        val downloads: () -> Flow<DownloadStatus> = { error("Unexpected download") },
+    ) : MlKitSpeechClient {
+        var warms = 0
+        var closed = false
+        override suspend fun checkStatus() = status()
+        override fun download() = downloads()
+        override suspend fun warmup() { warms++ }
+        override fun responses() = emptyFlow<SpeechRecognizerResponse>()
+        override suspend fun stop() = Unit
+        override fun close() { closed = true }
+    }
+
+    @Test fun unavailableOrRejectedLocaleTriesSecondaryBeforeChangingMode() = runTest {
+        for (throws in listOf(false, true)) {
+            val tried = mutableListOf<String>()
+            val first = FakeClient(status = {
+                if (throws) error("unsupported locale") else FeatureStatus.UNAVAILABLE
+            })
+            val second = FakeClient()
+            val runtime = MlKitSpeechRuntime(backgroundScope) { locale, mode ->
+                tried += "$mode:${locale.toLanguageTag()}"
+                if (locale.language == "cmn") first else second
+            }
+            val result = runtime.select(LocalEngine.Advanced, Locale.CHINA, true, 8_000) { _, client ->
+                assertTrue(client === second)
+                true
+            }
+            assertEquals(AndroidOnDeviceModelStatus.AdvancedReady("zh-CN"), result)
+            assertEquals(listOf("Advanced:cmn-Hans-CN", "Advanced:zh-CN"), tried)
+            assertTrue(first.closed)
+            assertEquals(0, first.warms)
+            assertEquals(1, second.warms)
+        }
+    }
+
+    @Test fun streamRejectedBeforeSpeechTriesSecondaryLocaleInSameMode() = runTest {
+        val runtime = MlKitSpeechRuntime(backgroundScope) { _, _ -> FakeClient() }
+        val attempts = mutableListOf<String>()
+        val result = runtime.select(LocalEngine.Advanced, Locale.CHINA, true, 8_000) { locale, _ ->
+            attempts += locale.toLanguageTag()
+            locale == Locale.CHINA
+        }
+        assertEquals(listOf("cmn-Hans-CN", "zh-CN"), attempts)
+        assertEquals(AndroidOnDeviceModelStatus.AdvancedReady("zh-CN"), result)
+    }
+
+    @Test fun slowDownloadSurvivesWakeTimeoutAndNextWakeReusesWarmClient() = runTest {
+        var installed = false
+        var created = 0
+        var downloads = 0
+        val client = FakeClient(
+            status = { if (installed) FeatureStatus.AVAILABLE else FeatureStatus.DOWNLOADABLE },
+            downloads = {
+                flow {
+                    downloads++
+                    emit(DownloadStatus.DownloadProgress(42L))
+                    delay(10_000)
+                    installed = true
+                    emit(DownloadStatus.DownloadCompleted)
+                }
+            },
+        )
+        val runtime = MlKitSpeechRuntime(backgroundScope) { _, _ -> created++; client }
+        suspend fun wake() = runtime.select(LocalEngine.Advanced, Locale.CHINA, true, 8_000,
+            started = testScheduler.timeSource.markNow())
+        val first = async { wake() }
+        val second = async { wake() }
+        val pending = AndroidOnDeviceModelStatus.Preparing("cmn-Hans-CN", 42L)
+        assertEquals(pending, first.await())
+        assertEquals(pending, second.await())
+        assertEquals(8_000L, testScheduler.currentTime)
+        assertEquals(0, client.warms)
+        advanceTimeBy(2_001)
+        assertTrue(installed)
+        assertEquals(1, client.warms)
+        assertEquals(AndroidOnDeviceModelStatus.AdvancedReady("cmn-Hans-CN"), wake())
+        assertEquals(1, client.warms)
+        assertEquals(1, downloads)
+        assertEquals(1, created)
+        assertFalse(client.closed)
+    }
+
+    @Test fun statusTimeoutIsIndependentOfDownloadAndBasicHasItsOwnClient() = runTest {
+        val slow = FakeClient(status = { awaitCancellation() })
+        val basic = FakeClient()
+        val runtime = MlKitSpeechRuntime(backgroundScope) { _, mode ->
+            if (mode == LocalEngine.Advanced) slow else basic
+        }
+        val advanced = runtime.select(LocalEngine.Advanced, Locale.US, true, 45_000)
+        assertEquals(AndroidOnDeviceModelStatus.Fallback.Unavailable, advanced)
+        assertEquals(4_000L, testScheduler.currentTime)
+        assertTrue(slow.closed)
+        assertEquals(AndroidOnDeviceModelStatus.BasicReady("en-US"),
+            runtime.select(LocalEngine.Basic, Locale.US, true, 45_000))
+        assertEquals(1, basic.warms)
+    }
+
+    @Test fun idleEvictionNeverClosesAnActiveMicrophone() = runTest {
+        val clients = mutableListOf<FakeClient>()
+        val runtime = MlKitSpeechRuntime(backgroundScope) { _, _ -> FakeClient().also { clients += it } }
+        runtime.select(LocalEngine.Advanced, Locale.US, true, 8_000) { _, _ ->
+            for (locale in listOf(Locale.JAPAN, Locale.FRANCE, Locale.ITALY)) {
+                runtime.select(LocalEngine.Advanced, locale, true, 8_000)
+            }
+            assertFalse(clients.first().closed)
+            assertTrue(clients[1].closed)
+            true
+        }
+        assertTrue(clients.first().closed)
+        assertFalse(clients.last().closed)
+    }
+
+    @Test fun completedStreamRearmsAndKeepsTheDeadlineOfTheLastSegment() = runTest {
+        var starts = 0
+        var closed = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    try {
+                        when (++starts) {
+                            1 -> emit(SpeechRecognizerResponse.FinalTextResponse("你好", emptyList()))
+                            2 -> {
+                                delay(400)
+                                emit(SpeechRecognizerResponse.FinalTextResponse("明天见", emptyList()))
+                            }
+                            else -> delay(300)
+                        }
+                        emit(SpeechRecognizerResponse.CompletedResponse)
+                    } finally {
+                        closed++
+                    }
+                }, singleTurn = true)
+            }
+        }
+        asr.start {}
+        advanceTimeBy(2_299)
+        assertEquals("你好 明天见", asr.state.value.transcript)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertFalse(asr.state.value.voiceTurn.isComplete)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("你好 明天见", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertEquals(starts, closed)
+        asr.dispose()
+    }
+
+    @Test fun emptyFirstStreamAndAbandonedPartialDoNotCutOffOrHangTheTurn() = runTest {
+        var starts = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    when (++starts) {
+                        1 -> Unit
+                        2 -> emit(SpeechRecognizerResponse.FinalTextResponse("你好", emptyList()))
+                        3 -> emit(SpeechRecognizerResponse.PartialTextResponse("嗯"))
+                        else -> awaitCancellation()
+                    }
+                    emit(SpeechRecognizerResponse.CompletedResponse)
+                }, singleTurn = true)
+            }
+        }
+        asr.start {}
+        advanceTimeBy(1_999)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertEquals("你好", asr.state.value.transcript)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("你好", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        asr.dispose()
+    }
+
+    @Test fun zeroSilenceEndsOnFirstFinalWithoutReopening() = runTest {
+        var starts = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    starts++
+                    emit(SpeechRecognizerResponse.FinalTextResponse("你好", emptyList()))
+                    awaitCancellation()
+                }, singleTurn = true, silenceDurationMs = 0L)
+            }
+        }
+        asr.start {}
+        runCurrent()
+        assertEquals("你好", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertEquals(1, starts)
+        asr.dispose()
+    }
+
+    @Test fun reopenFailurePreservesCommittedSpeech() = runTest {
+        var starts = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    if (++starts > 1) error("mic unavailable")
+                    emit(SpeechRecognizerResponse.FinalTextResponse("你好", emptyList()))
+                    emit(SpeechRecognizerResponse.CompletedResponse)
+                }, singleTurn = true)
+            }
+        }
+        asr.start {}
+        advanceUntilIdle()
+        assertEquals(2, starts)
+        assertEquals("你好", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        asr.dispose()
+    }
+
     private fun controller(recognize: suspend LocalCapture.(LocalEngine) -> Unit) =
         AndroidOnDeviceASRController(AndroidOnDevice().engines(31), { true }, recognize)
 
@@ -89,14 +341,17 @@ class AndroidOnDeviceASRControllerTest {
             val updates = mutableListOf<String>()
             val asr = controller {
                 listen(stop = {}) {
-                    collectResponses(flowOf(
-                        SpeechRecognizerResponse.AudioLevelResponse(50),
-                        SpeechRecognizerResponse.PartialTextResponse("Hel"),
-                        SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()),
-                        SpeechRecognizerResponse.PartialTextResponse("wo"),
-                        SpeechRecognizerResponse.FinalTextResponse("world", emptyList()),
-                        SpeechRecognizerResponse.CompletedResponse,
-                    ), singleTurn)
+                    var first = true
+                    collectResponses(flow {
+                        if (!first) awaitCancellation()
+                        first = false
+                        emit(SpeechRecognizerResponse.AudioLevelResponse(50))
+                        emit(SpeechRecognizerResponse.PartialTextResponse("Hel"))
+                        emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                        emit(SpeechRecognizerResponse.PartialTextResponse("wo"))
+                        emit(SpeechRecognizerResponse.FinalTextResponse("world", emptyList()))
+                        emit(SpeechRecognizerResponse.CompletedResponse)
+                    }, singleTurn)
                 }
             }
             asr.start { updates.add(it) }
@@ -106,6 +361,8 @@ class AndroidOnDeviceASRControllerTest {
             assertEquals(expected, updates)
             assertEquals(expected.last(), asr.state.value.transcript)
             assertEquals(listOf(0.5f), asr.state.value.amplitudes)
+            if (singleTurn) advanceTimeBy(1_800) else asr.stop()
+            runCurrent()
             assertTrue(asr.state.value.voiceTurn.isComplete)
             assertEquals(if (singleTurn) "Hello world" else "world", asr.state.value.voiceTurn.finalText)
             assertEquals(ASRStatus.Idle, asr.state.value.status)
@@ -169,7 +426,8 @@ class AndroidOnDeviceASRControllerTest {
                         1 -> delay(300)
                         2 -> emit(SpeechRecognizerResponse.AudioLevelResponse(50))
                         3 -> emit(SpeechRecognizerResponse.FinalTextResponse(" ", emptyList()))
-                        else -> emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                        4 -> emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                        else -> awaitCancellation()
                     }
                     emit(SpeechRecognizerResponse.CompletedResponse)
                 }, singleTurn = true)
@@ -181,6 +439,10 @@ class AndroidOnDeviceASRControllerTest {
         assertEquals(ASRStatus.Listening, asr.state.value.status)
         assertEquals(null, asr.state.value.voiceTurn.itemId)
         advanceTimeBy(1)
+        runCurrent()
+        assertEquals("Hello", asr.state.value.transcript)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        advanceTimeBy(1_800)
         runCurrent()
         assertEquals("Hello", asr.state.value.voiceTurn.finalText)
         assertEquals(ASRStatus.Idle, asr.state.value.status)
@@ -208,6 +470,7 @@ class AndroidOnDeviceASRControllerTest {
             }
         }
         asr.start {}
+        advanceTimeBy(100)
         runCurrent()
         assertEquals(listOf(LocalEngine.Advanced, LocalEngine.Basic), tried)
         assertEquals("fallback", asr.state.value.voiceTurn.finalText)

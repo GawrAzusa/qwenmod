@@ -9,14 +9,8 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import com.google.mlkit.genai.common.DownloadStatus
-import com.google.mlkit.genai.common.FeatureStatus
-import com.google.mlkit.genai.common.audio.AudioSource
-import com.google.mlkit.genai.speechrecognition.SpeechRecognition
-import com.google.mlkit.genai.speechrecognition.SpeechRecognizerOptions
+import android.util.Log
 import com.google.mlkit.genai.speechrecognition.SpeechRecognizerResponse
-import com.google.mlkit.genai.speechrecognition.speechRecognizerOptions
-import com.google.mlkit.genai.speechrecognition.speechRecognizerRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -32,9 +26,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -45,10 +37,34 @@ import me.rerere.asr.ASRStatus
 import me.rerere.asr.ASRVoiceTurn
 import me.rerere.asr.appendAmplitude
 import java.util.Locale
+import kotlin.time.TimeSource
 
 internal fun recognitionLocale(language: String): Locale =
     Locale.forLanguageTag(language.trim().replace('_', '-')).takeIf { it.language.isNotEmpty() }
         ?: Locale.getDefault()
+
+private val regionalTags = mapOf(
+    "en" to "en-US", "ja" to "ja-JP", "ko" to "ko-KR", "fr" to "fr-FR", "de" to "de-DE",
+    "es" to "es-ES", "it" to "it-IT", "pt" to "pt-BR", "ru" to "ru-RU", "hi" to "hi-IN",
+)
+
+internal fun mlKitCandidateLocales(locale: Locale): List<Locale> {
+    val language = locale.language.lowercase(Locale.ROOT)
+    val country = locale.country.uppercase(Locale.ROOT)
+    val regional = regionalTags[language]
+    return when {
+        language == "yue" || language == "zh" && (country == "HK" || country == "MO") ->
+            listOf(Locale.forLanguageTag("yue-Hant-HK"), Locale.forLanguageTag("cmn-Hant-TW"), locale)
+        language == "zh" || language == "cmn" ->
+            if (locale.script.equals("Hant", ignoreCase = true) || country == "TW") {
+                listOf(Locale.forLanguageTag("cmn-Hant-TW"), locale)
+            } else {
+                listOf(Locale.forLanguageTag("cmn-Hans-CN"), Locale.forLanguageTag("zh-CN"))
+            }
+        country.isEmpty() && regional != null -> listOf(Locale.forLanguageTag(regional), locale)
+        else -> listOf(locale)
+    }.distinct()
+}
 
 internal enum class LocalEngine { Advanced, Basic, OnDevice, System }
 
@@ -120,6 +136,7 @@ class AndroidOnDeviceASRController internal constructor(
                         break
                     } catch (e: Exception) {
                         currentCoroutineContext().ensureActive()
+                        warn("$engine failed: ${e.javaClass.simpleName}")
                         // Never reopen a microphone after speech, a stop request or a permission failure.
                         if (e is SecurityException || session.stopping || state.value.voiceTurn.itemId != null ||
                             engine == LocalEngine.System
@@ -170,6 +187,7 @@ internal class LocalCapture(
     private val state: MutableStateFlow<ASRState>,
     private val onTranscriptChange: (String) -> Unit,
 ) {
+    val setupStarted = TimeSource.Monotonic.markNow()
     private val stopRequested = CompletableDeferred<Unit>()
     val stopping get() = stopRequested.isCompleted
     var listening = false
@@ -244,21 +262,30 @@ internal class LocalCapture(
     suspend fun collectSegments(
         singleTurn: Boolean,
         silenceDurationMs: Long,
-        stream: suspend CoroutineScope.(report: (String, Boolean) -> Unit) -> Unit,
+        stream: suspend CoroutineScope.(report: (String, Boolean) -> Unit, unmatched: () -> Unit) -> Unit,
     ) = coroutineScope {
         val reader = launch {
             var silence: Job? = null
-            stream report@{ value, final ->
-                if (value.isBlank()) return@report
-                silence?.cancel()
-                text(value, final, deferEndpoint = singleTurn)
-                if (singleTurn && final && !stopping) {
-                    silence = launch {
-                        delay(silenceDurationMs)
-                        requestStop()
-                    }
+            fun armSilence() {
+                if (!singleTurn || !hasCommitted || stopping) return
+                silence = launch {
+                    delay(silenceDurationMs)
+                    requestStop()
                 }
             }
+            stream({ value, final ->
+                if (value.isNotBlank()) {
+                    silence?.cancel()
+                    text(value, final, deferEndpoint = singleTurn)
+                    if (final) armSilence()
+                }
+            }, {
+                // An unmatched partial cancelled the deadline. Silent restarts must not reset it.
+                if (hasPartial) {
+                    discardPartial()
+                    armSilence()
+                }
+            })
             silence?.cancel()
         }
         val stopReader = launch {
@@ -286,42 +313,48 @@ private suspend fun LocalCapture.recognizeWithMlKit(
     singleTurn: Boolean,
     silenceDurationMs: Long,
 ) {
-    val options = speechRecognizerOptions {
-        locale = language
-        preferredMode = if (engine == LocalEngine.Advanced) SpeechRecognizerOptions.Mode.MODE_ADVANCED
-        else SpeechRecognizerOptions.Mode.MODE_BASIC
-    }
-    SpeechRecognition.getClient(options).use { client ->
-        // Leave time for both modes and platform fallback within the voice startup deadline.
-        val ready = withTimeoutOrNull(if (singleTurn) 6_000L else 60_000L) {
-            modelReady(client.checkStatus(), autoDownload) { client.download() }
-        }
-        check(ready == true) { "Speech model unavailable" }
-        AudioSource.fromMic().use { mic ->
-            val request = speechRecognizerRequest { audioSource = mic }
-            listen(stop = { client.stopRecognition() }) {
-                collectResponses(flow { emitAll(client.startRecognition(request)) }, singleTurn, silenceDurationMs)
+    // Share the startup budget across all locales and modes (voice connects within 15 s).
+    val result = speechRuntime.select(
+        engine, language, autoDownload, waitMs = if (singleTurn) 8_000L else 45_000L, started = setupStarted,
+    ) { locale, client ->
+        Log.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
+        try {
+            listen(stop = {
+                try {
+                    client.stop()
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (!hasCommitted) throw e
+                    warn("$engine · ${locale.toLanguageTag()}: already closed after final speech", e)
+                }
+            }) {
+                collectResponses(client.responses(), singleTurn, silenceDurationMs)
             }
+            true
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (e is SecurityException || stopping || hasPartial || hasCommitted) throw e
+            warn("$engine · ${locale.toLanguageTag()}: stream failed before speech, trying next candidate", e)
+            false
         }
+    }
+    when (result) {
+        is AndroidOnDeviceModelStatus.Preparing -> {
+            warn("$engine · ${result.locale}: wake budget exhausted; preparation continues in background")
+            error("Speech model not ready yet")
+        }
+        is AndroidOnDeviceModelStatus.Fallback -> error("Speech model unavailable: $result")
+        else -> Unit
     }
 }
-
-internal suspend fun modelReady(status: Int, autoDownload: Boolean, download: () -> Flow<DownloadStatus>): Boolean =
-    when (status) {
-        FeatureStatus.AVAILABLE -> true
-        FeatureStatus.DOWNLOADABLE -> autoDownload && download().firstOrNull {
-            it is DownloadStatus.DownloadCompleted || it is DownloadStatus.DownloadFailed
-        } is DownloadStatus.DownloadCompleted
-        else -> false
-    }
 
 internal suspend fun LocalCapture.collectResponses(
     responses: Flow<SpeechRecognizerResponse>,
     singleTurn: Boolean,
     silenceDurationMs: Long = 1_800L,
-) = collectSegments(singleTurn, silenceDurationMs) { report ->
-    // A cold flow opens a new recognition session on each collection. Only fall
-    // back if the very first session returned immediately without any activity.
+) = collectSegments(singleTurn, silenceDurationMs) { report, unmatched ->
+    // Retry one instant empty stream, but don't loop on a broken recognizer.
+    var retriedEmpty = false
     var listened = false
     val warmup = launch(start = CoroutineStart.UNDISPATCHED) {
         delay(300)
@@ -345,11 +378,18 @@ internal suspend fun LocalCapture.collectResponses(
                 listened = true
                 false
             }
-            if (hasCommitted || stopping) break
-            check(listened) { "Speech recognition ended without a final result" }
-            discardPartial()
+            if (stopping || hasCommitted && singleTurn && silenceDurationMs == 0L) break
+            if (!listened) {
+                check(!retriedEmpty) { "Speech recognition ended without a final result" }
+                retriedEmpty = true
+            }
+            unmatched()
             delay(100)
         }
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        if (!hasCommitted) throw e
+        warn("ML Kit stream ended after a final segment; keeping committed speech", e)
     } finally {
         warmup.cancel()
     }
@@ -361,7 +401,7 @@ internal suspend fun LocalCapture.collectAndroidResults(
     singleTurn: Boolean,
     silenceDurationMs: Long,
     startListening: suspend (partial: (String) -> Unit) -> String?,
-) = collectSegments(singleTurn, silenceDurationMs) { report ->
+) = collectSegments(singleTurn, silenceDurationMs) { report, _ ->
     var busyRetries = 0
     while (!stopping) {
         val result = startListening { report(it, false) }
@@ -396,6 +436,7 @@ private suspend fun LocalCapture.recognizeWithAndroid(
         SpeechRecognizer.createSpeechRecognizer(context)
     }
     try {
+        Log.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.toLanguageTag())

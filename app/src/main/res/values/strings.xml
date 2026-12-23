@@ -2230,7 +2230,15 @@
   <string name="assistant_wake_share_detail">The current screen is attached when you send a message.</string>
   <string name="assistant_wake_no_model">No chat model selected</string>
   <string name="setting_asr_android_type">Pixel / Android On-Device</string>
-  <string name="setting_asr_android_language_desc">Leave blank to use the system language, or enter a language tag such as zh-CN or en-US.</string>
+  <string name="setting_asr_android_language_desc">Leave blank for the system language. Pixel GenAI maps zh-CN to cmn-Hans-CN. You can also enter en-US or another language tag.</string>
+  <string name="setting_asr_android_prewarm">Check and warm up local AI model</string>
+  <string name="setting_asr_android_checking">Checking and warming up…</string>
+  <string name="setting_asr_android_advanced_ready">Gemini Nano (Advanced · %1$s) is warmed up.</string>
+  <string name="setting_asr_android_basic_ready">ML Kit (Basic · %1$s) is warmed up.</string>
+  <string name="setting_asr_android_downloading">Downloading %1$s · %2$,d bytes received</string>
+  <string name="setting_asr_android_missing">Model not installed. Enable automatic downloads and try again.</string>
+  <string name="setting_asr_android_unsupported">Local AI requires Android 12 or later. Android speech recognition will be used instead.</string>
+  <string name="setting_asr_android_fallback">ML Kit is unavailable. The app will try Android speech recognition.</string>
   <string name="setting_asr_android_genai">Prefer Gemini Nano / ML Kit GenAI</string>
   <string name="setting_asr_android_genai_desc">On Android 12 or later, try advanced recognition, then basic recognition, before using Android speech services.</string>
   <string name="setting_asr_android_download">Automatically download speech models</string>

@@ -5,13 +5,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import me.rerere.asr.ASRProviderSetting
+import me.rerere.asr.providers.AndroidOnDeviceModelStatus
+import me.rerere.asr.providers.prepareAndroidOnDeviceModel
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupScope
@@ -88,7 +99,7 @@ private fun CardGroupScope.androidOnDeviceASRItems(
             value = setting.language,
             onValueChange = { onValueChange(setting.copy(language = it)) },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("zh-CN") },
+            placeholder = { Text("zh-CN / cmn-Hans-CN") },
             singleLine = true,
         )
     }
@@ -119,12 +130,52 @@ private fun CardGroupScope.androidOnDeviceASRItems(
         headlineContent = { Text(stringResource(R.string.setting_asr_android_download)) },
         supportingContent = { Text(stringResource(R.string.setting_asr_android_download_desc)) },
     )
+    if (setting.preferGenAi) {
+        formItem {
+            key(setting.id, setting.language, setting.autoDownloadModel) { LocalSpeechModelCheck(setting) }
+        }
+    }
     switchItem(
         checked = setting.preferOfflineFallback,
         onCheckedChange = { onValueChange(setting.copy(preferOfflineFallback = it)) },
         headlineContent = { Text(stringResource(R.string.setting_asr_android_offline)) },
         supportingContent = { Text(stringResource(R.string.setting_asr_android_offline_desc)) },
     )
+}
+
+@Composable
+private fun LocalSpeechModelCheck(setting: ASRProviderSetting.AndroidOnDevice) {
+    var request by remember { mutableIntStateOf(0) }
+    var status by remember { mutableStateOf<AndroidOnDeviceModelStatus?>(null) }
+    val checking = request != 0 && (status == null || status is AndroidOnDeviceModelStatus.Preparing)
+    LaunchedEffect(request) {
+        if (request == 0) return@LaunchedEffect
+        do {
+            status = prepareAndroidOnDeviceModel(setting)
+            if (status is AndroidOnDeviceModelStatus.Preparing) delay(1_000)
+        } while (status is AndroidOnDeviceModelStatus.Preparing)
+    }
+    FilledTonalButton(
+        onClick = { status = null; request++ },
+        enabled = !checking,
+    ) {
+        Text(stringResource(R.string.setting_asr_android_prewarm))
+    }
+    if (request == 0) return
+    Text(when (val model = status) {
+        null -> stringResource(R.string.setting_asr_android_checking)
+        is AndroidOnDeviceModelStatus.AdvancedReady ->
+            stringResource(R.string.setting_asr_android_advanced_ready, model.locale)
+        is AndroidOnDeviceModelStatus.BasicReady ->
+            stringResource(R.string.setting_asr_android_basic_ready, model.locale)
+        is AndroidOnDeviceModelStatus.Preparing -> model.bytesDownloaded?.let {
+            stringResource(R.string.setting_asr_android_downloading, model.locale, it)
+        } ?: stringResource(R.string.setting_asr_android_checking)
+        AndroidOnDeviceModelStatus.Fallback.DownloadRequired -> stringResource(R.string.setting_asr_android_missing)
+        AndroidOnDeviceModelStatus.Fallback.Unsupported -> stringResource(R.string.setting_asr_android_unsupported)
+        AndroidOnDeviceModelStatus.Fallback.Disabled,
+        AndroidOnDeviceModelStatus.Fallback.Unavailable -> stringResource(R.string.setting_asr_android_fallback)
+    })
 }
 
 private fun CardGroupScope.openAIRealtimeASRItems(
