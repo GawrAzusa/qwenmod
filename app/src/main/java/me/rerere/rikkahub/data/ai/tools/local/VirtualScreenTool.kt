@@ -42,9 +42,12 @@ internal fun buildVirtualScreenTool(
         landscape, screenshots/tree/bounds/input all use the rotated logical size, and the preview
         window aspect follows too.
         launch REFUSES while the app is visible on the user's main screen (occupancy guard): ask the
-        user to switch away first, then retry. At destroy / turn end the app tasks are moved to the
-        BACK of the main screen and kept in recents, so the user opening the app afterwards continues
-        the AI's page; only the display itself is released.
+        user to switch away first, then retry. At destroy / turn end, handoff only happens when the
+        user's main-screen foreground app changed since the screen was created; before handing off,
+        the display waits for idle, dismisses AI-opened dialogs/ads, and scrolls the page back to top.
+        Apps the user already had on the main screen keep their page at the back of recents; apps the
+        AI newly launched are finished out of recents after handoff. If the main foreground app did
+        not change, the display is silently destroyed without moving tasks or stealing focus.
         A floating preview window shows the virtual screen live (preview_on/preview_off);
         drag to move, pinch to resize, double-tap to toggle size, long-press to hide.
         The virtual screen is AUTO-DESTROYED when the assistant turn ends: create a fresh one per task.
@@ -110,9 +113,12 @@ internal fun buildVirtualScreenTool(
                     val session = manager.session
                     text(
                         buildJsonObject {
-                            put("build", "r10")
+                            put("build", "r32")
                             put("last_finish_summary", manager.lastFinishSummary ?: "")
                             put("auto_destroy", manager.autoDestroyEnabled)
+                            put("handoff_cleanup", manager.handoffCleanupEnabled)
+                            put("recents_hygiene", manager.recentsHygieneEnabled)
+                            put("handoff_focus_guard", manager.handoffFocusGuardEnabled)
                             put("shizuku_installed", s.installed)
                             put("shizuku_running", s.running)
                             put("shizuku_granted", s.granted)
@@ -220,7 +226,7 @@ internal fun buildVirtualScreenTool(
                     manager.destroy()
                     text(
                         "Virtual screen released. " + (manager.lastFinishSummary ?: "") +
-                            " Moved apps stay in the main screen's recents: the user can open them to continue the AI's page."
+                            " Summary shows handoff/cleanup/fates: kept apps stay in recents for the user; newly launched errand apps are finished."
                     )
                 }
 

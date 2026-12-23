@@ -23,6 +23,25 @@ import kotlinx.serialization.json.put
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
+/** r32 VR-2: 移交前整理结果，供 finishDisplay 摘要输出。 */
+internal data class HandoffCleanupResult(
+    val idleWaited: Boolean,
+    val dialogsClosed: Int,
+    val scrollActions: Int,
+    val backUsed: Int,
+    val note: String,
+) {
+    fun summary(): String = buildString {
+        append("idle=")
+        append(if (idleWaited) "ok" else "timeout")
+        append(",dialogs=$dialogsClosed")
+        if (backUsed > 0) append(",back=$backUsed")
+        append(",scroll_top=")
+        append(if (scrollActions > 0) "yes($scrollActions)" else "none")
+        if (note.isNotEmpty()) append(",note=$note")
+    }
+}
+
 /**
  * Ported/adapted from Mika (Apache-2.0, github.com/wangzan101/Mika) ScreenInspect + ScreenInspectTree.
  *
@@ -56,6 +75,253 @@ internal object ScreenInspect {
         worker.join(WATCHDOG_MS)
         return result.get() ?: failure("timeout")
     }
+
+    /**
+     * r32 VR-2: 移交前整理虚拟屏——等 idle、关掉弹窗/权限框/广告、把可滚动页面滚回顶部。
+     * 全部走 UiAutomation；`back` 仅在确认有对话框类窗口且找不到关闭按钮时作为兜底，
+     * 按键注入仍由 UserService 定向到虚拟屏 displayId。
+     */
+    fun handoffCleanup(displayId: Int, flags: Int, back: () -> Boolean): HandoffCleanupResult {
+        val result = AtomicReference<HandoffCleanupResult?>(null)
+        val worker = Thread({
+            val thread = HandlerThread("qianwen-handoff").apply { start() }
+            try {
+                result.set(handoffCleanupInternal(thread.looper, displayId, flags, back))
+            } catch (t: Throwable) {
+                result.set(HandoffCleanupResult(false, 0, 0, 0, "failed:${t.javaClass.simpleName}"))
+            } finally {
+                runCatching { thread.quitSafely() }
+            }
+        }, "qianwen-handoff-run").apply {
+            isDaemon = true
+            start()
+        }
+        worker.join(8_000L)
+        return result.get() ?: HandoffCleanupResult(false, 0, 0, 0, "timeout")
+    }
+
+    private fun handoffCleanupInternal(
+        looper: Looper,
+        displayId: Int,
+        flags: Int,
+        back: () -> Boolean,
+    ): HandoffCleanupResult {
+        val access = UiAutomationAccess.detect()
+            ?: return HandoffCleanupResult(false, 0, 0, 0, "unsupported")
+        val automation = try {
+            access.create(looper)
+        } catch (t: Throwable) {
+            return HandoffCleanupResult(false, 0, 0, 0, "unsupported")
+        }
+        try {
+            try {
+                access.connect(automation)
+            } catch (e: Exception) {
+                return HandoffCleanupResult(false, 0, 0, 0, "connect_failed")
+            }
+            val requestedFlags = flags
+            automation.serviceInfo = automation.serviceInfo.apply {
+                this.flags = requestedFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            }
+            var idleWaited = true
+            if ((flags and HandoffPolicy.FLAG_IDLE) != 0) {
+                idleWaited = runCatching {
+                    automation.waitForIdle(250L, 1_000L)
+                    true
+                }.getOrDefault(false)
+            }
+            var dialogsClosed = 0
+            var backUsed = 0
+            if ((flags and HandoffPolicy.FLAG_DISMISS_DIALOGS) != 0) {
+                for (i in 0 until 3) {
+                    when (dismissOneDialog(automation, displayId, back)) {
+                        DismissOutcome.CLICKED -> dialogsClosed++
+                        DismissOutcome.BACK -> backUsed++
+                        DismissOutcome.NONE -> break
+                    }
+                    Thread.sleep(220L)
+                }
+            }
+            var scrollActions = 0
+            if ((flags and HandoffPolicy.FLAG_SCROLL_TOP) != 0) {
+                for (i in 0 until 8) {
+                    if (!scrollTopOnce(automation, displayId)) break
+                    scrollActions++
+                    Thread.sleep(110L)
+                }
+            }
+            if ((flags and HandoffPolicy.FLAG_IDLE) != 0) {
+                runCatching { automation.waitForIdle(120L, 350L) }
+            }
+            return HandoffCleanupResult(idleWaited, dialogsClosed, scrollActions, backUsed, "")
+        } finally {
+            access.disconnect(automation)
+        }
+    }
+
+    private enum class DismissOutcome { NONE, CLICKED, BACK }
+
+    private fun dismissOneDialog(
+        automation: UiAutomation,
+        displayId: Int,
+        back: () -> Boolean,
+    ): DismissOutcome {
+        val windows = windowsOn(automation, displayId)
+        if (windows.isEmpty()) return DismissOutcome.NONE
+        val maxArea = windows.maxOfOrNull { windowArea(it) } ?: 0L
+        var sawDialog = false
+        for (window in windows) {
+            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            try {
+                val pkg = root.packageName?.toString().orEmpty()
+                val permission = pkg.contains("permissioncontroller", true) ||
+                    pkg.contains("packageinstaller", true)
+                val systemDialog = window.type == AccessibilityWindowInfo.TYPE_SYSTEM
+                val area = windowArea(window)
+                val smallWindow = area > 0L && maxArea > 0L && area < maxArea * 0.85
+                val dialogLike = permission || systemDialog || smallWindow
+                val budget = Budget()
+                val clicked = if (dialogLike) {
+                    clickMatching(root, budget) { node ->
+                        HandoffPolicy.isDismissLabel(
+                            node.text?.toString(),
+                            node.contentDescription?.toString(),
+                            node.viewIdResourceName,
+                        )
+                    }
+                } else {
+                    clickMatching(root, budget) { node ->
+                        HandoffPolicy.isStrongDismissLabel(
+                            node.text?.toString(),
+                            node.contentDescription?.toString(),
+                            node.viewIdResourceName,
+                        )
+                    }
+                }
+                if (clicked) return DismissOutcome.CLICKED
+                if (dialogLike) sawDialog = true
+            } finally {
+                recycle(root)
+            }
+        }
+        if (sawDialog && runCatching { back() }.getOrDefault(false)) return DismissOutcome.BACK
+        return DismissOutcome.NONE
+    }
+
+    private fun scrollTopOnce(automation: UiAutomation, displayId: Int): Boolean {
+        for (window in windowsOn(automation, displayId)) {
+            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            try {
+                val pkg = root.packageName?.toString().orEmpty()
+                if (pkg.contains("permissioncontroller", true) || pkg.contains("packageinstaller", true)) continue
+                val best = ScrollBest()
+                findLargestScrollable(root, 0, Budget(), best)
+                val node = best.node ?: continue
+                try {
+                    return runCatching {
+                        node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+                    }.getOrDefault(false)
+                } finally {
+                    recycle(node)
+                }
+            } finally {
+                recycle(root)
+            }
+        }
+        return false
+    }
+
+    private class ScrollBest {
+        var node: AccessibilityNodeInfo? = null
+        var area: Long = 0L
+    }
+
+    private fun findLargestScrollable(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        budget: Budget,
+        best: ScrollBest,
+    ) {
+        if (depth >= MAX_DEPTH || budget.nodes >= MAX_NODES) return
+        budget.nodes++
+        if (node.isScrollable && node.isVisibleToUser) {
+            val rect = Rect().also(node::getBoundsInScreen)
+            val area = rect.width().toLong() * rect.height().toLong()
+            if (area > best.area) {
+                recycle(best.node)
+                @Suppress("DEPRECATION")
+                best.node = AccessibilityNodeInfo.obtain(node)
+                best.area = area
+            }
+        }
+        val count = node.childCount
+        for (idx in 0 until count) {
+            val child = runCatching { node.getChild(idx) }.getOrNull() ?: continue
+            try {
+                findLargestScrollable(child, depth + 1, budget, best)
+            } finally {
+                recycle(child)
+            }
+        }
+    }
+
+    private fun clickMatching(
+        node: AccessibilityNodeInfo,
+        budget: Budget,
+        match: (AccessibilityNodeInfo) -> Boolean,
+    ): Boolean {
+        if (budget.nodes >= MAX_NODES) return false
+        budget.nodes++
+        if (node.isVisibleToUser && match(node) && clickNodeOrParent(node)) return true
+        val count = node.childCount
+        for (idx in 0 until count) {
+            val child = runCatching { node.getChild(idx) }.getOrNull() ?: continue
+            val ok = try {
+                clickMatching(child, budget, match)
+            } finally {
+                recycle(child)
+            }
+            if (ok) return true
+        }
+        return false
+    }
+
+    private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
+        if (node.isEnabled && node.isClickable &&
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        ) return true
+        var parent = runCatching { node.parent }.getOrNull()
+        var depth = 0
+        while (parent != null && depth < 3) {
+            val current = parent
+            if (current.isEnabled && current.isClickable &&
+                runCatching { current.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            ) {
+                recycle(current)
+                return true
+            }
+            parent = runCatching { current.parent }.getOrNull().also { recycle(current) }
+            depth++
+        }
+        recycle(parent)
+        return false
+    }
+
+    private fun windowsOn(automation: UiAutomation, displayId: Int): List<AccessibilityWindowInfo> =
+        runCatching {
+            automation.windowsOnAllDisplays[displayId].orEmpty().filterNotNull()
+                .sortedWith(compareBy({ if (it.isFocused) 0 else 1 }, { if (it.isActive) 0 else 1 }))
+        }.getOrDefault(emptyList())
+
+    private fun windowArea(window: AccessibilityWindowInfo): Long = runCatching {
+        val rect = Rect()
+        window.getBoundsInScreen(rect)
+        rect.width().toLong() * rect.height().toLong()
+    }.getOrDefault(0L)
 
     private fun inspectInternal(looper: Looper, displayId: Int, rotation: Int): String {
         val access = UiAutomationAccess.detect() ?: return failure("unsupported")
@@ -208,7 +474,8 @@ internal object ScreenInspect {
     private fun shortClass(cls: String): String = cls.substringAfterLast('.')
 
     @Suppress("DEPRECATION")
-    private fun recycle(node: AccessibilityNodeInfo) {
+    private fun recycle(node: AccessibilityNodeInfo?) {
+        if (node == null) return
         runCatching { node.recycle() }
     }
 

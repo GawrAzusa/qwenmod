@@ -542,9 +542,9 @@ class VirtualScreenManager(private val context: Context) {
         session = null
         sessionToken++
         if (s != null) {
-            // r8: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
+            // r32: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
             // plain release remains the fallback if the shell side cannot inspect/move tasks.
-            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId) }
+            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId, handoffFlags()) }
                 .getOrElse {
                     runCatching { binder?.releaseDisplay(s.displayId) }
                     null
@@ -1078,6 +1078,37 @@ class VirtualScreenManager(private val context: Context) {
         set(value) {
             prefs.edit().putBoolean("auto_destroy", value).apply()
         }
+
+    /** r32 VR-2: 移交前等 idle / 关弹窗 / 滚回顶部（默认开，保留 prefs 开关供后续设置页接入）。 */
+    var handoffCleanupEnabled: Boolean
+        get() = prefs.getBoolean("handoff_cleanup", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_cleanup", value).apply()
+        }
+
+    /** r32 VR-3: 跑腿新开的 App 移交后 finish 掉，不留在 recents。 */
+    var recentsHygieneEnabled: Boolean
+        get() = prefs.getBoolean("handoff_recents_hygiene", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_recents_hygiene", value).apply()
+        }
+
+    /** r32 VR-4: 主屏前台 App 未变化时静默销毁，不移动任务、不抢焦点。 */
+    var handoffFocusGuardEnabled: Boolean
+        get() = prefs.getBoolean("handoff_focus_guard", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_focus_guard", value).apply()
+        }
+
+    private fun handoffFlags(): Int {
+        var flags = 0
+        if (handoffCleanupEnabled) {
+            flags = flags or HandoffPolicy.FLAGS_CLEANUP
+        }
+        if (recentsHygieneEnabled) flags = flags or HandoffPolicy.FLAG_RECENTS_HYGIENE
+        if (handoffFocusGuardEnabled) flags = flags or HandoffPolicy.FLAG_FOCUS_GUARD
+        return flags
+    }
 
     /** Called at assistant turn end: never keep a virtual screen alive between tasks. */
     suspend fun autoDestroy() {
