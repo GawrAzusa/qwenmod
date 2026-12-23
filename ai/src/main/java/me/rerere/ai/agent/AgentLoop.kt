@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
@@ -320,9 +321,13 @@ internal class AgentLoop(
 
     private suspend fun execute(tool: UIMessagePart.Tool): List<UIMessagePart> =
         when (val state = tool.approvalState) {
-            is ToolApprovalState.Denied -> errorOutput(
-                "Tool execution denied by user. Reason: ${state.reason.ifBlank { "No reason provided" }}"
-            )
+            is ToolApprovalState.Denied -> {
+                val denialReason = state.reason.ifBlank { "No reason provided" }
+                errorOutput(
+                    error = "Tool execution denied by user. User denial reason: $denialReason",
+                    extra = buildJsonObject { put("user_denial_reason", denialReason) },
+                )
+            }
 
             is ToolApprovalState.Answered -> listOf(UIMessagePart.Text(state.answer))
             ToolApprovalState.Auto, ToolApprovalState.Approved -> runTool(tool)
@@ -361,8 +366,11 @@ internal class AgentLoop(
 private fun UIMessagePart?.isModelsTurn() =
     (this is UIMessagePart.Tool && isExecuted) || this is UIMessagePart.Notice
 
-private fun errorOutput(error: String): List<UIMessagePart> =
-    listOf(UIMessagePart.Text(buildJsonObject { put("error", error) }.toString()))
+private fun errorOutput(error: String, extra: JsonObject? = null): List<UIMessagePart> =
+    listOf(UIMessagePart.Text(buildJsonObject {
+        if (extra != null) extra.forEach { (key, value) -> put(key, value) }
+        put("error", error)
+    }.toString()))
 
 // 把本步的 usage 和生成耗时累加到之前步骤的统计上；接收者只带本步的 usage
 private fun UIMessage.withStepStats(stepBase: UIMessage, stepTime: Duration): UIMessage = copy(

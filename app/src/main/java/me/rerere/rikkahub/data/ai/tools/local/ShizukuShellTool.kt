@@ -53,6 +53,7 @@ private const val SHELL_MAX_TIMEOUT_MS = 30_000L
 private const val SHELL_MAX_OUTPUT_CHARS = 12_000
 private const val SHELL_BIND_TIMEOUT_MS = 8_000L
 private const val SHELL_CALL_GRACE_MS = 5_000L
+// r34.1 口径写死：批量上限固定为 8 条（一张确认卡一屏能看完），不随文档漂移
 private const val SHELL_MAX_BATCH_COMMANDS = 8
 private const val SHELL_MAX_BATCH_TOTAL_MS = 60_000L
 private const val SHELL_MAX_COMMAND_CHARS = 8_000
@@ -121,8 +122,20 @@ internal fun parseShizukuShellRequest(args: JsonElement): ShizukuShellRequest {
 internal fun needsShizukuShellApproval(request: ShizukuShellRequest): Boolean = when {
     request.error != null -> true
     // 永久禁止的命令直接交给执行阶段拒绝，不弹无意义的确认卡
-    request.commands.any(::isNeverAllowedShellCommand) -> false
-    else -> !request.commands.all { isReadOnlyShellCommand(it) }
+    request.commands.any { shizukuShellDecision(it) == ShizukuShellDecision.BLOCKED } -> false
+    else -> request.commands.any { shizukuShellDecision(it) == ShizukuShellDecision.NEEDS_CONFIRMATION }
+}
+
+/** r34.1: 批量顶层判读与逐条 policy_reason 同源，按 fail-closed 优先级取最严重的失败原因。 */
+internal fun assessShizukuShellBatch(commands: List<String>): ShellCommandVerdict {
+    val verdicts = commands.map(::assessShizukuShellCommand)
+    if (verdicts.all { it.readOnly }) {
+        return ShellCommandVerdict(true, ShizukuPolicyReason.READONLY)
+    }
+    val worst = verdicts.filter { !it.readOnly }.maxWith(
+        compareBy<ShellCommandVerdict> { it.reason.priority }.thenBy { it.reason.ordinal }
+    )
+    return ShellCommandVerdict(false, worst.reason)
 }
 
 /**
@@ -213,7 +226,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             queries so the user is not asked repeatedly. mkfs / dd to /dev/block / wipe data / flashing partitions are
             refused unconditionally. Timeout defaults to 10s per command (max 30s), batch total budget is 60s; stdout
             and stderr are capped and longer output sets truncated=true. Do not use this for interactive or
-            long-running commands; there is no stdin.
+            long-running commands; there is no stdin. Every result (single and each batch item) includes read_only
+            and policy_reason (enum code, deterministic fail-closed priority); user denial on the approval card is
+            reported separately as user_denial_reason.
         """.trimIndent().replace("\n", " "),
         parameters = {
             InputSchema.Obj(
@@ -241,7 +256,13 @@ internal fun buildShizukuShellTool(context: Context): Tool {
         },
         execute = { args ->
             fun text(value: String) = listOf(UIMessagePart.Text(value))
-            fun err(message: String, timedOut: Boolean = false) = text(
+            fun err(
+                message: String,
+                timedOut: Boolean = false,
+                readOnly: Boolean = false,
+                policyReason: ShizukuPolicyReason = ShizukuPolicyReason.INVALID_REQUEST,
+                batch: Boolean? = null,
+            ) = text(
                 buildJsonObject {
                     put("error", message)
                     put("exit_code", -1)
@@ -250,14 +271,31 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                     put("stderr", "")
                     put("truncated", false)
                     put("mechanism", "shizuku_user_service")
+                    put("read_only", readOnly)
+                    put("policy_reason", policyReason.code)
+                    if (batch != null) put("batch", batch)
                 }.toString()
             )
 
             val json = args.jsonObject
             val request = parseShizukuShellRequest(args)
-            if (request.error != null) return@Tool err(request.error)
+            if (request.error != null) {
+                return@Tool err(
+                    request.error,
+                    policyReason = ShizukuPolicyReason.INVALID_REQUEST,
+                    batch = if ("commands" in json) true else null,
+                )
+            }
+            // 所有响应都带策略判读字段；单条与批量的 reason 名字统一为 policy_reason，
+            // 与 AgentLoop 用户拒绝时写入的 user_denial_reason 严格分开。
+            val singleVerdict = if (request.isBatch) null else assessShizukuShellCommand(request.commands[0])
+            val batchVerdict = if (request.isBatch) assessShizukuShellBatch(request.commands) else null
+            val topReadOnly = singleVerdict?.readOnly ?: batchVerdict?.readOnly ?: false
+            val topReason = singleVerdict?.reason ?: batchVerdict?.reason ?: ShizukuPolicyReason.INVALID_REQUEST
             // MOD r25/r34：永久拒绝项在执行前整批拦截，人类确认也不能放行。
-            val blockedIndex = request.commands.indexOfFirst(::isNeverAllowedShellCommand)
+            val blockedIndex = request.commands.indexOfFirst {
+                assessShizukuShellCommand(it).reason == ShizukuPolicyReason.NEVER_ALLOWED
+            }
             val blocked = request.commands.getOrNull(blockedIndex)
             if (blocked != null) {
                 return@Tool text(
@@ -269,11 +307,12 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         put("stderr", "")
                         put("truncated", false)
                         put("mechanism", "shizuku_user_service")
+                        put("read_only", false)
+                        put("policy_reason", ShizukuPolicyReason.NEVER_ALLOWED.code)
                         if (request.isBatch) {
                             put("batch", true)
                             put("blocked_index", blockedIndex)
                             put("blocked_command", blocked)
-                            put("blocked_reason", "never_allowed")
                             put("count", request.commands.size)
                             put("results", buildJsonArray { })
                         }
@@ -287,7 +326,10 @@ internal fun buildShizukuShellTool(context: Context): Tool {
             val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
             if (!binderAlive) {
                 return@Tool err(
-                    "Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry."
+                    "Shizuku service is not running. Ask the user to open Shizuku and activate it, then retry.",
+                    readOnly = topReadOnly,
+                    policyReason = topReason,
+                    batch = if (request.isBatch) true else null,
                 )
             }
             val granted = runCatching {
@@ -299,10 +341,18 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         Shizuku.requestPermission(SHIZUKU_SHELL_REQUEST_CODE)
                     }
                 } catch (error: Throwable) {
-                    return@Tool err("Shizuku permission not granted and request failed: ${error.message}")
+                    return@Tool err(
+                        "Shizuku permission not granted and request failed: ${error.message}",
+                        readOnly = topReadOnly,
+                        policyReason = topReason,
+                        batch = if (request.isBatch) true else null,
+                    )
                 }
                 return@Tool err(
-                    "Shizuku permission not granted. A permission dialog was requested; ask the user to allow Shizuku access, then retry this tool."
+                    "Shizuku permission not granted. A permission dialog was requested; ask the user to allow Shizuku access, then retry this tool.",
+                    readOnly = topReadOnly,
+                    policyReason = topReason,
+                    batch = if (request.isBatch) true else null,
                 )
             }
 
@@ -313,14 +363,18 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                 } catch (t: Throwable) {
                     Log.w(TAG, "bind shell service failed", t)
                     return@withContext err(
-                        "Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}"
+                        "Failed to start Shizuku shell service: ${t.message ?: t.javaClass.simpleName}",
+                        readOnly = topReadOnly,
+                        policyReason = topReason,
+                        batch = if (request.isBatch) true else null,
                     )
                 }
                 if (request.isBatch) {
                     val perCommandMaxChars = (SHELL_MAX_OUTPUT_CHARS / request.commands.size).coerceAtLeast(1_000)
                     val results = buildJsonArray {
                         request.commands.forEachIndexed { index, command ->
-                            val readOnly = isReadOnlyShellCommand(command)
+                            val policy = assessShizukuShellCommand(command)
+                            val readOnly = policy.readOnly
                             val elapsedBefore = SystemClock.elapsedRealtime() - startedAt
                             val remaining = SHELL_MAX_BATCH_TOTAL_MS - elapsedBefore
                             if (remaining < 200L) {
@@ -329,6 +383,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                                         put("index", index)
                                         put("command", command)
                                         put("read_only", readOnly)
+                                        put("policy_reason", policy.reason.code)
                                         put("error", "batch time budget exhausted before this command ran")
                                         put("exit_code", -1)
                                         put("timed_out", true)
@@ -361,6 +416,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                                             put("index", index)
                                             put("command", command)
                                             put("read_only", readOnly)
+                                            put("policy_reason", policy.reason.code)
                                             put("error", message)
                                             put("exit_code", -1)
                                             put("timed_out", failure == null)
@@ -379,6 +435,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                                             put("index", index)
                                             put("command", command)
                                             put("read_only", readOnly)
+                                            put("policy_reason", policy.reason.code)
                                             put("mechanism", "shizuku_user_service")
                                             put("client_elapsed_ms", clientElapsed)
                                         }.toString()
@@ -387,6 +444,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                                             put("index", index)
                                             put("command", command)
                                             put("read_only", readOnly)
+                                            put("policy_reason", policy.reason.code)
                                             put("raw", raw)
                                             put("mechanism", "shizuku_user_service")
                                             put("client_elapsed_ms", clientElapsed)
@@ -397,13 +455,15 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                             }
                         }
                     }
-                    val readonlyCount = request.commands.count(::isReadOnlyShellCommand)
+                    val readonlyCount = request.commands.count { assessShizukuShellCommand(it).readOnly }
                     val batchResult = buildJsonObject {
                         put("batch", true)
                         put("count", request.commands.size)
                         put("readonly_count", readonlyCount)
                         put("approval_required_count", request.commands.size - readonlyCount)
                         put("all_read_only", readonlyCount == request.commands.size)
+                        put("read_only", readonlyCount == request.commands.size)
+                        put("policy_reason", batchVerdict!!.reason.code)
                         put("results", results)
                         put("mechanism", "shizuku_user_service")
                         put("client_elapsed_ms", SystemClock.elapsedRealtime() - startedAt)
@@ -412,6 +472,7 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                     text(batchResult)
                 } else {
                     val command = request.commands[0]
+                    val policy = singleVerdict!!
                     val raw = try {
                         // 外层兜底：服务端内部有 timeoutMs 硬超时 + 进程强杀，这里只防 binder 调用本身失控
                         withTimeoutOrNull(timeoutMs + SHELL_CALL_GRACE_MS) {
@@ -421,7 +482,9 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         holder.invalidate(service)
                         Log.w(TAG, "execShell binder call failed", t)
                         return@withContext err(
-                            "Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+                            "Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}",
+                            readOnly = policy.readOnly,
+                            policyReason = policy.reason,
                         )
                     }
                     if (raw == null) {
@@ -429,6 +492,8 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         return@withContext err(
                             "Shizuku shell service did not respond within ${timeoutMs + SHELL_CALL_GRACE_MS}ms",
                             timedOut = true,
+                            readOnly = policy.readOnly,
+                            policyReason = policy.reason,
                         )
                     }
                     val clientElapsed = SystemClock.elapsedRealtime() - startedAt
@@ -436,10 +501,20 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         val obj = Json.parseToJsonElement(raw).jsonObject
                         buildJsonObject {
                             obj.forEach { (key, value) -> put(key, value) }
+                            put("read_only", policy.readOnly)
+                            put("policy_reason", policy.reason.code)
                             put("mechanism", "shizuku_user_service")
                             put("client_elapsed_ms", clientElapsed)
                         }.toString()
-                    }.getOrElse { raw }
+                    }.getOrElse {
+                        buildJsonObject {
+                            put("raw", raw)
+                            put("read_only", policy.readOnly)
+                            put("policy_reason", policy.reason.code)
+                            put("mechanism", "shizuku_user_service")
+                            put("client_elapsed_ms", clientElapsed)
+                        }.toString()
+                    }
                     Log.i(TAG, "done client_elapsed=${clientElapsed}ms $raw")
                     text(merged)
                 }

@@ -91,4 +91,69 @@ class TextInputPolicyTest {
         assertFalse(TextInputPolicy.preview("a\n\tb").contains("\n"))
         assertTrue(TextInputPolicy.preview("a\n\tb").contains("\\n"))
     }
+
+    @Test
+    fun `r34_1 focus self check distinguishes live stale and unknown without failing`() {
+        val stale = TextInputPolicy.FocusText(
+            password = false,
+            multiline = true,
+            text = "10chars",
+            focused = true,
+            liveFocus = false,
+        )
+        assertEquals(TextInputPolicy.FocusSelfCheck.STALE, TextInputPolicy.selfCheck(stale))
+        assertEquals(
+            TextInputPolicy.FocusSelfCheck.LIVE,
+            TextInputPolicy.selfCheck(stale.copy(liveFocus = true)),
+        )
+        assertEquals(
+            TextInputPolicy.FocusSelfCheck.UNKNOWN,
+            TextInputPolicy.selfCheck(stale.copy(liveFocus = null)),
+        )
+        assertEquals(
+            TextInputPolicy.FocusSelfCheck.UNKNOWN,
+            TextInputPolicy.selfCheck(stale.copy(focused = false)),
+        )
+        assertEquals(
+            TextInputPolicy.FocusSelfCheck.UNKNOWN,
+            TextInputPolicy.selfCheck(stale.copy(password = true)),
+        )
+        // 探针不可用本身不产生失败结果，注入仍按原流程继续
+        assertEquals("match", TextInputPolicy.verify("x", stale, stale.copy(text = "10charsx")).verify)
+    }
+
+    @Test
+    fun `r34_1 mismatch after app switch names stale focus instead of length rejection`() {
+        val stale = TextInputPolicy.FocusText(
+            password = false,
+            multiline = true,
+            text = "10chars",
+            focused = true,
+            liveFocus = false,
+        )
+        val verdict = TextInputPolicy.verify("511 chars", stale, stale, TextInputPolicy.FocusSelfCheck.STALE)
+        assertEquals("mismatch", verdict.verify)
+        assertEquals(false, verdict.applied)
+        assertEquals("field_reports_focused_but_paste_not_landed", verdict.note)
+
+        // 部分落地时 note 不冒充“完全没落地”，也不再允许重试
+        val partial = stale.copy(text = "10chars511")
+        assertEquals(null, TextInputPolicy.verify("511 chars", stale, partial).note)
+        assertTrue(TextInputPolicy.shouldRefocusRetry("511 chars", stale, stale))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", stale, partial))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("", stale, stale))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", stale.copy(focused = false), stale))
+        assertFalse(
+            TextInputPolicy.shouldRefocusRetry("511 chars", stale, stale.copy(password = true))
+        )
+    }
+
+    @Test
+    fun `r34_1 empty content is a noted no-op`() {
+        val verdict = TextInputPolicy.verify("", null, null)
+        assertEquals("match", verdict.verify)
+        assertEquals(true, verdict.applied)
+        assertEquals("empty_content", verdict.note)
+        assertEquals("empty_content", TextInputPolicy.emptyContentVerdict().note)
+    }
 }

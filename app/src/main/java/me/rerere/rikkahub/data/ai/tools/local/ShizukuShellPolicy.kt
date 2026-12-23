@@ -1,33 +1,53 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
 /**
- * MOD r34 (VF-3): static, fail-closed read-only classification for shizuku_shell.
- *
- * The goal is not merely "looks harmless" but "every segment is provably read-only under
- * /system/bin/sh -c". Anything this parser does not understand falls back to human approval.
- * The execution path is never altered by this parser; it only decides whether the host may
- * skip the approval card.
+ * MOD r34.1: 策略判读原因使用枚举，卡面标签与工具返回值共用同一个 verdict 源，
+ * 避免 UI 与判读逻辑各写一份映射。priority 越大越优先，保证同一命令多次判定结果稳定。
  */
+internal enum class ShizukuPolicyReason(val code: String, val priority: Int) {
+    READONLY("readonly", 0),
+    COMMAND_NOT_PROVEN_READONLY("command_not_proven_readonly", 50),
+    UNKNOWN_COMMAND("unknown_command", 60),
+    WRITE_FLAG_ON_READONLY_TOOL("write_flag_on_readonly_tool", 70),
+    SCRIPT_NOT_PROVEN_READONLY("script_not_proven_readonly", 72),
+    WRITE_OPERATION("write_operation", 75),
+    COMMAND_PATH_NOT_ALLOWED("command_path_not_allowed", 78),
+    WRAPPER_NOT_ALLOWED("wrapper_not_allowed", 80),
+    REDIRECT_NOT_ALLOWED("redirect_not_allowed", 82),
+    TOO_MANY_SEGMENTS("too_many_segments", 84),
+    COMMAND_TOO_LONG("command_too_long", 86),
+    EMPTY_COMMAND("empty_command", 88),
+    AMBIGUOUS_LEXICAL("ambiguous_lexical", 90),
+    NEVER_ALLOWED("never_allowed", 95),
+    INVALID_REQUEST("invalid_request", 100),
+}
+
+/** 确认卡标签也由 verdict 派生，禁止在 UI 层重新判读。 */
+internal enum class ShizukuShellDecision { READONLY, NEEDS_CONFIRMATION, BLOCKED }
+
 internal data class ShellSegmentVerdict(
     val command: String,
     val readOnly: Boolean,
-    val reason: String,
+    val reason: ShizukuPolicyReason,
 )
 
 internal data class ShellCommandVerdict(
     val readOnly: Boolean,
-    val reason: String,
+    val reason: ShizukuPolicyReason,
     val segments: List<ShellSegmentVerdict> = emptyList(),
 )
 
 private const val SHELL_COMMAND_MAX_CHARS = 8_000
 private const val SHELL_MAX_SEGMENTS = 64
 
-private class ShellSyntaxException(val reason: String) : Exception(reason)
+private class ShellSyntaxException(
+    val reason: ShizukuPolicyReason,
+    val detail: String = "",
+) : Exception(detail)
 
 private val READ_ONLY_SHELL_COMMANDS = setOf(
     "ls", "ll", "cat", "head", "tail", "wc", "stat", "du", "df", "grep",
-    "ps", "top", "uptime", "id", "whoami", "getprop",
+    "ps", "top", "uptime", "id", "whoami", "getprop", "file",
     "uname", "echo", "pwd", "which", "printenv", "printf",
     "cut", "tr", "comm", "diff", "strings",
     "md5sum", "sha256sum", "readlink", "realpath", "dirname", "basename",
@@ -40,6 +60,20 @@ private val READ_ONLY_PM_SUBCOMMANDS = setOf("list", "path", "dump")
 private val READ_ONLY_SETTINGS_SUBCOMMANDS = setOf("get", "list")
 private val READ_ONLY_CMD_PACKAGE_SUBCOMMANDS = setOf("list", "path", "dump")
 
+private val WRITE_PM_SUBCOMMANDS = setOf(
+    "clear", "install", "install-create", "install-write", "install-commit", "install-abandon",
+    "uninstall", "enable", "disable", "grant", "revoke", "reset-permissions", "compile",
+    "force-dex-opt", "bg-dexopt-job", "delete-package", "move-package", "hide", "unhide",
+    "suspend", "unsuspend", "set-install-location", "set-permission-enforced", "trim-caches",
+)
+
+private val WRITE_SETTINGS_SUBCOMMANDS = setOf("put", "delete", "reset")
+
+private val WRITE_CMD_PACKAGE_SUBCOMMANDS = setOf(
+    "install", "install-create", "install-write", "install-commit", "install-abandon",
+    "uninstall", "clear", "compile", "force-dex-opt", "bg-dexopt-job", "delete-package",
+)
+
 private val READ_ONLY_AM_SIMPLE_SUBCOMMANDS = setOf(
     "get-current-user",
     "get-config",
@@ -49,6 +83,13 @@ private val READ_ONLY_AM_SIMPLE_SUBCOMMANDS = setOf(
 )
 
 private val READ_ONLY_AM_LIST_COMMANDS = setOf("stack", "task")
+
+private val WRITE_AM_SUBCOMMANDS = setOf(
+    "start", "startservice", "start-activity", "stopservice", "force-stop", "kill", "kill-all",
+    "broadcast", "set-debug-app", "clear-debug-app", "monitor", "screen-compat", "restart",
+    "idle-maintenance", "hang", "unhandled-back", "track-associations", "untrack-associations",
+    "set-inactive", "set-standby-bucket", "set-stop-user", "set-user-feature-flag",
+)
 
 private val KNOWN_SHELL_COMMANDS = READ_ONLY_SHELL_COMMANDS + setOf(
     "sort", "uniq", "wm", "dumpsys", "find", "logcat", "date",
@@ -96,31 +137,57 @@ private val SORT_READ_ONLY_LONG_OPTIONS_WITH_VALUE = listOf(
 
 private val SYSTEM_BIN_DIRS = listOf("/system/bin/", "/system/xbin/")
 
+/**
+ * 统一入口：永久禁止项优先于词法判读，保证卡面和执行阶段看到完全相同的判定。
+ */
+internal fun assessShizukuShellCommand(command: String): ShellCommandVerdict {
+    if (isNeverAllowedShellCommand(command)) {
+        return ShellCommandVerdict(false, ShizukuPolicyReason.NEVER_ALLOWED)
+    }
+    return assessShellCommand(command)
+}
+
+internal fun shizukuShellDecision(command: String): ShizukuShellDecision =
+    when (assessShizukuShellCommand(command).reason) {
+        ShizukuPolicyReason.READONLY -> ShizukuShellDecision.READONLY
+        ShizukuPolicyReason.NEVER_ALLOWED -> ShizukuShellDecision.BLOCKED
+        else -> ShizukuShellDecision.NEEDS_CONFIRMATION
+    }
+
 internal fun isReadOnlyShellCommand(command: String): Boolean =
-    assessShellCommand(command).readOnly
+    assessShizukuShellCommand(command).readOnly
 
 internal fun assessShellCommand(command: String): ShellCommandVerdict {
-    if (command.isBlank()) return ShellCommandVerdict(false, "blank_command")
-    if (command.length > SHELL_COMMAND_MAX_CHARS) return ShellCommandVerdict(false, "command_too_long")
+    if (command.isBlank()) return ShellCommandVerdict(false, ShizukuPolicyReason.EMPTY_COMMAND)
+    if (command.length > SHELL_COMMAND_MAX_CHARS) {
+        return ShellCommandVerdict(false, ShizukuPolicyReason.COMMAND_TOO_LONG)
+    }
     // 反引号命令替换一律拒绝（即使出现在单引号里也按保守口径处理，避免歧义）
-    if (command.contains('`')) return ShellCommandVerdict(false, "command_substitution_not_allowed")
+    if (command.contains('`')) {
+        return ShellCommandVerdict(false, ShizukuPolicyReason.AMBIGUOUS_LEXICAL)
+    }
     val segments = try {
         tokenizeShell(command)
     } catch (e: ShellSyntaxException) {
         return ShellCommandVerdict(false, e.reason)
     }
-    if (segments.isEmpty()) return ShellCommandVerdict(false, "empty_command")
-    if (segments.size > SHELL_MAX_SEGMENTS) return ShellCommandVerdict(false, "too_many_segments")
+    if (segments.isEmpty()) return ShellCommandVerdict(false, ShizukuPolicyReason.EMPTY_COMMAND)
+    if (segments.size > SHELL_MAX_SEGMENTS) {
+        return ShellCommandVerdict(false, ShizukuPolicyReason.TOO_MANY_SEGMENTS)
+    }
     val verdicts = segments.map { words ->
-        val (ok, reason) = assessSegment(words)
-        ShellSegmentVerdict(words.joinToString(" "), ok, reason)
+        val reason = assessSegment(words)
+        ShellSegmentVerdict(words.joinToString(" "), reason == ShizukuPolicyReason.READONLY, reason)
     }
-    val firstBad = verdicts.firstOrNull { !it.readOnly }
-    return if (firstBad == null) {
-        ShellCommandVerdict(true, "readonly", verdicts)
-    } else {
-        ShellCommandVerdict(false, firstBad.reason, verdicts)
+    val failed = verdicts.filter { !it.readOnly }
+    if (failed.isEmpty()) {
+        return ShellCommandVerdict(true, ShizukuPolicyReason.READONLY, verdicts)
     }
+    // 多段命中多个规则时只报最高优先级（fail-closed 稳定排序），并列按枚举 ordinal。
+    val worst = failed.maxWith(
+        compareBy<ShellSegmentVerdict> { it.reason.priority }.thenBy { it.reason.ordinal }
+    )
+    return ShellCommandVerdict(false, worst.reason, verdicts)
 }
 
 private fun tokenizeShell(command: String): List<List<String>> {
@@ -133,7 +200,7 @@ private fun tokenizeShell(command: String): List<List<String>> {
         if (wordStarted) {
             val text = word.toString()
             if (text.startsWith("~/") && text.split('/').any { it == ".." }) {
-                throw ShellSyntaxException("tilde_path_escape_not_allowed")
+                throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "tilde_path_escape")
             }
             current.add(text)
             word.setLength(0)
@@ -153,7 +220,8 @@ private fun tokenizeShell(command: String): List<List<String>> {
     while (i < command.length) {
         val c = command[i]
         when {
-            c == '\r' || (c.code < 0x20 && c != '\n' && c != '\t') -> throw ShellSyntaxException("control_char_not_allowed")
+            c == '\r' || (c.code < 0x20 && c != '\n' && c != '\t') ->
+                throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "control_char")
             c == '\n' -> {
                 endSegment()
                 i++
@@ -173,12 +241,17 @@ private fun tokenizeShell(command: String): List<List<String>> {
                         i++
                         break
                     }
-                    if (q == '\n' || q == '\r') throw ShellSyntaxException("newline_in_quotes_not_allowed")
-                    if (q == '`') throw ShellSyntaxException("command_substitution_not_allowed")
+                    if (q == '\n' || q == '\r') {
+                        throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "newline_in_quotes")
+                    }
+                    if (q == '`') {
+                        throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "command_substitution")
+                    }
+                    // 单引号内 $ 一律字面量
                     word.append(q)
                     i++
                 }
-                if (!closed) throw ShellSyntaxException("unclosed_quote")
+                if (!closed) throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "unclosed_quote")
             }
             c == '"' -> {
                 wordStarted = true
@@ -191,15 +264,37 @@ private fun tokenizeShell(command: String): List<List<String>> {
                         i++
                         break
                     }
-                    if (q == '\n' || q == '\r') throw ShellSyntaxException("newline_in_quotes_not_allowed")
-                    if (q == '$' || q == '`' || q == '\\') throw ShellSyntaxException("quote_expansion_not_allowed")
+                    if (q == '\n' || q == '\r') {
+                        throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "newline_in_quotes")
+                    }
+                    if (q == '`') {
+                        throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "command_substitution")
+                    }
+                    if (q == '\\') {
+                        throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "backslash_escape")
+                    }
+                    if (q == '$') {
+                        // POSIX 双引号：$ 后接 [A-Za-z_{]、[?*@#0-9] 或 ( 才展开；闭引号前/其他字符是字面量。
+                        val next = command.getOrNull(i + 1)
+                        val expands = next != null && (
+                            next == '(' || next == '{' || next == '_' || next.isLetter() ||
+                                next in "$?*@#0123456789"
+                            )
+                        if (expands) {
+                            throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "quote_expansion")
+                        }
+                        word.append('$')
+                        i++
+                        continue
+                    }
                     word.append(q)
                     i++
                 }
-                if (!closed) throw ShellSyntaxException("unclosed_quote")
+                if (!closed) throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "unclosed_quote")
             }
-            c == '\\' -> throw ShellSyntaxException("backslash_escape_not_allowed")
-            c == '$' || c == '`' -> throw ShellSyntaxException("command_substitution_not_allowed")
+            c == '\\' -> throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "backslash_escape")
+            c == '$' || c == '`' ->
+                throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "command_substitution")
             c == '~' -> {
                 // 只放行字面量 ~/ 开头的家目录子路径；~root、a~b、单独 ~ 都要人工确认
                 if (!wordStarted && i + 1 < command.length && command[i + 1] == '/') {
@@ -207,12 +302,13 @@ private fun tokenizeShell(command: String): List<List<String>> {
                     word.append(c)
                     i++
                 } else {
-                    throw ShellSyntaxException("tilde_path_not_allowed")
+                    throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "tilde_path")
                 }
             }
             c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' ||
-                c == '(' || c == ')' -> throw ShellSyntaxException("shell_expansion_not_allowed")
-            c == '#' -> throw ShellSyntaxException("comment_not_allowed")
+                c == '(' || c == ')' ->
+                throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "shell_expansion")
+            c == '#' -> throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "comment")
             c == ';' -> {
                 endSegment()
                 i++
@@ -222,7 +318,7 @@ private fun tokenizeShell(command: String): List<List<String>> {
                     endSegment()
                     i += 2
                 } else {
-                    throw ShellSyntaxException("background_operator_not_allowed")
+                    throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "background_operator")
                 }
             }
             c == '|' -> {
@@ -230,7 +326,7 @@ private fun tokenizeShell(command: String): List<List<String>> {
                     endSegment()
                     i += 2
                 } else if (i + 1 < command.length && command[i + 1] == '&') {
-                    throw ShellSyntaxException("pipe_stderr_not_allowed")
+                    throw ShellSyntaxException(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, "pipe_stderr")
                 } else {
                     endSegment()
                     i++
@@ -263,24 +359,36 @@ private fun parseRedirection(command: String, start: Int, fdPrefix: String): Int
     var i = start + 1
     if (op == '<') {
         if (i < command.length && (command[i] == '<' || command[i] == '>' || command[i] == '&')) {
-            throw ShellSyntaxException("redirect_not_allowed")
+            throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect")
         }
-        if (fdPrefix.isNotEmpty()) throw ShellSyntaxException("redirect_not_allowed")
+        if (fdPrefix.isNotEmpty()) {
+            throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_fd")
+        }
         val (_, next) = readRedirectTarget(command, i)
         return next
     }
     // op == '>'
-    if (i < command.length && command[i] == '>') throw ShellSyntaxException("append_redirect_not_allowed")
+    if (i < command.length && command[i] == '>') {
+        throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "append_redirect")
+    }
     if (i < command.length && command[i] == '&') {
-        if (fdPrefix != "2") throw ShellSyntaxException("redirect_not_allowed")
+        if (fdPrefix != "2") {
+            throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_fd")
+        }
         i++
         val digitsStart = i
         while (i < command.length && command[i].isDigit()) i++
-        if (command.substring(digitsStart, i) != "1") throw ShellSyntaxException("redirect_not_allowed")
-        if (i < command.length && command[i] !in " \t\n;|&<>") throw ShellSyntaxException("redirect_not_allowed")
+        if (command.substring(digitsStart, i) != "1") {
+            throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_fd")
+        }
+        if (i < command.length && command[i] !in " \t\n;|&<>") {
+            throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_fd")
+        }
         return i
     }
-    if (fdPrefix !in setOf("", "1", "2")) throw ShellSyntaxException("redirect_not_allowed")
+    if (fdPrefix !in setOf("", "1", "2")) {
+        throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_fd")
+    }
     val (_, next) = readRedirectTarget(command, i)
     return next
 }
@@ -288,16 +396,20 @@ private fun parseRedirection(command: String, start: Int, fdPrefix: String): Int
 private fun readRedirectTarget(command: String, from: Int): Pair<String, Int> {
     var i = from
     while (i < command.length && (command[i] == ' ' || command[i] == '\t')) i++
-    if (i >= command.length) throw ShellSyntaxException("redirect_missing_target")
+    if (i >= command.length) {
+        throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_missing_target")
+    }
     val start = i
     while (i < command.length) {
         val c = command[i]
         if (c in " \t\n;|&<>'\"\\`$*?[]{}~()#") break
         i++
     }
-    if (i == start) throw ShellSyntaxException("redirect_not_allowed")
+    if (i == start) throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect")
     val target = command.substring(start, i)
-    if (target != "/dev/null") throw ShellSyntaxException("redirect_not_allowed")
+    if (target != "/dev/null") {
+        throw ShellSyntaxException(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, "redirect_target")
+    }
     return target to i
 }
 
@@ -308,36 +420,109 @@ private fun commandName(head: String): String? {
     return name.takeIf { it.isNotEmpty() && '/' !in it }?.lowercase()
 }
 
-private fun assessSegment(words: List<String>): Pair<Boolean, String> {
-    if (words.isEmpty()) return false to "empty_command"
-    val base = commandName(words[0]) ?: return false to "command_path_not_allowed"
-    if (base in SHELL_WRAPPERS) return false to "wrapper_not_allowed"
-    if (base !in KNOWN_SHELL_COMMANDS) return false to "unknown_command:$base"
+private fun assessSegment(words: List<String>): ShizukuPolicyReason {
+    if (words.isEmpty()) return ShizukuPolicyReason.EMPTY_COMMAND
+    val base = commandName(words[0]) ?: return ShizukuPolicyReason.COMMAND_PATH_NOT_ALLOWED
+    if (base in SHELL_WRAPPERS) return ShizukuPolicyReason.WRAPPER_NOT_ALLOWED
+    if (base !in KNOWN_SHELL_COMMANDS) return ShizukuPolicyReason.UNKNOWN_COMMAND
     val args = words.drop(1)
-    val allowed = when (base) {
-        in READ_ONLY_SHELL_COMMANDS -> isSafeSimpleCommand(base, args)
-        "sort" -> isReadOnlySort(args)
-        "uniq" -> isReadOnlyUniq(args)
-        "wm" -> args.size == 1 && args[0].lowercase() in WM_QUERY_SUBCOMMANDS
-        "dumpsys" -> isReadOnlyDumpsys(args)
-        "find" -> args.none { arg -> FIND_SIDE_EFFECT_ACTIONS.any { arg.startsWith(it) } }
-        "logcat" -> isReadOnlyLogcat(args)
-        "date" -> args.all { it == "-u" || it.startsWith("+") }
-        "pm" -> args.firstOrNull()?.lowercase() in READ_ONLY_PM_SUBCOMMANDS
-        "settings" -> args.firstOrNull()?.lowercase() in READ_ONLY_SETTINGS_SUBCOMMANDS
-        "cmd" -> isReadOnlyCmd(args)
-        "am" -> isReadOnlyAm(args)
-        "service" -> args.size == 1 && args[0].lowercase() == "list"
-        "awk" -> isReadOnlyAwk(args)
-        "sed" -> isReadOnlySed(args)
-        else -> false
+    return when (base) {
+        in READ_ONLY_SHELL_COMMANDS ->
+            if (isSafeSimpleCommand(base, args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "sort" ->
+            if (isReadOnlySort(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "uniq" ->
+            if (isReadOnlyUniq(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "wm" ->
+            if (args.size == 1 && args[0].lowercase() in WM_QUERY_SUBCOMMANDS) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "dumpsys" ->
+            if (isReadOnlyDumpsys(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "find" ->
+            if (args.none { arg -> FIND_SIDE_EFFECT_ACTIONS.any { arg.startsWith(it) } }) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "logcat" ->
+            if (isReadOnlyLogcat(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "date" ->
+            if (args.all { it == "-u" || it.startsWith("+") }) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL
+        "pm" -> pmReason(args)
+        "settings" -> settingsReason(args)
+        "cmd" -> cmdReason(args)
+        "am" -> amReason(args)
+        "service" -> serviceReason(args)
+        "awk" ->
+            if (isReadOnlyAwk(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY
+        "sed" ->
+            if (isReadOnlySed(args)) ShizukuPolicyReason.READONLY
+            else ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY
+        else -> ShizukuPolicyReason.UNKNOWN_COMMAND
     }
-    return if (allowed) true to "readonly" else false to "command_not_proven_readonly:$base"
+}
+
+private fun pmReason(args: List<String>): ShizukuPolicyReason {
+    val sub = args.firstOrNull()?.lowercase()
+    return when (sub) {
+        in READ_ONLY_PM_SUBCOMMANDS -> ShizukuPolicyReason.READONLY
+        in WRITE_PM_SUBCOMMANDS -> ShizukuPolicyReason.WRITE_OPERATION
+        else -> ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+    }
+}
+
+private fun settingsReason(args: List<String>): ShizukuPolicyReason {
+    val sub = args.firstOrNull()?.lowercase()
+    return when (sub) {
+        in READ_ONLY_SETTINGS_SUBCOMMANDS -> ShizukuPolicyReason.READONLY
+        in WRITE_SETTINGS_SUBCOMMANDS -> ShizukuPolicyReason.WRITE_OPERATION
+        else -> ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+    }
+}
+
+private fun cmdReason(args: List<String>): ShizukuPolicyReason {
+    if (args.size == 1 && args[0].lowercase() == "-l") return ShizukuPolicyReason.READONLY
+    val first = args.getOrNull(0)?.lowercase()
+    val second = args.getOrNull(1)?.lowercase()
+    if (first == "package") {
+        return when (second) {
+            in READ_ONLY_CMD_PACKAGE_SUBCOMMANDS -> ShizukuPolicyReason.READONLY
+            in WRITE_CMD_PACKAGE_SUBCOMMANDS -> ShizukuPolicyReason.WRITE_OPERATION
+            else -> ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+        }
+    }
+    return ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+}
+
+private fun amReason(args: List<String>): ShizukuPolicyReason {
+    val first = args.firstOrNull()?.lowercase() ?: return ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+    if (first in READ_ONLY_AM_SIMPLE_SUBCOMMANDS) return ShizukuPolicyReason.READONLY
+    if (first in READ_ONLY_AM_LIST_COMMANDS) {
+        return if (args.getOrNull(1)?.lowercase() == "list") ShizukuPolicyReason.READONLY
+        else ShizukuPolicyReason.WRITE_OPERATION
+    }
+    if (first in WRITE_AM_SUBCOMMANDS) return ShizukuPolicyReason.WRITE_OPERATION
+    return ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+}
+
+private fun serviceReason(args: List<String>): ShizukuPolicyReason {
+    val first = args.firstOrNull()?.lowercase()
+    return when (first) {
+        "list" -> if (args.size == 1) ShizukuPolicyReason.READONLY else ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+        "call" -> ShizukuPolicyReason.WRITE_OPERATION
+        else -> ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY
+    }
 }
 
 private fun isSafeSimpleCommand(base: String, args: List<String>): Boolean {
     return when (base) {
         "diff" -> args.none { it.startsWith("--output") || it == "-o" }
+        // file -C/--compile 会写出 magic.mgc（虽然是本机编译，不是纯读），因此要求确认
+        "file" -> args.none { it == "-C" || it == "--compile" || it.startsWith("--compile=") }
         else -> true
     }
 }
@@ -407,21 +592,6 @@ private fun isReadOnlyUniq(args: List<String>): Boolean {
     }
     // uniq INPUT OUTPUT: a second positional argument is an output file
     return positional.size <= 1
-}
-
-private fun isReadOnlyCmd(args: List<String>): Boolean {
-    if (args.size == 1 && args[0].lowercase() == "-l") return true
-    if (args.size >= 2 && args[0].lowercase() == "package" &&
-        args[1].lowercase() in READ_ONLY_CMD_PACKAGE_SUBCOMMANDS
-    ) return true
-    return false
-}
-
-private fun isReadOnlyAm(args: List<String>): Boolean {
-    val first = args.firstOrNull()?.lowercase() ?: return false
-    if (first in READ_ONLY_AM_SIMPLE_SUBCOMMANDS) return true
-    if (first in READ_ONLY_AM_LIST_COMMANDS && args.getOrNull(1)?.lowercase() == "list") return true
-    return false
 }
 
 private fun isReadOnlyDumpsys(args: List<String>): Boolean {

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -224,6 +225,9 @@ class AgentLoopTest {
         assertEquals(AgentFinishReason.Completed, finished.reason)
         assertEquals("blue", finished.message.tool("call-1").outputText())
         assertTrue(finished.message.tool("call-2").outputText().contains("too risky"))
+        val denied = Json.parseToJsonElement(finished.message.tool("call-2").outputText()).jsonObject
+        assertEquals("too risky", denied["user_denial_reason"]?.jsonPrimitive?.content)
+        assertNull(denied["reason"])
         assertTrue(executed.isEmpty())
         // 没有真正运行的工具不计时
         assertNull(finished.message.tool("call-1").startedAt)

@@ -330,4 +330,98 @@ class ShizukuShellReadOnlyTest {
 
         assertTrue(needsShizukuShellApproval(parseShizukuShellRequest(Json.parseToJsonElement("""{}"""))))
     }
+
+    @Test
+    fun `r34_1 double quoted trailing dollar is literal while posix expansions are rejected`() {
+        assertReadOnly(
+            "echo \"a\$\"",
+            "echo \"unix\$\"",
+            "echo \"\$\"",
+            "echo \"a\$-\"",
+            "echo '\$HOME'",
+            "echo 'unix\$'",
+        )
+        assertNeedsApproval(
+            "echo \"\$?\"",
+            "echo \"\$@\"",
+            "echo \"\$#\"",
+            "echo \"\$\$\"",
+            "echo \"\$0\"",
+            "echo \"\$HOME\"",
+            "echo \"\$(id)\"",
+            "cat \"a\$HOME\"",
+            "cat \"a\${HOME}\"",
+        )
+        assertEquals(ShizukuPolicyReason.READONLY, assessShizukuShellCommand("echo \"unix\$\"").reason)
+        assertEquals(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, assessShizukuShellCommand("echo \"\$@\"").reason)
+    }
+
+    @Test
+    fun `r34_1 file is read only except compile write mode`() {
+        assertReadOnly(
+            "file /system/bin/ls",
+            "file -b /sdcard/a.txt",
+            "file --mime-type /sdcard/a",
+            "/system/bin/file /system/bin/ls",
+        )
+        assertNeedsApproval(
+            "file -C -m /sdcard/magic",
+            "file --compile /sdcard/magic",
+        )
+        assertEquals(
+            ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL,
+            assessShizukuShellCommand("file -C -m /sdcard/magic").reason,
+        )
+    }
+
+    @Test
+    fun `r34_1 policy reasons are enum codes with stable fail closed priority`() {
+        fun reasonOf(command: String) = assessShizukuShellCommand(command).reason
+        assertEquals(ShizukuPolicyReason.READONLY, reasonOf("ls /sdcard"))
+        assertEquals(ShizukuPolicyReason.EMPTY_COMMAND, reasonOf("   "))
+        assertEquals(ShizukuPolicyReason.COMMAND_TOO_LONG, reasonOf("echo " + "a".repeat(8001)))
+        assertEquals(ShizukuPolicyReason.TOO_MANY_SEGMENTS, reasonOf((1..65).joinToString(";") { "ls" }))
+        assertEquals(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, reasonOf("echo \"\$HOME\""))
+        assertEquals(ShizukuPolicyReason.REDIRECT_NOT_ALLOWED, reasonOf("ls > /sdcard/a"))
+        assertEquals(ShizukuPolicyReason.WRAPPER_NOT_ALLOWED, reasonOf("sh -c ls"))
+        assertEquals(ShizukuPolicyReason.COMMAND_PATH_NOT_ALLOWED, reasonOf("/data/local/tmp/ls"))
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, reasonOf("rm /sdcard/a"))
+        assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("sort -o out file"))
+        assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("uniq a b"))
+        assertEquals(ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY, reasonOf("sed -i 's/a/b/' file"))
+        assertEquals(ShizukuPolicyReason.WRITE_OPERATION, reasonOf("pm clear com.example"))
+        assertEquals(ShizukuPolicyReason.WRITE_OPERATION, reasonOf("settings put global adb_enabled 0"))
+        assertEquals(ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY, reasonOf("service check activity"))
+        assertEquals(ShizukuPolicyReason.NEVER_ALLOWED, reasonOf("mkfs.ext4 /dev/block/by-name/userdata"))
+        assertEquals("write_flag_on_readonly_tool", reasonOf("sort -o out file").code)
+
+        // 命中多条规则时按 fail-closed 优先级稳定取最严重项，与分段顺序无关
+        assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("rm x; sort -o out file"))
+        assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("sort -o out file; rm x"))
+        assertEquals(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, reasonOf("rm x; echo \"\$HOME\""))
+        assertEquals(ShizukuPolicyReason.AMBIGUOUS_LEXICAL, reasonOf("echo \"\$HOME\"; sort -o out file"))
+        val sample = "rm x; sort -o out file; cat \"\$HOME\""
+        assertEquals(reasonOf(sample), reasonOf(sample))
+
+        // 确认卡标签与返回值共用同一个 verdict 源
+        assertEquals(ShizukuShellDecision.READONLY, shizukuShellDecision("ls"))
+        assertEquals(ShizukuShellDecision.NEEDS_CONFIRMATION, shizukuShellDecision("sort -o out file"))
+        assertEquals(ShizukuShellDecision.NEEDS_CONFIRMATION, shizukuShellDecision("rm x"))
+        assertEquals(ShizukuShellDecision.BLOCKED, shizukuShellDecision("mkfs.ext4 /dev/block/x"))
+    }
+
+    @Test
+    fun `r34_1 batch limit is locked at eight and batch reason aggregates deterministically`() {
+        val eight = (1..8).joinToString(",") { "\"ls\"" }
+        val nine = (1..9).joinToString(",") { "\"ls\"" }
+        assertNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":[$eight]}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":[$nine]}""")).error)
+
+        val allReadOnly = assessShizukuShellBatch(listOf("ls", "ps -A"))
+        assertTrue(allReadOnly.readOnly)
+        assertEquals(ShizukuPolicyReason.READONLY, allReadOnly.reason)
+        val mixed = assessShizukuShellBatch(listOf("rm x", "sort -o out file"))
+        assertFalse(mixed.readOnly)
+        assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, mixed.reason)
+    }
 }

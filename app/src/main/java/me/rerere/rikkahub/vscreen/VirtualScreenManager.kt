@@ -124,6 +124,9 @@ private data class FocusSnapshot(
     val textLength: Int,
     val truncated: Boolean,
     val field: String,
+    /** r34.1 VF-8: 实时 input focus 探针结果；null 表示探针不可用 */
+    val liveFocus: Boolean? = null,
+    val bounds: List<Int>? = null,
 )
 
 /** MOD r18.5: 最近一次点按/滑动/节点操作（逻辑屏幕坐标），仅用于给模型的截图副本上画标记 */
@@ -1073,6 +1076,10 @@ class VirtualScreenManager(private val context: Context) {
             resId.takeIf { it.isNotBlank() },
         ).joinToString("#")
         val text = str("text")
+        val liveFocus = obj["live_focus"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        val bounds = (obj["bounds"] as? JsonArray)?.mapNotNull {
+            it.jsonPrimitive.contentOrNull?.toIntOrNull()
+        }?.takeIf { it.size == 4 }
         return FocusSnapshot(
             focused = bool("focused"),
             password = bool("password"),
@@ -1081,6 +1088,8 @@ class VirtualScreenManager(private val context: Context) {
             textLength = str("text_length").toIntOrNull() ?: text.length,
             truncated = bool("truncated"),
             field = field,
+            liveFocus = liveFocus,
+            bounds = bounds,
         )
     }
 
@@ -1090,6 +1099,7 @@ class VirtualScreenManager(private val context: Context) {
         text = text,
         truncated = truncated,
         focused = focused,
+        liveFocus = liveFocus,
     )
 
     private fun buildTextReport(
@@ -1097,6 +1107,7 @@ class VirtualScreenManager(private val context: Context) {
         before: FocusSnapshot?,
         after: FocusSnapshot?,
         verdict: TextInputPolicy.ReadbackVerdict,
+        noteOverride: String? = null,
     ): VirtualScreenTextReport {
         val mismatch = verdict.verify == "mismatch"
         return VirtualScreenTextReport(
@@ -1115,7 +1126,7 @@ class VirtualScreenManager(private val context: Context) {
             expectedPreview = if (mismatch) TextInputPolicy.preview(plan.sent) else null,
             actualPreview = if (mismatch) TextInputPolicy.preview(after?.text.orEmpty()) else null,
             field = before?.field?.ifBlank { null } ?: after?.field?.ifBlank { null },
-            note = verdict.note,
+            note = noteOverride ?: verdict.note,
         )
     }
 
@@ -1126,19 +1137,30 @@ class VirtualScreenManager(private val context: Context) {
         // r33 VF-1: 注入前先读焦点输入框的 multiline flag，注入后回读原文校验换行/制表符是否落地
         val before = readFocus(service, s.displayId)
         val plan = TextInputPolicy.plan(text, before?.multiline)
+        val beforePolicy = before?.toPolicyFocus()
+        // r34.1 VF-8: 注入前轻量焦点自检；探针不可用时 UNKNOWN 静默降级，不阻塞后续注入
+        val selfCheck = TextInputPolicy.selfCheck(beforePolicy)
+        if (plan.sent.isEmpty()) {
+            val verdict = TextInputPolicy.emptyContentVerdict()
+            val report = buildTextReport(plan, before, before, verdict, noteOverride = "empty_content")
+            return@withLock VirtualScreenInputResult(true, access.recreatedDisplayId, report)
+        }
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val paste = plan.mode == "paste"
         // Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
         val oldClip = if (paste) runCatching { clipboard.primaryClip }.getOrNull() else null
         var clipBorrowed = false
-        try {
-            val injected = if (paste) {
+        fun injectOnce(): Boolean = if (paste) {
+            if (!clipBorrowed) {
                 clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", plan.sent))
                 clipBorrowed = true
-                service.injectCtrlV(s.displayId, s.launchedPackage)
-            } else {
-                service.injectText(s.displayId, plan.sent, s.launchedPackage)
             }
+            service.injectCtrlV(s.displayId, s.launchedPackage)
+        } else {
+            service.injectText(s.displayId, plan.sent, s.launchedPackage)
+        }
+        try {
+            val injected = injectOnce()
             if (!injected) {
                 val report = buildTextReport(
                     plan, before, null,
@@ -1149,12 +1171,41 @@ class VirtualScreenManager(private val context: Context) {
             markInput()
             // 粘贴后留足时间让目标 App 处理剪贴板；再回读焦点输入框原文（保留换行/制表符）
             delay(if (paste) 700 else 250)
-            val after = readFocus(service, s.displayId)
-            val verdict = TextInputPolicy.verify(
-                plan.sent,
-                before?.toPolicyFocus(),
-                after?.toPolicyFocus(),
-            )
+            var after = readFocus(service, s.displayId)
+            var verdict = TextInputPolicy.verify(plan.sent, beforePolicy, after?.toPolicyFocus(), selfCheck)
+            var noteOverride: String? = null
+            // r34.1 VF-8: mismatch 且完全没落地时，重读该节点最新 bounds → 补一次 tap → 仅重试一次。
+            // 部分落地（内容已变）不重试，避免重复插入。
+            if (verdict.verify == "mismatch" &&
+                TextInputPolicy.shouldRefocusRetry(plan.sent, beforePolicy, after?.toPolicyFocus())
+            ) {
+                val fresh = readFocus(service, s.displayId)
+                val bounds = fresh?.bounds
+                val sameField = fresh != null && fresh.field == before?.field
+                if (sameField && bounds != null && bounds[2] > bounds[0] && bounds[3] > bounds[1]) {
+                    val cx = (bounds[0] + bounds[2]) / 2
+                    val cy = (bounds[1] + bounds[3]) / 2
+                    if (tapLocked(s, cx, cy)) {
+                        delay(300)
+                        val retried = injectOnce()
+                        if (retried) {
+                            markInput()
+                            delay(if (paste) 700 else 250)
+                            val after2 = readFocus(service, s.displayId)
+                            val verdict2 = TextInputPolicy.verify(
+                                plan.sent, beforePolicy, after2?.toPolicyFocus(), selfCheck
+                            )
+                            after = after2
+                            verdict = verdict2
+                            when (verdict2.verify) {
+                                "match" -> noteOverride = "refocus_retry, attempt=2"
+                                "mismatch" -> noteOverride = verdict2.note
+                                    ?: "field_reports_focused_but_paste_not_landed"
+                            }
+                        }
+                    }
+                }
+            }
             // r33.1 VF-7: 读不到焦点输入框（focus_not_found / focus_lost_after_injection）说明按键没有落点，
             // 不能报成功；其他 mismatch 也返回失败；密码框/截断仍按“已尝试但无法判定”返回。
             val ok = when (verdict.verify) {
@@ -1162,7 +1213,7 @@ class VirtualScreenManager(private val context: Context) {
                 "unavailable" -> verdict.applied != false
                 else -> true
             }
-            val report = buildTextReport(plan, before, after, verdict)
+            val report = buildTextReport(plan, before, after, verdict, noteOverride)
             VirtualScreenInputResult(ok, access.recreatedDisplayId, report)
         } finally {
             if (clipBorrowed && oldClip != null) {

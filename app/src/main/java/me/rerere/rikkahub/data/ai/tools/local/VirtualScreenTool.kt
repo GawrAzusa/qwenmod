@@ -271,6 +271,10 @@ internal fun buildVirtualScreenTool(
                             ""
                         }
                         val lead = when {
+                            result.textReport?.note == "empty_content" ->
+                                "No text sent: content is empty (no-op)."
+                            result.textReport?.note?.startsWith("refocus_retry") == true ->
+                                "Text applied after refocusing the stale field (retried once)."
                             result.textReport?.applied == true -> "Text applied to the focused field."
                             result.textReport?.verify == "suppressed" ->
                                 "Text sent to password field (readback suppressed)."
@@ -279,8 +283,12 @@ internal fun buildVirtualScreenTool(
                         text("$lead$detail$flattenNote$note")
                     } else {
                         val why = when (result.textReport?.verify) {
-                            "mismatch" ->
-                                "Text NOT applied correctly (readback mismatch); the field may have swallowed newlines or rejected input."
+                            "mismatch" -> when (result.textReport.note) {
+                                "field_reports_focused_but_paste_not_landed" ->
+                                    "Text NOT applied: the accessibility tree reports focused=true, but the paste did not land (stale input focus, often after switching apps). Tap the field to refocus and retry."
+                                else ->
+                                    "Text NOT applied correctly (readback mismatch); the field may have swallowed newlines or rejected input."
+                            }
                             "unavailable" -> when (result.textReport.note) {
                                 "focus_not_found", "focus_lost_after_injection" ->
                                     "Text NOT applied: no focused editable field detected."

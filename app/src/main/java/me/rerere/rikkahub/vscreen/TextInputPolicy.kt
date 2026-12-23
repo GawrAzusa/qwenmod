@@ -10,7 +10,12 @@ internal object TextInputPolicy {
         val text: String,
         val truncated: Boolean = false,
         val focused: Boolean = true,
+        /** r34.1 VF-8: inspectFocus 实时探针结果；null=探针不可用，静默降级 */
+        val liveFocus: Boolean? = null,
     )
+
+    /** r34.1 VF-8: 注入前焦点自检。STALE=树报 focused 但实时输入焦点不在该控件。 */
+    enum class FocusSelfCheck { LIVE, STALE, UNKNOWN }
 
     data class TextInjectionPlan(
         val sent: String,
@@ -75,11 +80,40 @@ internal object TextInputPolicy {
         )
     }
 
+    fun selfCheck(focus: FocusText?): FocusSelfCheck {
+        if (focus == null || focus.password || !focus.focused) return FocusSelfCheck.UNKNOWN
+        return when (focus.liveFocus) {
+            true -> FocusSelfCheck.LIVE
+            false -> FocusSelfCheck.STALE
+            null -> FocusSelfCheck.UNKNOWN
+        }
+    }
+
+    fun emptyContentVerdict(): ReadbackVerdict =
+        ReadbackVerdict("match", "empty_content", applied = true)
+
+    /**
+     * r34.1 VF-8: 只有“完全没落地”（字段原文没变）才允许补一次 tap 重试；
+     * 部分落地/截断重试会重复插入内容，因此禁止。
+     */
+    fun shouldRefocusRetry(sent: String, before: FocusText?, after: FocusText?): Boolean {
+        if (sent.isEmpty() || before == null || after == null) return false
+        if (before.password || after.password || before.truncated || after.truncated) return false
+        if (!before.focused) return false
+        return after.text == before.text
+    }
+
     /**
      * 回读校验：字段原文可能带旧内容或光标在中间，因此要求“回读文本包含本次注入文本”且相对注入前有变化；
      * 密码框不回读文本，直接标记 suppressed；读不到焦点节点标记 unavailable 且 applied=false（VF-7）。
      */
-    fun verify(sent: String, before: FocusText?, after: FocusText?): ReadbackVerdict {
+    fun verify(
+        sent: String,
+        before: FocusText?,
+        after: FocusText?,
+        selfCheck: FocusSelfCheck = FocusSelfCheck.UNKNOWN,
+    ): ReadbackVerdict {
+        if (sent.isEmpty()) return emptyContentVerdict()
         if (after == null) {
             val note = if (before != null) "focus_lost_after_injection" else "focus_not_found"
             return ReadbackVerdict("unavailable", note, applied = false)
@@ -90,17 +124,18 @@ internal object TextInputPolicy {
         }
         val beforeText = before?.takeIf { !it.password }?.text
         val changed = beforeText == null || after.text != beforeText
-        if (sent.isEmpty()) {
-            return if (after.text == (beforeText ?: "")) {
-                ReadbackVerdict("match", applied = true)
-            } else {
-                ReadbackVerdict("mismatch", applied = false)
-            }
-        }
         return if (after.text.contains(sent) && changed) {
             ReadbackVerdict("match", applied = true)
         } else {
-            ReadbackVerdict("mismatch", applied = false)
+            val unchanged = beforeText != null && after.text == beforeText
+            val note = when {
+                // r34.1 VF-8: 树报 focused=true 但字段一字未动 = 切后台恢复后的假聚焦，不是换行/长度问题
+                before?.focused == true && unchanged -> "field_reports_focused_but_paste_not_landed"
+                before?.focused == true && selfCheck == FocusSelfCheck.STALE ->
+                    "field_reports_focused_but_paste_not_landed"
+                else -> null
+            }
+            ReadbackVerdict("mismatch", note, applied = false)
         }
     }
 

@@ -370,20 +370,26 @@ internal object ScreenInspect {
             for (window in windowsOn(automation, displayId)) {
                 if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
                 val root = runCatching { window.root }.getOrNull() ?: continue
+                val windowFocused = runCatching { window.isFocused }.getOrDefault(false)
+                val windowActive = runCatching { window.isActive }.getOrDefault(false)
                 try {
-                    for (focusMode in intArrayOf(
-                        AccessibilityNodeInfo.FOCUS_INPUT,
-                        AccessibilityNodeInfo.FOCUS_ACCESSIBILITY,
+                    // r34.1 VF-8: 区分真实 input focus 与 fallback 节点；fallback 即使节点 isFocused=true
+                    // 也可能只是切后台恢复后的残留标记，不能当成可粘贴的实时焦点。
+                    for ((focusMode, source) in listOf(
+                        AccessibilityNodeInfo.FOCUS_INPUT to "input_focus",
+                        AccessibilityNodeInfo.FOCUS_ACCESSIBILITY to "accessibility_focus",
                     )) {
                         val focus = runCatching { root.findFocus(focusMode) }.getOrNull() ?: continue
                         try {
-                            if (focus.isEditable && focus.isVisibleToUser) return focusJson(focus).toString()
+                            if (focus.isEditable && focus.isVisibleToUser) {
+                                return focusJson(focus, source, windowFocused, windowActive).toString()
+                            }
                         } finally {
                             recycle(focus)
                         }
                     }
                     if (fallback == null) {
-                        fallback = findFirstEditableJson(root, 0, Budget())
+                        fallback = findFirstEditableJson(root, 0, Budget(), windowFocused, windowActive)
                     }
                 } finally {
                     recycle(root)
@@ -400,15 +406,19 @@ internal object ScreenInspect {
         node: AccessibilityNodeInfo,
         depth: Int,
         budget: Budget,
+        windowFocused: Boolean,
+        windowActive: Boolean,
     ): JsonObject? {
         if (depth >= MAX_DEPTH || budget.nodes >= MAX_NODES) return null
         budget.nodes++
-        if (node.isVisibleToUser && node.isEditable) return focusJson(node)
+        if (node.isVisibleToUser && node.isEditable) {
+            return focusJson(node, "fallback_editable", windowFocused, windowActive)
+        }
         val count = node.childCount
         for (idx in 0 until count) {
             val child = runCatching { node.getChild(idx) }.getOrNull() ?: continue
             try {
-                val found = findFirstEditableJson(child, depth + 1, budget)
+                val found = findFirstEditableJson(child, depth + 1, budget, windowFocused, windowActive)
                 if (found != null) return found
             } finally {
                 recycle(child)
@@ -417,16 +427,31 @@ internal object ScreenInspect {
         return null
     }
 
-    private fun focusJson(node: AccessibilityNodeInfo): JsonObject {
+    private fun focusJson(
+        node: AccessibilityNodeInfo,
+        focusSource: String,
+        windowFocused: Boolean,
+        windowActive: Boolean,
+    ): JsonObject {
         val password = node.isPassword
         val inputType = runCatching { node.inputType }.getOrDefault(0)
         val raw = if (password) "" else node.text?.toString().orEmpty()
         val truncated = raw.length > MAX_FOCUS_TEXT
         val text = if (truncated) raw.take(MAX_FOCUS_TEXT) else raw
+        val rect = Rect().also(node::getBoundsInScreen)
         return buildJsonObject {
             put("status", "ok")
             put("found", true)
             put("focused", node.isFocused)
+            // 只有真正由 FOCUS_INPUT 找到且所属窗口 focused+active 才算实时输入焦点
+            put("live_focus", focusSource == "input_focus" && windowFocused && windowActive)
+            put("focus_source", focusSource)
+            put("window_focused", windowFocused)
+            put("window_active", windowActive)
+            put("bounds", buildJsonArray {
+                add(JsonPrimitive(rect.left)); add(JsonPrimitive(rect.top))
+                add(JsonPrimitive(rect.right)); add(JsonPrimitive(rect.bottom))
+            })
             put("editable", node.isEditable)
             put("password", password)
             put("input_type", inputType)

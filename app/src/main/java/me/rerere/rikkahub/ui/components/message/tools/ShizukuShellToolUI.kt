@@ -20,9 +20,9 @@ import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.ai.tools.local.isNeverAllowedShellCommand
-import me.rerere.rikkahub.data.ai.tools.local.isReadOnlyShellCommand
+import me.rerere.rikkahub.data.ai.tools.local.ShizukuShellDecision
 import me.rerere.rikkahub.data.ai.tools.local.parseShizukuShellRequest
+import me.rerere.rikkahub.data.ai.tools.local.shizukuShellDecision
 
 /**
  * MOD r34 (VF-3): shizuku_shell 确认卡直接展示命令列表和只读/需确认标记，
@@ -41,7 +41,9 @@ object ShizukuShellToolUI : ToolUIRenderer {
         val commands = request.commands
         if (commands.isEmpty()) return stringResource(R.string.tool_ui_shizuku_shell_default)
         if (request.isBatch) {
-            val needsConfirm = commands.count { !isNeverAllowedShellCommand(it) && !isReadOnlyShellCommand(it) }
+            val needsConfirm = commands.count {
+                shizukuShellDecision(it) == ShizukuShellDecision.NEEDS_CONFIRMATION
+            }
             return stringResource(R.string.tool_ui_shizuku_shell_batch, commands.size, needsConfirm)
         }
         val preview = commands[0].replace("\n", " ").trim()
@@ -60,18 +62,20 @@ object ShizukuShellToolUI : ToolUIRenderer {
         if (request.commands.isEmpty()) return
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             request.commands.forEach { command ->
-                val blocked = isNeverAllowedShellCommand(command)
-                val readOnly = !blocked && isReadOnlyShellCommand(command)
+                // 标签与工具返回值共用 shizukuShellDecision 这一个策略源，避免两处映射漂移
+                val decision = shizukuShellDecision(command)
+                val blocked = decision == ShizukuShellDecision.BLOCKED
+                val readOnly = decision == ShizukuShellDecision.READONLY
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     Text(
-                        text = when {
-                            blocked -> stringResource(R.string.tool_ui_shizuku_shell_blocked)
-                            readOnly -> stringResource(R.string.tool_ui_shizuku_shell_readonly)
-                            else -> stringResource(R.string.tool_ui_shizuku_shell_confirm)
+                        text = when (decision) {
+                            ShizukuShellDecision.BLOCKED -> stringResource(R.string.tool_ui_shizuku_shell_blocked)
+                            ShizukuShellDecision.READONLY -> stringResource(R.string.tool_ui_shizuku_shell_readonly)
+                            ShizukuShellDecision.NEEDS_CONFIRMATION -> stringResource(R.string.tool_ui_shizuku_shell_confirm)
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = when {
