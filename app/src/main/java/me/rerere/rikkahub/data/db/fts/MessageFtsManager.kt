@@ -30,6 +30,12 @@ enum class MessageSearchSort(val orderBy: String) {
 
 private const val TAG = "MessageFtsManager"
 
+/** quick_check 只有 message_fts 或全库正常时，才允许丢弃并重建消息索引（索引是派生数据，不碰主库）。 */
+internal fun canResetMessageIndexAfterCorruption(problems: List<String>): Boolean =
+    problems.isNotEmpty() && problems.all { problem ->
+        problem == "ok" || problem.endsWith("FTS5 table main.message_fts")
+    }
+
 /**
  * 建立消息索引用到的表，每次打开数据库时调用。
  *
@@ -206,6 +212,40 @@ class MessageFtsManager(private val database: AppDatabase) {
     suspend fun deleteAll() = database.withTransaction {
         db.execSQL("DELETE FROM message_fts")
         db.execSQL("DELETE FROM message_fts_rowid")
+    }
+
+    /**
+     * 索引操作抛出 SQLITE_CORRUPT 后调用。FTS 的倒排索引与内容表不一致时会报 SQLITE_CORRUPT_VTAB，
+     * 这时主库本身没问题，只需要重建派生索引；主库损坏则不能动表，原样抛给上层走安全模式。
+     * 先跑 quick_check：结果为空、或出现 message_fts 以外的问题都判定为主库不可信并返回 false。
+     */
+    suspend fun resetIfOnlyIndexCorrupt(): Boolean = withContext(Dispatchers.IO) {
+        val problems = runCatching {
+            db.query("PRAGMA quick_check").use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(0))
+                }
+            }
+        }.onFailure {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: quick_check failed", it)
+        }.getOrNull()
+        if (problems == null || !canResetMessageIndexAfterCorruption(problems)) {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: database itself is corrupt, quick_check = $problems")
+            return@withContext false
+        }
+        val reset = runCatching {
+            database.withTransaction {
+                db.execSQL("DROP TABLE IF EXISTS message_fts")
+                db.execSQL("DROP TABLE IF EXISTS message_fts_rowid")
+                createMessageFtsTables(db)
+            }
+        }.onFailure {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: failed to recreate message index", it)
+        }.isSuccess
+        if (reset) {
+            Log.w(TAG, "resetIfOnlyIndexCorrupt: message index dropped and recreated")
+        }
+        reset
     }
 
     suspend fun search(

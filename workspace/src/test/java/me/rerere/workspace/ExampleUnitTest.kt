@@ -202,6 +202,16 @@ class ExampleUnitTest {
         assertTrue(File(linuxDir, "etc/group").readText().contains("android_gid_9997:x:9997:"))
         assertTrue(File(linuxDir, "tmp").canWrite())
         assertTrue(File(linuxDir, "var/tmp").canWrite())
+        // unix:mode 只在真正支持 POSIX 属性的文件系统上可读；Windows 单测环境跳过，Android/Linux 上必须是 1777
+        listOf("tmp", "var/tmp").forEach { path ->
+            val mode = runCatching {
+                Files.getAttribute(File(linuxDir, path).toPath(), "unix:mode") as Int
+            }.getOrNull()
+            if (mode != null) {
+                // 低 10 位 = 0o1777
+                assertEquals("$path mode", 0b001_111_111_111, mode and 0b001_111_111_111)
+            }
+        }
         assertTrue(File(linuxDir, "root").isDirectory)
     }
 
