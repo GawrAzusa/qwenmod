@@ -42,6 +42,26 @@ data class PhoneWindowLayer(
     val coveredBy: Int? = null,
 )
 
+/**
+ * r37.1 A11Y-4: 同一窗口内的绘制节点（DFS 进入/离开序号）。
+ * Android 同窗口浮层（B 站搜索结果页上的联想下拉）不会产生第二个 window，只能按树内绘制顺序
+ * 判断"后绘制的兄弟子树盖住先绘制的元素"。enter/exit 是单调递增的 DFS 序号：若节点 B 的
+ * enter > 元素 E 的 exit，说明 B 整棵子树在 E 之后绘制（位于上层）；反向（B 是祖先或更早）不算遮挡。
+ */
+data class PhonePaintNode(
+    val windowIndex: Int,
+    val enter: Int,
+    val exit: Int,
+    val bounds: PhoneBounds,
+    /** 有实体表面语义的容器/可交互节点/遮罩（纯文字叶节点不算遮罩） */
+    val surface: Boolean,
+    val touchOutside: Boolean = false,
+    /** 深度（window root = 0）与父节点 DFS 区间，用来区分 touch_outside 遮罩是否位于独立浮层容器内 */
+    val depth: Int = 0,
+    val parentEnter: Int = -1,
+    val parentExit: Int = -1,
+)
+
 enum class PhoneCoverage { NONE, TOUCH_OUTSIDE, OVERLAP }
 
 object PhoneLayerPolicy {
@@ -97,6 +117,37 @@ object PhoneLayerPolicy {
     }
 
     /**
+     * r37.1 A11Y-4: 同窗口视图级遮挡。元素 E 的子树结束后（enter > E.exit）若还有 surface 节点
+     * （容器/可交互控件/touch_outside 遮罩）且其 bounds 盖住 E 的中心，则 E 被上层同窗口视图盖住，
+     * 不再作为可点击元素输出。分屏/普通纵向布局中后绘制的兄弟节点与前面元素不重叠，不会误伤。
+     */
+    fun sameWindowCovered(
+        windowIndex: Int,
+        bounds: PhoneBounds,
+        enter: Int,
+        exit: Int,
+        paintNodes: List<PhonePaintNode>,
+    ): Boolean {
+        if (bounds.area <= 0) return false
+        for (n in paintNodes) {
+            if (n.windowIndex != windowIndex) continue
+            // 只有整棵子树在 E 之后绘制的节点才在 E 上层；祖先/后代/更早节点不算
+            if (n.enter <= exit) continue
+            if (!n.surface || n.bounds.area <= 0) continue
+            if (bounds.centerX !in n.bounds.left..n.bounds.right ||
+                bounds.centerY !in n.bounds.top..n.bounds.bottom
+            ) continue
+            // 遮罩处在独立的浮层容器内（depth>=2）时，容器内部的浮层内容（如下拉列表本身）
+            // 即使绘制在遮罩之前，也属于浮层 UI，不应被自身遮罩误杀
+            if (n.touchOutside && n.depth >= 2 && n.parentEnter >= 0 &&
+                enter >= n.parentEnter && exit <= n.parentExit
+            ) continue
+            return true
+        }
+        return false
+    }
+
+    /**
      * 单个元素是否被更高层覆盖：上方窗口带 touch_outside → 整个下层不可信；
      * 否则元素中心落在上方窗口内且自身一半以上面积被覆盖 → 该元素被遮住。
      */
@@ -128,5 +179,30 @@ object PhoneLayerPolicy {
         val area = lower.area
         if (area <= 0) return 0.0
         return intersectionArea(higher, lower).toDouble() / area
+    }
+}
+
+/**
+ * r37.1 A11Y-6: 集合信息补算。
+ * 优先用系统 CollectionInfo；很多 App（如 B 站结果页的 RecyclerView）根本不设 CollectionInfo，
+ * 此时对可滚动容器按可见直接子节点的 bounds 推断：同一水平行（top 相差在容差内）视为一行，
+ * 最大行宽即列数，可见子节点数即 itemCount。纯逻辑便于单测。
+ */
+object PhoneCollectionPolicy {
+    fun infer(childBounds: List<PhoneBounds>): PhoneCollectionInfo? {
+        val rects = childBounds.filter { it.width > 0 && it.height > 0 }
+        if (rects.size < 2) return null
+        val tolerance = maxOf(8, rects.minOf { it.height } / 4)
+        val rows = mutableListOf<MutableList<PhoneBounds>>()
+        for (r in rects.sortedBy { it.top }) {
+            val last = rows.lastOrNull()
+            if (last != null && kotlin.math.abs(r.top - last.first().top) <= tolerance) {
+                last += r
+            } else {
+                rows += mutableListOf(r)
+            }
+        }
+        val columns = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+        return PhoneCollectionInfo(itemCount = rects.size, columnCount = columns, hierarchical = false)
     }
 }

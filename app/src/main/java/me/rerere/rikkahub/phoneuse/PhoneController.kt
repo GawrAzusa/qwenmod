@@ -79,6 +79,8 @@ data class PhoneElement(
     val window: Int? = null,
     /** r37 A11Y-4: 所属窗口的原始 window layer，便于对照 */
     val layer: Int? = null,
+    /** r37.1 A11Y-4: 同窗口内的绘制顺序（DFS 进入序号，越大越靠后/越靠上层） */
+    val paintOrder: Int? = null,
 )
 
 data class PhoneScreen(
@@ -94,8 +96,10 @@ data class PhoneScreen(
     val truncated: Boolean,
     /** r37 A11Y-4: 本次采集的窗口层级，最上层在前；多窗口元素按 w= 标注，被遮窗口的元素不再列出 */
     val windows: List<PhoneWindowLayer> = emptyList(),
-    /** r37 A11Y-4: 无障碍树里检测到 touch_outside 类遮罩层 */
+    /** r37 A11Y-4: 无障碍树里检测到 touch_outside 类遮罩层，或同窗口视图级遮挡 */
     val overlay: Boolean = false,
+    /** r37.1 A11Y-4: 遮罩来源说明，如 touch_outside / view_overlap / touch_outside+view_overlap */
+    val overlayReason: String? = null,
 )
 
 data class PhoneApp(val packageName: String, val label: String)

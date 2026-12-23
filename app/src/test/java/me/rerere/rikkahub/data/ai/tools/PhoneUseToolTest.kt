@@ -337,18 +337,19 @@ class PhoneUseToolTest {
                     index = 0, className = "TextView", label = "搜索建议", resourceId = null,
                     left = 100, top = 200, right = 700, bottom = 280,
                     clickable = true, editable = false, scrollable = false, checked = null, focused = false,
-                    window = 0, layer = 20,
+                    window = 0, layer = 20, paintOrder = 42,
                 )
             ),
             truncated = false,
             windows = layers,
             overlay = true,
+            overlayReason = "touch_outside",
         )
         val out = describe(screen)
         assertTrue(out.contains("Windows (top to bottom): [0] tv.danmaku.bili application layer=20 focused active touch_outside"))
         assertTrue(out.contains("[1] tv.danmaku.bili application layer=10 active COVERED(by 0)"))
-        assertTrue(out.contains("Overlay: touch_outside mask present"))
-        assertTrue(out.contains("[0] w=0 TextView \"搜索建议\" clickable"))
+        assertTrue(out.contains("Overlay(touch_outside): covered lower-layer/view-level elements are omitted and not clickable; z= is paint order inside the window."))
+        assertTrue(out.contains("[0] w=0 z=42 TextView \"搜索建议\" clickable"))
     }
 
     @Test

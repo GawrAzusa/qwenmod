@@ -101,7 +101,8 @@ internal fun buildPhoneUseTool(
             Each element line shows flags: clickable, editable, scrollable, selected, disabled, password, state, error,
             range, items/cols/row/col and extra node actions. Multiple windows are listed top-to-bottom with their
             layer; when more than one window is present each element carries w=<window>. Elements covered by a
-            higher window or a touch_outside modal mask are omitted and are NOT clickable. Prefer node actions (click, long_click, scroll_forward,
+            higher window or a touch_outside modal mask are omitted and are NOT clickable. Single-window view-level
+            overlays are also detected; in that case Overlay(...) and per-element z=<paint order> are shown. Prefer node actions (click, long_click, scroll_forward,
             scroll_backward, expand, collapse, select, dismiss) on 'element'; they are more reliable than coordinates.
             Touch gestures: tap, long_press, swipe, scroll, drag (press-hold then drag for drag and drop),
             zoom_in / zoom_out (two-finger pinch) and gesture (custom multi-finger, multi-step paths).
@@ -536,7 +537,8 @@ internal fun describe(screen: PhoneScreen): String = buildString {
         appendLine()
     }
     if (screen.overlay) {
-        appendLine("Overlay: touch_outside mask present; covered lower-layer elements are omitted and not clickable.")
+        val reason = screen.overlayReason ?: "mask"
+        appendLine("Overlay($reason): covered lower-layer/view-level elements are omitted and not clickable; z= is paint order inside the window.")
     }
     if (screen.elements.isEmpty()) {
         append("No elements found. The screen may still be loading (wait), or needs a screenshot.")
@@ -546,6 +548,7 @@ internal fun describe(screen: PhoneScreen): String = buildString {
     screen.elements.forEach { element ->
         append("[${element.index}] ")
         if (multiWindow && element.window != null) append("w=${element.window} ")
+        if (screen.overlay && element.paintOrder != null) append("z=${element.paintOrder} ")
         append(element.className)
         if (element.label.isNotEmpty()) {
             append(" \"${element.label}\"")

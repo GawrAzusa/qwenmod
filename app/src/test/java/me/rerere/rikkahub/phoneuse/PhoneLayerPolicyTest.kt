@@ -133,6 +133,130 @@ class PhoneLayerPolicyTest {
     }
 
     @Test
+    fun `same window overlay covers elements painted below it`() {
+        val main = PhonePaintNode(
+            windowIndex = 0, enter = 1, exit = 90,
+            bounds = PhoneBounds(0, 0, 1080, 2400), surface = true,
+        )
+        val mainButton = PhonePaintNode(
+            windowIndex = 0, enter = 10, exit = 11,
+            bounds = PhoneBounds(100, 500, 600, 620), surface = true,
+        )
+        val dropdown = PhonePaintNode(
+            windowIndex = 0, enter = 100, exit = 140,
+            bounds = PhoneBounds(0, 300, 1080, 1200), surface = true,
+        )
+        val dropdownItem = PhonePaintNode(
+            windowIndex = 0, enter = 101, exit = 102,
+            bounds = PhoneBounds(0, 320, 1080, 420), surface = true,
+        )
+        val nodes = listOf(main, mainButton, dropdown, dropdownItem)
+        // 底层"立即观看"按钮被后绘制的下拉列表盖住
+        assertTrue(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+            )
+        )
+        // 下拉自己的元素不被自身祖先/自身覆盖
+        assertFalse(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, PhoneBounds(0, 320, 1080, 420), enter = 101, exit = 102, paintNodes = nodes,
+            )
+        )
+        // 没被下拉盖住的底部元素仍保留
+        assertFalse(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, PhoneBounds(100, 1600, 600, 1700), enter = 20, exit = 21, paintNodes = nodes,
+            )
+        )
+        // 另一个窗口的节点不能拿来遮挡本窗口
+        assertFalse(
+            PhoneLayerPolicy.sameWindowCovered(
+                1, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+            )
+        )
+    }
+
+    @Test
+    fun `same window touch_outside mask hides main content but not overlay content after it`() {
+        val mainButton = PhoneBounds(100, 500, 600, 620)
+        val dropdownItem = PhoneBounds(100, 340, 900, 420)
+        val mask = PhonePaintNode(
+            windowIndex = 0, enter = 100, exit = 101,
+            bounds = PhoneBounds(0, 0, 1080, 2400), surface = true, touchOutside = true,
+        )
+        val dropdownContainer = PhonePaintNode(
+            windowIndex = 0, enter = 102, exit = 150,
+            bounds = PhoneBounds(0, 300, 1080, 1200), surface = true,
+        )
+        val nodes = listOf(mask, dropdownContainer)
+        assertTrue(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, mainButton, enter = 10, exit = 11, paintNodes = nodes,
+            )
+        )
+        // 下拉元素在遮罩之后绘制，enter(102) <= exit(151)? 这里元素 enter 110、exit 111，
+        // mask.enter=100 <= 111 所以 mask 不盖住它；容器 enter=102 <= 111 也不算盖住
+        assertFalse(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, dropdownItem, enter = 110, exit = 111, paintNodes = nodes,
+            )
+        )
+    }
+
+    @Test
+    fun `touch_outside inside overlay container does not hide overlay content painted before it`() {
+        val mask = PhonePaintNode(
+            windowIndex = 0, enter = 100, exit = 101,
+            bounds = PhoneBounds(0, 0, 1080, 2400), surface = true, touchOutside = true,
+            depth = 2, parentEnter = 50, parentExit = 200,
+        )
+        val nodes = listOf(mask)
+        // 主页面元素在浮层容器区间之外，被遮罩盖住
+        assertTrue(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+            )
+        )
+        // 浮层容器内部的元素（enter=60 在 parent 50..200 内）不被自身遮罩误杀
+        assertFalse(
+            PhoneLayerPolicy.sameWindowCovered(
+                0, PhoneBounds(100, 400, 900, 500), enter = 60, exit = 61, paintNodes = nodes,
+            )
+        )
+    }
+
+    @Test
+    fun `collection inference counts visible items and columns from bounds`() {
+        // 2 列网格，5 个可见 item（最后一行 1 个）
+        val grid = listOf(
+            PhoneBounds(0, 0, 500, 300),
+            PhoneBounds(540, 0, 1040, 300),
+            PhoneBounds(0, 320, 500, 620),
+            PhoneBounds(540, 320, 1040, 620),
+            PhoneBounds(0, 640, 500, 940),
+        )
+        val inferred = PhoneCollectionPolicy.infer(grid)
+        assertEquals(5, inferred?.itemCount)
+        assertEquals(2, inferred?.columnCount)
+
+        // 单列列表，4 个 item
+        val list = listOf(
+            PhoneBounds(0, 0, 1080, 200),
+            PhoneBounds(0, 220, 1080, 420),
+            PhoneBounds(0, 440, 1080, 640),
+            PhoneBounds(0, 660, 1080, 860),
+        )
+        val listInfo = PhoneCollectionPolicy.infer(list)
+        assertEquals(4, listInfo?.itemCount)
+        assertEquals(1, listInfo?.columnCount)
+
+        // 少于 2 个可见子节点或子节点无尺寸时不输出
+        assertNull(PhoneCollectionPolicy.infer(emptyList()))
+        assertNull(PhoneCollectionPolicy.infer(listOf(PhoneBounds(0, 0, 0, 0), PhoneBounds(0, 0, 100, 100))))
+    }
+
+    @Test
     fun `window type names`() {
         assertEquals("application", PhoneLayerPolicy.typeName(PhoneLayerPolicy.TYPE_APPLICATION))
         assertEquals("system", PhoneLayerPolicy.typeName(PhoneLayerPolicy.TYPE_SYSTEM))

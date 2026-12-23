@@ -180,7 +180,38 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         val windowIndex: Int,
         val element: PhoneElement,
         val bounds: PhoneBounds,
+        /** 同窗口 DFS 序号：exit 在整棵子树访问完后填 */
+        val enter: Int,
+        val exit: Int,
     )
+
+    /**
+     * r37.1 A11Y-6: 系统给了 CollectionInfo 就用；B 站等 App 的 RecyclerView 不设 CollectionInfo 时，
+     * 对可滚动容器按可见直接子节点的 bounds 推断 itemCount/列数，避免字段整体消失。
+     */
+    private fun collectionInfoOf(node: AccessibilityNodeInfo): PhoneCollectionInfo? {
+        node.collectionInfo?.let { info ->
+            if (info.rowCount > 0 || info.columnCount > 0) {
+                // RecyclerView GridLayoutManager 的 rowCount 实际是 itemCount，按 itemCount 语义上报
+                return PhoneCollectionInfo(info.rowCount, info.columnCount, info.isHierarchical)
+            }
+        }
+        if (!node.isScrollable) return null
+        val childBounds = ArrayList<PhoneBounds>()
+        for (i in 0 until node.childCount) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            try {
+                if (!child.isVisibleToUser) continue
+                val r = Rect().also(child::getBoundsInScreen)
+                if (r.width() > 0 && r.height() > 0) {
+                    childBounds += PhoneBounds(r.left, r.top, r.right, r.bottom)
+                }
+            } finally {
+                recycleQuietly(child)
+            }
+        }
+        return PhoneCollectionPolicy.infer(childBounds)
+    }
 
     private fun targetWindows(): List<WindowRoot> {
         val result = mutableListOf<WindowRoot>()
@@ -238,21 +269,33 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         val touchOutside = BooleanArray(targets.size)
         val candidates = mutableListOf<RawCandidate>()
         val candidateNodes = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
+        val paintNodes = mutableListOf<PhonePaintNode>()
+        val enterToExit = HashMap<Int, Int>()
+        var visitSeq = 0
         var truncated = false
 
-        fun visit(node: AccessibilityNodeInfo, absorbed: Boolean, windowIndex: Int) {
+        fun visit(
+            node: AccessibilityNodeInfo,
+            absorbed: Boolean,
+            windowIndex: Int,
+            depth: Int,
+            parentEnter: Int,
+        ) {
             if (candidates.size >= MAX_ELEMENTS) {
                 truncated = true
                 return
             }
+            val enter = visitSeq++
             val cls = node.className?.toString().orEmpty()
             val viewId = node.viewIdResourceName
-            if (node.isVisibleToUser && PhoneLayerPolicy.isTouchOutside(cls, viewId)) {
-                touchOutside[windowIndex] = true
-            }
+            val visible = node.isVisibleToUser
+            val nodeBounds = if (visible) Rect().also(node::getBoundsInScreen) else null
+            val touch = visible && PhoneLayerPolicy.isTouchOutside(cls, viewId)
+            if (touch) touchOutside[windowIndex] = true
             var childrenAbsorbed = absorbed
-            if (node.isVisibleToUser) {
-                val bounds = Rect().also(node::getBoundsInScreen)
+            var candidateIndex = -1
+            if (nodeBounds != null) {
+                val bounds = Rect(nodeBounds)
                 val interactive = node.isClickable || node.isLongClickable || node.isEditable ||
                     node.isScrollable || node.isCheckable
                 var label = node.ownLabel()
@@ -294,10 +337,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                         range = node.rangeInfo?.let { info ->
                             PhoneRangeInfo(rangeTypeName(info.type), info.min, info.max, info.current)
                         },
-                        collection = node.collectionInfo?.let { info ->
-                            // r37 A11Y-6: RecyclerView GridLayoutManager 的 rowCount 实际是 itemCount，按 itemCount 语义上报
-                            PhoneCollectionInfo(info.rowCount, info.columnCount, info.isHierarchical)
-                        },
+                        collection = collectionInfoOf(node),
                         collectionItem = node.collectionItemInfo?.let { info ->
                             PhoneCollectionItemInfo(
                                 row = info.rowIndex,
@@ -309,37 +349,73 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                         },
                         actions = node.actionList.mapNotNull { actionName(it.id) },
                     )
+                    candidateIndex = candidates.size
                     candidates += RawCandidate(
                         node = node,
                         windowIndex = windowIndex,
                         element = element,
                         bounds = PhoneBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                        enter = enter,
+                        exit = -1,
                     )
                     candidateNodes += node
                 }
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { child ->
-                    visit(child, childrenAbsorbed, windowIndex)
+                    visit(child, childrenAbsorbed, windowIndex, depth + 1, enter)
                     if (child !in candidateNodes) recycleQuietly(child)
                 }
             }
+            val exit = visitSeq++
+            enterToExit[enter] = exit
+            if (candidateIndex >= 0) {
+                candidates[candidateIndex] = candidates[candidateIndex].copy(exit = exit)
+            }
+            if (nodeBounds != null && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
+                // 容器 / 可交互控件 / 遮罩才算有表面语义；纯文字叶节点不当作遮挡物
+                val surface = node.childCount > 0 || node.isClickable || node.isScrollable ||
+                    node.isLongClickable || node.isCheckable || node.isEditable || touch
+                paintNodes += PhonePaintNode(
+                    windowIndex = windowIndex,
+                    enter = enter,
+                    exit = exit,
+                    bounds = PhoneBounds(nodeBounds.left, nodeBounds.top, nodeBounds.right, nodeBounds.bottom),
+                    surface = surface,
+                    touchOutside = touch,
+                    depth = depth,
+                    parentEnter = parentEnter,
+                )
+            }
         }
         targets.forEachIndexed { index, target ->
-            visit(target.root, absorbed = false, windowIndex = index)
+            visit(target.root, absorbed = false, windowIndex = index, depth = 0, parentEnter = -1)
+        }
+        val resolvedPaintNodes = paintNodes.map { n ->
+            if (n.parentEnter >= 0) n.copy(parentExit = enterToExit[n.parentEnter] ?: -1) else n
         }
 
-        // r37 A11Y-4: 先按窗口层级/遮罩判据过滤被压住的元素，再重新连续编号（nodes 与 elements 一一对应）
+        // r37 A11Y-4: 先按窗口层级/遮罩判据过滤被压住的元素，再按同窗口绘制顺序过滤视图级浮层下的元素，
+        // 最后重新连续编号（nodes 与 elements 一一对应）
         val snapshots = targets.mapIndexed { idx, w -> w.snapshot(touchOutside[idx]) }
         val layers = PhoneLayerPolicy.computeLayers(snapshots)
         val elements = mutableListOf<PhoneElement>()
         val collected = mutableListOf<AccessibilityNodeInfo>()
         val kept = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
+        var sameWindowCovered = 0
         for (c in candidates) {
             val layer = layers.getOrNull(c.windowIndex)
-            val covered = layer == null || layer.covered ||
+            val windowCovered = layer == null || layer.covered ||
                 PhoneLayerPolicy.coverageOf(c.bounds, c.windowIndex, layers) != PhoneCoverage.NONE
-            if (covered) {
+            val viewCovered = !windowCovered && PhoneLayerPolicy.sameWindowCovered(
+                windowIndex = c.windowIndex,
+                bounds = c.bounds,
+                enter = c.enter,
+                exit = c.exit,
+                paintNodes = resolvedPaintNodes,
+            )
+            if (windowCovered || viewCovered) {
+                if (viewCovered) sameWindowCovered++
                 recycleQuietly(c.node)
                 continue
             }
@@ -347,6 +423,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                 index = elements.size,
                 window = layer!!.z,
                 layer = layer.window.layer,
+                paintOrder = c.enter,
             )
             collected += c.node
             kept += c.node
@@ -359,6 +436,11 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
 
         val topPackage = layers.firstOrNull()?.window?.packageName
         val packages = layers.mapNotNullTo(mutableSetOf()) { it.window.packageName }
+        val hasTouchOutside = layers.any { it.window.touchOutside }
+        val overlayReason = buildList {
+            if (hasTouchOutside) add("touch_outside")
+            if (sameWindowCovered > 0) add("view_overlap")
+        }.joinToString("+").takeIf { it.isNotEmpty() }
         PhoneScreen(
             packageName = topPackage,
             appLabel = topPackage?.let(::appLabel),
@@ -369,7 +451,8 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             elements = elements,
             truncated = truncated,
             windows = layers,
-            overlay = layers.any { it.window.touchOutside },
+            overlay = overlayReason != null,
+            overlayReason = overlayReason,
         )
     }
 
