@@ -16,12 +16,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.asr.ASRProviderSetting
+import me.rerere.asr.providers.SenseVoiceModelManager
+import me.rerere.asr.providers.SenseVoiceModelState
 import me.rerere.asr.providers.prepareAndroidOnDeviceModel
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -247,6 +250,24 @@ class FloatingWakeController(
     init {
         VolumeChordWatcher.setTrigger(::trigger)
         appScope.launch(Dispatchers.IO) { watchShizuku() }
+        appScope.launch(Dispatchers.IO) {
+            settingsStore.awaitLoaded()
+            SenseVoiceModelManager.refresh(context)
+            combine(settingsStore.settingsFlow, SenseVoiceModelManager.state) { settings, state ->
+                if (state is SenseVoiceModelState.Ready) settings.getSelectedASRProvider() as? ASRProviderSetting.SenseVoice
+                else null
+            }.distinctUntilChanged().collectLatest { provider ->
+                if (provider != null && SenseVoiceModelManager.isDownloaded(context)) {
+                    try {
+                        SenseVoiceModelManager.prewarm(context, provider)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "SenseVoice prewarm failed", e)
+                    }
+                }
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) appScope.launch(Dispatchers.IO) {
             settingsStore.awaitLoaded()
             settingsStore.settingsFlow

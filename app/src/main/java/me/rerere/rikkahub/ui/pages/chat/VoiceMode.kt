@@ -24,6 +24,8 @@ import me.rerere.asr.providers.DashScopeASRController
 import me.rerere.asr.providers.DeepSeekASRController
 import me.rerere.asr.providers.MiMoASRController
 import me.rerere.asr.providers.OpenAIRealtimeASRController
+import me.rerere.asr.providers.SenseVoiceASRController
+import me.rerere.asr.providers.SenseVoiceModelManager
 import me.rerere.asr.providers.StepASRController
 import me.rerere.asr.providers.VolcengineASRController
 import me.rerere.rikkahub.R
@@ -137,6 +139,12 @@ internal fun createVoiceAsr(
         context.getString(R.string.chat_page_voice_no_endpointing)
     }
     val delegate = when (provider) {
+        is ASRProviderSetting.SenseVoice -> {
+            // Fail before acquiring focus: the assistant maps recorder errors to generic strings.
+            val missing = context.getString(R.string.setting_asr_sense_missing)
+            check(SenseVoiceModelManager.isDownloaded(context)) { missing }
+            SenseVoiceASRController(context, provider, singleTurn = true, missingMessage = missing)
+        }
         is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider, singleTurn = true)
         is ASRProviderSetting.OpenAIRealtime -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }

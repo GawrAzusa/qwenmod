@@ -22,8 +22,10 @@ import me.rerere.asr.providers.DashScopeASRController
 import me.rerere.asr.providers.DeepSeekASRController
 import me.rerere.asr.providers.MiMoASRController
 import me.rerere.asr.providers.OpenAIRealtimeASRController
+import me.rerere.asr.providers.SenseVoiceASRController
 import me.rerere.asr.providers.StepASRController
 import me.rerere.asr.providers.VolcengineASRController
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import okhttp3.OkHttpClient
@@ -110,6 +112,11 @@ private class CustomAsrStateImpl(
 
     private fun createController(provider: ASRProviderSetting): ASRController? {
         return when (provider) {
+            is ASRProviderSetting.SenseVoice -> SenseVoiceASRController(
+                context, provider, singleTurn = false,
+                missingMessage = context.getString(R.string.setting_asr_sense_missing),
+            ) { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
+
             is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider) {
                 audioManager.abandonAudioFocusRequest(audioFocusRequest)
             }

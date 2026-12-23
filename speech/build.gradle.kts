@@ -7,6 +7,7 @@ plugins {
 
 android {
     namespace = "me.rerere.speech"
+    defaultConfig { consumerProguardFiles("../app/sherpa-onnx-keep.pro") }
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions.optIn.add("androidx.compose.material3.ExperimentalMaterial3Api")
         compilerOptions.optIn.add("androidx.compose.material3.ExperimentalMaterial3ExpressiveApi")
@@ -25,6 +26,8 @@ dependencies {
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.okhttp)
+    implementation("${libs.sherpa.onnx.get()}@aar")
+    implementation(libs.commons.compress) // GitHub publishes SenseVoice as tar.bz2
     implementation(libs.mlkit.genai.speech.recognition)
 
     implementation(libs.kotlinx.serialization.json)

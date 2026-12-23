@@ -85,6 +85,7 @@ android {
                     files.add(project.file("vscreen-keep.pro"))
                     // MOD r16.1: ML Kit ComponentRegistrar 反射实例化保活
                     files.add(project.file("mlkit-keep.pro"))
+                    files.add(project.file("sherpa-onnx-keep.pro"))
                 }
             }
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
@@ -126,6 +127,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // The JNI entry point links ONNX Runtime directly, not the C/C++ clients.
+            excludes += setOf("**/libsherpa-onnx-c-api.so", "**/libsherpa-onnx-cxx-api.so")
         }
         resources {
             // BouncyCastle 的 Picnic 后量子签名查找表（约 1.2MB），JSch 用不到

@@ -11,7 +11,8 @@ sealed class ASRProviderSetting {
 
     // Describes our adapter, not every API offered by this vendor.
     val supportsServerVadVoiceMode: Boolean
-        get() = this is OpenAIRealtime || this is DashScope || this is Volcengine || this is AndroidOnDevice
+        get() = this is OpenAIRealtime || this is DashScope || this is Volcengine ||
+            this is AndroidOnDevice || this is SenseVoice
 
     abstract fun copyProvider(
         id: Uuid = this.id,
@@ -211,6 +212,21 @@ sealed class ASRProviderSetting {
         override fun copyProvider(id: Uuid, name: String) = copy(id = id, name = name)
     }
 
+    @Serializable
+    @SerialName("sense_voice")
+    data class SenseVoice(
+        override val id: Uuid = Uuid.random(),
+        override val name: String = "SenseVoice (本地离线)",
+        val language: String = "auto",
+        val useItn: Boolean = true,
+        val silenceDurationMs: Int = 1200,
+        val vadThreshold: Float = 0.45f,
+        val numThreads: Int = 2,
+        val downloadSource: String = "auto",
+    ) : ASRProviderSetting() {
+        override fun copyProvider(id: Uuid, name: String) = copy(id = id, name = name)
+    }
+
     companion object {
         val Types by lazy {
             listOf(
@@ -221,6 +237,7 @@ sealed class ASRProviderSetting {
                 Step::class,
                 DeepSeek::class,
                 AndroidOnDevice::class,
+                SenseVoice::class,
             )
         }
     }

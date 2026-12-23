@@ -48,6 +48,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.asr.ASRProviderSetting
+import me.rerere.asr.providers.SenseVoiceModelManager
+import me.rerere.asr.providers.SenseVoiceModelState
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Delete01
@@ -315,6 +317,14 @@ private fun ASRProviderList(
                     name = provider.name.ifEmpty { stringResource(R.string.setting_asr_page_default_name) },
                     typeName = provider.typeName,
                     isSelected = settings.selectedASRProviderId == provider.id,
+                    action = {
+                        if (provider is ASRProviderSetting.SenseVoice) {
+                            val model by SenseVoiceModelManager.state.collectAsStateWithLifecycle()
+                            if (model !is SenseVoiceModelState.Ready) {
+                                Text(stringResource(R.string.setting_asr_sense_hint), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    },
                     onSelect = {
                         onUpdateSettings { it.copy(selectedASRProviderId = provider.id) }
                     },
@@ -396,6 +406,7 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
             { ASRProviderSetting.Step() },
             { ASRProviderSetting.DeepSeek() },
             { ASRProviderSetting.AndroidOnDevice() },
+            { ASRProviderSetting.SenseVoice() },
         )
     }
 

@@ -33,6 +33,7 @@ import me.rerere.ui.components.SelectTextField
 
 val ASRProviderSetting.typeName: String
     @Composable get() = when (this) {
+        is ASRProviderSetting.SenseVoice -> stringResource(R.string.setting_asr_sense_type)
         is ASRProviderSetting.AndroidOnDevice -> stringResource(R.string.setting_asr_android_type)
         is ASRProviderSetting.OpenAIRealtime -> "OpenAI Realtime"
         is ASRProviderSetting.DashScope -> "DashScope"
@@ -73,8 +74,12 @@ fun ASRProviderConfigure(
             }
         }
 
+        if (setting is ASRProviderSetting.SenseVoice) {
+            SenseVoiceModelCard(setting, onValueChange)
+        }
         CardGroup {
             when (setting) {
+                is ASRProviderSetting.SenseVoice -> senseVoiceItems(setting, onValueChange)
                 is ASRProviderSetting.AndroidOnDevice -> androidOnDeviceASRItems(setting, onValueChange)
                 is ASRProviderSetting.OpenAIRealtime -> openAIRealtimeASRItems(setting, onValueChange)
                 is ASRProviderSetting.DashScope -> dashScopeASRItems(setting, onValueChange)
