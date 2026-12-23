@@ -90,6 +90,36 @@ data class VirtualScreenShot(
 data class VirtualScreenInputResult(
     val ok: Boolean,
     val recreatedDisplayId: Int? = null,
+    /** r33 VF-1: 仅 text 动作携带，说明注入方式与回读校验结果 */
+    val textReport: VirtualScreenTextReport? = null,
+)
+
+/** r33 VF-1: 文本注入 + 控件树回读校验的诊断，直接进工具返回值。 */
+data class VirtualScreenTextReport(
+    val mode: String,
+    val policy: String,
+    val multiline: Boolean?,
+    val injectedLength: Int,
+    val newlinesFlattened: Int,
+    val tabsFlattened: Int,
+    val crlfNormalized: Boolean,
+    val verify: String,
+    val beforeLength: Int?,
+    val afterLength: Int?,
+    val expectedPreview: String?,
+    val actualPreview: String?,
+    val field: String?,
+    val note: String? = null,
+)
+
+private data class FocusSnapshot(
+    val focused: Boolean,
+    val password: Boolean,
+    val multiline: Boolean,
+    val text: String,
+    val textLength: Int,
+    val truncated: Boolean,
+    val field: String,
 )
 
 /** MOD r18.5: 最近一次点按/滑动/节点操作（逻辑屏幕坐标），仅用于给模型的截图副本上画标记 */
@@ -1025,28 +1055,108 @@ class VirtualScreenManager(private val context: Context) {
         VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
+    private fun readFocus(service: IVirtualScreen, displayId: Int): FocusSnapshot? {
+        val raw = runCatching { service.inspectFocus(displayId) }.getOrNull() ?: return null
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        if (obj["status"]?.jsonPrimitive?.contentOrNull != "ok") return null
+        if (obj["found"]?.jsonPrimitive?.contentOrNull != "true") return null
+        fun str(key: String) = obj[key]?.jsonPrimitive?.contentOrNull.orEmpty()
+        fun bool(key: String) = obj[key]?.jsonPrimitive?.contentOrNull == "true"
+        val cls = str("class")
+        val resId = str("id").substringAfterLast('/')
+        val field = listOfNotNull(
+            cls.takeIf { it.isNotBlank() },
+            resId.takeIf { it.isNotBlank() },
+        ).joinToString("#")
+        val text = str("text")
+        return FocusSnapshot(
+            focused = bool("focused"),
+            password = bool("password"),
+            multiline = bool("multiline"),
+            text = text,
+            textLength = str("text_length").toIntOrNull() ?: text.length,
+            truncated = bool("truncated"),
+            field = field,
+        )
+    }
+
+    private fun FocusSnapshot.toPolicyFocus(): TextInputPolicy.FocusText = TextInputPolicy.FocusText(
+        password = password,
+        multiline = multiline,
+        text = text,
+        truncated = truncated,
+        focused = focused,
+    )
+
+    private fun buildTextReport(
+        plan: TextInputPolicy.TextInjectionPlan,
+        before: FocusSnapshot?,
+        after: FocusSnapshot?,
+        verdict: TextInputPolicy.ReadbackVerdict,
+    ): VirtualScreenTextReport {
+        val mismatch = verdict.verify == "mismatch"
+        return VirtualScreenTextReport(
+            mode = plan.mode,
+            policy = plan.policy,
+            multiline = plan.multiline,
+            injectedLength = plan.sent.length,
+            newlinesFlattened = plan.newlinesFlattened,
+            tabsFlattened = plan.tabsFlattened,
+            crlfNormalized = plan.crlfNormalized,
+            verify = verdict.verify,
+            beforeLength = before?.textLength,
+            afterLength = after?.textLength,
+            expectedPreview = if (mismatch) TextInputPolicy.preview(plan.sent) else null,
+            actualPreview = if (mismatch) TextInputPolicy.preview(after?.text.orEmpty()) else null,
+            field = before?.field?.ifBlank { null } ?: after?.field?.ifBlank { null },
+            note = verdict.note,
+        )
+    }
+
     suspend fun text(text: String): VirtualScreenInputResult = opMutex.withLock {
         val access = sessionAccessLocked()
         val s = access.session
         val service = requireBinder()
-        // r13: 纯 ASCII 只走按键注入；注入失败直接报错，不再误走剪贴板粘贴把已打出的前缀重复一遍
-        if (text.all { it.code <= 127 }) {
-            val ok = service.injectText(s.displayId, text, s.launchedPackage)
-            if (ok) markInput()
-            return@withLock VirtualScreenInputResult(ok, access.recreatedDisplayId)
-        }
-        // non-ASCII: borrow the clipboard, paste with Ctrl+V, then restore the user's clipboard.
-        // r12: Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
+        // r33 VF-1: 注入前先读焦点输入框的 multiline flag，注入后回读原文校验换行/制表符是否落地
+        val before = readFocus(service, s.displayId)
+        val plan = TextInputPolicy.plan(text, before?.multiline)
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val old = runCatching { clipboard.primaryClip }.getOrNull()
-        clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", text))
-        val ok = service.injectCtrlV(s.displayId, s.launchedPackage)
-        if (ok) markInput()
-        delay(800)
-        if (old != null) {
-            runCatching { clipboard.setPrimaryClip(old) }
+        val paste = plan.mode == "paste"
+        // Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
+        val oldClip = if (paste) runCatching { clipboard.primaryClip }.getOrNull() else null
+        var clipBorrowed = false
+        try {
+            val injected = if (paste) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", plan.sent))
+                clipBorrowed = true
+                service.injectCtrlV(s.displayId, s.launchedPackage)
+            } else {
+                service.injectText(s.displayId, plan.sent, s.launchedPackage)
+            }
+            if (!injected) {
+                val report = buildTextReport(
+                    plan, before, null,
+                    TextInputPolicy.ReadbackVerdict("not_sent", "injection_failed"),
+                )
+                return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
+            }
+            markInput()
+            // 粘贴后留足时间让目标 App 处理剪贴板；再回读焦点输入框原文（保留换行/制表符）
+            delay(if (paste) 700 else 250)
+            val after = readFocus(service, s.displayId)
+            val verdict = TextInputPolicy.verify(
+                plan.sent,
+                before?.toPolicyFocus(),
+                after?.toPolicyFocus(),
+            )
+            val ok = verdict.verify != "mismatch"
+            val report = buildTextReport(plan, before, after, verdict)
+            VirtualScreenInputResult(ok, access.recreatedDisplayId, report)
+        } finally {
+            if (clipBorrowed && oldClip != null) {
+                runCatching { clipboard.setPrimaryClip(oldClip) }
+            }
         }
-        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
     suspend fun showPreview(): Boolean = opMutex.withLock {

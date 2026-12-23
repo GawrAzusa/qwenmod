@@ -9,6 +9,7 @@ interface IVirtualScreen {
     int getDisplayRotation(int displayId);
     // r15: read accessibility node tree of our virtual display (Mika ScreenInspect port)
     String inspectDisplay(int displayId);
+    String inspectFocus(int displayId);
     // r8: task-level launch with main-screen occupancy guard (0 ok / 1 in use on main / 2 not found / 3 error)
     int startApp(int displayId, String packageName);
     // r8: move app tasks to the back of the main screen, then release; returns a summary line

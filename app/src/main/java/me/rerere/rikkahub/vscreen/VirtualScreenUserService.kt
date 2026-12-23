@@ -134,6 +134,13 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         return ScreenInspect.inspect(displayId, getDisplayRotation(displayId))
     }
 
+    override fun inspectFocus(displayId: Int): String {
+        if (!ownDisplay(displayId)) {
+            return "{\"status\":\"error\",\"code\":\"unknown_display\"}"
+        }
+        return ScreenInspect.focusInfo(displayId)
+    }
+
     private fun ensureOrientationWatch() {
         if (Build.VERSION.SDK_INT < 34 || synchronized(displays) { orientationWatch != null }) return
         val watch = runCatching {

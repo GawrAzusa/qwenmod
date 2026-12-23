@@ -53,6 +53,7 @@ internal object ScreenInspect {
     private const val MAX_NODES = 220
     private const val MAX_DEPTH = 50
     private const val MAX_TEXT = 160
+    private const val MAX_FOCUS_TEXT = 20_000
     private const val IDLE_MS = 150L
     private const val IDLE_TIMEOUT_MS = 700L
     private const val WATCHDOG_MS = 12_000L
@@ -322,6 +323,123 @@ internal object ScreenInspect {
         window.getBoundsInScreen(rect)
         rect.width().toLong() * rect.height().toLong()
     }.getOrDefault(0L)
+
+    /**
+     * r33 VF-1: 读取当前焦点输入框的 inputType/multiline 和未截断、保留换行/制表符的原文，
+     * 供文本注入前判定换行策略、注入后回读校验。
+     */
+    fun focusInfo(displayId: Int): String {
+        val result = AtomicReference<String?>(null)
+        val worker = Thread({
+            val thread = HandlerThread("qianwen-focus").apply { start() }
+            try {
+                result.set(focusInfoInternal(thread.looper, displayId))
+            } catch (t: Throwable) {
+                result.set(failure("focus_unavailable"))
+            } finally {
+                runCatching { thread.quitSafely() }
+            }
+        }, "qianwen-focus-run").apply {
+            isDaemon = true
+            start()
+        }
+        worker.join(6_000L)
+        return result.get() ?: failure("timeout")
+    }
+
+    private fun focusInfoInternal(looper: Looper, displayId: Int): String {
+        val access = UiAutomationAccess.detect() ?: return failure("unsupported")
+        val automation = try {
+            access.create(looper)
+        } catch (t: Throwable) {
+            return failure("unsupported")
+        }
+        try {
+            try {
+                access.connect(automation)
+            } catch (e: Exception) {
+                return failure("connect_failed")
+            }
+            automation.serviceInfo = automation.serviceInfo.apply {
+                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            }
+            runCatching { automation.waitForIdle(120L, 450L) }
+            var fallback: JsonObject? = null
+            for (window in windowsOn(automation, displayId)) {
+                if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                val root = runCatching { window.root }.getOrNull() ?: continue
+                try {
+                    for (focusMode in intArrayOf(
+                        AccessibilityNodeInfo.FOCUS_INPUT,
+                        AccessibilityNodeInfo.FOCUS_ACCESSIBILITY,
+                    )) {
+                        val focus = runCatching { root.findFocus(focusMode) }.getOrNull() ?: continue
+                        try {
+                            if (focus.isEditable && focus.isVisibleToUser) return focusJson(focus).toString()
+                        } finally {
+                            recycle(focus)
+                        }
+                    }
+                    if (fallback == null) {
+                        fallback = findFirstEditableJson(root, 0, Budget())
+                    }
+                } finally {
+                    recycle(root)
+                }
+            }
+            if (fallback != null) return fallback.toString()
+            return JsonObject(mapOf("status" to JsonPrimitive("ok"), "found" to JsonPrimitive(false))).toString()
+        } finally {
+            access.disconnect(automation)
+        }
+    }
+
+    private fun findFirstEditableJson(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        budget: Budget,
+    ): JsonObject? {
+        if (depth >= MAX_DEPTH || budget.nodes >= MAX_NODES) return null
+        budget.nodes++
+        if (node.isVisibleToUser && node.isEditable) return focusJson(node)
+        val count = node.childCount
+        for (idx in 0 until count) {
+            val child = runCatching { node.getChild(idx) }.getOrNull() ?: continue
+            try {
+                val found = findFirstEditableJson(child, depth + 1, budget)
+                if (found != null) return found
+            } finally {
+                recycle(child)
+            }
+        }
+        return null
+    }
+
+    private fun focusJson(node: AccessibilityNodeInfo): JsonObject {
+        val password = node.isPassword
+        val inputType = runCatching { node.inputType }.getOrDefault(0)
+        val raw = if (password) "" else node.text?.toString().orEmpty()
+        val truncated = raw.length > MAX_FOCUS_TEXT
+        val text = if (truncated) raw.take(MAX_FOCUS_TEXT) else raw
+        return buildJsonObject {
+            put("status", "ok")
+            put("found", true)
+            put("focused", node.isFocused)
+            put("editable", node.isEditable)
+            put("password", password)
+            put("input_type", inputType)
+            put("multiline", (inputType and TextInputPolicy.TYPE_TEXT_FLAG_MULTI_LINE) != 0)
+            put("class", shortClass(node.className?.toString().orEmpty()))
+            put("id", node.viewIdResourceName.orEmpty())
+            put("text", text)
+            put("text_length", raw.length)
+            put("truncated", truncated)
+            put("has_newline", raw.contains('\n'))
+            put("has_tab", raw.contains('\t'))
+        }
+    }
 
     private fun inspectInternal(looper: Looper, displayId: Int, rotation: Int): String {
         val access = UiAutomationAccess.detect() ?: return failure("unsupported")

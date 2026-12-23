@@ -12,12 +12,38 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.vscreen.VirtualScreenManager
+import me.rerere.rikkahub.vscreen.VirtualScreenTextReport
 
 /** r31 VR-1: 虚拟屏会话被静默重建时附在工具返回末尾的提示。 */
 internal fun virtualScreenRecreatedNote(displayId: Int?): String =
     displayId?.let {
         "\nsession_recreated: displayId=$it (previous screen state was lost; re-navigate if needed)"
     }.orEmpty()
+
+/** r33 VF-1: 文本注入方式 + 回读校验结果，直接放进 text 工具返回。 */
+internal fun virtualScreenTextReportDetail(report: VirtualScreenTextReport?): String {
+    if (report == null) return ""
+    val parts = mutableListOf<String>()
+    parts += "mode=${report.mode}"
+    parts += "multiline=${report.multiline?.toString() ?: "unknown"}"
+    parts += "policy=${report.policy}"
+    parts += "readback=${report.verify}"
+    parts += "injected_len=${report.injectedLength}"
+    if (report.newlinesFlattened > 0) parts += "newlines_flattened=${report.newlinesFlattened}"
+    if (report.tabsFlattened > 0) parts += "tabs_flattened=${report.tabsFlattened}"
+    if (report.crlfNormalized) parts += "crlf_normalized=true"
+    if (report.beforeLength != null || report.afterLength != null) {
+        parts += "field_len=${report.beforeLength ?: "?"}->${report.afterLength ?: "?"}"
+    }
+    if (!report.field.isNullOrBlank()) parts += "field=${report.field}"
+    if (!report.note.isNullOrBlank()) parts += "note=${report.note}"
+    val basic = parts.joinToString(", ")
+    return if (report.verify == "mismatch") {
+        " [text: $basic; expected=\"${report.expectedPreview}\"; actual=\"${report.actualPreview}\"]"
+    } else {
+        " [text: $basic]"
+    }
+}
 
 /**
  * MOD 3.4.3: background virtual screen. The AI operates apps on an invisible secondary display
@@ -56,6 +82,13 @@ internal fun buildVirtualScreenTool(
         session was destroyed, it recreates a default-size screen instead of failing and appends
         "session_recreated: displayId=N" to the result. Re-creation resets all previous app/page state:
         launch and inspect again before continuing.
+        text injection checks the focused editable field first: only inputType with
+        TYPE_TEXT_FLAG_MULTI_LINE receives real newline/tab characters (via clipboard paste); a
+        single-line field gets newlines/tabs flattened to spaces instead of pressing ENTER, avoiding
+        accidental IME submit. After injection it reads the focused field's raw text back and reports
+        mode/policy/readback (match|mismatch|suppressed|unavailable) with field length before→after;
+        readback mismatch returns an error with expected/actual escaped previews. Check that detail
+        when multiline content must preserve indentation or line breaks.
         Diagnostics: action=tasks dumps every task on every display (display/task/pkg/visible/top)
         without needing a session; status also carries last_finish_summary (task fates at last destroy).
         The local-tools settings page has an "auto-destroy at turn end" switch: when off, the screen
@@ -218,8 +251,24 @@ internal fun buildVirtualScreenTool(
                     val t = json["text"]?.jsonPrimitive?.contentOrNull ?: return@Tool err("text is required")
                     val result = manager.text(t)
                     val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
-                    if (result.ok) text("Text sent to the focused field$note")
-                    else err("text input failed; tap a text field first$note")
+                    val detail = virtualScreenTextReportDetail(result.textReport)
+                    if (result.ok) {
+                        val flattenNote = if ((result.textReport?.newlinesFlattened ?: 0) > 0 ||
+                            (result.textReport?.tabsFlattened ?: 0) > 0
+                        ) {
+                            " Single-line field: newlines/tabs were flattened to spaces instead of sending ENTER."
+                        } else {
+                            ""
+                        }
+                        text("Text sent to the focused field.$detail$flattenNote$note")
+                    } else {
+                        val why = if (result.textReport?.verify == "mismatch") {
+                            "Text injected but readback mismatched; the field may have swallowed newlines or rejected input."
+                        } else {
+                            "text input failed; tap a text field first"
+                        }
+                        err("$why$detail$note")
+                    }
                 }
 
                 "destroy" -> {
