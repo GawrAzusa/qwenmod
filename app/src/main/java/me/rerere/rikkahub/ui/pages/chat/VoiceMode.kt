@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.first
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRProviderSetting
+import me.rerere.asr.providers.AndroidOnDeviceASRController
 import me.rerere.asr.providers.DashScopeASRController
 import me.rerere.asr.providers.DeepSeekASRController
 import me.rerere.asr.providers.MiMoASRController
@@ -136,6 +137,7 @@ internal fun createVoiceAsr(
         context.getString(R.string.chat_page_voice_no_endpointing)
     }
     val delegate = when (provider) {
+        is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider, singleTurn = true)
         is ASRProviderSetting.OpenAIRealtime -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
             OpenAIRealtimeASRController(context, client, provider)

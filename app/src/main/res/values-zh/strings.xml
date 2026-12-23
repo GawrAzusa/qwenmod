@@ -2231,4 +2231,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_wake_share_title">正在与助手共享屏幕</string>
   <string name="assistant_wake_share_detail">发送消息时附上当前画面</string>
   <string name="assistant_wake_no_model">未选择聊天模型</string>
+  <string name="setting_asr_android_type">Pixel / Android 端侧识别</string>
+  <string name="setting_asr_android_language_desc">留空跟随系统语言，或输入 zh-CN、en-US 等语言标签。</string>
+  <string name="setting_asr_android_genai">优先使用 Gemini Nano / ML Kit GenAI</string>
+  <string name="setting_asr_android_genai_desc">在 Android 12 及以上版本先尝试高级模式，再尝试基础模式，最后使用系统语音服务。</string>
+  <string name="setting_asr_android_download">自动下载语音模型</string>
+  <string name="setting_asr_android_download_desc">允许 ML Kit 下载缺少的语音模型，可能消耗移动数据。</string>
+  <string name="setting_asr_android_offline">系统识别优先离线</string>
+  <string name="setting_asr_android_offline_desc">优先使用设备端识别器。系统默认语音服务仍可能联网。</string>
 </resources>

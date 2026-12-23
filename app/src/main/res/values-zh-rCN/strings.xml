@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="setting_asr_android_type">Pixel / Android 端侧识别</string>
+  <string name="setting_asr_android_language_desc">留空跟随系统语言，或输入 zh-CN、en-US 等语言标签。</string>
+  <string name="setting_asr_android_genai">优先使用 Gemini Nano / ML Kit GenAI</string>
+  <string name="setting_asr_android_genai_desc">在 Android 12 及以上版本先尝试高级模式，再尝试基础模式，最后使用系统语音服务。</string>
+  <string name="setting_asr_android_download">自动下载语音模型</string>
+  <string name="setting_asr_android_download_desc">允许 ML Kit 下载缺少的语音模型，可能消耗移动数据。</string>
+  <string name="setting_asr_android_offline">系统识别优先离线</string>
+  <string name="setting_asr_android_offline_desc">优先使用设备端识别器。系统默认语音服务仍可能联网。</string>
+</resources>

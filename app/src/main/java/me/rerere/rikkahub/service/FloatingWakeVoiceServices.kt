@@ -225,7 +225,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         driver = null
         conversationId = null
         scope?.cancel()
-        ui = GeminiAssistantUiState()
+        ui = GeminiAssistantUiState(ttsEnabled = FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) ?: false)
         val wake = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = wake
         setCaptureHidden(coordinator.state.value.capturingOverlayScreen || acting.value)

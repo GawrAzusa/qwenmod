@@ -29,6 +29,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.FloatingWakePrefs
 import me.rerere.rikkahub.service.VoiceTurnHandle
 import me.rerere.rikkahub.ui.pages.chat.createVoiceAsr
 import me.rerere.rikkahub.utils.extractQuotedContentAsText
@@ -67,6 +68,9 @@ class AssistantVoiceCoordinator internal constructor(
     private val autoPlay: () -> Boolean = { false },
     private val logAsrFailure: (String) -> Unit = { Log.w("AssistantVoice", it) },
     private val acquireMicrophoneHost: (suspend (onLost: () -> Unit) -> Closeable?)? = null,
+    private val initialTtsEnabled: () -> Boolean = autoPlay,
+    private val loadInitialTtsEnabled: (suspend () -> Boolean?)? = null,
+    private val onTtsEnabledChanged: (Boolean) -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -87,6 +91,15 @@ class AssistantVoiceCoordinator internal constructor(
         createCapture = { createAssistantCapture(context, settingsStore, client) },
         screenContextSupplier = screenContextSupplier,
         autoPlay = { settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration },
+        initialTtsEnabled = {
+            FloatingWakePrefs.voiceReplyEnabled(context.applicationContext)
+                ?: settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration
+        },
+        loadInitialTtsEnabled = {
+            if (FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) != null) null
+            else settingsStore.awaitLoaded().displaySetting.autoPlayTTSAfterGeneration
+        },
+        onTtsEnabledChanged = { enabled -> FloatingWakePrefs.setVoiceReplyEnabled(context.applicationContext, enabled) },
         checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
         send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts) },
         speak = { reply ->
@@ -114,11 +127,23 @@ class AssistantVoiceCoordinator internal constructor(
         noSpeechTimeoutMs = noSpeechTimeoutMs,
     )
 
-    private val speaker = MutableStateFlow(autoPlay())
+    private var speakerToggled = false
+    private val speaker = MutableStateFlow(initialTtsEnabled())
     val ttsEnabled = speaker.asStateFlow()
 
+    init {
+        if (loadInitialTtsEnabled != null) {
+            scope.launch {
+                val loaded = loadInitialTtsEnabled.invoke()
+                if (loaded != null && !speakerToggled) speaker.value = loaded
+            }
+        }
+    }
+
     fun setTtsEnabled(enabled: Boolean) {
+        speakerToggled = true
         speaker.value = enabled
+        onTtsEnabledChanged(enabled)
         if (!enabled && phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
     }
 

@@ -77,6 +77,51 @@ class AssistantVoiceCoordinatorTest {
         )
     }
 
+    private fun CoroutineScope.wake(
+        initial: () -> Boolean = { false },
+        load: (suspend () -> Boolean?)? = null,
+        save: (Boolean) -> Unit = {},
+    ) = AssistantVoiceCoordinator(
+        scope = this,
+        hasPermission = { true },
+        strings = { "resource:$it" },
+        createCapture = { error("Unexpected recording") },
+        screenContextSupplier = { null },
+        send = { null },
+        noSpeechTimeoutMs = 1_000,
+        initialTtsEnabled = initial,
+        loadInitialTtsEnabled = load,
+        onTtsEnabledChanged = save,
+    )
+
+    @Test fun voiceReplyChoiceSurvivesNewWakesInBothDirections() = runTest {
+        val changes = mutableListOf<Boolean>()
+        fun nextWake(default: Boolean) = wake(
+            initial = { changes.lastOrNull() ?: default },
+            save = { changes.add(it) },
+        )
+        nextWake(false).setTtsEnabled(true)
+        val second = nextWake(false)
+        assertTrue(second.ttsEnabled.value)
+        second.setTtsEnabled(false)
+        assertFalse(nextWake(true).ttsEnabled.value)
+        assertEquals(listOf(true, false), changes)
+    }
+
+    @Test fun lateAutoplayDefaultOnlyAppliesBeforeAnExplicitChoice() = runTest {
+        val loaded = CompletableDeferred<Boolean>()
+        val untouched = wake(load = { loaded.await() })
+        val toggled = wake(load = { loaded.await() })
+        runCurrent()
+        assertFalse(untouched.ttsEnabled.value)
+        toggled.setTtsEnabled(true)
+        toggled.setTtsEnabled(false)
+        loaded.complete(true)
+        runCurrent()
+        assertTrue(untouched.ttsEnabled.value)
+        assertFalse(toggled.ttsEnabled.value)
+    }
+
     @Test fun defaultKeyboardAndVoiceStaySilent() = runTest {
         for (typed in listOf(true, false)) {
             val r = Rig(backgroundScope)

@@ -21,7 +21,8 @@ import me.rerere.ui.components.OutlinedNumberInput
 import me.rerere.ui.components.SelectTextField
 
 val ASRProviderSetting.typeName: String
-    get() = when (this) {
+    @Composable get() = when (this) {
+        is ASRProviderSetting.AndroidOnDevice -> stringResource(R.string.setting_asr_android_type)
         is ASRProviderSetting.OpenAIRealtime -> "OpenAI Realtime"
         is ASRProviderSetting.DashScope -> "DashScope"
         is ASRProviderSetting.Volcengine -> "Volcengine"
@@ -63,6 +64,7 @@ fun ASRProviderConfigure(
 
         CardGroup {
             when (setting) {
+                is ASRProviderSetting.AndroidOnDevice -> androidOnDeviceASRItems(setting, onValueChange)
                 is ASRProviderSetting.OpenAIRealtime -> openAIRealtimeASRItems(setting, onValueChange)
                 is ASRProviderSetting.DashScope -> dashScopeASRItems(setting, onValueChange)
                 is ASRProviderSetting.Volcengine -> volcengineASRItems(setting, onValueChange)
@@ -72,6 +74,42 @@ fun ASRProviderConfigure(
             }
         }
     }
+}
+
+private fun CardGroupScope.androidOnDeviceASRItems(
+    setting: ASRProviderSetting.AndroidOnDevice,
+    onValueChange: (ASRProviderSetting) -> Unit
+) {
+    formItem(
+        headlineContent = { Text(stringResource(R.string.setting_asr_configure_language)) },
+        supportingContent = { Text(stringResource(R.string.setting_asr_android_language_desc)) },
+    ) {
+        OutlinedTextField(
+            value = setting.language,
+            onValueChange = { onValueChange(setting.copy(language = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("zh-CN") },
+            singleLine = true,
+        )
+    }
+    switchItem(
+        checked = setting.preferGenAi,
+        onCheckedChange = { onValueChange(setting.copy(preferGenAi = it)) },
+        headlineContent = { Text(stringResource(R.string.setting_asr_android_genai)) },
+        supportingContent = { Text(stringResource(R.string.setting_asr_android_genai_desc)) },
+    )
+    switchItem(
+        checked = setting.autoDownloadModel,
+        onCheckedChange = { onValueChange(setting.copy(autoDownloadModel = it)) },
+        headlineContent = { Text(stringResource(R.string.setting_asr_android_download)) },
+        supportingContent = { Text(stringResource(R.string.setting_asr_android_download_desc)) },
+    )
+    switchItem(
+        checked = setting.preferOfflineFallback,
+        onCheckedChange = { onValueChange(setting.copy(preferOfflineFallback = it)) },
+        headlineContent = { Text(stringResource(R.string.setting_asr_android_offline)) },
+        supportingContent = { Text(stringResource(R.string.setting_asr_android_offline_desc)) },
+    )
 }
 
 private fun CardGroupScope.openAIRealtimeASRItems(

@@ -11,7 +11,7 @@ sealed class ASRProviderSetting {
 
     // Describes our adapter, not every API offered by this vendor.
     val supportsServerVadVoiceMode: Boolean
-        get() = this is OpenAIRealtime || this is DashScope || this is Volcengine
+        get() = this is OpenAIRealtime || this is DashScope || this is Volcengine || this is AndroidOnDevice
 
     abstract fun copyProvider(
         id: Uuid = this.id,
@@ -197,6 +197,19 @@ sealed class ASRProviderSetting {
             copy(id = id, name = name)
     }
 
+    @Serializable
+    @SerialName("android_on_device")
+    data class AndroidOnDevice(
+        override val id: Uuid = Uuid.random(),
+        override val name: String = "Pixel / Android On-Device",
+        val language: String = "",
+        val preferGenAi: Boolean = true,
+        val autoDownloadModel: Boolean = true,
+        val preferOfflineFallback: Boolean = true,
+    ) : ASRProviderSetting() {
+        override fun copyProvider(id: Uuid, name: String) = copy(id = id, name = name)
+    }
+
     companion object {
         val Types by lazy {
             listOf(
@@ -206,6 +219,7 @@ sealed class ASRProviderSetting {
                 MiMo::class,
                 Step::class,
                 DeepSeek::class,
+                AndroidOnDevice::class,
             )
         }
     }

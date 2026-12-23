@@ -1,0 +1,345 @@
+package me.rerere.asr.providers
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import com.google.mlkit.genai.common.DownloadStatus
+import com.google.mlkit.genai.common.FeatureStatus
+import com.google.mlkit.genai.common.audio.AudioSource
+import com.google.mlkit.genai.speechrecognition.SpeechRecognition
+import com.google.mlkit.genai.speechrecognition.SpeechRecognizerOptions
+import com.google.mlkit.genai.speechrecognition.SpeechRecognizerResponse
+import com.google.mlkit.genai.speechrecognition.speechRecognizerOptions
+import com.google.mlkit.genai.speechrecognition.speechRecognizerRequest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.asr.ASRController
+import me.rerere.asr.ASRProviderSetting.AndroidOnDevice
+import me.rerere.asr.ASRState
+import me.rerere.asr.ASRStatus
+import me.rerere.asr.ASRVoiceTurn
+import me.rerere.asr.appendAmplitude
+import java.util.Locale
+
+internal fun recognitionLocale(language: String): Locale =
+    Locale.forLanguageTag(language.trim().replace('_', '-')).takeIf { it.language.isNotEmpty() }
+        ?: Locale.getDefault()
+
+internal enum class LocalEngine { Advanced, Basic, OnDevice, System }
+
+internal fun AndroidOnDevice.engines(sdk: Int) = buildList {
+    if (sdk >= Build.VERSION_CODES.S) {
+        if (preferGenAi) {
+            add(LocalEngine.Advanced)
+            add(LocalEngine.Basic)
+        }
+        if (preferOfflineFallback) add(LocalEngine.OnDevice)
+    }
+    add(LocalEngine.System)
+}
+
+class AndroidOnDeviceASRController internal constructor(
+    private val engines: List<LocalEngine>,
+    private val hasPermission: () -> Boolean,
+    private val recognize: suspend LocalCapture.(LocalEngine) -> Unit,
+    private val onFinished: () -> Unit = {},
+) : ASRController {
+    constructor(
+        context: Context,
+        provider: AndroidOnDevice,
+        singleTurn: Boolean = false,
+        onFinished: () -> Unit = {},
+    ) : this(
+        engines = provider.engines(Build.VERSION.SDK_INT),
+        hasPermission = { context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
+        recognize = { engine ->
+            val locale = recognitionLocale(provider.language)
+            when (engine) {
+                LocalEngine.Advanced, LocalEngine.Basic -> recognizeWithMlKit(
+                    engine, locale, provider.autoDownloadModel, singleTurn,
+                )
+                LocalEngine.OnDevice, LocalEngine.System -> recognizeWithAndroid(
+                    context.applicationContext, engine, locale, provider.preferOfflineFallback,
+                )
+            }
+        },
+        onFinished = onFinished,
+    )
+
+    private val scope = CoroutineScope(Dispatchers.Main.immediate)
+    private val mutableState = MutableStateFlow(ASRState(isAvailable = true))
+    override val state = mutableState.asStateFlow()
+    private var recording: Job? = null
+    private var capture: LocalCapture? = null
+
+    override fun start(onTranscriptChange: (String) -> Unit) {
+        // Both voice consumers inspect status immediately, even when called off the main thread.
+        val previous = state.value
+        if (!scope.isActive || previous.isRecording) return
+        val connecting = ASRState(status = ASRStatus.Connecting, isAvailable = true)
+        if (!mutableState.compareAndSet(previous, connecting)) return
+        recording = scope.launch {
+            val session = LocalCapture(mutableState, onTranscriptChange)
+            capture = session
+            try {
+                check(hasPermission()) { "Microphone permission is required" }
+                for (engine in engines) {
+                    try {
+                        session.recognize(engine)
+                        currentCoroutineContext().ensureActive()
+                        check(state.value.voiceTurn.isComplete || session.stopping && state.value.voiceTurn.itemId == null) {
+                            "Speech recognition ended without a final result"
+                        }
+                        break
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // Never reopen a microphone after speech, a stop request or a permission failure.
+                        if (e is SecurityException || session.stopping || state.value.voiceTurn.itemId != null ||
+                            engine == LocalEngine.System
+                        ) throw e
+                    }
+                }
+                mutableState.value = state.value.copy(status = ASRStatus.Idle)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                mutableState.value = state.value.copy(
+                    status = ASRStatus.Error,
+                    errorMessage = e.message ?: "Failed to initialize ASR session",
+                )
+            } finally {
+                capture = null
+                onFinished()
+            }
+        }
+    }
+
+    override fun pauseCapture() = finish(pause = true)
+    override fun stop() = finish(pause = false)
+
+    private fun finish(pause: Boolean) {
+        scope.launch {
+            val session = capture ?: return@launch
+            if (session.stopping) return@launch
+            if (!session.listening) {
+                session.requestStop()
+                recording?.cancelAndJoin()
+                mutableState.value = state.value.copy(status = ASRStatus.Idle)
+            } else {
+                // A paused voice consumer still requires Listening until the final text arrives.
+                if (!pause) mutableState.value = state.value.copy(status = ASRStatus.Stopping)
+                session.requestStop()
+            }
+        }
+    }
+
+    override fun dispose() {
+        scope.cancel()
+        mutableState.value = state.value.copy(status = ASRStatus.Idle, isAvailable = false)
+    }
+}
+
+/** A fresh capture per start. Android callbacks and ML Kit collection both run on Main. */
+internal class LocalCapture(
+    private val state: MutableStateFlow<ASRState>,
+    private val onTranscriptChange: (String) -> Unit,
+) {
+    private val stopRequested = CompletableDeferred<Unit>()
+    val stopping get() = stopRequested.isCompleted
+    var listening = false
+        private set
+    private var committed = ""
+    private var segment = 1
+    private val id get() = "local-$segment"
+
+    fun requestStop() { stopRequested.complete(Unit) }
+
+    suspend fun listen(stop: suspend () -> Unit, stream: suspend () -> Unit) = coroutineScope {
+        listening = true
+        state.value = state.value.copy(status = ASRStatus.Listening)
+        val stopper = launch {
+            stopRequested.await()
+            withTimeoutOrNull(14_000) {
+                stop()
+                awaitCancellation()
+            }
+            error("Timed out waiting for final ASR result")
+        }
+        try {
+            stream()
+        } finally {
+            listening = false
+            stopper.cancel()
+        }
+    }
+
+    fun level(value: Float) {
+        state.value = state.value.copy(amplitudes = state.value.amplitudes.appendAmplitude(value.coerceIn(0f, 1f)))
+    }
+
+    fun begin() {
+        val current = state.value.voiceTurn
+        val turn = if (current.isComplete) {
+            segment++
+            ASRVoiceTurn()
+        } else current
+        state.value = state.value.copy(voiceTurn = turn.started(id))
+    }
+
+    fun end() {
+        state.value = state.value.copy(voiceTurn = state.value.voiceTurn.stopped(id))
+    }
+
+    fun text(value: String, final: Boolean) {
+        val text = value.trim()
+        if (!final && text.isEmpty()) return
+        begin()
+        val transcript = listOf(committed, text).filter { it.isNotEmpty() }.joinToString(" ")
+        if (final) {
+            end()
+            committed = transcript
+        }
+        val turn = state.value.voiceTurn
+        state.value = state.value.copy(
+            transcript = transcript,
+            voiceTurn = if (final) turn.completed(id, text) else turn,
+        )
+        onTranscriptChange(transcript)
+    }
+}
+
+private suspend fun LocalCapture.recognizeWithMlKit(
+    engine: LocalEngine,
+    language: Locale,
+    autoDownload: Boolean,
+    singleTurn: Boolean,
+) {
+    val options = speechRecognizerOptions {
+        locale = language
+        preferredMode = if (engine == LocalEngine.Advanced) SpeechRecognizerOptions.Mode.MODE_ADVANCED
+        else SpeechRecognizerOptions.Mode.MODE_BASIC
+    }
+    SpeechRecognition.getClient(options).use { client ->
+        // Leave time for both modes and platform fallback within the voice startup deadline.
+        val ready = withTimeoutOrNull(if (singleTurn) 6_000L else 60_000L) {
+            modelReady(client.checkStatus(), autoDownload) { client.download() }
+        }
+        check(ready == true) { "Speech model unavailable" }
+        AudioSource.fromMic().use { mic ->
+            val request = speechRecognizerRequest { audioSource = mic }
+            listen(stop = { client.stopRecognition() }) {
+                collectResponses(client.startRecognition(request), singleTurn)
+            }
+        }
+    }
+}
+
+internal suspend fun modelReady(status: Int, autoDownload: Boolean, download: () -> Flow<DownloadStatus>): Boolean =
+    when (status) {
+        FeatureStatus.AVAILABLE -> true
+        FeatureStatus.DOWNLOADABLE -> autoDownload && download().firstOrNull {
+            it is DownloadStatus.DownloadCompleted || it is DownloadStatus.DownloadFailed
+        } is DownloadStatus.DownloadCompleted
+        else -> false
+    }
+
+internal suspend fun LocalCapture.collectResponses(responses: Flow<SpeechRecognizerResponse>, singleTurn: Boolean) {
+    // VoiceSessionController creates the next recorder; dictation can span multiple segments.
+    responses.firstOrNull { response ->
+        when (response) {
+            is SpeechRecognizerResponse.AudioLevelResponse -> level(response.audioLevel / 100f)
+            is SpeechRecognizerResponse.PartialTextResponse -> text(response.text, final = false)
+            is SpeechRecognizerResponse.FinalTextResponse -> {
+                text(response.text, final = true)
+                if (singleTurn) return@firstOrNull true
+            }
+            is SpeechRecognizerResponse.ErrorResponse -> throw response.e
+            is SpeechRecognizerResponse.CompletedResponse -> return@firstOrNull true
+        }
+        false
+    }
+}
+
+private suspend fun LocalCapture.recognizeWithAndroid(
+    context: Context,
+    engine: LocalEngine,
+    locale: Locale,
+    offline: Boolean,
+) {
+    val recognizer = if (engine == LocalEngine.OnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        check(SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) { "On-device speech recognition unavailable" }
+        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+    } else {
+        check(SpeechRecognizer.isRecognitionAvailable(context)) { "Android speech recognition unavailable" }
+        SpeechRecognizer.createSpeechRecognizer(context)
+    }
+    val result = CompletableDeferred<String>()
+    var ended = false
+    try {
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() { if (result.isActive) begin() }
+            override fun onRmsChanged(rmsdB: Float) { if (result.isActive) level(rmsdB / 10f) }
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (result.isActive) text(partialResults.bestText(), final = false)
+            }
+            override fun onEndOfSpeech() {
+                if (!result.isActive) return
+                ended = true
+                end()
+                requestStop()
+            }
+            override fun onResults(results: Bundle?) { result.complete(results.bestText()) }
+            override fun onError(error: Int) {
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> result.complete("")
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        result.completeExceptionally(SecurityException("Microphone permission is required"))
+                    else -> result.completeExceptionally(IllegalStateException("Android speech recognition error: $error"))
+                }
+            }
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.toLanguageTag())
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, offline)
+        recognizer.startListening(intent)
+        listen(stop = { if (!ended) recognizer.stopListening() }) {
+            text(result.await(), final = true)
+        }
+    } finally {
+        try {
+            if (result.isActive) {
+                result.cancel()
+                recognizer.cancel()
+            }
+        } finally {
+            recognizer.destroy()
+        }
+    }
+}
+
+private fun Bundle?.bestText() = this?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()

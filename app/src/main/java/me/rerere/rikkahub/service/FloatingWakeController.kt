@@ -51,12 +51,21 @@ private const val VOLUME_EVENT_SCRIPT =
 internal object FloatingWakePrefs {
     private const val PREFS = "floating_wake_prefs"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_VOICE_REPLY_ENABLED = "voice_reply_enabled"
     private const val KEY_USE_SYSTEM_ASSISTANT = "use_system_assistant"
     private const val KEY_CUSTOM_CONVERSATION = "custom_conversation_id"
     private const val KEY_AUTO_CONVERSATION_PREFIX = "auto_conversation_"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun voiceReplyEnabled(context: Context): Boolean? = prefs(context).let {
+        if (it.contains(KEY_VOICE_REPLY_ENABLED)) it.getBoolean(KEY_VOICE_REPLY_ENABLED, false) else null
+    }
+
+    fun setVoiceReplyEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICE_REPLY_ENABLED, enabled).apply()
+    }
 
     fun isEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ENABLED, true)

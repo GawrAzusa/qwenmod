@@ -2229,4 +2229,12 @@
   <string name="assistant_wake_share_title">Sharing your screen with the assistant</string>
   <string name="assistant_wake_share_detail">The current screen is attached when you send a message.</string>
   <string name="assistant_wake_no_model">No chat model selected</string>
+  <string name="setting_asr_android_type">Pixel / Android On-Device</string>
+  <string name="setting_asr_android_language_desc">Leave blank to use the system language, or enter a language tag such as zh-CN or en-US.</string>
+  <string name="setting_asr_android_genai">Prefer Gemini Nano / ML Kit GenAI</string>
+  <string name="setting_asr_android_genai_desc">On Android 12 or later, try advanced recognition, then basic recognition, before using Android speech services.</string>
+  <string name="setting_asr_android_download">Automatically download speech models</string>
+  <string name="setting_asr_android_download_desc">Allow ML Kit to download missing models. This may use mobile data.</string>
+  <string name="setting_asr_android_offline">Prefer offline system recognition</string>
+  <string name="setting_asr_android_offline_desc">Try the on-device recognizer first. The default speech service may still use the network.</string>
 </resources>
