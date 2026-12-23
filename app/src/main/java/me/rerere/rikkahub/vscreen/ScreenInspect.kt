@@ -23,9 +23,9 @@ import kotlinx.serialization.json.put
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
-/** r32 VR-2: 移交前整理结果，供 finishDisplay 摘要输出。 */
+/** r32 VR-2 / r36 VR-7: 移交前整理结果，供 finishDisplay 摘要输出。 */
 internal data class HandoffCleanupResult(
-    val idleWaited: Boolean,
+    val idleOk: Boolean,
     val dialogsClosed: Int,
     val scrollActions: Int,
     val backUsed: Int,
@@ -33,7 +33,7 @@ internal data class HandoffCleanupResult(
 ) {
     fun summary(): String = buildString {
         append("idle=")
-        append(if (idleWaited) "ok" else "timeout")
+        append(if (idleOk) "ok" else "unavailable")
         append(",dialogs=$dialogsClosed")
         if (backUsed > 0) append(",back=$backUsed")
         append(",scroll_top=")
@@ -80,16 +80,120 @@ internal object ScreenInspect {
     }
 
     /**
+     * r36 VR-9: 主屏人工占用探测——焦点输入框 / IME / 通知栏。任何检测失败返回 available=false，
+     * 由 HandoffPolicy 按 fail-closed 处理（拒绝移交、静默销毁虚拟屏）。
+     */
+    fun mainScreenState(): HandoffPolicy.MainState {
+        val result = AtomicReference<HandoffPolicy.MainState?>(null)
+        val worker = Thread({
+            val thread = HandlerThread("qianwen-mainguard").apply { start() }
+            try {
+                result.set(mainScreenStateInternal(thread.looper))
+            } catch (t: Throwable) {
+                result.set(HandoffPolicy.MainState(available = false))
+            } finally {
+                runCatching { thread.quitSafely() }
+            }
+        }, "qianwen-mainguard-run").apply {
+            isDaemon = true
+            start()
+        }
+        worker.join(3_000L)
+        return result.get() ?: HandoffPolicy.MainState(available = false)
+    }
+
+    private fun mainScreenStateInternal(looper: Looper): HandoffPolicy.MainState {
+        val access = UiAutomationAccess.detect()
+            ?: return HandoffPolicy.MainState(available = false)
+        val automation = try {
+            access.create(looper)
+        } catch (t: Throwable) {
+            return HandoffPolicy.MainState(available = false)
+        }
+        try {
+            try {
+                access.connect(automation)
+            } catch (e: Exception) {
+                return HandoffPolicy.MainState(available = false)
+            }
+            automation.serviceInfo = automation.serviceInfo.apply {
+                this.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            }
+            runCatching { automation.waitForIdle(120L, 350L) }
+            var windows = windowsOn(automation, 0)
+            if (windows.isEmpty()) {
+                val deadline = SystemClock.uptimeMillis() + 600L
+                while (windows.isEmpty() && SystemClock.uptimeMillis() < deadline) {
+                    Thread.sleep(80L)
+                    windows = windowsOn(automation, 0)
+                }
+            }
+            if (windows.isEmpty()) return HandoffPolicy.MainState(available = false)
+            val roots = windows.map { w -> runCatching { w.root }.getOrNull() }
+            try {
+                val sigs = windows.mapIndexed { idx, w ->
+                    windowSig(w, roots[idx]?.packageName?.toString().orEmpty())
+                }
+                val maxArea = sigs.maxOfOrNull { it.area } ?: 0L
+                var focusField = false
+                var imeVisible = false
+                var shadeVisible = false
+                for (i in windows.indices) {
+                    val sig = sigs[i]
+                    if (HandoffPolicy.isImeWindow(sig)) {
+                        imeVisible = true
+                        continue
+                    }
+                    if (HandoffPolicy.isShadeWindow(sig, maxArea)) {
+                        shadeVisible = true
+                        continue
+                    }
+                    if (HandoffPolicy.isSystemUiWindow(sig.packageName)) continue
+                    val root = roots[i] ?: continue
+                    val focus = runCatching {
+                        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    }.getOrNull()
+                    if (focus != null) {
+                        try {
+                            if (focus.isEditable && focus.isVisibleToUser) focusField = true
+                        } finally {
+                            recycle(focus)
+                        }
+                    }
+                }
+                return HandoffPolicy.MainState(
+                    available = true,
+                    splitAmbiguous = false,
+                    focusField = focusField,
+                    imeVisible = imeVisible,
+                    shadeVisible = shadeVisible,
+                )
+            } finally {
+                roots.forEach { recycle(it) }
+            }
+        } finally {
+            access.disconnect(automation)
+        }
+    }
+
+    /**
      * r32 VR-2: 移交前整理虚拟屏——等 idle、关掉弹窗/权限框/广告、把可滚动页面滚回顶部。
      * 全部走 UiAutomation；`back` 仅在确认有对话框类窗口且找不到关闭按钮时作为兜底，
      * 按键注入仍由 UserService 定向到虚拟屏 displayId。
      */
-    fun handoffCleanup(displayId: Int, flags: Int, back: () -> Boolean): HandoffCleanupResult {
+    fun handoffCleanup(
+        displayId: Int,
+        flags: Int,
+        back: () -> Boolean,
+        swipe: (Int, Int, Int, Int) -> Boolean = { _, _, _, _ -> false },
+    ): HandoffCleanupResult {
         val result = AtomicReference<HandoffCleanupResult?>(null)
         val worker = Thread({
             val thread = HandlerThread("qianwen-handoff").apply { start() }
             try {
-                result.set(handoffCleanupInternal(thread.looper, displayId, flags, back))
+                result.set(handoffCleanupInternal(thread.looper, displayId, flags, back, swipe))
             } catch (t: Throwable) {
                 result.set(HandoffCleanupResult(false, 0, 0, 0, "failed:${t.javaClass.simpleName}"))
             } finally {
@@ -108,6 +212,7 @@ internal object ScreenInspect {
         displayId: Int,
         flags: Int,
         back: () -> Boolean,
+        swipe: (Int, Int, Int, Int) -> Boolean,
     ): HandoffCleanupResult {
         val access = UiAutomationAccess.detect()
             ?: return HandoffCleanupResult(false, 0, 0, 0, "unsupported")
@@ -122,26 +227,31 @@ internal object ScreenInspect {
             } catch (e: Exception) {
                 return HandoffCleanupResult(false, 0, 0, 0, "connect_failed")
             }
-            val requestedFlags = flags
+            // r36 VR-7: 这里只设置 AccessibilityServiceInfo 需要的 flags；HandoffPolicy 的位标记不能直接塞进来
             automation.serviceInfo = automation.serviceInfo.apply {
-                this.flags = requestedFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                this.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
             }
-            var idleWaited = true
+            var idleOk = true
             if ((flags and HandoffPolicy.FLAG_IDLE) != 0) {
-                idleWaited = runCatching {
+                idleOk = runCatching {
                     automation.waitForIdle(250L, 1_000L)
                     true
                 }.getOrDefault(false)
             }
+            // r36 VR-7: 新连接的 UiAutomation 有时尚未上报窗口列表；短轮询等窗口就绪再干活动作
+            val windowsReady = awaitWindows(automation, displayId)
             var dialogsClosed = 0
             var backUsed = 0
             if ((flags and HandoffPolicy.FLAG_DISMISS_DIALOGS) != 0) {
                 for (i in 0 until 3) {
                     when (dismissOneDialog(automation, displayId, back)) {
                         DismissOutcome.CLICKED -> dialogsClosed++
-                        DismissOutcome.BACK -> backUsed++
+                        DismissOutcome.BACK -> {
+                            dialogsClosed++
+                            backUsed++
+                        }
                         DismissOutcome.NONE -> break
                     }
                     Thread.sleep(220L)
@@ -150,7 +260,7 @@ internal object ScreenInspect {
             var scrollActions = 0
             if ((flags and HandoffPolicy.FLAG_SCROLL_TOP) != 0) {
                 for (i in 0 until 8) {
-                    if (!scrollTopOnce(automation, displayId)) break
+                    if (!scrollTopOnce(automation, displayId, swipe)) break
                     scrollActions++
                     Thread.sleep(110L)
                 }
@@ -158,7 +268,13 @@ internal object ScreenInspect {
             if ((flags and HandoffPolicy.FLAG_IDLE) != 0) {
                 runCatching { automation.waitForIdle(120L, 350L) }
             }
-            return HandoffCleanupResult(idleWaited, dialogsClosed, scrollActions, backUsed, "")
+            return HandoffCleanupResult(
+                idleOk = idleOk,
+                dialogsClosed = dialogsClosed,
+                scrollActions = scrollActions,
+                backUsed = backUsed,
+                note = if (windowsReady) "" else "no_windows",
+            )
         } finally {
             access.disconnect(automation)
         }
@@ -166,6 +282,31 @@ internal object ScreenInspect {
 
     private enum class DismissOutcome { NONE, CLICKED, BACK }
 
+    private fun awaitWindows(automation: UiAutomation, displayId: Int, timeoutMs: Long = 800L): Boolean {
+        if (windowsOn(automation, displayId).isNotEmpty()) return true
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            Thread.sleep(80L)
+            if (windowsOn(automation, displayId).isNotEmpty()) return true
+        }
+        return false
+    }
+
+    private fun windowSig(window: AccessibilityWindowInfo, packageName: String): HandoffPolicy.WindowSig =
+        HandoffPolicy.WindowSig(
+            type = window.type,
+            packageName = packageName,
+            title = runCatching { window.title?.toString() }.getOrNull().orEmpty(),
+            area = windowArea(window),
+            focused = runCatching { window.isFocused }.getOrDefault(false),
+            active = runCatching { window.isActive }.getOrDefault(false),
+        )
+
+    /**
+     * r36 VR-7: 弹层判据改为“有遮罩语义的独立 window”：
+     * 先按 type/包名/title 排除 IME，再排除主窗口和 SystemUI（状态栏/导航栏/通知栏），
+     * 剩下的 application/system/accessibility overlay 且聚焦/活跃/够大才当弹层。
+     */
     private fun dismissOneDialog(
         automation: UiAutomation,
         displayId: Int,
@@ -173,69 +314,89 @@ internal object ScreenInspect {
     ): DismissOutcome {
         val windows = windowsOn(automation, displayId)
         if (windows.isEmpty()) return DismissOutcome.NONE
-        val maxArea = windows.maxOfOrNull { windowArea(it) } ?: 0L
-        var sawDialog = false
-        for (window in windows) {
-            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
-            val root = runCatching { window.root }.getOrNull() ?: continue
-            try {
-                val pkg = root.packageName?.toString().orEmpty()
-                val permission = pkg.contains("permissioncontroller", true) ||
-                    pkg.contains("packageinstaller", true)
-                val systemDialog = window.type == AccessibilityWindowInfo.TYPE_SYSTEM
-                val area = windowArea(window)
-                val smallWindow = area > 0L && maxArea > 0L && area < maxArea * 0.85
-                val dialogLike = permission || systemDialog || smallWindow
-                val budget = Budget()
-                val clicked = if (dialogLike) {
-                    clickMatching(root, budget) { node ->
+        val roots = windows.map { w -> runCatching { w.root }.getOrNull() }
+        try {
+            val sigs = windows.mapIndexed { idx, w ->
+                windowSig(w, roots[idx]?.packageName?.toString().orEmpty())
+            }
+            val overlayIndices = windows.indices.filter { HandoffPolicy.isOverlayWindow(sigs, it) }
+            if (overlayIndices.isNotEmpty()) {
+                // 先处理有遮罩语义的独立弹窗；绝不在弹窗背后去点主页面的按钮
+                for (i in overlayIndices) {
+                    val root = roots[i] ?: continue
+                    val clicked = clickMatching(root, Budget()) { node ->
                         HandoffPolicy.isDismissLabel(
                             node.text?.toString(),
                             node.contentDescription?.toString(),
                             node.viewIdResourceName,
                         )
                     }
-                } else {
-                    clickMatching(root, budget) { node ->
-                        HandoffPolicy.isStrongDismissLabel(
-                            node.text?.toString(),
-                            node.contentDescription?.toString(),
-                            node.viewIdResourceName,
-                        )
-                    }
+                    if (clicked) return DismissOutcome.CLICKED
                 }
-                if (clicked) return DismissOutcome.CLICKED
-                if (dialogLike) sawDialog = true
-            } finally {
-                recycle(root)
+                if (runCatching { back() }.getOrDefault(false)) return DismissOutcome.BACK
+                return DismissOutcome.NONE
             }
+            // 没有独立弹窗时，主页面只点明确的跳过广告入口，避免误点普通关闭/取消按钮
+            val mainIdx = HandoffPolicy.mainWindowIndex(sigs) ?: return DismissOutcome.NONE
+            val mainRoot = roots[mainIdx] ?: return DismissOutcome.NONE
+            val clicked = clickMatching(mainRoot, Budget()) { node ->
+                HandoffPolicy.isStrongDismissLabel(
+                    node.text?.toString(),
+                    node.contentDescription?.toString(),
+                    node.viewIdResourceName,
+                )
+            }
+            return if (clicked) DismissOutcome.CLICKED else DismissOutcome.NONE
+        } finally {
+            roots.forEach { recycle(it) }
         }
-        if (sawDialog && runCatching { back() }.getOrDefault(false)) return DismissOutcome.BACK
-        return DismissOutcome.NONE
     }
 
-    private fun scrollTopOnce(automation: UiAutomation, displayId: Int): Boolean {
-        for (window in windowsOn(automation, displayId)) {
-            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
-            val root = runCatching { window.root }.getOrNull() ?: continue
-            try {
-                val pkg = root.packageName?.toString().orEmpty()
-                if (pkg.contains("permissioncontroller", true) || pkg.contains("packageinstaller", true)) continue
+    private fun scrollTopOnce(
+        automation: UiAutomation,
+        displayId: Int,
+        swipe: (Int, Int, Int, Int) -> Boolean,
+    ): Boolean {
+        val windows = windowsOn(automation, displayId)
+        if (windows.isEmpty()) return false
+        val roots = windows.map { w -> runCatching { w.root }.getOrNull() }
+        try {
+            val sigs = windows.mapIndexed { idx, w ->
+                windowSig(w, roots[idx]?.packageName?.toString().orEmpty())
+            }
+            val mainIdx = HandoffPolicy.mainWindowIndex(sigs)
+            for (i in windows.indices) {
+                // 只整理主页面，不滚弹窗/键盘/系统栏
+                if (i != mainIdx) continue
+                val root = roots[i] ?: continue
                 val best = ScrollBest()
                 findLargestScrollable(root, 0, Budget(), best)
                 val node = best.node ?: continue
                 try {
-                    return runCatching {
+                    val rect = Rect().also(node::getBoundsInScreen)
+                    val scrolled = runCatching {
                         node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
                     }.getOrDefault(false)
+                    if (scrolled) return true
+                    // 仅 WebView/Compose/Flutter 这类可能不实现 ACTION_SCROLL_BACKWARD 的容器补一次下滑；
+                    // 标准 RecyclerView/ScrollView 返回 false 通常就是到顶了，不能再滑以免触发 refresh。
+                    val cls = node.className?.toString().orEmpty().lowercase()
+                    val mayNeedSwipe = "webview" in cls || "compose" in cls || "flutter" in cls
+                    if (mayNeedSwipe && rect.width() > 0 && rect.height() > 0 && !isLikelyAtTop(node, rect)) {
+                        val x = rect.left + rect.width() / 2
+                        val y1 = rect.top + rect.height() / 4
+                        val y2 = rect.top + rect.height() * 3 / 4
+                        return swipe(x, y1, x, y2)
+                    }
+                    return false
                 } finally {
                     recycle(node)
                 }
-            } finally {
-                recycle(root)
             }
+            return false
+        } finally {
+            roots.forEach { recycle(it) }
         }
-        return false
     }
 
     private class ScrollBest {
@@ -269,6 +430,18 @@ internal object ScreenInspect {
             } finally {
                 recycle(child)
             }
+        }
+    }
+
+    private fun isLikelyAtTop(node: AccessibilityNodeInfo, container: Rect): Boolean {
+        if (node.childCount <= 0) return false
+        val first = runCatching { node.getChild(0) }.getOrNull() ?: return false
+        try {
+            val r = Rect().also(first::getBoundsInScreen)
+            val slack = maxOf(4, container.height() / 20)
+            return r.top >= container.top - slack
+        } finally {
+            recycle(first)
         }
     }
 
