@@ -93,59 +93,136 @@ class TextInputPolicyTest {
     }
 
     @Test
-    fun `r34_1 focus self check distinguishes live stale and unknown without failing`() {
-        val stale = TextInputPolicy.FocusText(
-            password = false,
-            multiline = true,
-            text = "10chars",
-            focused = true,
-            liveFocus = false,
-        )
-        assertEquals(TextInputPolicy.FocusSelfCheck.STALE, TextInputPolicy.selfCheck(stale))
+    fun `r34_2 focus probe uses exact full text compare and is collision safe`() {
+        val sentinel = TextInputPolicy.FOCUS_PROBE_SENTINEL
+        assertEquals("_q", sentinel)
+
+        // 原文恰好以哨兵结尾：原文与原文含哨兵是两种严格不同的全文
+        val original = "abc_q"
+        val expected = TextInputPolicy.textWithSentinel(original, original.length, sentinel)
+        assertEquals("abc_q_q", expected)
         assertEquals(
-            TextInputPolicy.FocusSelfCheck.LIVE,
-            TextInputPolicy.selfCheck(stale.copy(liveFocus = true)),
-        )
-        assertEquals(
-            TextInputPolicy.FocusSelfCheck.UNKNOWN,
-            TextInputPolicy.selfCheck(stale.copy(liveFocus = null)),
+            TextInputPolicy.ProbeReadback.STALE,
+            TextInputPolicy.classifyProbeReadback(original, expected, original),
         )
         assertEquals(
-            TextInputPolicy.FocusSelfCheck.UNKNOWN,
-            TextInputPolicy.selfCheck(stale.copy(focused = false)),
+            TextInputPolicy.ProbeReadback.SENTINEL_LANDED,
+            TextInputPolicy.classifyProbeReadback(original, expected, "abc_q_q"),
+        )
+        // 删掉新增的哨兵后必须与原文严格相等，不能误删用户原本的 "_q"
+        assertEquals(original, expected!!.dropLast(sentinel.length))
+
+        // 半落地/异形变化不是 LIVE，也不拿长度差近似
+        assertEquals(
+            TextInputPolicy.ProbeReadback.UNEXPECTED,
+            TextInputPolicy.classifyProbeReadback(original, expected, "abc_q_"),
         )
         assertEquals(
-            TextInputPolicy.FocusSelfCheck.UNKNOWN,
-            TextInputPolicy.selfCheck(stale.copy(password = true)),
+            TextInputPolicy.ProbeReadback.UNREADABLE,
+            TextInputPolicy.classifyProbeReadback(original, expected, null),
         )
-        // 探针不可用本身不产生失败结果，注入仍按原流程继续
-        assertEquals("match", TextInputPolicy.verify("x", stale, stale.copy(text = "10charsx")).verify)
+
+        // 光标在中间时哨兵插在光标处
+        assertEquals("a_qb", TextInputPolicy.textWithSentinel("ab", 1, sentinel))
     }
 
     @Test
-    fun `r34_1 mismatch after app switch names stale focus instead of length rejection`() {
-        val stale = TextInputPolicy.FocusText(
+    fun `r34_2 focus probe only runs when text and cursor are safely readable`() {
+        val base = TextInputPolicy.FocusText(
+            password = false,
+            multiline = true,
+            text = "abc",
+            selectionStart = 3,
+            selectionEnd = 3,
+        )
+        assertTrue(TextInputPolicy.canProbeFocus(base))
+        assertFalse(TextInputPolicy.canProbeFocus(null))
+        assertFalse(TextInputPolicy.canProbeFocus(base.copy(password = true)))
+        assertFalse(TextInputPolicy.canProbeFocus(base.copy(truncated = true)))
+        assertFalse(TextInputPolicy.canProbeFocus(base.copy(selectionStart = -1, selectionEnd = -1)))
+        assertFalse(TextInputPolicy.canProbeFocus(base.copy(selectionStart = 1, selectionEnd = 2)))
+        assertFalse(TextInputPolicy.canProbeFocus(base.copy(selectionStart = 4, selectionEnd = 4)))
+        // 空字段光标 0 是可探的安全位置
+        assertTrue(
+            TextInputPolicy.canProbeFocus(
+                base.copy(text = "", selectionStart = 0, selectionEnd = 0)
+            )
+        )
+    }
+
+    @Test
+    fun `r34_2 retry no longer gated by before focused and follows truth table`() {
+        val before = TextInputPolicy.FocusText(
+            password = false,
+            multiline = true,
+            text = "10chars",
+            focused = false,
+            liveFocus = true,
+        )
+        val unchanged = before.copy(focused = true)
+        val partial = before.copy(text = "10chars511")
+
+        // 首次 mismatch 且字段一字未变：即使 before.focused=false 也允许重试
+        assertTrue(TextInputPolicy.shouldRefocusRetry("511 chars", before, unchanged))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", before, partial))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("", before, unchanged))
+        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", before, before.copy(password = true)))
+
+        // 重试 match -> refocus_retry, attempt=2
+        assertEquals(
+            "refocus_retry, attempt=2",
+            TextInputPolicy.retryNote(
+                before,
+                before.copy(text = "10chars511 chars"),
+                TextInputPolicy.ReadbackVerdict("match", applied = true),
+            ),
+        )
+        // 重试后仍一字未变 -> 幻影焦点 note
+        assertEquals(
+            "field_reports_focused_but_paste_not_landed",
+            TextInputPolicy.retryNote(
+                before,
+                unchanged,
+                TextInputPolicy.ReadbackVerdict(
+                    "mismatch", "field_reports_focused_but_paste_not_landed", applied = false
+                ),
+            ),
+        )
+        // 重试后变了但仍 mismatch -> 维持原 mismatch 路径，不带幻影 note
+        assertEquals(
+            null,
+            TextInputPolicy.retryNote(
+                before,
+                partial,
+                TextInputPolicy.ReadbackVerdict("mismatch", null, applied = false),
+            ),
+        )
+    }
+
+    @Test
+    fun `r34_2 partial landing never gets phantom focus note`() {
+        val before = TextInputPolicy.FocusText(
             password = false,
             multiline = true,
             text = "10chars",
             focused = true,
             liveFocus = false,
         )
-        val verdict = TextInputPolicy.verify("511 chars", stale, stale, TextInputPolicy.FocusSelfCheck.STALE)
-        assertEquals("mismatch", verdict.verify)
-        assertEquals(false, verdict.applied)
-        assertEquals("field_reports_focused_but_paste_not_landed", verdict.note)
+        val verdictUnchanged = TextInputPolicy.verify("511 chars", before, before)
+        assertEquals("mismatch", verdictUnchanged.verify)
+        assertEquals(false, verdictUnchanged.applied)
+        assertEquals("field_reports_focused_but_paste_not_landed", verdictUnchanged.note)
 
-        // 部分落地时 note 不冒充“完全没落地”，也不再允许重试
-        val partial = stale.copy(text = "10chars511")
-        assertEquals(null, TextInputPolicy.verify("511 chars", stale, partial).note)
-        assertTrue(TextInputPolicy.shouldRefocusRetry("511 chars", stale, stale))
-        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", stale, partial))
-        assertFalse(TextInputPolicy.shouldRefocusRetry("", stale, stale))
-        assertFalse(TextInputPolicy.shouldRefocusRetry("511 chars", stale.copy(focused = false), stale))
-        assertFalse(
-            TextInputPolicy.shouldRefocusRetry("511 chars", stale, stale.copy(password = true))
+        // 一字未变的 note 不依赖 focused 树标记（避免假聚焦布尔值把痕迹吞掉）
+        val unfocused = before.copy(focused = false)
+        assertEquals(
+            "field_reports_focused_but_paste_not_landed",
+            TextInputPolicy.verify("511 chars", unfocused, unfocused).note,
         )
+
+        // 部分落地：note 必须为空，不冒充“完全没落地”
+        val partial = before.copy(text = "10chars511")
+        assertEquals(null, TextInputPolicy.verify("511 chars", before, partial).note)
     }
 
     @Test

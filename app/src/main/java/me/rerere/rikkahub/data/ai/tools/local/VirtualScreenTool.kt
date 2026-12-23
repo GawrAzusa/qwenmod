@@ -29,6 +29,7 @@ internal fun virtualScreenTextReportDetail(report: VirtualScreenTextReport?): St
     parts += "policy=${report.policy}"
     parts += "readback=${report.verify}"
     parts += "applied=${report.applied?.toString() ?: "unknown"}"
+    parts += "focus_probe=${report.focusProbe}"
     parts += "injected_len=${report.injectedLength}"
     parts += "cr_normalized=${report.crNormalized}"
     if (report.crLiteralNormalized > 0) parts += "cr_literal_normalized=${report.crLiteralNormalized}"
@@ -286,6 +287,12 @@ internal fun buildVirtualScreenTool(
                             "mismatch" -> when (result.textReport.note) {
                                 "field_reports_focused_but_paste_not_landed" ->
                                     "Text NOT applied: the accessibility tree reports focused=true, but the paste did not land (stale input focus, often after switching apps). Tap the field to refocus and retry."
+                                "focus_probe_cleanup_failed" ->
+                                    "Text NOT sent: the focus probe landed but cleanup did not restore the original field text. Check the field content before retrying."
+                                "focus_probe_readback_unavailable" ->
+                                    "Text NOT sent: the focus probe could not read back the field, so the probe result is unknown. Retry after the field is visible."
+                                "focus_probe_unexpected_change" ->
+                                    "Text NOT sent: the focus probe changed the field in an unexpected way. Check the field content before retrying."
                                 else ->
                                     "Text NOT applied correctly (readback mismatch); the field may have swallowed newlines or rejected input."
                             }

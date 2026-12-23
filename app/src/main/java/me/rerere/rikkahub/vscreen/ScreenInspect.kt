@@ -438,6 +438,8 @@ internal object ScreenInspect {
         val raw = if (password) "" else node.text?.toString().orEmpty()
         val truncated = raw.length > MAX_FOCUS_TEXT
         val text = if (truncated) raw.take(MAX_FOCUS_TEXT) else raw
+        val selectionStart = runCatching { node.textSelectionStart }.getOrDefault(-1)
+        val selectionEnd = runCatching { node.textSelectionEnd }.getOrDefault(-1)
         val rect = Rect().also(node::getBoundsInScreen)
         return buildJsonObject {
             put("status", "ok")
@@ -461,6 +463,8 @@ internal object ScreenInspect {
             put("text", text)
             put("text_length", raw.length)
             put("truncated", truncated)
+            put("selection_start", selectionStart)
+            put("selection_end", selectionEnd)
             put("has_newline", raw.contains('\n'))
             put("has_tab", raw.contains('\t'))
         }
