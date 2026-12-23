@@ -172,12 +172,16 @@ data class VirtualScreenNode(
     val focused: Boolean,
     val enabled: Boolean,
     val password: Boolean,
+    /** r37.2 A11Y-4: 被同窗口上层视图/遮罩盖住；click 已置 false，tap_node 会拒绝 */
+    val covered: Boolean = false,
+    /** r37.2 A11Y-4: 有遮挡时的 DFS 绘制顺序（越大越靠上层） */
+    val z: Int? = null,
 ) {
     val cx: Int get() = (left + right) / 2
     val cy: Int get() = (top + bottom) / 2
     fun label(): String = text.ifBlank { desc }.ifBlank { resourceId.substringAfterLast('/') }.ifBlank { className }
     fun signature(): String =
-        "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled"
+        "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled|$covered"
 }
 
 data class VirtualScreenTree(
@@ -763,6 +767,12 @@ class VirtualScreenManager(private val context: Context) {
                 "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values." +
                     recreatedNote
                 )
+        if (node.covered) {
+            return@withLock false to (
+                "Node #$index is covered by an upper overlay/window (covered=true, not clickable). " +
+                    "Call inspect again and tap a visible node, or close the overlay first." + recreatedNote
+                )
+        }
         val ok = tapLocked(access.session, node.cx, node.cy)
         if (ok) {
             lastActionMark = ScreenActionMark(
@@ -947,6 +957,8 @@ class VirtualScreenManager(private val context: Context) {
                     focused = bool("focused"),
                     enabled = !n.containsKey("enabled") || bool("enabled"),
                     password = bool("password"),
+                    covered = bool("covered"),
+                    z = str("z").toIntOrNull(),
                 )
             }
         }

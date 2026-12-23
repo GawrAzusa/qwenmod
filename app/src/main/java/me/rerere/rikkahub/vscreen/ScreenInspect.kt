@@ -19,7 +19,11 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import me.rerere.rikkahub.phoneuse.PhoneBounds
+import me.rerere.rikkahub.phoneuse.PhoneCollectionInfo
+import me.rerere.rikkahub.phoneuse.PhonePaintNode
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
@@ -674,11 +678,13 @@ internal object ScreenInspect {
                 .filterNotNull()
                 .sortedWith(compareBy({ if (it.isFocused) 0 else 1 }, { if (it.isActive) 0 else 1 }))
             val budget = Budget()
+            val windowReads = windows.map { readWindow(it, budget) }
             val outWindows = buildJsonArray {
-                for (window in windows) {
-                    add(readWindow(window, budget))
-                }
+                windowReads.forEach { add(it.json) }
             }
+            val overlayWindows = windowReads.count { it.overlay }
+            val coveredNodes = windowReads.sumOf { it.covered }
+            val overlayReasons = windowReads.mapNotNull { it.overlayReason }.flatMap { it.split('+') }.distinct()
             val ok = buildJsonObject {
                 put("status", "ok")
                 put("display_id", displayId)
@@ -691,6 +697,13 @@ internal object ScreenInspect {
                 }
                 put("truncated", budget.truncated)
                 put("truncated_by", buildJsonArray { budget.truncatedBy.forEach { add(it) } })
+                // r37.2 A11Y-4: 顶层也给出遮挡摘要，调用方不用自己汇总窗口；始终输出布尔值便于观测
+                put("overlay", overlayWindows > 0)
+                put("covered_nodes", coveredNodes)
+                if (overlayWindows > 0) {
+                    put("overlay_windows", overlayWindows)
+                    put("overlay_reason", overlayReasons.joinToString("+"))
+                }
                 put("windows", outWindows)
             }
             return ok.toString()
@@ -699,29 +712,123 @@ internal object ScreenInspect {
         }
     }
 
-    private fun readWindow(window: AccessibilityWindowInfo, budget: Budget): JsonObject {
+    private data class WindowRead(
+        val json: JsonObject,
+        val overlay: Boolean,
+        val overlayReason: String?,
+        val covered: Int,
+    )
+
+    private fun readWindow(window: AccessibilityWindowInfo, budget: Budget): WindowRead {
         val root = runCatching { window.root }.getOrNull()
         val pkg = root?.packageName?.toString().orEmpty()
         val title = clip(window.title?.toString())
-        val nodes = mutableListOf<kotlinx.serialization.json.JsonElement>()
+        val nodes = mutableListOf<JsonObject>()
+        val paint = mutableListOf<PhonePaintNode>()
+        val spans = mutableListOf<ScreenNodeSpan>()
+        val enterToExit = HashMap<Int, Int>()
+        val seq = intArrayOf(0)
+        var sawTouchOutside = false
         if (root != null) {
             try {
                 val rootRect = Rect().also(root::getBoundsInScreen)
                 val referenceArea = (rootRect.width().toLong() * rootRect.height().toLong()).coerceAtLeast(1L)
-                collect(root, nodes, budget, depth = 0, inSecret = false, referenceAreaPx = referenceArea)
+                collect(
+                    root, nodes, budget, depth = 0, inSecret = false, referenceAreaPx = referenceArea,
+                    seq = seq, paint = paint, spans = spans, enterToExit = enterToExit,
+                    parentEnter = -1, onTouchOutside = { sawTouchOutside = true },
+                )
             } finally {
                 recycle(root)
             }
         }
-        return buildJsonObject {
+        // r37.2 A11Y-4: 同窗口视图级遮挡——B 站 9.2 结果是同一个 window id 内，
+        // 联想层 ViewGroup 在 DFS 中排在结果页之后且 bounds 覆盖底层按钮中心。
+        val resolvedPaint = paint.map { n ->
+            if (n.parentEnter >= 0) n.copy(parentExit = enterToExit[n.parentEnter] ?: -1) else n
+        }
+        val covered = ScreenOcclusionPolicy.coveredIndices(spans, resolvedPaint)
+        val reason = buildList {
+            if (sawTouchOutside) add("touch_outside")
+            if (covered.isNotEmpty()) add("view_overlap")
+        }.joinToString("+").takeIf { it.isNotEmpty() }
+        val overlay = reason != null
+        val annotated = nodes.map { obj ->
+            val i = obj["i"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            val isCovered = i != null && i in covered
+            val z = if (overlay && i != null) spans.firstOrNull { it.index == i }?.enter else null
+            annotateNode(obj, isCovered, z)
+        }
+        val json = buildJsonObject {
             put("id", window.id)
             put("type", window.type)
             put("active", window.isActive)
             put("focused", window.isFocused)
             put("package", pkg)
             put("title", title)
-            put("nodes", buildJsonArray { addAll(nodes) })
+            // r37.2 A11Y-4: 窗口级遮挡标注，单窗口浮层也能看出来
+            put("overlay", overlay)
+            if (overlay) {
+                put("overlay_reason", reason)
+                put("covered_count", covered.size)
+            }
+            put("nodes", buildJsonArray { addAll(annotated) })
         }
+        return WindowRead(json, overlay, reason, covered.size)
+    }
+
+    /**
+     * r37.2 A11Y-4: 给节点补遮挡标注。被盖住的节点保留结构与文字便于理解页面，
+     * 但去掉 click（置 false）并加 covered=true；有遮挡的窗口给所有元素加 z=DFS 绘制序号。
+     */
+    private fun annotateNode(obj: JsonObject, covered: Boolean, z: Int?): JsonObject {
+        if (!covered && z == null) return obj
+        return buildJsonObject {
+            var wroteCovered = false
+            obj.forEach { (k, v) ->
+                if (covered && k == "click") {
+                    put("click", JsonPrimitive(false))
+                    put("covered", JsonPrimitive(true))
+                    wroteCovered = true
+                } else {
+                    put(k, v)
+                }
+            }
+            if (covered && !wroteCovered) {
+                put("click", JsonPrimitive(false))
+                put("covered", JsonPrimitive(true))
+            }
+            if (z != null) put("z", JsonPrimitive(z))
+        }
+    }
+
+    /** r37.2 A11Y-6: 系统 CollectionInfo 缺失时，对可滚动容器按可见直接子节点 bounds 推断 */
+    private fun inferCollection(info: AccessibilityNodeInfo): Pair<Int, Int>? {
+        val bounds = ArrayList<PhoneBounds>()
+        val count = minOf(info.childCount, 40)
+        for (idx in 0 until count) {
+            val child = runCatching { info.getChild(idx) }.getOrNull() ?: continue
+            try {
+                if (!child.isVisibleToUser) continue
+                val r = Rect().also(child::getBoundsInScreen)
+                if (r.width() > 0 && r.height() > 0) {
+                    bounds += PhoneBounds(r.left, r.top, r.right, r.bottom)
+                }
+            } finally {
+                recycle(child)
+            }
+        }
+        return ScreenOcclusionPolicy.inferCollection(bounds)
+    }
+
+    private fun collectionOf(info: AccessibilityNodeInfo): PhoneCollectionInfo? {
+        info.collectionInfo?.let { c ->
+            if (c.rowCount > 0 || c.columnCount > 0) {
+                return PhoneCollectionInfo(c.rowCount, c.columnCount, c.isHierarchical)
+            }
+        }
+        if (!info.isScrollable) return null
+        return inferCollection(info)?.let { PhoneCollectionInfo(it.first, it.second, false) }
     }
 
     /**
@@ -731,11 +838,17 @@ internal object ScreenInspect {
      */
     private fun collect(
         info: AccessibilityNodeInfo,
-        out: MutableList<kotlinx.serialization.json.JsonElement>,
+        out: MutableList<JsonObject>,
         budget: Budget,
         depth: Int,
         inSecret: Boolean,
         referenceAreaPx: Long,
+        seq: IntArray,
+        paint: MutableList<PhonePaintNode>,
+        spans: MutableList<ScreenNodeSpan>,
+        enterToExit: MutableMap<Int, Int>,
+        parentEnter: Int,
+        onTouchOutside: () -> Unit,
     ): Boolean {
         if (budget.nodes >= MAX_NODES) {
             budget.cut("nodes")
@@ -745,6 +858,7 @@ internal object ScreenInspect {
             budget.cut("depth")
             return false
         }
+        val enter = seq[0]++
         val password = inSecret || info.isPassword
         // r33.1 VF-6: 原文长度与截断标志显式输出，避免把 inspect 的裁剪文本当成完整内容
         val rawText = if (password) "" else info.text?.toString().orEmpty()
@@ -764,12 +878,18 @@ internal object ScreenInspect {
         val checked = if (checkable) info.isChecked else null
         val focused = info.isFocused
         val enabled = info.isEnabled
+        val touch = visible && ScreenOcclusionPolicy.isTouchOutside(cls, resId)
+        if (touch) onTouchOutside()
         val meaningful = password || text.isNotEmpty() || desc.isNotEmpty() ||
             clickable || longClickable || editable || scrollable || checkable
         var selfSemantic = false
+        var emittedIndex = -1
         if (visible && meaningful && budget.charge(80L + text.length + desc.length + resId.length)) {
             val i = budget.nodes++
             selfSemantic = true
+            emittedIndex = i
+            val collection = collectionOf(info)
+            val itemInfo = info.collectionItemInfo
             out.add(buildJsonObject {
                 if (rawText.isNotEmpty()) put("text_len", rawText.length)
                 if (textTruncated) {
@@ -789,6 +909,20 @@ internal object ScreenInspect {
                 if (longClickable) put("long_click", true)
                 if (editable) put("editable", true)
                 if (scrollable) put("scroll", true)
+                // r37.2 A11Y-6: 虚拟屏树输出 items/cols 与 row/col，供网格定位
+                collection?.let { c ->
+                    if (c.itemCount > 0 || c.columnCount > 0) {
+                        put("items", c.itemCount)
+                        if (c.columnCount > 0) put("cols", c.columnCount)
+                    }
+                }
+                itemInfo?.let { item ->
+                    put("row", item.rowIndex)
+                    put("col", item.columnIndex)
+                    if (item.rowSpan > 1) put("row_span", item.rowSpan)
+                    if (item.columnSpan > 1) put("col_span", item.columnSpan)
+                    if (item.isHeading) put("heading", true)
+                }
                 if (checked != null) put("checked", checked)
                 if (focused) put("focused", true)
                 if (!enabled) put("enabled", false)
@@ -804,12 +938,39 @@ internal object ScreenInspect {
             }
             val child = runCatching { info.getChild(idx) }.getOrNull() ?: continue
             try {
-                if (collect(child, out, budget, depth + 1, password, referenceAreaPx)) {
+                if (collect(
+                        child, out, budget, depth + 1, password, referenceAreaPx,
+                        seq, paint, spans, enterToExit, enter, onTouchOutside,
+                    )
+                ) {
                     childSemantic = true
                 }
             } finally {
                 recycle(child)
             }
+        }
+        val exit = seq[0]++
+        enterToExit[enter] = exit
+        if (emittedIndex >= 0) {
+            spans += ScreenNodeSpan(
+                index = emittedIndex,
+                enter = enter,
+                exit = exit,
+                bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
+            )
+        }
+        // r37.2 A11Y-4: 所有可见且有表面语义的节点都参与同窗口遮挡判定（包括没有文字的容器）
+        if (visible && (info.childCount > 0 || clickable || longClickable || scrollable || checkable || editable || touch)) {
+            paint += PhonePaintNode(
+                windowIndex = 0,
+                enter = enter,
+                exit = exit,
+                bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
+                surface = true,
+                touchOutside = touch,
+                depth = depth,
+                parentEnter = parentEnter,
+            )
         }
         if (!selfSemantic && !childSemantic && visible && !meaningful &&
             budget.nodes < MAX_NODES && budget.output <= 28_000L &&

@@ -182,7 +182,7 @@ internal fun buildVirtualScreenTool(
                     val session = manager.session
                     text(
                         buildJsonObject {
-                            put("build", "r37.1")
+                            put("build", "r37.2")
                             put("last_finish_summary", manager.lastFinishSummary ?: "")
                             put("auto_destroy", manager.autoDestroyEnabled)
                             put("handoff_cleanup", manager.handoffCleanupEnabled)
@@ -248,6 +248,10 @@ internal fun buildVirtualScreenTool(
                             "screen_size=${tree.width}x${tree.height} pixels. " +
                             "Tree bounds and tap/swipe share these ${tree.width}x${tree.height} logical pixels (origin top-left); " +
                             "a 1000x1000 visual-grid point converts via x=round(gx*${tree.width}/1000), y=round(gy*${tree.height}/1000). " +
+                            "Nodes with covered=true are behind an upper overlay/window (single-window view-level overlays included): " +
+                            "their click is false and tap_node will refuse them; tap only uncovered nodes. " +
+                            "When overlay=true the tree also carries z=<DFS paint order> on nodes. " +
+                            "Collection containers expose items=<visible items> cols=<columns>; grid cells expose row/col. " +
                             "Nodes with opaque_container=true have no accessibility semantics (likely WebView/Flutter/custom view; no i) " +
                             "and recommend=screenshot: use the vision channel for that region. " +
                             "Password fields hide text. Inspect text is clipped for structure (see text_len/text_truncated); " +
