@@ -102,8 +102,12 @@ data class VirtualScreenTextReport(
     val injectedLength: Int,
     val newlinesFlattened: Int,
     val tabsFlattened: Int,
-    val crlfNormalized: Boolean,
+    /** r33.1 VF-5: 注入前被归一为 LF 的 CR 数量（含实际 \r 与字面量 "\\r"） */
+    val crNormalized: Int,
+    val crLiteralNormalized: Int,
     val verify: String,
+    /** r33.1 VF-7: true=确认落地，false=未落地/不匹配，null=无法判定 */
+    val applied: Boolean?,
     val beforeLength: Int?,
     val afterLength: Int?,
     val expectedPreview: String?,
@@ -1102,8 +1106,10 @@ class VirtualScreenManager(private val context: Context) {
             injectedLength = plan.sent.length,
             newlinesFlattened = plan.newlinesFlattened,
             tabsFlattened = plan.tabsFlattened,
-            crlfNormalized = plan.crlfNormalized,
+            crNormalized = plan.crNormalized,
+            crLiteralNormalized = plan.crLiteralNormalized,
             verify = verdict.verify,
+            applied = verdict.applied,
             beforeLength = before?.textLength,
             afterLength = after?.textLength,
             expectedPreview = if (mismatch) TextInputPolicy.preview(plan.sent) else null,
@@ -1136,7 +1142,7 @@ class VirtualScreenManager(private val context: Context) {
             if (!injected) {
                 val report = buildTextReport(
                     plan, before, null,
-                    TextInputPolicy.ReadbackVerdict("not_sent", "injection_failed"),
+                    TextInputPolicy.ReadbackVerdict("not_sent", "injection_failed", applied = false),
                 )
                 return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
             }
@@ -1149,7 +1155,13 @@ class VirtualScreenManager(private val context: Context) {
                 before?.toPolicyFocus(),
                 after?.toPolicyFocus(),
             )
-            val ok = verdict.verify != "mismatch"
+            // r33.1 VF-7: 读不到焦点输入框（focus_not_found / focus_lost_after_injection）说明按键没有落点，
+            // 不能报成功；其他 mismatch 也返回失败；密码框/截断仍按“已尝试但无法判定”返回。
+            val ok = when (verdict.verify) {
+                "mismatch", "not_sent" -> false
+                "unavailable" -> verdict.applied != false
+                else -> true
+            }
             val report = buildTextReport(plan, before, after, verdict)
             VirtualScreenInputResult(ok, access.recreatedDisplayId, report)
         } finally {

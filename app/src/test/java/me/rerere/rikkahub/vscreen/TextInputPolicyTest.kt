@@ -48,7 +48,17 @@ class TextInputPolicyTest {
         val plan = TextInputPolicy.plan("中文\r\n第二行", multiline = true)
         assertEquals("中文\n第二行", plan.sent)
         assertEquals("paste", plan.mode)
-        assertTrue(plan.crlfNormalized)
+        assertEquals(1, plan.crNormalized)
+        assertEquals(0, plan.crLiteralNormalized)
+    }
+
+    @Test
+    fun `literal backslash r sequences are normalized and counted`() {
+        val plan = TextInputPolicy.plan("""line1\r\nline2\rline3""", multiline = true)
+        assertEquals("line1\nline2\nline3", plan.sent)
+        assertEquals(2, plan.crNormalized)
+        assertEquals(2, plan.crLiteralNormalized)
+        assertEquals("multiline_clipboard", plan.policy)
     }
 
     @Test
@@ -64,8 +74,20 @@ class TextInputPolicyTest {
     @Test
     fun `readback handles password and unavailable focus`() {
         val pwd = TextInputPolicy.FocusText(password = true, multiline = false, text = "")
-        assertEquals("suppressed", TextInputPolicy.verify("secret", null, pwd).verify)
-        assertEquals("unavailable", TextInputPolicy.verify("text", null, null).verify)
+        val pwdVerdict = TextInputPolicy.verify("secret", null, pwd)
+        assertEquals("suppressed", pwdVerdict.verify)
+        assertEquals(null, pwdVerdict.applied)
+        val noFocus = TextInputPolicy.verify("text", null, null)
+        assertEquals("unavailable", noFocus.verify)
+        assertEquals("focus_not_found", noFocus.note)
+        assertEquals(false, noFocus.applied)
+        val lostFocus = TextInputPolicy.verify(
+            "text",
+            TextInputPolicy.FocusText(password = false, multiline = false, text = "old"),
+            null,
+        )
+        assertEquals("focus_lost_after_injection", lostFocus.note)
+        assertEquals(false, lostFocus.applied)
         assertFalse(TextInputPolicy.preview("a\n\tb").contains("\n"))
         assertTrue(TextInputPolicy.preview("a\n\tb").contains("\\n"))
     }

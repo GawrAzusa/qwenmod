@@ -19,21 +19,34 @@ internal object TextInputPolicy {
         val multiline: Boolean?,
         val newlinesFlattened: Int,
         val tabsFlattened: Int,
-        val crlfNormalized: Boolean,
+        /** r33.1 VF-5: 实际 CR 与字面量 "\r" 转义统一归一为 LF 的数量 */
+        val crNormalized: Int,
+        val crLiteralNormalized: Int,
     )
 
     data class ReadbackVerdict(
         val verify: String,
         val note: String? = null,
+        /** r33.1 VF-7: true=确认落地，false=未落地/不匹配，null=无法判定（密码框/截断） */
+        val applied: Boolean? = null,
     )
 
     /**
      * 真换行只给 textMultiLine 输入框；单行框把换行/制表符压成空格，避免回车被 IME 当成提交。
      * 含换行/制表符的多行内容必须走剪贴板粘贴，逐字符按键会吞 \t、把 \n 变成 ENTER。
+     * r33.1 VF-5: 实际 \r/\r\n 和调用方误传的字面量 "\\r"（可见的反斜杠+r）都在注入前归一为 \n。
      */
     fun plan(input: String, multiline: Boolean?): TextInjectionPlan {
-        val crlfNormalized = input.contains("\r\n") || input.contains('\r')
-        val normalized = input.replace("\r\n", "\n").replace('\r', '\n')
+        val actualCr = input.count { it == '\r' }
+        var normalized = input.replace("\r\n", "\n").replace('\r', '\n')
+        var literalCr = 0
+        val literalCrlf = Regex("""\\r\\n""")
+        literalCr += literalCrlf.findAll(normalized).count()
+        if (literalCr > 0) normalized = literalCrlf.replace(normalized, "\n")
+        val literalCrOnly = Regex("""\\r""")
+        val crOnlyCount = literalCrOnly.findAll(normalized).count()
+        literalCr += crOnlyCount
+        if (crOnlyCount > 0) normalized = literalCrOnly.replace(normalized, "\n")
         val newlines = normalized.count { it == '\n' }
         val tabs = normalized.count { it == '\t' }
         val hasShape = newlines > 0 || tabs > 0
@@ -57,29 +70,37 @@ internal object TextInputPolicy {
             multiline = multiline,
             newlinesFlattened = if (flattened) newlines else 0,
             tabsFlattened = if (flattened) tabs else 0,
-            crlfNormalized = crlfNormalized,
+            crNormalized = actualCr + literalCr,
+            crLiteralNormalized = literalCr,
         )
     }
 
     /**
      * 回读校验：字段原文可能带旧内容或光标在中间，因此要求“回读文本包含本次注入文本”且相对注入前有变化；
-     * 密码框不回读文本，直接标记 suppressed；读不到焦点节点标记 unavailable。
+     * 密码框不回读文本，直接标记 suppressed；读不到焦点节点标记 unavailable 且 applied=false（VF-7）。
      */
     fun verify(sent: String, before: FocusText?, after: FocusText?): ReadbackVerdict {
-        if (after == null) return ReadbackVerdict("unavailable", "focus_not_found")
-        if (after.password) return ReadbackVerdict("suppressed", "password_field")
+        if (after == null) {
+            val note = if (before != null) "focus_lost_after_injection" else "focus_not_found"
+            return ReadbackVerdict("unavailable", note, applied = false)
+        }
+        if (after.password) return ReadbackVerdict("suppressed", "password_field", applied = null)
         if (after.truncated && sent.length > after.text.length) {
-            return ReadbackVerdict("unavailable", "readback_truncated")
+            return ReadbackVerdict("unavailable", "readback_truncated", applied = null)
         }
         val beforeText = before?.takeIf { !it.password }?.text
         val changed = beforeText == null || after.text != beforeText
         if (sent.isEmpty()) {
-            return if (after.text == (beforeText ?: "")) ReadbackVerdict("match") else ReadbackVerdict("mismatch")
+            return if (after.text == (beforeText ?: "")) {
+                ReadbackVerdict("match", applied = true)
+            } else {
+                ReadbackVerdict("mismatch", applied = false)
+            }
         }
         return if (after.text.contains(sent) && changed) {
-            ReadbackVerdict("match")
+            ReadbackVerdict("match", applied = true)
         } else {
-            ReadbackVerdict("mismatch")
+            ReadbackVerdict("mismatch", applied = false)
         }
     }
 

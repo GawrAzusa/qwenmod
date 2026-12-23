@@ -530,7 +530,11 @@ internal object ScreenInspect {
             return
         }
         val password = inSecret || info.isPassword
-        val text = if (password) "" else clip(info.text?.toString())
+        // r33.1 VF-6: 原文长度与截断标志显式输出，避免把 inspect 的裁剪文本当成完整内容
+        val rawText = if (password) "" else info.text?.toString().orEmpty()
+        val flatText = rawText.replace('\n', ' ').trim()
+        val textTruncated = flatText.length > MAX_TEXT
+        val text = if (textTruncated) flatText.substring(0, MAX_TEXT) else flatText
         val desc = if (password) "" else clip(info.contentDescription?.toString())
         val resId = if (password) "" else info.viewIdResourceName.orEmpty()
         val cls = info.className?.toString().orEmpty()
@@ -549,6 +553,11 @@ internal object ScreenInspect {
         if (visible && meaningful && budget.charge(80L + text.length + desc.length + resId.length)) {
             val i = budget.nodes++
             out.add(buildJsonObject {
+                if (rawText.isNotEmpty()) put("text_len", rawText.length)
+                if (textTruncated) {
+                    put("text_truncated", true)
+                    budget.cut("text")
+                }
                 put("i", i)
                 put("class", shortClass(cls))
                 put("text", text)

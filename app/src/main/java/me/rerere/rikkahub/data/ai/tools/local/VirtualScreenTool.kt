@@ -28,10 +28,12 @@ internal fun virtualScreenTextReportDetail(report: VirtualScreenTextReport?): St
     parts += "multiline=${report.multiline?.toString() ?: "unknown"}"
     parts += "policy=${report.policy}"
     parts += "readback=${report.verify}"
+    parts += "applied=${report.applied?.toString() ?: "unknown"}"
     parts += "injected_len=${report.injectedLength}"
+    parts += "cr_normalized=${report.crNormalized}"
+    if (report.crLiteralNormalized > 0) parts += "cr_literal_normalized=${report.crLiteralNormalized}"
     if (report.newlinesFlattened > 0) parts += "newlines_flattened=${report.newlinesFlattened}"
     if (report.tabsFlattened > 0) parts += "tabs_flattened=${report.tabsFlattened}"
-    if (report.crlfNormalized) parts += "crlf_normalized=true"
     if (report.beforeLength != null || report.afterLength != null) {
         parts += "field_len=${report.beforeLength ?: "?"}->${report.afterLength ?: "?"}"
     }
@@ -85,10 +87,16 @@ internal fun buildVirtualScreenTool(
         text injection checks the focused editable field first: only inputType with
         TYPE_TEXT_FLAG_MULTI_LINE receives real newline/tab characters (via clipboard paste); a
         single-line field gets newlines/tabs flattened to spaces instead of pressing ENTER, avoiding
-        accidental IME submit. After injection it reads the focused field's raw text back and reports
-        mode/policy/readback (match|mismatch|suppressed|unavailable) with field length before→after;
-        readback mismatch returns an error with expected/actual escaped previews. Check that detail
-        when multiline content must preserve indentation or line breaks.
+        accidental IME submit. Before injection all CR forms (\r, \r\n, and literal "\\r" escapes) are
+        normalized to LF and reported as cr_normalized=N. After injection it reads the focused field's
+        raw text back and reports mode/policy/readback (match|mismatch|suppressed|unavailable),
+        applied=true|false|unknown, and field length before→after. If no focused editable field exists
+        (focus_not_found) or readback mismatches, the action returns an error with applied=false and
+        escaped expected/actual previews; it never claims text was sent when focus was missing.
+        Long-text acceptance must use this text action's readback, NOT inspect: inspect's node text is
+        clipped (~160 chars) for structure/model efficiency and now marks clipped nodes with
+        text_truncated=true plus text_len, and top-level truncated_by includes "text"; inspect is only
+        for structure/node targeting.
         Diagnostics: action=tasks dumps every task on every display (display/task/pkg/visible/top)
         without needing a session; status also carries last_finish_summary (task fates at last destroy).
         The local-tools settings page has an "auto-destroy at turn end" switch: when off, the screen
@@ -205,7 +213,9 @@ internal fun buildVirtualScreenTool(
                     text(
                         tree.raw + "\n\n(hint: use tap_node with index i from this tree; " +
                             "root_package=${tree.packageName.orEmpty()}, rotation=${tree.rotation}. " +
-                            "Password fields hide text. If the tree has no usable node, fall back to screenshot.)" +
+                            "Password fields hide text. Inspect text is clipped for structure (see text_len/text_truncated); " +
+                            "exact long-text verification must use the text action's readback, not inspect. " +
+                            "If the tree has no usable node, fall back to screenshot.)" +
                             virtualScreenRecreatedNote(tree.recreatedDisplayId)
                     )
                 }
@@ -260,12 +270,24 @@ internal fun buildVirtualScreenTool(
                         } else {
                             ""
                         }
-                        text("Text sent to the focused field.$detail$flattenNote$note")
+                        val lead = when {
+                            result.textReport?.applied == true -> "Text applied to the focused field."
+                            result.textReport?.verify == "suppressed" ->
+                                "Text sent to password field (readback suppressed)."
+                            else -> "Text injection attempted; readback unavailable."
+                        }
+                        text("$lead$detail$flattenNote$note")
                     } else {
-                        val why = if (result.textReport?.verify == "mismatch") {
-                            "Text injected but readback mismatched; the field may have swallowed newlines or rejected input."
-                        } else {
-                            "text input failed; tap a text field first"
+                        val why = when (result.textReport?.verify) {
+                            "mismatch" ->
+                                "Text NOT applied correctly (readback mismatch); the field may have swallowed newlines or rejected input."
+                            "unavailable" -> when (result.textReport.note) {
+                                "focus_not_found", "focus_lost_after_injection" ->
+                                    "Text NOT applied: no focused editable field detected."
+                                else -> "Text NOT applied; readback unavailable."
+                            }
+                            "not_sent" -> "Text NOT applied: injection failed."
+                            else -> "text input failed; tap a text field first"
                         }
                         err("$why$detail$note")
                     }
