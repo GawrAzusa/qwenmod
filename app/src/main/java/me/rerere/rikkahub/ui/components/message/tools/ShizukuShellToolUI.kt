@@ -1,0 +1,97 @@
+package me.rerere.rikkahub.ui.components.message.tools
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ComputerTerminal01
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.local.isNeverAllowedShellCommand
+import me.rerere.rikkahub.data.ai.tools.local.isReadOnlyShellCommand
+import me.rerere.rikkahub.data.ai.tools.local.parseShizukuShellRequest
+
+/**
+ * MOD r34 (VF-3): shizuku_shell 确认卡直接展示命令列表和只读/需确认标记，
+ * 批量命令共用一张卡，用户点一次即批准整批。
+ */
+object ShizukuShellToolUI : ToolUIRenderer {
+    private const val TITLE_MAX_CHARS = 40
+
+    override val toolName: String = "shizuku_shell"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val request = remember(context.arguments) { parseShizukuShellRequest(context.arguments) }
+        val commands = request.commands
+        if (commands.isEmpty()) return stringResource(R.string.tool_ui_shizuku_shell_default)
+        if (request.isBatch) {
+            val needsConfirm = commands.count { !isNeverAllowedShellCommand(it) && !isReadOnlyShellCommand(it) }
+            return stringResource(R.string.tool_ui_shizuku_shell_batch, commands.size, needsConfirm)
+        }
+        val preview = commands[0].replace("\n", " ").trim()
+            .let { if (it.length > TITLE_MAX_CHARS) it.take(TITLE_MAX_CHARS) + "…" else it }
+        return stringResource(R.string.tool_ui_shizuku_shell, preview)
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean {
+        val request = parseShizukuShellRequest(context.arguments)
+        return request.commands.isNotEmpty() || context.content != null
+    }
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val request = remember(context.arguments) { parseShizukuShellRequest(context.arguments) }
+        if (request.commands.isEmpty()) return
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            request.commands.forEach { command ->
+                val blocked = isNeverAllowedShellCommand(command)
+                val readOnly = !blocked && isReadOnlyShellCommand(command)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        text = when {
+                            blocked -> stringResource(R.string.tool_ui_shizuku_shell_blocked)
+                            readOnly -> stringResource(R.string.tool_ui_shizuku_shell_readonly)
+                            else -> stringResource(R.string.tool_ui_shizuku_shell_confirm)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            blocked || !readOnly -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                    Text(
+                        text = command,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,10 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -87,7 +91,9 @@ class ShizukuShellReadOnlyTest {
             "find . -e\\xec rm {} ;",
             "logcat \\-c",
             "ls *.png",
-            "cat ~/secret",
+            "cat ~root/secret",
+            "cat ~/../secret",
+            "grep '`' file",
             "echo \$HOME",
             "ls /sdcard/{a,b}",
         )
@@ -125,5 +131,203 @@ class ShizukuShellReadOnlyTest {
             "sh -c ls",
             "ls > /sdcard/a"
         )
+    }
+
+    @Test
+    fun `r34 compound pipes quotes and harmless redirects are read-only`() {
+        assertReadOnly(
+            "cat /proc/1/status; grep Name /proc/1/status; ps -A",
+            "ps -A | grep com.tencent.mm",
+            "dumpsys package com.tencent.mm | grep -E \"versionName|versionCode\"",
+            "cat \"/proc/1/cmdline\" | tr '\\0' ' '",
+            "ls -la /sdcard 2>/dev/null",
+            "cat /proc/version >/dev/null 2>&1",
+            "cat /proc/version && uptime",
+            "grep \"foo\" /sdcard/a.txt",
+            "grep \"print >\" /sdcard/a.txt",
+            "grep \"system\" /sdcard/a.txt",
+            "ps | grep foo | sort -rn | uniq -c",
+            "cmd package list packages",
+            "cmd package path com.example",
+            "cmd -l",
+            "sort -rn file",
+            "uniq -c",
+            "uniq file",
+            "diff file1 file2",
+            "readlink /system/bin/ls",
+            "sed -n -e 'p' file",
+            "cat ~/notes.txt",
+            "ls ~/Download",
+            "am get-current-user",
+            "am get-config",
+            "am get-standby-bucket com.example",
+            "am get-uid-state 1000",
+            "am get-runtime-permissions com.example",
+            "am stack list",
+            "am task list",
+            "service list",
+        )
+    }
+
+    @Test
+    fun `r34 mixed or unsafe compound commands still require approval`() {
+        assertNeedsApproval(
+            "cat a; rm b",
+            "cat a | sh",
+            "ps | grep foo > /sdcard/out",
+            "cat a 2>/sdcard/err",
+            "cat a >>/dev/null",
+            "cat a >/dev/null2",
+            "cat a 2>&2",
+            "cat a &",
+            "cat \$(echo /etc/passwd)",
+            "cat `id`",
+            "echo \$HOME",
+            "cat \"a\$HOME\"",
+            "cat \"/tmp/a\\ b\"",
+            "cat a; (id)",
+            "echo hi # comment",
+            "ps || rm /sdcard/a",
+            "ps || true",
+            "ls && touch /sdcard/x",
+            "cat <(ps)",
+            "cat >(ls)",
+            "echo hi &>/dev/null",
+            "ls | tee /sdcard/out",
+            "ps | grep foo | tee out",
+            "pm clear com.example",
+            "pm install app.apk",
+            "pm uninstall com.example",
+            "am start -n com.example/.MainActivity",
+            "am force-stop com.example",
+            "am stack move-task 1 2",
+            "input tap 100 200",
+            "input text hello",
+            "input keyevent 3",
+            "service call activity 1",
+            "service check activity",
+            "cmd package install app.apk",
+            "cmd activity start",
+        )
+    }
+
+    @Test
+    fun `r34 new filters reject output and write options`() {
+        assertReadOnly(
+            "sort file",
+            "uniq -f 1 file",
+            "uniq -f1 file",
+            "cut -d: -f1 /etc/passwd",
+            "tr a-z A-Z",
+            "comm a b",
+            "diff -u a b",
+            "md5sum /sdcard/a",
+            "strings /system/bin/ls",
+            "basename /sdcard/a.txt",
+        )
+        assertNeedsApproval(
+            "sort -o out file",
+            "sort -ro out file",
+            "sort --output=out file",
+            "sort -T /tmp file",
+            "sort --compress-program=sh file",
+            "uniq file1 file2",
+            "uniq -f 1 file1 file2",
+            "diff -o out a b",
+            "diff --output=out a b",
+        )
+    }
+
+    @Test
+    fun `r34 awk only accepts the safe isolated subset`() {
+        assertReadOnly(
+            "awk '{print \$1}' file",
+            "awk -F: '{print \$1}' file",
+            "awk -F : '{print \$1}' file",
+            "awk -v n=1 '\$1 == n {print \$2}' file",
+            "awk '\$1 == \"x\" {print \$2}' file",
+            "awk '\$1 == \"system\" {print \$2}' file",
+            "awk '\$1 == \"print > out\" {print \$2}' file",
+            "awk '\$1 == \"systemd\" {print \$2}' file",
+        )
+        assertNeedsApproval(
+            "awk '{system(\"id\")}'",
+            "awk 'BEGIN{print \"x\" > \"/sdcard/a\"}'",
+            "awk 'BEGIN{\"id\" | getline x; print x}'",
+            "awk -f script.awk file",
+            "awk -i inplace '{print}' file",
+            "awk 'BEGIN{close(\"x\")}'",
+            "awk '\$1 > 5 {print}' file",
+        )
+    }
+
+    @Test
+    fun `r34 sed only accepts simple read-only scripts`() {
+        assertReadOnly(
+            "sed -n '1,20p' /proc/version",
+            "sed -n '/foo/p' file",
+            "sed -n '/www/p' file",
+            "sed -n '/a/,/b/p' file",
+            "sed -n '2,5!d' file",
+            "sed -n 's/foo/bar/gp' file",
+            "sed -n 'y/abc/xyz/' file",
+            "sed -n '2p;4p' file",
+            "sed -E -n 's/(a|b)/x/p' file",
+        )
+        assertNeedsApproval(
+            "sed -i 's/a/b/' file",
+            "sed -n 'w /sdcard/out' file",
+            "sed -n '1p;w /sdcard/out' file",
+            "sed -n 's/a/b/e' file",
+            "sed -n 's/a/b/w out' file",
+            "sed -n 'r /etc/passwd' file",
+            "sed -n '/foo/e id' file",
+            "sed -n '1,2W out' file",
+            "sed -n 'q1' file; sed -n 'e id' file",
+            "sed -f script.sed file",
+        )
+    }
+
+    @Test
+    fun `r34 batch request parses command or commands exclusively`() {
+        val single = parseShizukuShellRequest(Json.parseToJsonElement("""{"command":"ps -A"}"""))
+        assertFalse(single.isBatch)
+        assertEquals(listOf("ps -A"), single.commands)
+        assertNull(single.error)
+
+        val batch = parseShizukuShellRequest(
+            Json.parseToJsonElement("""{"commands":["ps -A","ls /sdcard"],"timeout_ms":5000}""")
+        )
+        assertTrue(batch.isBatch)
+        assertEquals(listOf("ps -A", "ls /sdcard"), batch.commands)
+        assertNull(batch.error)
+
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"command":"ls","commands":["ls"]}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":[]}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":["ls",1]}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":["ls",""]}""")).error)
+        assertNotNull(parseShizukuShellRequest(Json.parseToJsonElement("""{"commands":["ls","ls","ls","ls","ls","ls","ls","ls","ls"]}""")).error)
+    }
+
+    @Test
+    fun `r34 batch approval is all-or-nothing and never bypasses the wipe guard`() {
+        val allReadOnly = parseShizukuShellRequest(
+            Json.parseToJsonElement("""{"commands":["ps -A | grep foo","dumpsys package x | grep version","sed -n '1p' /proc/version"]}""")
+        )
+        assertFalse(needsShizukuShellApproval(allReadOnly))
+
+        val mixed = parseShizukuShellRequest(
+            Json.parseToJsonElement("""{"commands":["ps -A","settings put global adb_enabled 0"]}""")
+        )
+        assertTrue(needsShizukuShellApproval(mixed))
+
+        val wipe = parseShizukuShellRequest(
+            Json.parseToJsonElement("""{"commands":["ls","mkfs.ext4 /dev/block/by-name/userdata"]}""")
+        )
+        assertTrue(isNeverAllowedShellCommand(wipe.commands[1]))
+        assertFalse(needsShizukuShellApproval(wipe))
+
+        assertTrue(needsShizukuShellApproval(parseShizukuShellRequest(Json.parseToJsonElement("""{}"""))))
     }
 }
