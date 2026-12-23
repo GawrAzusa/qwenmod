@@ -81,7 +81,7 @@ class AssistantVoiceCoordinator internal constructor(
         client: OkHttpClient,
         ttsManager: TTSManager,
         screenContextSupplier: suspend () -> AssistantScreenPayload? = { null },
-        noSpeechTimeoutMs: Long = 10_000,
+        noSpeechTimeoutMs: Long = 25_000L,
     ) : this(
         scope = scope,
         strings = context::getString,

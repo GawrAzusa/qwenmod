@@ -19,6 +19,7 @@ import com.google.mlkit.genai.speechrecognition.speechRecognizerOptions
 import com.google.mlkit.genai.speechrecognition.speechRecognizerRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -26,11 +27,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -75,12 +79,14 @@ class AndroidOnDeviceASRController internal constructor(
         hasPermission = { context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
         recognize = { engine ->
             val locale = recognitionLocale(provider.language)
+            val silenceDurationMs = provider.silenceDurationMs.coerceIn(400, 5_000).toLong()
             when (engine) {
                 LocalEngine.Advanced, LocalEngine.Basic -> recognizeWithMlKit(
-                    engine, locale, provider.autoDownloadModel, singleTurn,
+                    engine, locale, provider.autoDownloadModel, singleTurn, silenceDurationMs,
                 )
                 LocalEngine.OnDevice, LocalEngine.System -> recognizeWithAndroid(
                     context.applicationContext, engine, locale, provider.preferOfflineFallback,
+                    singleTurn, silenceDurationMs,
                 )
             }
         },
@@ -169,6 +175,9 @@ internal class LocalCapture(
     var listening = false
         private set
     private var committed = ""
+    private var committedTurn = ASRVoiceTurn()
+    val hasCommitted get() = committed.isNotEmpty()
+    val hasPartial get() = state.value.transcript != committed
     private var segment = 1
     private val id get() = "local-$segment"
 
@@ -210,21 +219,63 @@ internal class LocalCapture(
         state.value = state.value.copy(voiceTurn = state.value.voiceTurn.stopped(id))
     }
 
-    fun text(value: String, final: Boolean) {
+    fun text(value: String, final: Boolean, deferEndpoint: Boolean = false) {
         val text = value.trim()
-        if (!final && text.isEmpty()) return
+        if (text.isEmpty()) return
         begin()
-        val transcript = listOf(committed, text).filter { it.isNotEmpty() }.joinToString(" ")
-        if (final) {
-            end()
-            committed = transcript
-        }
+        val transcript = if (hasCommitted) "$committed $text" else text
         val turn = state.value.voiceTurn
-        state.value = state.value.copy(
-            transcript = transcript,
-            voiceTurn = if (final) turn.completed(id, text) else turn,
-        )
+        if (final) {
+            committed = transcript
+            committedTurn = if (deferEndpoint) turn else turn.stopped(id).completed(id, text)
+        }
+        state.value = state.value.copy(transcript = transcript, voiceTurn = if (final) committedTurn else turn)
         onTranscriptChange(transcript)
+    }
+
+    fun discardPartial() {
+        if (!hasPartial) return
+        state.value = state.value.copy(transcript = committed, voiceTurn = committedTurn)
+        onTranscriptChange(committed)
+    }
+
+    // A recognizer's final segment need not be the end of the user's turn. Keep the
+    // deadline outside individual listens, so re-arming never extends the pause.
+    suspend fun collectSegments(
+        singleTurn: Boolean,
+        silenceDurationMs: Long,
+        stream: suspend CoroutineScope.(report: (String, Boolean) -> Unit) -> Unit,
+    ) = coroutineScope {
+        val reader = launch {
+            var silence: Job? = null
+            stream report@{ value, final ->
+                if (value.isBlank()) return@report
+                silence?.cancel()
+                text(value, final, deferEndpoint = singleTurn)
+                if (singleTurn && final && !stopping) {
+                    silence = launch {
+                        delay(silenceDurationMs)
+                        requestStop()
+                    }
+                }
+            }
+            silence?.cancel()
+        }
+        val stopReader = launch {
+            stopRequested.await()
+            // Flush a committed voice turn; otherwise drain only an outstanding partial.
+            if (!hasPartial || singleTurn && hasCommitted) reader.cancel()
+        }
+        try {
+            reader.join()
+        } finally {
+            stopReader.cancel()
+        }
+        if (singleTurn && hasCommitted) {
+            discardPartial()
+            end()
+            state.value = state.value.copy(voiceTurn = state.value.voiceTurn.completed(id, committed))
+        }
     }
 }
 
@@ -233,6 +284,7 @@ private suspend fun LocalCapture.recognizeWithMlKit(
     language: Locale,
     autoDownload: Boolean,
     singleTurn: Boolean,
+    silenceDurationMs: Long,
 ) {
     val options = speechRecognizerOptions {
         locale = language
@@ -248,7 +300,7 @@ private suspend fun LocalCapture.recognizeWithMlKit(
         AudioSource.fromMic().use { mic ->
             val request = speechRecognizerRequest { audioSource = mic }
             listen(stop = { client.stopRecognition() }) {
-                collectResponses(client.startRecognition(request), singleTurn)
+                collectResponses(flow { emitAll(client.startRecognition(request)) }, singleTurn, silenceDurationMs)
             }
         }
     }
@@ -263,20 +315,68 @@ internal suspend fun modelReady(status: Int, autoDownload: Boolean, download: ()
         else -> false
     }
 
-internal suspend fun LocalCapture.collectResponses(responses: Flow<SpeechRecognizerResponse>, singleTurn: Boolean) {
-    // VoiceSessionController creates the next recorder; dictation can span multiple segments.
-    responses.firstOrNull { response ->
-        when (response) {
-            is SpeechRecognizerResponse.AudioLevelResponse -> level(response.audioLevel / 100f)
-            is SpeechRecognizerResponse.PartialTextResponse -> text(response.text, final = false)
-            is SpeechRecognizerResponse.FinalTextResponse -> {
-                text(response.text, final = true)
-                if (singleTurn) return@firstOrNull true
+internal suspend fun LocalCapture.collectResponses(
+    responses: Flow<SpeechRecognizerResponse>,
+    singleTurn: Boolean,
+    silenceDurationMs: Long = 1_800L,
+) = collectSegments(singleTurn, silenceDurationMs) { report ->
+    // A cold flow opens a new recognition session on each collection. Only fall
+    // back if the very first session returned immediately without any activity.
+    var listened = false
+    val warmup = launch(start = CoroutineStart.UNDISPATCHED) {
+        delay(300)
+        listened = true
+    }
+    try {
+        while (!stopping) {
+            responses.firstOrNull { response ->
+                when (response) {
+                    is SpeechRecognizerResponse.AudioLevelResponse -> level(response.audioLevel / 100f)
+                    is SpeechRecognizerResponse.PartialTextResponse -> report(response.text, false)
+                    is SpeechRecognizerResponse.FinalTextResponse -> {
+                        report(response.text, true)
+                        if (response.text.isNotBlank() && (stopping || singleTurn && silenceDurationMs == 0L)) {
+                            return@firstOrNull true
+                        }
+                    }
+                    is SpeechRecognizerResponse.ErrorResponse -> throw response.e
+                    is SpeechRecognizerResponse.CompletedResponse -> return@firstOrNull true
+                }
+                listened = true
+                false
             }
-            is SpeechRecognizerResponse.ErrorResponse -> throw response.e
-            is SpeechRecognizerResponse.CompletedResponse -> return@firstOrNull true
+            if (hasCommitted || stopping) break
+            check(listened) { "Speech recognition ended without a final result" }
+            discardPartial()
+            delay(100)
         }
-        false
+    } finally {
+        warmup.cancel()
+    }
+}
+
+// null denotes a busy recognizer; an empty string is a completed listen without a match.
+internal suspend fun LocalCapture.collectAndroidResults(
+    engine: LocalEngine,
+    singleTurn: Boolean,
+    silenceDurationMs: Long,
+    startListening: suspend (partial: (String) -> Unit) -> String?,
+) = collectSegments(singleTurn, silenceDurationMs) { report ->
+    var busyRetries = 0
+    while (!stopping) {
+        val result = startListening { report(it, false) }
+        if (result.isNullOrBlank()) {
+            discardPartial()
+            if (stopping || singleTurn && hasCommitted) break
+            busyRetries = if (result == null) busyRetries + 1 else 0
+            check(busyRetries <= 3) { "Android speech recognition error: ${SpeechRecognizer.ERROR_RECOGNIZER_BUSY}" }
+            delay(100)
+        } else {
+            busyRetries = 0
+            report(result, true)
+            // System recognizers may beep every time startListening is called.
+            if (singleTurn && engine == LocalEngine.System) break
+        }
     }
 }
 
@@ -285,6 +385,8 @@ private suspend fun LocalCapture.recognizeWithAndroid(
     engine: LocalEngine,
     locale: Locale,
     offline: Boolean,
+    singleTurn: Boolean,
+    silenceDurationMs: Long,
 ) {
     val recognizer = if (engine == LocalEngine.OnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         check(SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) { "On-device speech recognition unavailable" }
@@ -293,51 +395,59 @@ private suspend fun LocalCapture.recognizeWithAndroid(
         check(SpeechRecognizer.isRecognitionAvailable(context)) { "Android speech recognition unavailable" }
         SpeechRecognizer.createSpeechRecognizer(context)
     }
-    val result = CompletableDeferred<String>()
-    var ended = false
     try {
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-            override fun onBufferReceived(buffer: ByteArray?) = Unit
-            override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            override fun onBeginningOfSpeech() { if (result.isActive) begin() }
-            override fun onRmsChanged(rmsdB: Float) { if (result.isActive) level(rmsdB / 10f) }
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (result.isActive) text(partialResults.bestText(), final = false)
-            }
-            override fun onEndOfSpeech() {
-                if (!result.isActive) return
-                ended = true
-                end()
-                requestStop()
-            }
-            override fun onResults(results: Bundle?) { result.complete(results.bestText()) }
-            override fun onError(error: Int) {
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> result.complete("")
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                        result.completeExceptionally(SecurityException("Microphone permission is required"))
-                    else -> result.completeExceptionally(IllegalStateException("Android speech recognition error: $error"))
-                }
-            }
-        })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.toLanguageTag())
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, offline)
-        recognizer.startListening(intent)
-        listen(stop = { if (!ended) recognizer.stopListening() }) {
-            text(result.await(), final = true)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 25_000L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceDurationMs)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceDurationMs)
+        listen(stop = { if (hasPartial) recognizer.stopListening() }) {
+            collectAndroidResults(engine, singleTurn, silenceDurationMs) { partial ->
+                recognizer.listenOnce(intent, partial, ::level)
+            }
         }
     } finally {
-        try {
-            if (result.isActive) {
-                result.cancel()
-                recognizer.cancel()
+        recognizer.destroy()
+    }
+}
+
+private suspend fun SpeechRecognizer.listenOnce(
+    intent: Intent,
+    partial: (String) -> Unit,
+    level: (Float) -> Unit,
+): String? {
+    val result = CompletableDeferred<String?>()
+    setRecognitionListener(object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        override fun onBeginningOfSpeech() = Unit
+        override fun onEndOfSpeech() = Unit
+        override fun onRmsChanged(rmsdB: Float) { if (result.isActive) level(rmsdB / 10f) }
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (result.isActive) partial(partialResults.bestText())
+        }
+        override fun onResults(results: Bundle?) { result.complete(results.bestText()) }
+        override fun onError(error: Int) {
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> result.complete("")
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> result.complete(null)
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    result.completeExceptionally(SecurityException("Microphone permission is required"))
+                else -> result.completeExceptionally(IllegalStateException("Android speech recognition error: $error"))
             }
-        } finally {
-            recognizer.destroy()
+        }
+    })
+    try {
+        startListening(intent)
+        return result.await()
+    } finally {
+        if (result.isActive) {
+            result.cancel()
+            cancel()
         }
     }
 }

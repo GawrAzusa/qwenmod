@@ -206,6 +206,7 @@ sealed class ASRProviderSetting {
         val preferGenAi: Boolean = true,
         val autoDownloadModel: Boolean = true,
         val preferOfflineFallback: Boolean = true,
+        val silenceDurationMs: Int = 1800,
     ) : ASRProviderSetting() {
         override fun copyProvider(id: Uuid, name: String) = copy(id = id, name = name)
     }

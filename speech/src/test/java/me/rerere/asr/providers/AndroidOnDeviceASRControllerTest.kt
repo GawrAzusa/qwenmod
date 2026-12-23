@@ -7,9 +7,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -38,11 +41,13 @@ class AndroidOnDeviceASRControllerTest {
         assertEquals("Pixel / Android On-Device", defaults.name)
         assertNotEquals(defaults.id, AndroidOnDevice().id)
         assertEquals("", defaults.language)
+        assertEquals(1800, defaults.silenceDurationMs)
         assertTrue(defaults.preferGenAi && defaults.autoDownloadModel && defaults.preferOfflineFallback)
         assertTrue(defaults.supportsServerVadVoiceMode)
         assertTrue(AndroidOnDevice::class in ASRProviderSetting.Types)
         val provider = defaults.copy(
             language = "cmn-Hans-CN", preferGenAi = false, autoDownloadModel = false, preferOfflineFallback = false,
+            silenceDurationMs = 3_200,
         )
         val json = Json.encodeToString<ASRProviderSetting>(provider)
         assertFalse(json.contains("apiKey"))
@@ -79,7 +84,7 @@ class AndroidOnDeviceASRControllerTest {
     private fun controller(recognize: suspend LocalCapture.(LocalEngine) -> Unit) =
         AndroidOnDeviceASRController(AndroidOnDevice().engines(31), { true }, recognize)
 
-    @Test fun mlKitDictationAccumulatesButVoiceEndsAfterOneUtterance() = runTest {
+    @Test fun mlKitDictationReportsEachSegmentButVoiceCompletesWithBoth() = runTest {
         for (singleTurn in listOf(false, true)) {
             val updates = mutableListOf<String>()
             val asr = controller {
@@ -97,15 +102,293 @@ class AndroidOnDeviceASRControllerTest {
             asr.start { updates.add(it) }
             assertEquals(ASRStatus.Connecting, asr.state.value.status)
             runCurrent()
-            val expected = if (singleTurn) listOf("Hel", "Hello") else listOf("Hel", "Hello", "Hello wo", "Hello world")
+            val expected = listOf("Hel", "Hello", "Hello wo", "Hello world")
             assertEquals(expected, updates)
             assertEquals(expected.last(), asr.state.value.transcript)
             assertEquals(listOf(0.5f), asr.state.value.amplitudes)
             assertTrue(asr.state.value.voiceTurn.isComplete)
-            assertEquals(if (singleTurn) "Hello" else "world", asr.state.value.voiceTurn.finalText)
+            assertEquals(if (singleTurn) "Hello world" else "world", asr.state.value.voiceTurn.finalText)
             assertEquals(ASRStatus.Idle, asr.state.value.status)
             asr.dispose()
         }
+    }
+
+    @Test fun blankFinalAndAudioAloneDoNotStartOrEndSpeech() = runTest {
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    emit(SpeechRecognizerResponse.AudioLevelResponse(90))
+                    emit(SpeechRecognizerResponse.FinalTextResponse(" ", emptyList()))
+                    awaitCancellation()
+                }, singleTurn = true)
+            }
+        }
+        val updates = mutableListOf<String>()
+        asr.start { updates.add(it) }
+        runCurrent()
+        assertTrue(updates.isEmpty())
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertEquals(null, asr.state.value.voiceTurn.itemId)
+        asr.stop()
+        runCurrent()
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertFalse(asr.state.value.voiceTurn.isComplete)
+        asr.dispose()
+    }
+
+    @Test fun openStreamEndsOnlyAfterFullSilenceWindow() = runTest {
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                    delay(400)
+                    emit(SpeechRecognizerResponse.FinalTextResponse("", emptyList()))
+                    awaitCancellation()
+                }, singleTurn = true)
+            }
+        }
+        asr.start {}
+        advanceTimeBy(1_799)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertEquals("Hello", asr.state.value.transcript)
+        assertFalse(asr.state.value.voiceTurn.speechEnded)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+        assertTrue(asr.state.value.voiceTurn.isComplete)
+        asr.dispose()
+    }
+
+    @Test fun mlKitReopensAfterSilentCompletionButNotAfterStop() = runTest {
+        var starts = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectResponses(flow {
+                    when (++starts) {
+                        1 -> delay(300)
+                        2 -> emit(SpeechRecognizerResponse.AudioLevelResponse(50))
+                        3 -> emit(SpeechRecognizerResponse.FinalTextResponse(" ", emptyList()))
+                        else -> emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                    }
+                    emit(SpeechRecognizerResponse.CompletedResponse)
+                }, singleTurn = true)
+            }
+        }
+        asr.start {}
+        advanceTimeBy(599)
+        assertEquals(3, starts)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertEquals(null, asr.state.value.voiceTurn.itemId)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        starts = 1
+        asr.start {}
+        runCurrent()
+        asr.pauseCapture()
+        runCurrent()
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        advanceUntilIdle()
+        assertEquals(2, starts)
+        asr.dispose()
+    }
+
+    @Test fun immediateEmptyCompletionStillAllowsFallback() = runTest {
+        val tried = mutableListOf<LocalEngine>()
+        val asr = controller { engine ->
+            tried.add(engine)
+            listen(stop = {}) {
+                if (engine == LocalEngine.Advanced) {
+                    collectResponses(flowOf(SpeechRecognizerResponse.CompletedResponse), singleTurn = true)
+                } else {
+                    text("fallback", final = true)
+                }
+            }
+        }
+        asr.start {}
+        runCurrent()
+        assertEquals(listOf(LocalEngine.Advanced, LocalEngine.Basic), tried)
+        assertEquals("fallback", asr.state.value.voiceTurn.finalText)
+        asr.dispose()
+    }
+
+    @Test fun newPartialCancelsGraceUntilNextFinalOnBothEngines() = runTest {
+        for (engine in listOf(LocalEngine.Advanced, LocalEngine.OnDevice)) {
+            val updates = mutableListOf<String>()
+            var starts = 0
+            val asr = controller {
+                listen(stop = {}) {
+                    if (engine == LocalEngine.Advanced) {
+                        collectResponses(flow {
+                            emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                            delay(400)
+                            emit(SpeechRecognizerResponse.PartialTextResponse("wo"))
+                            delay(400)
+                            emit(SpeechRecognizerResponse.FinalTextResponse("world", emptyList()))
+                            awaitCancellation()
+                        }, singleTurn = true, silenceDurationMs = 600)
+                    } else {
+                        collectAndroidResults(engine, singleTurn = true, silenceDurationMs = 600) { partial ->
+                            when (++starts) {
+                                1 -> "Hello"
+                                2 -> {
+                                    delay(400)
+                                    partial("wo")
+                                    delay(400)
+                                    "world"
+                                }
+                                else -> awaitCancellation()
+                            }
+                        }
+                    }
+                }
+            }
+            asr.start { updates.add(it) }
+            advanceTimeBy(799)
+            assertEquals("Hello wo", asr.state.value.transcript)
+            assertFalse(asr.state.value.voiceTurn.speechEnded)
+            advanceTimeBy(600)
+            assertEquals(listOf("Hello", "Hello wo", "Hello world"), updates)
+            assertEquals(ASRStatus.Listening, asr.state.value.status)
+            assertFalse(asr.state.value.voiceTurn.speechEnded)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            assertEquals("Hello world", asr.state.value.voiceTurn.finalText)
+            asr.dispose()
+        }
+    }
+
+    @Test fun pauseAndStopFlushGraceImmediately() = runTest {
+        for (pause in listOf(true, false)) {
+            var released = false
+            val asr = controller {
+                listen(stop = {}) {
+                    collectResponses(flow {
+                        try {
+                            emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                            awaitCancellation()
+                        } finally {
+                            released = true
+                        }
+                    }, singleTurn = true)
+                }
+            }
+            asr.start {}
+            runCurrent()
+            assertFalse(asr.state.value.voiceTurn.speechEnded)
+            if (pause) asr.pauseCapture() else asr.stop()
+            runCurrent()
+            assertTrue(released)
+            assertTrue(asr.state.value.voiceTurn.isComplete)
+            assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            asr.dispose()
+        }
+    }
+
+    @Test fun androidRetriesEmptyResultsButOnlyOnDeviceRearmsAfterSpeech() = runTest {
+        for (engine in listOf(LocalEngine.OnDevice, LocalEngine.System)) {
+            var starts = 0
+            val asr = controller {
+                listen(stop = {}) {
+                    collectAndroidResults(engine, singleTurn = true, silenceDurationMs = 1_800) { partial ->
+                        when (++starts) {
+                            1 -> ""
+                            2 -> {
+                                partial("noise")
+                                " "
+                            }
+                            3 -> null // temporarily busy
+                            4 -> "Hello"
+                            else -> ""
+                        }
+                    }
+                }
+            }
+            asr.start {}
+            advanceTimeBy(299)
+            assertEquals(ASRStatus.Listening, asr.state.value.status)
+            assertEquals("", asr.state.value.transcript)
+            assertEquals(null, asr.state.value.voiceTurn.itemId)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(if (engine == LocalEngine.OnDevice) 5 else 4, starts)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+            asr.dispose()
+        }
+    }
+
+    @Test fun androidStopCancelsSilentListenWithoutWaitingForFinal() = runTest {
+        var cancelled = false
+        val asr = controller {
+            listen(stop = {}) {
+                collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        cancelled = true
+                    }
+                }
+            }
+        }
+        asr.start {}
+        runCurrent()
+        asr.stop()
+        runCurrent()
+        assertTrue(cancelled)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertEquals(null, asr.state.value.voiceTurn.itemId)
+        asr.dispose()
+    }
+
+    @Test fun androidDictationDiscardsUnmatchedPartialAndContinues() = runTest {
+        var starts = 0
+        val asr = controller {
+            listen(stop = {}) {
+                collectAndroidResults(LocalEngine.System, singleTurn = false, silenceDurationMs = 1_800) { partial ->
+                    when (++starts) {
+                        1 -> "Hello"
+                        2 -> {
+                            partial("noise")
+                            ""
+                        }
+                        else -> awaitCancellation()
+                    }
+                }
+            }
+        }
+        asr.start {}
+        advanceTimeBy(101)
+        assertEquals(3, starts)
+        assertEquals(ASRStatus.Listening, asr.state.value.status)
+        assertEquals("Hello", asr.state.value.transcript)
+        asr.stop()
+        runCurrent()
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+        asr.dispose()
+    }
+
+    @Test fun persistentBusyStopsAfterThreeRetries() = runTest {
+        var starts = 0
+        val asr = AndroidOnDeviceASRController(listOf(LocalEngine.System), { true }, {
+            listen(stop = {}) {
+                collectAndroidResults(LocalEngine.System, singleTurn = true, silenceDurationMs = 1_800) {
+                    starts++
+                    null
+                }
+            }
+        })
+        asr.start {}
+        advanceTimeBy(301)
+        assertEquals(4, starts)
+        assertEquals(ASRStatus.Error, asr.state.value.status)
+        assertEquals("Android speech recognition error: 8", asr.state.value.errorMessage)
+        asr.dispose()
     }
 
     @Test fun fallbackOnlyBeforeSpeechAndPauseWaitsForFinal() = runTest {

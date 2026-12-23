@@ -92,6 +92,21 @@ private fun CardGroupScope.androidOnDeviceASRItems(
             singleLine = true,
         )
     }
+    formItem(
+        headlineContent = { Text(stringResource(R.string.setting_asr_configure_silence_duration)) },
+        supportingContent = { Text(stringResource(R.string.setting_asr_configure_silence_duration_desc)) },
+    ) {
+        OutlinedNumberInput(
+            value = setting.silenceDurationMs,
+            onValueChange = { value ->
+                if (value in 400..5000) {
+                    onValueChange(setting.copy(silenceDurationMs = value))
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = stringResource(R.string.setting_asr_configure_silence_duration),
+        )
+    }
     switchItem(
         checked = setting.preferGenAi,
         onCheckedChange = { onValueChange(setting.copy(preferGenAi = it)) },
