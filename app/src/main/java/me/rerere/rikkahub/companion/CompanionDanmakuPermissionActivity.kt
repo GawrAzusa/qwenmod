@@ -42,7 +42,7 @@ class CompanionDanmakuPermissionActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.getStringExtra(AssistantShareConsent.REQUEST_ID)?.let {
-            AssistantShareConsent.reject(it, "请先完成当前的屏幕录制授权")
+            AssistantShareConsent.reject(it, R.string.assistant_wake_share_pending)
         }
     }
 
@@ -56,7 +56,7 @@ class CompanionDanmakuPermissionActivity : ComponentActivity() {
                 try {
                     captureLauncher.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
                 } catch (_: Exception) {
-                    AssistantShareConsent.reject(request, "无法打开系统屏幕录制授权")
+                    AssistantShareConsent.reject(request, R.string.assistant_wake_share_prompt_failed)
                     finish()
                 }
             }

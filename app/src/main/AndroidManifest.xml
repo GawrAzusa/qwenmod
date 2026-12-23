@@ -148,6 +148,14 @@
       android:name=".service.ChatGenerationForegroundService"
       android:exported="false"
       android:foregroundServiceType="dataSync" />
+    <activity
+      android:name=".ui.floating.FloatingDictationActivity"
+      android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density"
+      android:excludeFromRecents="true"
+      android:exported="false"
+      android:launchMode="singleInstance"
+      android:taskAffinity="me.rerere.rikkahub.floating.dictation"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     <!-- MOD r16: AI 陪看弹幕——透明授权页 + 系统内录前台服务 -->
     <activity
       android:name=".companion.CompanionDanmakuPermissionActivity"

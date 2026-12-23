@@ -18,6 +18,7 @@ import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import me.rerere.rikkahub.service.AssistantOverlayCoordinator
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatNotificationManager
@@ -61,7 +62,7 @@ val appModule = module {
         )
     }
 
-    factory { AssistantScreenContextManager(phoneUseManager = get(), filesManager = get()) }
+    factory { AssistantScreenContextManager(context = get(), phoneUseManager = get(), filesManager = get()) }
     factory { AssistantScreenShareController(context = get(), filesManager = get()) }
     single<GeminiAssistantSessionDriver.Factory> {
         val chat by lazy { get<ChatService>() }
@@ -73,8 +74,9 @@ val appModule = module {
                 frameTimeoutMessage = get<Context>().getString(R.string.assistant_wake_frame_timeout),
                 screenManager = get(),
                 shareController = get(),
-                conversation = chat.assistantConversation(id),
-                toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved) },
+                strings = get<Context>()::getString,
+                conversation = chat.assistantConversation(id, get<Context>().getString(R.string.floating_chat_status_failed)),
+                toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved, fromVoiceOverlay = true) },
                 createVoice = { supplier ->
                     AssistantVoiceCoordinator(
                         context = get(), scope = scope, conversationId = id, chatService = chat,
@@ -123,9 +125,13 @@ val appModule = module {
         )
     }
 
+    single { AssistantOverlayCoordinator() }
+
     // ChatService 只在后台才用到，延迟创建
     single {
         ChatFloatingTracker(
+            application = get(),
+            overlayCoordinator = get(),
             appScope = get(),
             lazyChatService = lazy { get() },
             settingsStore = get(),
@@ -138,6 +144,7 @@ val appModule = module {
             context = get(),
             appScope = get(),
             tracker = get(),
+            coordinator = get(),
             phoneUseManager = get(),
             lazyChatService = lazy { get() },
         )

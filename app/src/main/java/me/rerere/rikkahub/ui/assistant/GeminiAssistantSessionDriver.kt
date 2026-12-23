@@ -6,12 +6,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -30,6 +32,7 @@ import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenTurnResult
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
+import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.isVoiceTurnInput
 import kotlin.uuid.Uuid
@@ -69,6 +72,7 @@ internal class WakeSessionDriver(
     screen: StateFlow<AssistantScreenSnapshot>,
     private val hideOverlay: HideAssistantOverlay,
     frameTimeoutMessage: String,
+    private val strings: (Int) -> String,
     private val screenManager: AssistantScreenContextManager,
     private val shareController: AssistantScreenShareController,
     conversation: Flow<GeminiAssistantUiState>,
@@ -92,7 +96,7 @@ internal class WakeSessionDriver(
 
     private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantScreenPayload? {
         // A failed retake keeps the previous preview, but does not authorize sending it.
-        while (screenManager.status.first { it != ScreenCaptureStatus.CAPTURING } in captureFailures) {
+        while (screenManager.status.first { it != ScreenCaptureStatus.CAPTURING }.failed) {
             when (awaitScreenChoice()) {
                 ScreenChoice.RETRY -> screenManager.retake(hideOverlay)
                 ScreenChoice.EXISTING -> screenManager.confirmExistingAttachment()
@@ -131,21 +135,26 @@ internal class WakeSessionDriver(
         }
     }
 
+    // The UI StateFlow starts with an idle placeholder while the repository runs on Default.
+    // Gate auto-start on the first real snapshot, not that placeholder or a second subscription.
+    private val liveChat = conversation.stateIn(scope, SharingStarted.Eagerly, null)
+    private var autoListen: Job? = null
+
     private val chatState = combine(
-        combine(conversation, voice.submittedTurnId) { chat, turnId ->
+        combine(liveChat.filterNotNull(), voice.submittedTurnId) { chat, turnId ->
             if (turnId == null || chat.userMessageId == turnId) chat
             else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), pendingTools = emptyList(), error = null)
         },
         screenManager.attachedScreen,
         screenManager.status,
         shareController.isSharing,
-        shareController.errorMessage,
+        shareController.errorResource,
     ) { chat, attachment, status, sharing, shareError ->
         chat.copy(
             attachedScreen = attachment,
             captureStatus = status,
             isSharing = sharing,
-            error = shareError ?: chat.error,
+            error = shareError?.let(strings) ?: chat.error,
         )
     }
 
@@ -156,6 +165,10 @@ internal class WakeSessionDriver(
         voice.errorMessage,
         microphoneRequired,
     ) { chat, voicePhase, transcript, error, permission ->
+        // Only a failure from this reply can defer to its localized ChatError. An earlier chat
+        // must not mask a new admission, screen, recognition or playback error.
+        val failedReply = voice.failedReplyTurnId
+        val preferChatError = failedReply != null && chat.userMessageId == failedReply
         chat.copy(
             phase = when {
                 voicePhase == AssistantVoicePhase.ERROR -> AssistantPhase.IDLE
@@ -169,7 +182,7 @@ internal class WakeSessionDriver(
             voicePhase = voicePhase,
             microphoneRequired = permission,
             transcript = transcript.ifBlank { chat.transcript },
-            error = error ?: chat.error,
+            error = if (preferChatError) chat.error ?: error else error ?: chat.error,
         )
     }
 
@@ -186,10 +199,19 @@ internal class WakeSessionDriver(
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
-        listen()
+        if (state.value.generating) return
+        autoListen?.cancel()
+        autoListen = scope.launch {
+            if (!liveChat.filterNotNull().first().generating && !state.value.generating) startOrFinishListening()
+        }
     }
 
     override fun listen() {
+        autoListen?.cancel()
+        startOrFinishListening()
+    }
+
+    private fun startOrFinishListening() {
         microphoneRequired.value = !voice.microphoneGranted()
         if (microphoneRequired.value) return
         when (voice.voicePhase.value) {
@@ -204,7 +226,10 @@ internal class WakeSessionDriver(
 
     override fun setTtsEnabled(enabled: Boolean) = voice.setTtsEnabled(enabled)
 
-    override fun cancelListening() = voice.cancelListening()
+    override fun cancelListening() {
+        autoListen?.cancel()
+        voice.cancelListening()
+    }
 
     override fun captureScreen(retake: Boolean) {
         if (screenManager.status.value == ScreenCaptureStatus.CAPTURING) return
@@ -234,6 +259,7 @@ internal class WakeSessionDriver(
     }
 
     override fun send(text: String, onSent: () -> Unit) {
+        autoListen?.cancel()
         voice.submitText(text, allowAttachmentOnly = screenManager.attachedScreen.value != null, onSent = onSent)
     }
 
@@ -242,17 +268,17 @@ internal class WakeSessionDriver(
     override fun approve(toolCallId: String, approved: Boolean) = toolApproval(toolCallId, approved)
 
     override fun onHide() {
+        autoListen?.cancel()
         voice.close()
         shareController.stopSharing()
         screenManager.clear()
     }
 }
 
-private val captureFailures = setOf(
-    ScreenCaptureStatus.NO_PERMISSION, ScreenCaptureStatus.PROTECTED_SCREEN, ScreenCaptureStatus.CAPTURE_FAILED,
-)
+// Raw request/exception details belong in diagnostics, not the compact overlay.
+internal fun ChatError.overlayFailureText(fallback: String): String = title?.takeIf { it.isNotBlank() } ?: fallback
 
-internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUiState> = combine(
+internal fun ChatService.assistantConversation(id: Uuid, replyFailure: String): Flow<GeminiAssistantUiState> = combine(
     getConversationFlow(id),
     getReplyMessageIdFlow(id),
     getGenerationJobStateFlow(id),
@@ -260,7 +286,7 @@ internal fun ChatService.assistantConversation(id: Uuid): Flow<GeminiAssistantUi
     errors,
 ) { conversation, replyId, job, started, errors ->
     val error = started?.let { since -> errors.lastOrNull { it.conversationId == id && it.timestamp >= since } }
-    conversation.assistantState(replyId, job != null, error?.let { it.title ?: it.error.message ?: "回复失败" })
+    conversation.assistantState(replyId, job != null, error?.overlayFailureText(replyFailure))
 }.flowOn(Dispatchers.Default)
 
 internal fun Conversation.assistantState(

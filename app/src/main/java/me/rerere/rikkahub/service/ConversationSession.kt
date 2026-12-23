@@ -318,12 +318,23 @@ class ConversationSession(
         val turnId: Uuid?,
         val owner: QueuedMessage?,
         var activity: SessionActivity,
+        val hideFromFloatingOverlay: Boolean,
         val startedAt: Long = System.currentTimeMillis(),
     )
 
     private val activeJobs = mutableMapOf<Job, JobSlot>()
     private val activeSlot get() = getJob()?.let(activeJobs::get)
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
+    private val _backgroundTrackableJob = MutableStateFlow<Job?>(null)
+    val backgroundTrackableJob: StateFlow<Job?> = _backgroundTrackableJob.asStateFlow()
+
+    // Visibility belongs to the exact job, including when a retained slot is restored. Voice
+    // approvals of ordinary replies stay hidden without taking over their cancellation.
+    private fun publishJob(job: Job?) {
+        _generationJob.value = job
+        _backgroundTrackableJob.value = job?.takeUnless { activeJobs.getValue(it).hideFromFloatingOverlay }
+    }
+
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
 
     // 任务槽里的任务在做什么；槽空着时是 null。界面靠它区分生成回复和压缩上下文
@@ -363,12 +374,16 @@ class ConversationSession(
         activity: SessionActivity = SessionActivity.Generating,
         turnId: Uuid? = null,
         message: QueuedMessage? = null,
+        hideFromFloatingOverlay: Boolean = false,
     ) {
         val previous = _generationJob.value
         val owner = message?.takeIf { it.assistantOwned }
         val chained = !cancelPrevious && sharesCancellationWith(owner)
         if (job != null) {
-            val slot = JobSlot(message?.id ?: turnId, owner, activity)
+            val slot = JobSlot(
+                message?.id ?: turnId, owner, activity,
+                hideFromFloatingOverlay = owner != null || hideFromFloatingOverlay,
+            )
             activeJobs[job] = slot
             generationStartedAt.value = slot.startedAt
         }
@@ -379,7 +394,7 @@ class ConversationSession(
             cancelAssistantTurn()
             turn = owner?.let(::AssistantTurn)
         }
-        _generationJob.value = job
+        publishJob(job)
         if (cancelPrevious) previous?.cancel()
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
@@ -396,7 +411,7 @@ class ConversationSession(
                     } else null
                     _activity.value = retained?.value?.activity
                     if (retained != null) generationStartedAt.value = retained.value.startedAt
-                    _generationJob.value = retained?.key
+                    publishJob(retained?.key)
                     if (owner != null && assistantTurn === owner) {
                         val reply = checkNotNull(owner.reply)
                         when {
@@ -514,7 +529,7 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
-        _generationJob.value = null
+        publishJob(null)
         cancelJobs()
         idleCheckJob?.cancel()
         idleCheckJob = null

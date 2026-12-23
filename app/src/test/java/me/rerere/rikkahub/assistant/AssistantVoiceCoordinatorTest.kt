@@ -10,11 +10,15 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.ui.floating.FloatingDictationHost
+import me.rerere.rikkahub.ui.floating.FloatingVoiceInput
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.ASRVoiceTurn
 import me.rerere.asr.calculateRmsAmplitude
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.overlayTestStrings
 import me.rerere.rikkahub.service.VoiceTurnHandle
 import org.junit.Assert.*
 import org.junit.Test
@@ -40,7 +44,13 @@ class AssistantVoiceCoordinatorTest {
         }
     }
 
-    private class Rig(scope: CoroutineScope, realtime: Boolean = true, autoPlay: Boolean = false) {
+    private class Rig(
+        scope: CoroutineScope,
+        realtime: Boolean = true,
+        autoPlay: Boolean = false,
+        strings: (Int) -> String = { "resource:$it" },
+    ) {
+        val diagnostics = mutableListOf<String>()
         val recorder = Recorder()
         val sent = mutableListOf<List<UIMessagePart>>()
         val reply = CompletableDeferred<String?>()
@@ -53,6 +63,8 @@ class AssistantVoiceCoordinatorTest {
         val voice = AssistantVoiceCoordinator(
             scope = scope,
             hasPermission = { permission },
+            strings = strings,
+            logAsrFailure = { diagnostics.add(it) },
             createCapture = { AssistantCapture(recorder, realtime) },
             screenContextSupplier = { requested++; payload },
             send = {
@@ -258,5 +270,234 @@ class AssistantVoiceCoordinatorTest {
         assertTrue(r.recorder.disposed)
         assertEquals(listOf(UIMessagePart.Text("屏幕文字"), UIMessagePart.Text("输入")), r.sent.single())
         assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+    }
+
+    @Test fun floatingRecorderRequiresAnAuthorizedTapAndDropsLateTextOnTypingOrHide() = runTest {
+        val recorders = mutableListOf<Recorder>()
+        val queued = mutableListOf<List<UIMessagePart>>()
+        var granted = false
+        var prompts = 0
+        var created = 0
+        val mic = FloatingVoiceInput({ granted }, { prompts++ }) {
+            created++
+            AssistantVoiceCoordinator(
+                scope = backgroundScope, hasPermission = { granted }, strings = { "resource:$it" },
+                createCapture = { AssistantCapture(Recorder().also { recorders.add(it) }, true) },
+                screenContextSupplier = { null }, send = { queued.add(it); null }, noSpeechTimeoutMs = 1_000,
+            )
+        }
+        runCurrent()
+        assertEquals(0, created)
+        mic.tap()
+        assertEquals(1, prompts)
+        assertEquals(0, created)
+        granted = true
+        for (cancel in listOf(mic::cancel, mic::close)) {
+            mic.tap()
+            runCurrent()
+            val recorder = recorders.last()
+            recorder.state.value = recorder.state.value.copy(transcript = "partial", amplitudes = listOf(0.5f))
+            runCurrent()
+            assertEquals("partial", mic.voice?.partialTranscript?.value)
+            assertEquals(0.5f, mic.voice!!.audioLevel.value, 0f)
+            cancel()
+            recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("late", true, "discard"))
+            runCurrent()
+            assertTrue(recorder.disposed)
+            assertTrue(queued.isEmpty())
+        }
+        assertNull(mic.voice)
+        mic.tap()
+        runCurrent()
+        mic.tap()
+        runCurrent()
+        val recorder = recorders.last()
+        assertEquals(1, recorder.stops)
+        recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("manual", true, "next"))
+        runCurrent()
+        mic.close()
+        assertEquals(listOf(listOf(UIMessagePart.Text("next"))), queued)
+        assertEquals(2, created)
+    }
+
+    private class Panel(scope: CoroutineScope) {
+        val host = FloatingDictationHost()
+        val recorder = Recorder()
+        val sent = mutableListOf<List<UIMessagePart>>()
+        var granted = true
+        var launches = 0
+        var finishes = 0
+        var requests = 0
+        lateinit var token: String
+        val mic = FloatingVoiceInput({ granted }, { requests++ }) {
+            AssistantVoiceCoordinator(
+                scope = scope, hasPermission = { granted }, strings = { "resource:$it" },
+                acquireMicrophoneHost = { lost -> host.acquire(lost) { token = it; launches++ } },
+                createCapture = { AssistantCapture(recorder, true) },
+                screenContextSupplier = { null }, send = { sent.add(it); null }, noSpeechTimeoutMs = 1_000,
+            )
+        }
+
+        fun attach() = check(host.attach(token) { finishes++ })
+    }
+
+    @Test fun floatingTapWaitsForTopThenReleasesBeforeFinalAndDropsLateResultOnHide() = runTest {
+        val panel = Panel(backgroundScope)
+        panel.granted = false
+        panel.mic.tap()
+        runCurrent()
+        assertEquals(1, panel.requests)
+        assertEquals(0, panel.launches)
+        panel.granted = true
+        panel.mic.tap()
+        runCurrent()
+        assertEquals(1, panel.launches)
+        panel.attach()
+        panel.host.resumed("stale")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.CONNECTING, panel.mic.voice?.voicePhase?.value)
+        assertEquals(ASRStatus.Idle, panel.recorder.state.value.status)
+        panel.host.resumed(panel.token)
+        runCurrent()
+        assertEquals(ASRStatus.Listening, panel.recorder.state.value.status)
+        panel.recorder.pcm(0, 64)
+        runCurrent()
+        assertTrue(panel.mic.voice!!.audioLevel.value > 0f)
+        panel.mic.tap()
+        runCurrent()
+        assertEquals(1, panel.finishes)
+        panel.host.lost(panel.token)
+        assertEquals(AssistantVoicePhase.FINALIZING_ASR, panel.mic.voice?.voicePhase?.value)
+        panel.mic.close()
+        panel.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("late", true, "discard"))
+        runCurrent()
+        assertTrue(panel.recorder.disposed)
+        assertTrue(panel.sent.isEmpty())
+        assertEquals(1, panel.finishes)
+    }
+
+    @Test fun abandonedOrTimedOutHostCannotStartAudioOrReclaimAnotherTap() = runTest {
+        val panel = Panel(backgroundScope)
+        panel.mic.tap()
+        runCurrent()
+        val old = panel.token
+        panel.mic.close()
+        runCurrent()
+        assertFalse(panel.host.attach(old) { fail("late activity") })
+        panel.mic.tap()
+        runCurrent()
+        panel.attach()
+        panel.host.resumed(old)
+        panel.host.lost(old)
+        advanceTimeBy(2_501)
+        runCurrent()
+        assertEquals(1, panel.finishes)
+        assertEquals("resource:${R.string.assistant_overlay_mic_unavailable}", panel.mic.voice?.errorMessage?.value)
+        panel.host.resumed(panel.token)
+        runCurrent()
+        assertEquals(ASRStatus.Idle, panel.recorder.state.value.status)
+        assertTrue(panel.sent.isEmpty())
+    }
+
+    @Test fun losingTopOrClosingThePanelWhileListeningRevokesRecording() = runTest {
+        for (loseTop in listOf(true, false)) {
+            val panel = Panel(backgroundScope)
+            panel.mic.tap()
+            runCurrent()
+            panel.attach()
+            panel.host.resumed(panel.token)
+            runCurrent()
+            assertEquals(ASRStatus.Listening, panel.recorder.state.value.status)
+            if (loseTop) panel.host.lost(panel.token) else panel.mic.close()
+            panel.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("late", true, "discard"))
+            runCurrent()
+            assertEquals(1, panel.finishes)
+            assertTrue(panel.recorder.disposed)
+            assertTrue(panel.sent.isEmpty())
+        }
+    }
+
+    @Test fun microphonePermissionMustStillBeGrantedWhenTheHostBecomesTop() = runTest {
+        val panel = Panel(backgroundScope)
+        panel.mic.tap()
+        runCurrent()
+        panel.attach()
+        panel.granted = false
+        panel.host.resumed(panel.token)
+        runCurrent()
+        assertEquals(ASRStatus.Idle, panel.recorder.state.value.status)
+        assertEquals(1, panel.finishes)
+        assertEquals("resource:${R.string.assistant_wake_mic_permission}", panel.mic.voice?.errorMessage?.value)
+        assertTrue(panel.sent.isEmpty())
+    }
+
+    @Test fun requestMemoryFailureOnTheVoiceHandleDoesNotOverrideTheLocalizedChatError() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.voice.submitText("question")
+        runCurrent()
+        rig.reply.completeExceptionally(IllegalStateException("Out of memory while building the request.", OutOfMemoryError()))
+        runCurrent()
+        assertEquals("resource:${R.string.error_title_generation}", rig.voice.errorMessage.value)
+    }
+
+    @Test fun adapterFailureUsesTheSelectedLocaleAndKeepsDiagnosticsSeparate() = runTest {
+        for ((directory, expected) in listOf(
+            "values" to "Could not start speech recognition. Try again.",
+            "values-zh" to "无法启动语音识别，请重试",
+        )) {
+            val rig = Rig(backgroundScope, strings = overlayTestStrings(directory))
+            rig.voice.startListening()
+            runCurrent()
+            val raw = "Failed to initialize ASR session"
+            rig.recorder.state.value = ASRState(status = ASRStatus.Error, errorMessage = raw)
+            runCurrent()
+            assertEquals(expected, rig.voice.errorMessage.value)
+            assertEquals(listOf(raw), rig.diagnostics)
+            assertTrue(rig.recorder.disposed)
+            assertTrue(rig.sent.isEmpty())
+        }
+    }
+
+    @Test fun adapterFailureCategoriesResolveDuringFinalization() = runTest {
+        val cases = mapOf(
+            "Microphone permission is required" to R.string.assistant_wake_mic_permission,
+            "Failed to finish ASR session" to R.string.assistant_wake_asr_finish_failed,
+            "Timed out waiting for final ASR result" to R.string.assistant_wake_asr_timeout,
+            "ASR websocket failed" to R.string.assistant_wake_asr_network,
+            "Audio recording failed" to R.string.assistant_wake_asr_audio_failed,
+            "AudioRecord read error: -3" to R.string.assistant_wake_asr_audio_failed,
+            "Invalid ASR response" to R.string.assistant_wake_asr_invalid_response,
+            "Unsupported ASR response type: 7" to R.string.assistant_wake_asr_invalid_response,
+            "The Volcengine ASR endpoint is outdated. Change the WebSocket URL" to R.string.assistant_wake_asr_endpoint,
+            "ASR error 42: detail" to R.string.assistant_wake_asr_failed,
+        )
+        for ((message, reason) in cases) {
+            val rig = Rig(backgroundScope)
+            rig.voice.startListening()
+            runCurrent()
+            rig.voice.stopListeningAndSendNow()
+            runCurrent()
+            assertEquals(AssistantVoicePhase.FINALIZING_ASR, rig.voice.voicePhase.value)
+            rig.recorder.state.value = ASRState(status = ASRStatus.Error, errorMessage = message)
+            runCurrent()
+            assertEquals("resource:$reason", rig.voice.errorMessage.value)
+            assertEquals(listOf(message), rig.diagnostics)
+            assertTrue(rig.sent.isEmpty())
+        }
+    }
+
+    @Test fun microphoneAndAsrFailuresUseTheHostStringResolver() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.permission = false
+        rig.voice.startListening()
+        runCurrent()
+        assertEquals("resource:${R.string.assistant_wake_mic_permission}", rig.voice.errorMessage.value)
+        rig.permission = true
+        rig.voice.retry()
+        runCurrent()
+        rig.recorder.state.value = ASRState(status = ASRStatus.Error)
+        runCurrent()
+        assertEquals("resource:${R.string.assistant_wake_asr_failed}", rig.voice.errorMessage.value)
+        assertTrue(rig.sent.isEmpty())
     }
 }

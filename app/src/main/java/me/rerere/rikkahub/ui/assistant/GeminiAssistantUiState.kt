@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.assistant
 
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.AttachedScreenSnapshot
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
@@ -10,11 +11,9 @@ internal enum class AssistantMode { LISTENING_CAPSULE, EXPANDED_CARD, MINIMIZED_
 
 internal data class AssistantPanel(
     val mode: AssistantMode = AssistantMode.LISTENING_CAPSULE,
-    val keyboard: Boolean = false,
-    private val previous: AssistantMode = AssistantMode.LISTENING_CAPSULE,
+    val previous: AssistantMode = AssistantMode.LISTENING_CAPSULE,
 ) {
     fun expand() = copy(mode = AssistantMode.EXPANDED_CARD)
-    fun toggleKeyboard() = expand().copy(keyboard = !keyboard)
     fun minimize() = AssistantPanel(AssistantMode.MINIMIZED_PILL, previous = mode)
     fun restore() = AssistantPanel(previous)
 }
@@ -38,6 +37,12 @@ data class GeminiAssistantUiState(
     val pendingTools: List<UIMessagePart.Tool> = emptyList(),
     val error: String? = null,
 ) {
+    val listening: Boolean get() = voicePhase == AssistantVoicePhase.LISTENING || phase == AssistantPhase.LISTENING
+    val voiceBusy: Boolean get() = voicePhase == AssistantVoicePhase.CONNECTING || voicePhase == AssistantVoicePhase.FINALIZING_ASR
+    val hasConversation get() = generating || transcript.isNotBlank() || reply.isNotEmpty() || pendingTools.isNotEmpty()
+    val needsCard get() = hasConversation || isSharing || attachedScreen != null || awaitingScreenDecision ||
+        captureStatus != ScreenCaptureStatus.IDLE || microphoneRequired || error != null
+    val voiceReplyLabel get() = if (ttsEnabled) R.string.assistant_overlay_voice_on else R.string.assistant_overlay_voice_off
     val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
     val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
     val generating get() = phase == AssistantPhase.THINKING || phase == AssistantPhase.STREAMING

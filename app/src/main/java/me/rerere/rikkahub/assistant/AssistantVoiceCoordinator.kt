@@ -3,6 +3,7 @@ package me.rerere.rikkahub.assistant
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -23,6 +24,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
@@ -35,22 +37,36 @@ import me.rerere.rikkahub.utils.stripMarkdown
 import me.rerere.tts.controller.TtsController
 import me.rerere.tts.provider.TTSManager
 import okhttp3.OkHttpClient
+import java.io.Closeable
 import kotlin.uuid.Uuid
 
 enum class AssistantVoicePhase { IDLE, CONNECTING, LISTENING, FINALIZING_ASR, THINKING_STREAMING, SPEAKING_TTS, ERROR }
 
 internal data class AssistantCapture(val recorder: ASRController, val serverVad: Boolean)
 
+internal suspend fun createAssistantCapture(context: Context, settingsStore: SettingsStore, client: OkHttpClient): AssistantCapture {
+    val provider = checkNotNull(settingsStore.awaitLoaded().getSelectedASRProvider()) {
+        context.getString(R.string.assistant_wake_asr_setup)
+    }
+    return AssistantCapture(
+        createVoiceAsr(context.applicationContext, client, provider, assistantSession = true),
+        provider.supportsServerVadVoiceMode,
+    )
+}
+
 class AssistantVoiceCoordinator internal constructor(
     private val scope: CoroutineScope,
     private val hasPermission: () -> Boolean,
+    private val strings: (Int) -> String,
     private val createCapture: suspend () -> AssistantCapture,
     private val screenContextSupplier: suspend () -> AssistantScreenPayload?,
-    private val send: (List<UIMessagePart>) -> VoiceTurnHandle,
-    private val speak: suspend (String) -> Unit,
+    private val send: (List<UIMessagePart>) -> VoiceTurnHandle?,
+    private val speak: (suspend (String) -> Unit)? = null,
     private val noSpeechTimeoutMs: Long,
     private val checkAdmission: () -> Unit = {},
     private val autoPlay: () -> Boolean = { false },
+    private val logAsrFailure: (String) -> Unit = { Log.w("AssistantVoice", it) },
+    private val acquireMicrophoneHost: (suspend (onLost: () -> Unit) -> Closeable?)? = null,
 ) {
     constructor(
         context: Context,
@@ -64,16 +80,11 @@ class AssistantVoiceCoordinator internal constructor(
         noSpeechTimeoutMs: Long = 10_000,
     ) : this(
         scope = scope,
+        strings = context::getString,
         hasPermission = {
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         },
-        createCapture = {
-            val provider = checkNotNull(settingsStore.awaitLoaded().getSelectedASRProvider()) { "请先配置语音识别服务" }
-            AssistantCapture(
-                createVoiceAsr(context.applicationContext, client, provider, assistantSession = true),
-                provider.supportsServerVadVoiceMode,
-            )
-        },
+        createCapture = { createAssistantCapture(context, settingsStore, client) },
         screenContextSupplier = screenContextSupplier,
         autoPlay = { settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration },
         checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
@@ -121,6 +132,8 @@ class AssistantVoiceCoordinator internal constructor(
     val audioLevel = level.asStateFlow()
     private val failure = MutableStateFlow<String?>(null)
     val errorMessage = failure.asStateFlow()
+    internal var failedReplyTurnId: Uuid? = null
+        private set
     private var turn: Job? = null
     private var inFlightTurn: VoiceTurnHandle? = null
     private val submitted = MutableStateFlow<Uuid?>(null)
@@ -174,12 +187,14 @@ class AssistantVoiceCoordinator internal constructor(
         turn?.cancel()
         owned?.cancel()
         partial.value = ""
+        failedReplyTurnId = null
         failure.value = null
         level.value = 0f
         phase.value = AssistantVoicePhase.IDLE
     }
 
     private fun runTurn(typed: String?, onSent: () -> Unit = {}) {
+        failedReplyTurnId = null
         failure.value = null
         partial.value = ""
         submitted.value = null
@@ -202,6 +217,12 @@ class AssistantVoiceCoordinator internal constructor(
                         } catch (e: CancellationException) {
                             currentCoroutineContext().ensureActive()
                             null // Only the owned generation was cancelled, not the wake scope.
+                        } catch (e: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            failedReplyTurnId = handle.turnId
+                            failure.value = localizeGenerationFailure(e)
+                            phase.value = AssistantVoicePhase.ERROR
+                            return@launch
                         } finally {
                             // The host may cancel the wake scope directly, without an explicit interrupt.
                             if (!isActive && inFlightTurn === handle) handle.cancel()
@@ -209,7 +230,7 @@ class AssistantVoiceCoordinator internal constructor(
                         }
                     }
                     currentCoroutineContext().ensureActive()
-                    if (!reply.isNullOrBlank() && speaker.value && (typed == null || autoPlay())) {
+                    if (speak != null && !reply.isNullOrBlank() && speaker.value && (typed == null || autoPlay())) {
                         phase.value = AssistantVoicePhase.SPEAKING_TTS
                         speak(reply)
                     }
@@ -217,11 +238,28 @@ class AssistantVoiceCoordinator internal constructor(
                 phase.value = AssistantVoicePhase.IDLE
             } catch (e: Exception) {
                 if (e is CancellationException && !isActive) throw e
-                failure.value = if (e is TimeoutCancellationException) "语音识别超时，请重试" else e.message ?: "语音会话失败"
+                failure.value = when {
+                    e is TimeoutCancellationException -> strings(R.string.assistant_wake_asr_timeout)
+                    e is RecognitionFailure -> {
+                        e.message?.let(logAsrFailure)
+                        strings(recognitionFailureText(e.message))
+                    }
+                    else -> e.message ?: strings(R.string.assistant_wake_voice_failed)
+                }
                 phase.value = AssistantVoicePhase.ERROR
             }
         }
         turn?.start()
+    }
+
+    // Coroutine stack recovery may wrap the original request failure.
+    private fun localizeGenerationFailure(error: Exception): String {
+        val causes = generateSequence<Throwable>(error) { it.cause }
+        return when {
+            causes.any { it is OutOfMemoryError } -> strings(R.string.error_title_generation)
+            causes.any { it.message == "No chat model selected" } -> strings(R.string.assistant_wake_no_model)
+            else -> error.message ?: strings(R.string.error_title_generation)
+        }
     }
 
     private suspend fun enqueue(text: String): VoiceTurnHandle? {
@@ -241,9 +279,21 @@ class AssistantVoiceCoordinator internal constructor(
     }
 
     private suspend fun listen(endpoint: MutableStateFlow<Endpoint?>): String {
-        check(hasPermission()) { "请在系统设置中允许麦克风权限" }
+        check(hasPermission()) { strings(R.string.assistant_wake_mic_permission) }
+        val host = acquireMicrophoneHost?.let { acquire ->
+            checkNotNull(acquire(::cancelListening)) { strings(R.string.assistant_overlay_mic_unavailable) }
+        }
+        return host.use {
+            // The activity launch suspends; permission can change before it becomes top-resumed.
+            if (it != null) check(hasPermission()) { strings(R.string.assistant_wake_mic_permission) }
+            capture(endpoint, it)
+        }
+    }
+
+    private suspend fun capture(endpoint: MutableStateFlow<Endpoint?>, host: Closeable?): String {
         val (recorder, serverVad) = createCapture()
         try {
+            currentCoroutineContext().ensureActive()
             recorder.start {}
             withTimeout(15_000) {
                 recorder.state.first { state ->
@@ -257,12 +307,14 @@ class AssistantVoiceCoordinator internal constructor(
             phase.value = AssistantVoicePhase.FINALIZING_ASR
             level.value = 0f
             if (end == Endpoint.SERVER) recorder.pauseCapture() else recorder.stop()
+            // Final results can arrive long after the mic stops. Do not hold the activity for them.
+            host?.close()
             return withTimeout(if (serverVad) 15_000L else 60_000L) {
                 val final = recorder.state.first { state ->
                     state.checkError()
                     partial.value = state.transcript
                     if (end == Endpoint.SERVER) {
-                        check(state.voiceTurn.isComplete || state.status == ASRStatus.Listening) { "语音识别提前断开" }
+                        check(state.voiceTurn.isComplete || state.status == ASRStatus.Listening) { strings(R.string.assistant_wake_asr_early_end) }
                         state.voiceTurn.isComplete
                     } else {
                         state.status == ASRStatus.Idle || state.voiceTurn.isComplete
@@ -291,7 +343,7 @@ class AssistantVoiceCoordinator internal constructor(
         try {
             combine(recorder.state, endpoint) { state, request ->
                 state.checkError()
-                check(state.status == ASRStatus.Listening || state.voiceTurn.isComplete) { "语音识别已断开" }
+                check(state.status == ASRStatus.Listening || state.voiceTurn.isComplete) { strings(R.string.assistant_wake_asr_disconnected) }
                 partial.value = state.transcript
                 // All six speech adapters already compute normalized PCM RMS (-60..0 dB).
                 val rms = state.amplitudes.lastOrNull()?.coerceIn(0f, 1f) ?: 0f
@@ -320,6 +372,28 @@ class AssistantVoiceCoordinator internal constructor(
     }
 }
 
+private class RecognitionFailure(message: String?) : Exception(message)
+
 private fun ASRState.checkError() {
-    check(errorMessage == null && status != ASRStatus.Error) { errorMessage ?: "语音识别失败" }
+    if (status == ASRStatus.Error || errorMessage != null) throw RecognitionFailure(errorMessage)
+}
+
+// Speech adapters also serve non-overlay callers. Keep their diagnostics out of the localized UI.
+private fun recognitionFailureText(message: String?): Int = when (message) {
+    "Microphone permission is required" -> R.string.assistant_wake_mic_permission
+    "Failed to initialize ASR session" -> R.string.assistant_wake_asr_start_failed
+    "Failed to finish ASR session" -> R.string.assistant_wake_asr_finish_failed
+    "Timed out waiting for final ASR result" -> R.string.assistant_wake_asr_timeout
+    "ASR websocket failed" -> R.string.assistant_wake_asr_network
+    "Audio recording failed" -> R.string.assistant_wake_asr_audio_failed
+    "Invalid ASR response", "ASR response header is truncated", "Invalid ASR response header",
+    "ASR response is truncated", "Invalid ASR payload size" -> R.string.assistant_wake_asr_invalid_response
+    else -> when {
+        message == null -> R.string.assistant_wake_asr_failed
+        message.startsWith("The Volcengine ASR endpoint is outdated.") -> R.string.assistant_wake_asr_endpoint
+        message.startsWith("AudioRecord read error:") -> R.string.assistant_wake_asr_audio_failed
+        message.startsWith("Unsupported ASR response type:") || message.startsWith("Unsupported ASR compression:") ->
+            R.string.assistant_wake_asr_invalid_response
+        else -> R.string.assistant_wake_asr_failed
+    }
 }

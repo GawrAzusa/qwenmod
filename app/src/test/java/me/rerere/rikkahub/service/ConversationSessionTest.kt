@@ -761,6 +761,7 @@ class ConversationSessionTest {
         approve(session, "first") { error("withdrawn approval must not run") }
         val approval = checkNotNull(session.getJob())
         assertTrue(approval !== compression && approval.isActive)
+        assertNull(session.backgroundTrackableJob.value)
         // Switch before the waiter even enters its body. The same tool ID is not the same reply.
         val alternate = session.state.value.currentMessages.last().copy(id = Uuid.random())
         session.update { it.upsertMessage(it.messageNodes.last().id, alternate) }
@@ -771,6 +772,7 @@ class ConversationSessionTest {
         assertTrue(approval.isCancelled)
         assertTrue(compression.isActive)
         assertSame(compression, session.getJob())
+        assertSame(compression, session.backgroundTrackableJob.value)
         assertTrue(compression.complete(Unit))
         runCurrent()
         assertNull(session.getJob())

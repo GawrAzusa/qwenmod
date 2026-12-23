@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,7 +52,13 @@ class FloatingWakeControllerTest {
     @Test
     fun readFailureIsVisibleAndBoundedInsteadOfUsingDummy() = runTest {
         val result = runCatching { awaitWakeSettings { awaitCancellation() } }
-        assertTrue(result.exceptionOrNull() is IllegalStateException)
+        assertEquals(R.string.assistant_wake_settings_timeout, (result.exceptionOrNull() as WakeFailure).reason)
         assertEquals(3_000L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun disabledEntryReportsItsOwnLocalizedReasonBeforeLoading() = runTest {
+        val result = runCatching { awaitWakeSettings(entryEnabled = false) { error("must not load") } }
+        assertEquals(R.string.assistant_wake_entry_disabled, (result.exceptionOrNull() as WakeFailure).reason)
     }
 }

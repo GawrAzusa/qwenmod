@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.annotation.MainThread
+import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineDispatcher
@@ -46,23 +47,23 @@ class AssistantScreenShareController internal constructor(
     val isSharing = sharing.asStateFlow()
     private val frame = MutableStateFlow<SharedScreenFrame?>(null)
     val latestFrame = frame.asStateFlow()
-    private val error = MutableStateFlow<String?>(null)
-    val errorMessage = error.asStateFlow()
+    private val error = MutableStateFlow<Int?>(null)
+    val errorResource = error.asStateFlow()
     private var active: Session? = null
 
     @MainThread
     fun startSharing() {
         if (sharing.value || AssistantShareConsent.pendingFor(this)) return
         error.value = null
-        val request = AssistantShareConsent.reserve(this) ?: return failed("请先结束当前屏幕共享或 AI 陪看")
+        val request = AssistantShareConsent.reserve(this) ?: return failed(R.string.assistant_wake_share_busy)
         try {
             requestConsent(request)
         } catch (_: Exception) {
-            AssistantShareConsent.reject(request, "无法打开屏幕共享授权，请重试")
+            AssistantShareConsent.reject(request, R.string.assistant_wake_share_prompt_failed)
         }
     }
 
-    internal fun failed(message: String) { error.value = message }
+    internal fun failed(@StringRes message: Int) { error.value = message }
 
     @Synchronized
     internal fun beginSession(
@@ -192,11 +193,11 @@ internal object AssistantShareConsent {
         return pending?.second.also { pending = null }
     }
 
-    fun reject(id: String, reason: String) { take(id)?.failed(reason) }
+    fun reject(id: String, @StringRes reason: Int) { take(id)?.failed(reason) }
 
     fun result(context: Context, id: String, code: Int, data: Intent?) {
         if (!matches(id)) return
-        if (code != Activity.RESULT_OK || data == null) return reject(id, "未授权屏幕共享")
+        if (code != Activity.RESULT_OK || data == null) return reject(id, R.string.assistant_wake_share_denied)
         try {
             ContextCompat.startForegroundService(
                 context,
@@ -204,18 +205,18 @@ internal object AssistantShareConsent {
                     .putExtra(REQUEST_ID, id).putExtra(CompanionDanmakuService.EXTRA_RESULT_DATA, data),
             )
         } catch (_: Exception) {
-            reject(id, "无法启动屏幕共享，请重新授权")
+            reject(id, R.string.assistant_wake_share_start_failed)
         }
     }
 
     fun notification(context: Context, channel: String, id: String) = NotificationCompat.Builder(context, channel)
         .setSmallIcon(R.drawable.ic_stat_rikkahub)
-        .setContentTitle("正在与助手共享屏幕")
-        .setContentText("发送消息时附上当前画面")
+        .setContentTitle(context.getString(R.string.assistant_wake_share_title))
+        .setContentText(context.getString(R.string.assistant_wake_share_detail))
         .setOngoing(true)
         .setSilent(true)
         .addAction(
-            0, "停止共享",
+            0, context.getString(R.string.assistant_overlay_stop_share),
             PendingIntent.getService(
                 context, 13,
                 Intent(context, CompanionDanmakuService::class.java).setAction(STOP).putExtra(REQUEST_ID, id),

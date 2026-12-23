@@ -116,14 +116,18 @@ class ConversationSessionManager(
             session?.activity ?: flowOf(null)
         }
 
-    fun getConversationJobs(): Flow<Map<Uuid, Job?>> = sessions.flatMapLatest { current ->
+    fun getConversationJobs(): Flow<Map<Uuid, Job?>> = jobs(ConversationSession::generationJob)
+
+    fun getFloatingTrackableJobs(): Flow<Map<Uuid, Job>> = jobs(ConversationSession::backgroundTrackableJob)
+
+    private fun jobs(slot: (ConversationSession) -> StateFlow<Job?>): Flow<Map<Uuid, Job>> = sessions.flatMapLatest { current ->
         if (current.isEmpty()) {
             flowOf(emptyMap())
         } else {
             combine(current.values.map { session ->
-                session.generationJob.map { session.id to it }
+                slot(session).map { job -> job?.let { session.id to it } }
             }) { pairs ->
-                pairs.filter { it.second != null }.toMap()
+                pairs.filterNotNull().toMap()
             }
         }
     }

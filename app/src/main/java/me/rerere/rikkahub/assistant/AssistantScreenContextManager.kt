@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.assistant
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
@@ -21,7 +23,11 @@ import java.io.ByteArrayOutputStream
 /** The host hides the card, runs capture and restores the card in finally. */
 typealias HideAssistantOverlay = suspend (suspend () -> ByteArray?) -> ByteArray?
 
-enum class ScreenCaptureStatus { IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED }
+enum class ScreenCaptureStatus {
+    IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED;
+
+    val failed: Boolean get() = this == NO_PERMISSION || this == PROTECTED_SCREEN || this == CAPTURE_FAILED
+}
 
 /** No active capture returns null. A stalled share instead requires a decision for this turn. */
 sealed interface ScreenTurnResult {
@@ -83,14 +89,17 @@ class AssistantScreenContextManager internal constructor(
     private val acquireActingLease: () -> AutoCloseable = { AutoCloseable {} },
     private val accessible: () -> AccessibleScreen?,
 ) {
-    constructor(phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(
+    constructor(context: Context, phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(
         ScreenStore(filesManager),
         phoneUseManager::acquireActingLease,
         accessible = {
             phoneUseManager.controller.value?.let { controller ->
                 AccessibleScreen(
                     pixels = { controller.screenshot(maxSide = 1600) },
-                    text = { controller.captureScreen().assistantText() },
+                    text = {
+                        val labels = controller.captureScreen().assistantText()
+                        if (labels.isBlank()) labels else context.getString(R.string.assistant_wake_screen_content, labels)
+                    },
                 )
             }
         },
@@ -184,7 +193,7 @@ class AssistantScreenContextManager internal constructor(
             }?.trim().orEmpty()
             if (request != revision) return status.value
             if (text.isEmpty()) return finish(ScreenCaptureStatus.CAPTURE_FAILED)
-            val part = UIMessagePart.Text("[屏幕内容，仅作参考]\n$text")
+            val part = UIMessagePart.Text(text)
             replace(AssistantScreenPayload(part))
             return finish(ScreenCaptureStatus.ATTACHED)
         } catch (e: CancellationException) {
@@ -203,11 +212,16 @@ class AssistantScreenContextManager internal constructor(
         share: AssistantScreenShareController?,
         hideOverlayDuringCapture: HideAssistantOverlay,
     ): ScreenTurnResult? {
-        check(status.value == ScreenCaptureStatus.ATTACHED || status.value == ScreenCaptureStatus.IDLE)
-        val single = attachment.value ?: return share?.providePayloadForTurn { capture ->
+        return singleScreenPayload() ?: share?.providePayloadForTurn { capture ->
             // FloatingX can be present even with no accessibility service connected.
             acquireActingLease().use { hideOverlayDuringCapture(capture) }
         }
+    }
+
+    /** FloatingX only accepts explicitly previewed single frames and never starts a share. */
+    internal fun singleScreenPayload(): AssistantScreenPayload? {
+        check(status.value == ScreenCaptureStatus.ATTACHED || status.value == ScreenCaptureStatus.IDLE)
+        val single = attachment.value ?: return null
         return AssistantScreenPayload(single.payload.part, commit = { consumeAttachment(single) })
     }
 

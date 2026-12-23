@@ -166,6 +166,7 @@ internal fun ConversationSession.launchToolApproval(
     toolCallId: String,
     decision: ToolApprovalState,
     generationDone: MutableSharedFlow<Uuid>,
+    hideFromFloatingOverlay: Boolean = false,
     createJob: (Boolean, suspend () -> Unit) -> Job,
     initialize: suspend () -> Unit,
     continueTurn: suspend () -> TurnResult,
@@ -205,7 +206,12 @@ internal fun ConversationSession.launchToolApproval(
             onFailure(e)
         }
     }
-    setJob(job, cancelPrevious = false, message = owner)
+    setJob(job, cancelPrevious = false, message = owner, hideFromFloatingOverlay = hideFromFloatingOverlay)
+}
+
+/** Overlay follow-ups always belong to a new turn. In particular, even "resume" is content. */
+internal fun ConversationSession.enqueueFloatingMessage(content: List<UIMessagePart>) {
+    inbox.enqueue(content, answer = true)
 }
 
 internal fun ConversationSession.checkVoiceAdmission(message: (Int) -> String) {
@@ -380,6 +386,8 @@ class ChatService(
         sessionManager.getGenerationStartedAtFlow(conversationId)
 
     fun getConversationJobs(): Flow<Map<Uuid, Job?>> = sessionManager.getConversationJobs()
+
+    fun getFloatingTrackableJobs(): Flow<Map<Uuid, Job>> = sessionManager.getFloatingTrackableJobs()
 
     /** 任务槽里的任务在做什么，槽空着时是 null */
     fun getActivityFlow(conversationId: Uuid): Flow<SessionActivity?> =
@@ -556,6 +564,15 @@ class ChatService(
     fun resumeInbox(conversationId: Uuid) {
         sessionManager.get(conversationId)?.inbox?.resume()
         dispatchInbox(conversationId)
+    }
+
+    fun enqueueFloatingMessage(conversationId: Uuid, content: List<UIMessagePart>) {
+        if (content.isEmptyInputMessage()) return
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) {
+            session.enqueueFloatingMessage(content)
+            dispatchInbox(conversationId)
+        }
     }
 
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
@@ -886,6 +903,7 @@ class ChatService(
         approved: Boolean,
         reason: String = "",
         answer: String? = null,
+        fromVoiceOverlay: Boolean = false,
     ) {
         val session = sessionManager.getOrCreate(conversationId)
         val decision = when {
@@ -895,6 +913,7 @@ class ChatService(
         }
         session.launchToolApproval(
             toolCallId, decision, _generationDoneFlow,
+            hideFromFloatingOverlay = fromVoiceOverlay,
             createJob = { keepAlive, block -> launchGenerationJob(conversationId, keepAlive, block = block) },
             initialize = { ensureInitialized(session) },
             continueTurn = { runTurn(session) },

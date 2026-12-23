@@ -7,38 +7,88 @@ import androidx.compose.ui.unit.IntSize
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.roundToInt
+
+internal enum class OverlayWidthTier {
+    COMPACT, MEDIUM, EXPANDED;
+
+    companion object {
+        // Same breakpoints as WindowWidthSizeClass, but usable in a service without an Activity.
+        fun from(safeWidthDp: Float) = when {
+            safeWidthDp < 600f -> COMPACT
+            safeWidthDp < 840f -> MEDIUM
+            else -> EXPANDED
+        }
+    }
+}
+
+internal enum class HorizontalSnap { START, CENTER, END }
+
+internal data class AssistantAnchor(
+    val horizontal: HorizontalSnap = HorizontalSnap.CENTER,
+    val verticalBottomFraction: Float = 0f,
+)
 
 /** All coordinates are physical window pixels, including in RTL. bars holds inset widths. */
 internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect, val imeBottom: Int) {
     val width = (window.width - bars.left - bars.right).coerceAtLeast(0)
     val height = (window.height - bars.top - maxOf(bars.bottom, imeBottom)).coerceAtLeast(0)
 
-    fun surfaceWidth(mode: AssistantMode, density: Float): Int {
-        val maxPx = when (mode) {
-            AssistantMode.LISTENING_CAPSULE -> minOf(296 * density, width * 0.78f)
-            AssistantMode.EXPANDED_CARD -> minOf(340 * density, width * 0.86f)
-            AssistantMode.MINIMIZED_PILL -> minOf(160 * density, width.toFloat())
+    companion object {
+        fun fromInsets(window: IntSize, bars: IntRect, imeBottom: Int, density: Float): AssistantDragPhysics {
+            val gap = ((if (imeBottom > bars.bottom) 8 else 12) * density).roundToInt()
+            // Only reserve vertical clearance here. The width policy owns the entire side margin.
+            return AssistantDragPhysics(
+                window, bars.copy(bottom = maxOf(bars.bottom, imeBottom) + gap), imeBottom,
+            )
         }
-        return maxPx.toInt()
     }
 
-    fun bottomCenter(size: IntSize) = IntOffset(
-        bars.left + (width - size.width) / 2,
-        bars.top + height - size.height,
-    )
-
-    fun clamp(position: IntOffset, size: IntSize): IntOffset = IntOffset(
-        position.x.coerceIn(bars.left, bars.left + (width - size.width).coerceAtLeast(0)),
-        position.y.coerceIn(bars.top, bars.top + (height - size.height).coerceAtLeast(0)),
-    )
-
-    fun release(position: IntOffset, size: IntSize, minimized: Boolean): IntOffset {
-        val p = clamp(position, size)
-        val end = bars.left + (width - size.width).coerceAtLeast(0)
-        val edge = if (p.x - bars.left < end - p.x) bars.left else end
-        val center = bars.left + (end - bars.left) / 2
-        return p.copy(x = if (!minimized && abs(p.x - center) < abs(p.x - edge)) center else edge)
+    fun surfaceWidth(mode: AssistantMode, density: Float): Int {
+        val safeWidthDp = width / density
+        val dp = if (mode == AssistantMode.MINIMIZED_PILL) 60f else when (OverlayWidthTier.from(safeWidthDp)) {
+            OverlayWidthTier.COMPACT -> safeWidthDp - 2 * (safeWidthDp * 0.0357f).coerceIn(12f, 18f)
+            OverlayWidthTier.MEDIUM -> minOf(600f, safeWidthDp * 0.88f)
+            OverlayWidthTier.EXPANDED -> minOf(600f, safeWidthDp * 0.78f)
+        }
+        return (dp * density).roundToInt().coerceIn(0, width)
     }
+
+    private fun travelX(size: IntSize) = (width - size.width).coerceAtLeast(0)
+    private fun travelY(size: IntSize) = (height - size.height).coerceAtLeast(0)
+
+    fun bottomCenter(size: IntSize) = IntOffset(bars.left + travelX(size) / 2, bars.top + travelY(size))
+
+    fun clamp(position: IntOffset, size: IntSize) = IntOffset(
+        position.x.coerceIn(bars.left, bars.left + travelX(size)),
+        position.y.coerceIn(bars.top, bars.top + travelY(size)),
+    )
+
+    fun captureAnchor(releasedPosition: IntOffset, size: IntSize, minimized: Boolean): AssistantAnchor {
+        val p = clamp(releasedPosition, size)
+        val end = bars.left + travelX(size)
+        val center = bottomCenter(size)
+        val snap = when {
+            !minimized && abs(p.x - center.x) <= minOf(p.x - bars.left, end - p.x) -> HorizontalSnap.CENTER
+            p.x - bars.left < end - p.x -> HorizontalSnap.START
+            else -> HorizontalSnap.END
+        }
+        return AssistantAnchor(snap, (center.y - p.y).toFloat() / travelY(size).coerceAtLeast(1))
+    }
+
+    fun resolveAnchor(anchor: AssistantAnchor, size: IntSize, minimized: Boolean): IntOffset {
+        val bottom = bottomCenter(size)
+        if (anchor == AssistantAnchor()) return bottom
+        val x = when (anchor.horizontal) {
+            HorizontalSnap.START -> bars.left
+            HorizontalSnap.END -> bars.left + travelX(size)
+            HorizontalSnap.CENTER -> if (minimized) bars.left + travelX(size) else bottom.x
+        }
+        return IntOffset(x, bottom.y - (travelY(size) * anchor.verticalBottomFraction.coerceIn(0f, 1f)).roundToInt())
+    }
+
+    fun release(position: IntOffset, size: IntSize, minimized: Boolean): IntOffset =
+        resolveAnchor(captureAnchor(position, size, minimized), size, minimized)
 }
 
 internal fun touchableBounds(rect: Rect, hidden: Boolean): IntRect {

@@ -24,6 +24,7 @@ import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.ASRVoiceTurn
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AccessibleScreen
 import me.rerere.rikkahub.assistant.AssistantCapture
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
@@ -38,6 +39,7 @@ import me.rerere.rikkahub.data.model.deleteMessage
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.data.model.selectBranch
+import me.rerere.rikkahub.overlayTestStrings
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
 import me.rerere.rikkahub.service.InboxTurn
@@ -62,10 +64,13 @@ class WakeSessionDriverTest {
         conversation: Flow<GeminiAssistantUiState>? = null,
         approval: (String, Boolean) -> Unit = { _, _ -> error("unexpected approval") },
         enqueue: ((List<UIMessagePart>) -> VoiceTurnHandle)? = null,
+        strings: (Int) -> String = { "resource:$it" },
         checkAdmission: () -> Unit = {},
     ) : ASRController {
         override val state = MutableStateFlow(ASRState())
         var permission = true
+        val asrFailures = mutableListOf<String>()
+        var startStatus = ASRStatus.Listening
         var recordings = 0
         var disposed = 0
         var hidden = false
@@ -107,6 +112,7 @@ class WakeSessionDriverTest {
                 }
             },
             frameTimeoutMessage = "frame timeout",
+            strings = strings,
             screenManager = screen,
             shareController = share,
             conversation = conversation ?: chat,
@@ -115,6 +121,8 @@ class WakeSessionDriverTest {
                 AssistantVoiceCoordinator(
                     scope = scope,
                     hasPermission = { permission },
+                    strings = strings,
+                    logAsrFailure = { asrFailures.add(it) },
                     createCapture = { AssistantCapture(this, true) },
                     screenContextSupplier = supplier,
                     checkAdmission = checkAdmission,
@@ -138,7 +146,7 @@ class WakeSessionDriverTest {
 
         override fun start(onTranscriptChange: (String) -> Unit) {
             recordings++
-            state.value = ASRState(status = ASRStatus.Listening)
+            state.value = ASRState(status = startStatus)
         }
         override fun pauseCapture() = Unit
         override fun stop() = Unit
@@ -161,6 +169,10 @@ class WakeSessionDriverTest {
         )
         driver.setTtsEnabled(true)
         driver.onShow(false)
+        runCurrent()
+        assertEquals(0, rig.recordings)
+        assertEquals(AssistantPhase.STREAMING, driver.state.value.phase)
+        driver.listen()
         runCurrent()
         rig.finish("mine")
         runCurrent()
@@ -470,6 +482,55 @@ class WakeSessionDriverTest {
         assertEquals(AssistantVoicePhase.ERROR, turn.driver.state.value.voicePhase)
         assertTrue(turn.rig.spoken.isEmpty())
         assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
+    fun missingModelOnReplyUsesTheSelectedLocaleWithoutAChatTitle() = runTest {
+        for ((directory, reason) in listOf("values" to "No chat model selected", "values-zh" to "未选择聊天模型")) {
+            val strings = overlayTestStrings(directory)
+            val rig = Rig(backgroundScope, strings = strings)
+            val reply = CompletableDeferred<String?>()
+            rig.completion = reply
+            rig.driver.send("question") {}
+            runCurrent()
+            rig.chat.value = GeminiAssistantUiState(userMessageId = rig.id)
+            reply.completeVoiceReply(TurnResult.Failed(IllegalStateException("No chat model selected"))) { "" }
+            runCurrent()
+            assertEquals(AssistantVoicePhase.ERROR, rig.driver.state.value.voicePhase)
+            assertEquals(reason, rig.driver.state.value.error)
+            rig.chat.value = GeminiAssistantUiState(userMessageId = Uuid.random(), error = "different turn")
+            runCurrent()
+            assertEquals(reason, rig.driver.state.value.error)
+            val title = strings(R.string.error_title_generation)
+            rig.chat.value = GeminiAssistantUiState(userMessageId = rig.id, error = title)
+            runCurrent()
+            assertEquals(title, rig.driver.state.value.error)
+        }
+    }
+
+    @Test
+    fun failedReplyKeepsMatchingLocalizedChatTitleEvenWhenCompletionArrivesLast() = runTest {
+        for (directory in listOf("values", "values-zh")) {
+            val strings = overlayTestStrings(directory)
+            val title = strings(R.string.error_title_generation)
+            for (raw in listOf("No chat model selected", "provider diagnostic")) {
+                val rig = Rig(backgroundScope, strings = strings)
+                val reply = CompletableDeferred<String?>()
+                rig.completion = reply
+                rig.driver.onShow(false)
+                runCurrent()
+                rig.finish("question")
+                runCurrent()
+                rig.chat.value = GeminiAssistantUiState(userMessageId = rig.id, error = title)
+                runCurrent()
+                assertEquals(title, rig.driver.state.value.error)
+                reply.completeVoiceReply(TurnResult.Failed(IllegalStateException(raw))) { "" }
+                runCurrent()
+                assertEquals(AssistantVoicePhase.ERROR, rig.driver.state.value.voicePhase)
+                assertEquals(title, rig.driver.state.value.error)
+                assertTrue(rig.spoken.isEmpty())
+            }
+        }
     }
 
     @Test
@@ -894,5 +955,83 @@ class WakeSessionDriverTest {
         assertEquals(AssistantPhase.STREAMING, rig.driver.state.value.phase)
         assertEquals(listOf(text, tool, image, inline), rig.driver.state.value.reply)
         assertEquals(listOf(pending), rig.driver.state.value.pendingTools)
+    }
+
+    @Test
+    fun streamingInputCancelsPartialAndFinalizingSpeechBeforeLateFinal() = runTest {
+        for (finalizing in listOf(false, true)) {
+            val rig = Rig(backgroundScope)
+            rig.chat.value = GeminiAssistantUiState(phase = AssistantPhase.STREAMING)
+            runCurrent()
+            rig.driver.onShow(false)
+            runCurrent()
+            assertEquals(0, rig.recordings)
+            rig.driver.listen()
+            runCurrent()
+            rig.state.value = rig.state.value.copy(transcript = "partial")
+            runCurrent()
+            assertTrue(rig.driver.state.value.listening)
+            assertEquals("partial", rig.driver.state.value.partialTranscript)
+            if (finalizing) {
+                rig.driver.listen()
+                runCurrent()
+                assertEquals(AssistantVoicePhase.FINALIZING_ASR, rig.driver.state.value.voicePhase)
+            }
+            rig.driver.cancelListening()
+            rig.finish("late")
+            runCurrent()
+            assertEquals(1, rig.disposed)
+            assertTrue(rig.sent.isEmpty())
+            assertEquals(AssistantPhase.STREAMING, rig.driver.state.value.phase)
+            assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+        }
+    }
+
+    @Test
+    fun typingWhileConnectingOnABusyConversationIgnoresALateFinal() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.startStatus = ASRStatus.Connecting
+        rig.chat.value = GeminiAssistantUiState(phase = AssistantPhase.STREAMING)
+        rig.driver.onShow(false)
+        runCurrent()
+        rig.driver.listen()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.CONNECTING, rig.driver.state.value.voicePhase)
+        assertTrue(rig.driver.state.value.voiceBusy)
+        rig.driver.cancelListening()
+        rig.finish("late")
+        runCurrent()
+        assertEquals(1, rig.disposed)
+        assertTrue(rig.sent.isEmpty())
+        assertTrue(rig.driver.state.value.generating)
+        assertFalse(rig.driver.state.value.voiceBusy)
+    }
+
+    @Test
+    fun nonNullAdapterFailureUsesTheHostStringResolver() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.chat.value = GeminiAssistantUiState(
+            phase = AssistantPhase.STREAMING, userMessageId = rig.id, error = "earlier generation failed",
+        )
+        rig.driver.onShow(false)
+        runCurrent()
+        rig.driver.listen()
+        runCurrent()
+        rig.state.value = ASRState(status = ASRStatus.Error, errorMessage = "Failed to initialize ASR session")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.ERROR, rig.driver.state.value.voicePhase)
+        assertEquals(listOf("Failed to initialize ASR session"), rig.asrFailures)
+        assertEquals("resource:${R.string.assistant_wake_asr_start_failed}", rig.driver.state.value.error)
+        assertTrue(rig.sent.isEmpty())
+    }
+
+    @Test
+    fun deniedScreenConsentUsesTheHostStringResolver() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.driver.setSharing(true)
+        AssistantShareConsent.reject(checkNotNull(rig.consent), R.string.assistant_wake_share_denied)
+        runCurrent()
+        assertEquals("resource:${R.string.assistant_wake_share_denied}", rig.driver.state.value.error)
+        assertFalse(rig.driver.state.value.isSharing)
     }
 }

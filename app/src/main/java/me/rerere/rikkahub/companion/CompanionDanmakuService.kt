@@ -236,7 +236,7 @@ class CompanionDanmakuService : Service() {
         if (intent?.action == AssistantShareConsent.START) {
             val owner = AssistantShareConsent.take(id)
             when {
-                running || stopping -> owner?.failed("请先结束当前屏幕共享或 AI 陪看")
+                running || stopping -> owner?.failed(R.string.assistant_wake_share_busy)
                 owner == null || id == null -> stopSelf(startId)
                 else -> startAssistantShare(intent, id, owner)
             }
@@ -349,7 +349,7 @@ class CompanionDanmakuService : Service() {
             startCaptureLoop(shareSession)
         } catch (e: Exception) {
             Log.w(TAG, "Assistant projection failed", e)
-            owner.failed("无法启动屏幕共享，请重新授权")
+            owner.failed(R.string.assistant_wake_share_start_failed)
             stopSelfCleanly()
         }
     }

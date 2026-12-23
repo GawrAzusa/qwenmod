@@ -29,7 +29,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "FloatingWake"
 private const val SHIZUKU_WAKE_REQUEST_CODE = 1004
-private const val DEFAULT_WAKE_TITLE = "小窗模式"
+internal class WakeFailure(@androidx.annotation.StringRes val reason: Int) : IllegalStateException()
 private const val CHORD_HOLD_MS = 350L
 private const val CHORD_TRIGGER_DEBOUNCE_MS = 1_200L
 private const val SHIZUKU_RETRY_MS = 12_000L
@@ -269,10 +269,12 @@ class FloatingWakeController(
 
     /** Native assistant windows need neither FloatingX nor the volume chord or overlay permission. */
     suspend fun triggerFromAssistant(): Uuid {
-        check(FloatingWakePrefs.isSystemAssistantEnabled(context)) { "已关闭系统数字助理入口" }
-        val settings = awaitWakeSettings(settingsStore::awaitLoaded)
+        val settings = awaitWakeSettings(
+            entryEnabled = FloatingWakePrefs.isSystemAssistantEnabled(context),
+            awaitLoaded = settingsStore::awaitLoaded,
+        )
         return FloatingWakePrefs.customConversationId(context) ?: defaultConversationId(settings).also {
-            chatService.ensureFloatingWakeConversation(it, DEFAULT_WAKE_TITLE)
+            chatService.ensureFloatingWakeConversation(it, context.getString(R.string.assistant_wake_floating_title))
         }
     }
 
@@ -283,7 +285,7 @@ class FloatingWakeController(
         if (!FloatingWakePrefs.isEnabled(context)) return
         appScope.launch {
             try {
-                val settings = awaitWakeSettings(settingsStore::awaitLoaded)
+                val settings = awaitWakeSettings(awaitLoaded = settingsStore::awaitLoaded)
                 if (!settings.displaySetting.enableFloatingChatWindow || !Settings.canDrawOverlays(context)) {
                     Toast.makeText(context, R.string.floating_wake_need_window, Toast.LENGTH_SHORT).show()
                     return@launch
@@ -291,7 +293,7 @@ class FloatingWakeController(
                 val custom = FloatingWakePrefs.customConversationId(context)
                 wakeLegacyConversation(
                     conversationId = custom ?: defaultConversationId(settings),
-                    initialize = { if (custom == null) chatService.ensureFloatingWakeConversation(it, DEFAULT_WAKE_TITLE) },
+                    initialize = { if (custom == null) chatService.ensureFloatingWakeConversation(it, context.getString(R.string.assistant_wake_floating_title)) },
                     onFailure = { Log.w(TAG, "Failed to initialize default wake conversation", it) },
                     wake = tracker::wake,
                 )
@@ -299,7 +301,8 @@ class FloatingWakeController(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Volume wake failed", e)
-                Toast.makeText(context, e.message ?: "小窗唤醒失败", Toast.LENGTH_SHORT).show()
+                val reason = (e as? WakeFailure)?.reason ?: R.string.assistant_wake_floating_failed
+                Toast.makeText(context, reason, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -321,5 +324,10 @@ internal suspend fun wakeLegacyConversation(
     wake(conversationId)
 }
 
-internal suspend fun awaitWakeSettings(awaitLoaded: suspend () -> AppSettings): AppSettings =
-    checkNotNull(withTimeoutOrNull(3_000L) { awaitLoaded() }) { "设置加载超时，请重试" }
+internal suspend fun awaitWakeSettings(
+    entryEnabled: Boolean = true,
+    awaitLoaded: suspend () -> AppSettings,
+): AppSettings {
+    if (!entryEnabled) throw WakeFailure(R.string.assistant_wake_entry_disabled)
+    return withTimeoutOrNull(3_000L) { awaitLoaded() } ?: throw WakeFailure(R.string.assistant_wake_settings_timeout)
+}
