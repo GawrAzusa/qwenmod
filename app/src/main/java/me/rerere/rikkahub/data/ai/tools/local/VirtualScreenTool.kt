@@ -182,7 +182,7 @@ internal fun buildVirtualScreenTool(
                     val session = manager.session
                     text(
                         buildJsonObject {
-                            put("build", "r36")
+                            put("build", "r37")
                             put("last_finish_summary", manager.lastFinishSummary ?: "")
                             put("auto_destroy", manager.autoDestroyEnabled)
                             put("handoff_cleanup", manager.handoffCleanupEnabled)

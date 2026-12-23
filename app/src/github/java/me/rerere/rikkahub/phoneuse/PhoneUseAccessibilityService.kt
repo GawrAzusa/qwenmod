@@ -143,25 +143,112 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
 
     // ---- 读取屏幕 ----
 
-    override fun visiblePackages(): Set<String> = targetRoots().packages()
+    override fun visiblePackages(): Set<String> {
+        val targets = targetWindows()
+        return targets.mapNotNullTo(mutableSetOf()) { it.packageName }.also {
+            targets.forEach { w -> recycleQuietly(w.root) }
+        }
+    }
 
-    private fun List<AccessibilityNodeInfo>.packages(): Set<String> =
-        mapNotNullTo(mutableSetOf()) { it.packageName?.toString() }
+    private data class WindowRoot(
+        val windowId: Int,
+        val layer: Int,
+        val type: Int,
+        val title: String,
+        val focused: Boolean,
+        val active: Boolean,
+        val bounds: PhoneBounds,
+        val packageName: String?,
+        val root: AccessibilityNodeInfo,
+    ) {
+        fun snapshot(touchOutside: Boolean) = PhoneWindowSnapshot(
+            id = windowId,
+            type = type,
+            layer = layer,
+            packageName = packageName,
+            title = title,
+            focused = focused,
+            active = active,
+            bounds = bounds,
+            touchOutside = touchOutside,
+        )
+    }
+
+    private data class RawCandidate(
+        val node: AccessibilityNodeInfo,
+        /** targetWindows 排序后的下标，与 computeLayers 返回的 z 对应 */
+        val windowIndex: Int,
+        val element: PhoneElement,
+        val bounds: PhoneBounds,
+    )
+
+    private fun targetWindows(): List<WindowRoot> {
+        val result = mutableListOf<WindowRoot>()
+        for (w in windows) {
+            val type = w.type
+            if (type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                !(type == AccessibilityWindowInfo.TYPE_SYSTEM && w.isFocused)
+            ) continue
+            val root = runCatching { w.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString()
+            if (pkg == packageName) {
+                recycleQuietly(root)
+                continue
+            }
+            val rect = Rect().also(w::getBoundsInScreen)
+            result += WindowRoot(
+                windowId = w.id,
+                layer = runCatching { w.layer }.getOrDefault(0),
+                type = type,
+                title = runCatching { w.title?.toString() }.getOrNull().orEmpty(),
+                focused = runCatching { w.isFocused }.getOrDefault(false),
+                active = runCatching { w.isActive }.getOrDefault(false),
+                bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
+                packageName = pkg,
+                root = root,
+            )
+        }
+        if (result.isEmpty()) {
+            // 个别系统拿不到窗口列表，退回当前活动窗口
+            val root = rootInActiveWindow
+            val pkg = root?.packageName?.toString()
+            if (root != null && pkg != packageName) {
+                val rect = Rect().also(root::getBoundsInScreen)
+                result += WindowRoot(
+                    windowId = -1,
+                    layer = 0,
+                    type = AccessibilityWindowInfo.TYPE_APPLICATION,
+                    title = "",
+                    focused = true,
+                    active = true,
+                    bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
+                    packageName = pkg,
+                    root = root,
+                )
+            }
+        }
+        // 与 PhoneLayerPolicy.computeLayers 保持同一排序：layer 高的在上，同层按 id
+        return result.sortedWith(compareByDescending<WindowRoot> { it.layer }.thenBy { it.windowId })
+    }
 
     override suspend fun captureScreen(): PhoneScreen = withContext(Dispatchers.Default) {
         val size = screenSize()
         val screenBounds = Rect(0, 0, size.x, size.y)
-        val roots = targetRoots()
-        val elements = mutableListOf<PhoneElement>()
-        val collected = mutableListOf<AccessibilityNodeInfo>()
-        // r13: 只保留要跨工具调用复用的节点（collected），遍历过程中拿到但没列出的临时节点用完即回收
-        val kept = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
+        val targets = targetWindows()
+        val touchOutside = BooleanArray(targets.size)
+        val candidates = mutableListOf<RawCandidate>()
+        val candidateNodes = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
         var truncated = false
 
-        fun visit(node: AccessibilityNodeInfo, absorbed: Boolean) {
-            if (elements.size >= MAX_ELEMENTS) {
+        fun visit(node: AccessibilityNodeInfo, absorbed: Boolean, windowIndex: Int) {
+            if (candidates.size >= MAX_ELEMENTS) {
                 truncated = true
                 return
+            }
+            val cls = node.className?.toString().orEmpty()
+            val viewId = node.viewIdResourceName
+            if (node.isVisibleToUser && PhoneLayerPolicy.isTouchOutside(cls, viewId)) {
+                touchOutside[windowIndex] = true
             }
             var childrenAbsorbed = absorbed
             if (node.isVisibleToUser) {
@@ -176,12 +263,12 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                 }
                 val listed = interactive || (label.isNotEmpty() && !absorbed)
                 if (listed && bounds.intersect(screenBounds)) {
-                    elements += PhoneElement(
-                        index = elements.size,
-                        className = node.className?.toString()?.substringAfterLast('.') ?: "View",
+                    val element = PhoneElement(
+                        index = 0,
+                        className = cls.substringAfterLast('.').ifEmpty { "View" },
                         label = label.clean(),
                         // 形如 com.example:id/btn_send，只留名字
-                        resourceId = node.viewIdResourceName?.substringAfterLast('/')?.takeIf { it.isNotBlank() },
+                        resourceId = viewId?.substringAfterLast('/')?.takeIf { it.isNotBlank() },
                         left = bounds.left,
                         top = bounds.top,
                         right = bounds.right,
@@ -208,6 +295,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                             PhoneRangeInfo(rangeTypeName(info.type), info.min, info.max, info.current)
                         },
                         collection = node.collectionInfo?.let { info ->
+                            // r37 A11Y-6: RecyclerView GridLayoutManager 的 rowCount 实际是 itemCount，按 itemCount 语义上报
                             PhoneCollectionInfo(info.rowCount, info.columnCount, info.isHierarchical)
                         },
                         collectionItem = node.collectionItemInfo?.let { info ->
@@ -221,52 +309,68 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                         },
                         actions = node.actionList.mapNotNull { actionName(it.id) },
                     )
-                    collected += node
-                    kept += node
+                    candidates += RawCandidate(
+                        node = node,
+                        windowIndex = windowIndex,
+                        element = element,
+                        bounds = PhoneBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    )
+                    candidateNodes += node
                 }
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { child ->
-                    visit(child, childrenAbsorbed)
-                    if (child !in kept) recycleQuietly(child)
+                    visit(child, childrenAbsorbed, windowIndex)
+                    if (child !in candidateNodes) recycleQuietly(child)
                 }
             }
         }
-        roots.forEach { root ->
-            visit(root, absorbed = false)
-            if (root !in kept) recycleQuietly(root)
+        targets.forEachIndexed { index, target ->
+            visit(target.root, absorbed = false, windowIndex = index)
         }
+
+        // r37 A11Y-4: 先按窗口层级/遮罩判据过滤被压住的元素，再重新连续编号（nodes 与 elements 一一对应）
+        val snapshots = targets.mapIndexed { idx, w -> w.snapshot(touchOutside[idx]) }
+        val layers = PhoneLayerPolicy.computeLayers(snapshots)
+        val elements = mutableListOf<PhoneElement>()
+        val collected = mutableListOf<AccessibilityNodeInfo>()
+        val kept = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
+        for (c in candidates) {
+            val layer = layers.getOrNull(c.windowIndex)
+            val covered = layer == null || layer.covered ||
+                PhoneLayerPolicy.coverageOf(c.bounds, c.windowIndex, layers) != PhoneCoverage.NONE
+            if (covered) {
+                recycleQuietly(c.node)
+                continue
+            }
+            elements += c.element.copy(
+                index = elements.size,
+                window = layer!!.z,
+                layer = layer.window.layer,
+            )
+            collected += c.node
+            kept += c.node
+        }
+        // 未被列为元素的 root 释放；被过滤的候选节点已在上面释放（重复 recycle 安全）
+        targets.forEach { w -> if (w.root !in kept) recycleQuietly(w.root) }
         val previousNodes = nodes
         nodes = collected
         previousNodes.forEach { recycleQuietly(it) }
-        kept.clear()
 
-        val topPackage = roots.firstOrNull()?.packageName?.toString()
+        val topPackage = layers.firstOrNull()?.window?.packageName
+        val packages = layers.mapNotNullTo(mutableSetOf()) { it.window.packageName }
         PhoneScreen(
             packageName = topPackage,
             appLabel = topPackage?.let(::appLabel),
-            packages = roots.packages(),
+            packages = packages,
             width = size.x,
             height = size.y,
             keyboardVisible = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD },
             elements = elements,
             truncated = truncated,
+            windows = layers,
+            overlay = layers.any { it.window.touchOutside },
         )
-    }
-
-    /**
-     * 要读取的窗口根节点，最上层的在前。只看应用窗口和拿着焦点的系统窗口（比如下拉的通知栏），
-     * 状态栏、导航栏、输入法的按键不列出来；本应用自己的窗口（悬浮窗）也跳过。
-     */
-    private fun targetRoots(): List<AccessibilityNodeInfo> {
-        val roots = windows
-            .filter {
-                it.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
-                    (it.type == AccessibilityWindowInfo.TYPE_SYSTEM && it.isFocused)
-            }
-            .mapNotNull { it.root }
-        // 个别系统拿不到窗口列表，退回当前活动窗口
-        return roots.ifEmpty { listOfNotNull(rootInActiveWindow) }.filter { it.packageName != packageName }
     }
 
     private fun AccessibilityNodeInfo.ownLabel(): String =
@@ -607,8 +711,14 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         )
     }
 
-    private fun focusedInput(): AccessibilityNodeInfo? =
-        targetRoots().firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+    private fun focusedInput(): AccessibilityNodeInfo? {
+        val targets = targetWindows()
+        try {
+            return targets.firstNotNullOfOrNull { it.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        } finally {
+            targets.forEach { recycleQuietly(it.root) }
+        }
+    }
 
     private fun AccessibilityNodeInfo.firstEditableDescendant(): AccessibilityNodeInfo? {
         for (i in 0 until childCount) {

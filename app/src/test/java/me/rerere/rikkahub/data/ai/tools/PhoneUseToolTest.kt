@@ -10,7 +10,9 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.buildPhoneUseTool
 import me.rerere.rikkahub.data.ai.tools.local.phoneUseActionOf
+import me.rerere.rikkahub.data.ai.tools.local.describe
 import me.rerere.rikkahub.phoneuse.PhoneApp
+import me.rerere.rikkahub.phoneuse.PhoneBounds
 import me.rerere.rikkahub.phoneuse.PhoneCollectionInfo
 import me.rerere.rikkahub.phoneuse.PhoneCollectionItemInfo
 import me.rerere.rikkahub.phoneuse.PhoneController
@@ -19,8 +21,10 @@ import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
 import me.rerere.rikkahub.phoneuse.PhoneKey
 import me.rerere.rikkahub.phoneuse.PhoneNodeAction
 import me.rerere.rikkahub.phoneuse.PhoneRangeInfo
+import me.rerere.rikkahub.phoneuse.PhoneLayerPolicy
 import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import me.rerere.rikkahub.phoneuse.PhoneWindowSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -303,9 +307,48 @@ class PhoneUseToolTest {
         assertTrue(
             output.contains(
                 "[3] EditText \"Volume\" editable password input=number maxlen=8 selected disabled " +
-                    "state=\"Half\" error=\"Too short\" range=0.5/0-1 grid=3x4 row=1 col=2 span=1x2 heading actions=expand"
+                    "state=\"Half\" error=\"Too short\" range=0.5/0-1 items=3 cols=4 row=1 col=2 span=1x2 heading actions=expand"
             )
         )
+    }
+
+    @Test
+    fun `describe labels window layer and overlay state for multiple windows`() {
+        val top = PhoneWindowSnapshot(
+            id = 2, type = PhoneLayerPolicy.TYPE_APPLICATION, layer = 20,
+            packageName = "tv.danmaku.bili", title = "Search", focused = true, active = true,
+            bounds = PhoneBounds(0, 0, 1080, 2400), touchOutside = true,
+        )
+        val lower = PhoneWindowSnapshot(
+            id = 1, type = PhoneLayerPolicy.TYPE_APPLICATION, layer = 10,
+            packageName = "tv.danmaku.bili", title = "Main", focused = false, active = true,
+            bounds = PhoneBounds(0, 0, 1080, 2400),
+        )
+        val layers = PhoneLayerPolicy.computeLayers(listOf(lower, top))
+        val screen = PhoneScreen(
+            packageName = "tv.danmaku.bili",
+            appLabel = "Bilibili",
+            packages = setOf("tv.danmaku.bili"),
+            width = 1080,
+            height = 2400,
+            keyboardVisible = false,
+            elements = listOf(
+                PhoneElement(
+                    index = 0, className = "TextView", label = "搜索建议", resourceId = null,
+                    left = 100, top = 200, right = 700, bottom = 280,
+                    clickable = true, editable = false, scrollable = false, checked = null, focused = false,
+                    window = 0, layer = 20,
+                )
+            ),
+            truncated = false,
+            windows = layers,
+            overlay = true,
+        )
+        val out = describe(screen)
+        assertTrue(out.contains("Windows (top to bottom): [0] tv.danmaku.bili application layer=20 focused active touch_outside"))
+        assertTrue(out.contains("[1] tv.danmaku.bili application layer=10 active COVERED(by 0)"))
+        assertTrue(out.contains("Overlay: touch_outside mask present"))
+        assertTrue(out.contains("[0] w=0 TextView \"搜索建议\" clickable"))
     }
 
     @Test
