@@ -13,6 +13,12 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.vscreen.VirtualScreenManager
 
+/** r31 VR-1: 虚拟屏会话被静默重建时附在工具返回末尾的提示。 */
+internal fun virtualScreenRecreatedNote(displayId: Int?): String =
+    displayId?.let {
+        "\nsession_recreated: displayId=$it (previous screen state was lost; re-navigate if needed)"
+    }.orEmpty()
+
 /**
  * MOD 3.4.3: background virtual screen. The AI operates apps on an invisible secondary display
  * (created through Shizuku, shell uid) while the user keeps using the main screen unaffected.
@@ -43,6 +49,10 @@ internal fun buildVirtualScreenTool(
         drag to move, pinch to resize, double-tap to toggle size, long-press to hide.
         The virtual screen is AUTO-DESTROYED when the assistant turn ends: create a fresh one per task.
         Always destroy the virtual screen when done to free GPU/memory.
+        If a session-requiring action (launch/screenshot/inspect/tap/tap_node/swipe/key/text) runs after the
+        session was destroyed, it recreates a default-size screen instead of failing and appends
+        "session_recreated: displayId=N" to the result. Re-creation resets all previous app/page state:
+        launch and inspect again before continuing.
         Diagnostics: action=tasks dumps every task on every display (display/task/pkg/visible/top)
         without needing a session; status also carries last_finish_summary (task fates at last destroy).
         The local-tools settings page has an "auto-destroy at turn end" switch: when off, the screen
@@ -141,6 +151,9 @@ internal fun buildVirtualScreenTool(
                         shot.actionSummary?.let {
                             append(" Last action overlay: $it (magenta mark drawn only on this returned screenshot; verify it matches the target and not the real screen).")
                         }
+                        if (shot.recreatedDisplayId != null) {
+                            append(virtualScreenRecreatedNote(shot.recreatedDisplayId))
+                        }
                     }
                     listOf(
                         UIMessagePart.Image(url = saveScreenshot(shot.png)),
@@ -153,7 +166,8 @@ internal fun buildVirtualScreenTool(
                     text(
                         tree.raw + "\n\n(hint: use tap_node with index i from this tree; " +
                             "root_package=${tree.packageName.orEmpty()}, rotation=${tree.rotation}. " +
-                            "Password fields hide text. If the tree has no usable node, fall back to screenshot.)"
+                            "Password fields hide text. If the tree has no usable node, fall back to screenshot.)" +
+                            virtualScreenRecreatedNote(tree.recreatedDisplayId)
                     )
                 }
 
@@ -166,7 +180,9 @@ internal fun buildVirtualScreenTool(
                 "tap" -> {
                     val x = int("x") ?: return@Tool err("x is required for tap")
                     val y = int("y") ?: return@Tool err("y is required for tap")
-                    if (manager.tap(x, y)) text("Tapped ($x, $y)") else err("tap injection failed")
+                    val result = manager.tap(x, y)
+                    val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    if (result.ok) text("Tapped ($x, $y)$note") else err("tap injection failed$note")
                 }
 
                 "swipe" -> {
@@ -175,21 +191,29 @@ internal fun buildVirtualScreenTool(
                     val x2 = int("x2") ?: return@Tool err("x2 is required for swipe")
                     val y2 = int("y2") ?: return@Tool err("y2 is required for swipe")
                     val ms = (int("duration_ms") ?: 300).toLong()
-                    if (manager.swipe(x1, y1, x2, y2, ms)) {
-                        text("Swiped ($x1,$y1)->($x2,$y2) in ${ms}ms")
+                    val result = manager.swipe(x1, y1, x2, y2, ms)
+                    val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    if (result.ok) {
+                        text("Swiped ($x1,$y1)->($x2,$y2) in ${ms}ms$note")
                     } else {
-                        err("swipe injection failed")
+                        err("swipe injection failed$note")
                     }
                 }
 
                 "key" -> {
                     val code = int("key_code") ?: return@Tool err("key_code is required for key")
-                    if (manager.key(code)) text("Key $code sent (4=BACK, 3=HOME, 66=ENTER)") else err("key injection failed")
+                    val result = manager.key(code)
+                    val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    if (result.ok) text("Key $code sent (4=BACK, 3=HOME, 66=ENTER)$note")
+                    else err("key injection failed$note")
                 }
 
                 "text" -> {
                     val t = json["text"]?.jsonPrimitive?.contentOrNull ?: return@Tool err("text is required")
-                    if (manager.text(t)) text("Text sent to the focused field") else err("text input failed; tap a text field first")
+                    val result = manager.text(t)
+                    val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    if (result.ok) text("Text sent to the focused field$note")
+                    else err("text input failed; tap a text field first$note")
                 }
 
                 "destroy" -> {

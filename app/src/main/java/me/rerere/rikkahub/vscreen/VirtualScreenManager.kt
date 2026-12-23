@@ -82,6 +82,14 @@ data class VirtualScreenShot(
     val width: Int,
     val height: Int,
     val actionSummary: String? = null,
+    /** r31 VR-1: 本次操作静默重建虚拟屏时的 displayId；null 表示复用原会话 */
+    val recreatedDisplayId: Int? = null,
+)
+
+/** r31 VR-1: 输入类操作结果，附带静默重建虚拟屏的 displayId 供工具层提示模型 */
+data class VirtualScreenInputResult(
+    val ok: Boolean,
+    val recreatedDisplayId: Int? = null,
 )
 
 /** MOD r18.5: 最近一次点按/滑动/节点操作（逻辑屏幕坐标），仅用于给模型的截图副本上画标记 */
@@ -133,6 +141,8 @@ data class VirtualScreenTree(
     val truncatedBy: List<String>,
     val nodes: List<VirtualScreenNode>,
     val windowTitles: List<String>,
+    /** r31 VR-1: 本次读树前静默重建虚拟屏时的 displayId；null 表示复用原会话 */
+    val recreatedDisplayId: Int? = null,
 ) {
     fun signature(): String = buildString {
         append(packageName.orEmpty())
@@ -317,7 +327,10 @@ class VirtualScreenManager(private val context: Context) {
         return service
     }
 
-    suspend fun create(width: Int, height: Int, dpi: Int): VirtualScreenSession = opMutex.withLock {
+    suspend fun create(width: Int, height: Int, dpi: Int): VirtualScreenSession =
+        opMutex.withLock { createLocked(width, height, dpi) }
+
+    private suspend fun createLocked(width: Int, height: Int, dpi: Int): VirtualScreenSession {
         destroyLocked()
         // r10: default to the MAIN display's size/density. A mismatch makes the cross-display
         // move-back a configuration change, which apps like WeChat answer by rebuilding their UI
@@ -354,7 +367,7 @@ class VirtualScreenManager(private val context: Context) {
         reader.setOnImageAvailableListener({ scheduleFrame() }, handler)
         handler.post { scheduleFrame() }
         Log.i(TAG, "virtual display created: id=$id ${w}x$h dpi=$d")
-        s
+        return s
     }
 
     /** r13: 同一时间只保留一条待执行的取帧消息；onImageAvailable 高频触发时不会堆积成连续拷贝尖峰 */
@@ -562,7 +575,8 @@ class VirtualScreenManager(private val context: Context) {
 
     /** Latest full-res frame as PNG; waits for the first frame after creation/launch. */
     suspend fun screenshot(): VirtualScreenShot = opMutex.withLock {
-        val s = session ?: error("No virtual screen session. Call create first.")
+        val access = sessionAccessLocked()
+        val s = access.session
         runCatching { binder?.pokeDisplay(s.displayId) }
         val requestAt = SystemClock.uptimeMillis()
         retryUntil = maxOf(retryUntil, requestAt + 1500L)
@@ -611,8 +625,8 @@ class VirtualScreenManager(private val context: Context) {
                 )
             }.getOrDefault("")
             error(
-                "No frame received from the virtual display yet [r10]. The launched app may still be on the main screen " +
-                    "(existing task); try launch again or screenshot after a tap.\n--- diag ---\n$diag"
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}No frame received from the virtual display yet [r10]. " +
+                    "The launched app may still be on the main screen (existing task); try launch again or screenshot after a tap.\n--- diag ---\n$diag"
             )
         }
         try {
@@ -664,6 +678,7 @@ class VirtualScreenManager(private val context: Context) {
                     width = size.first,
                     height = size.second,
                     actionSummary = drawnSummary,
+                    recreatedDisplayId = access.recreatedDisplayId,
                 )
             } finally {
                 if (upright !== b) upright.recycle()
@@ -675,20 +690,29 @@ class VirtualScreenManager(private val context: Context) {
 
     /** r15: 读取当前虚拟屏控件树（副屏读树），并把结果缓存给 tap_node 用 */
     suspend fun inspectTree(): VirtualScreenTree = opMutex.withLock {
-        val s = requireSession()
+        val access = sessionAccessLocked()
+        val s = access.session
         currentRotation = queryRotation(s)
-        val raw = requireBinder().inspectDisplay(s.displayId)
-        val tree = parseTree(raw, s)
+        val tree = try {
+            val raw = requireBinder().inspectDisplay(s.displayId)
+            parseTree(raw, s)
+        } catch (t: Throwable) {
+            throw withRecreatedPrefix(t, access.recreatedDisplayId)
+        }
         lastInspect = tree
-        tree
+        tree.copy(recreatedDisplayId = access.recreatedDisplayId)
     }
 
-    /** r15: 点按最近一次 inspect 里的第 index 个节点中心 */
-    suspend fun tapInspectNode(index: Int): Pair<Boolean, String> {
-        val tree = lastInspect
-        val node = tree?.nodes?.firstOrNull { it.index == index }
-            ?: return false to "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values."
-        val ok = tap(node.cx, node.cy)
+    /** r15: 点按最近一次 inspect 里的第 index 个节点中心（r31: 无会话时先静默重建，再提示节点已失效） */
+    suspend fun tapInspectNode(index: Int): Pair<Boolean, String> = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val recreatedNote = sessionRecreatedSuffix(access.recreatedDisplayId)
+        val node = lastInspect?.nodes?.firstOrNull { it.index == index }
+            ?: return@withLock false to (
+                "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values." +
+                    recreatedNote
+                )
+        val ok = tapLocked(access.session, node.cx, node.cy)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "node",
@@ -702,8 +726,9 @@ class VirtualScreenManager(private val context: Context) {
                 nodeBounds = intArrayOf(node.left, node.top, node.right, node.bottom),
             )
         }
-        return ok to if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
+        val result = if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
         else "tap injection failed for node #$index"
+        ok to (result + recreatedNote)
     }
 
     /** r18.5: 在截图副本上画出最近动作的十字/圆圈、滑动箭头/节点框和文字标签 */
@@ -890,30 +915,62 @@ class VirtualScreenManager(private val context: Context) {
         scheduleFrame()
     }
 
-    private fun requireSession(): VirtualScreenSession =
-        session ?: error("No virtual screen session. Call create first.")
+    private data class SessionAccess(
+        val session: VirtualScreenSession,
+        val recreatedDisplayId: Int? = null,
+    )
+
+    /** r31 VR-1: 需要会话的操作发现会话已被销毁时，静默按默认参数重建并继续。 */
+    private suspend fun sessionAccessLocked(): SessionAccess {
+        session?.let { return SessionAccess(it) }
+        val created = createLocked(0, 0, 0)
+        Log.i(TAG, "session missing during operation: recreated displayId=${created.displayId}")
+        return SessionAccess(created, created.displayId)
+    }
+
+    private fun sessionRecreatedSuffix(displayId: Int?): String =
+        displayId?.let {
+            "\nsession_recreated: displayId=$it (previous screen state was lost; re-navigate if needed)"
+        }.orEmpty()
+
+    private fun sessionRecreatedPrefix(displayId: Int?): String =
+        displayId?.let { "session_recreated: displayId=$it; " }.orEmpty()
+
+    private fun withRecreatedPrefix(t: Throwable, displayId: Int?): Throwable {
+        if (displayId == null || t is kotlinx.coroutines.CancellationException) return t
+        return IllegalStateException(
+            "session_recreated: displayId=$displayId; ${t.message ?: t.javaClass.simpleName}",
+            t,
+        )
+    }
 
     suspend fun launch(packageName: String): String = opMutex.withLock {
-        val s = requireSession()
-        context.packageManager.getLaunchIntentForPackage(packageName)
-            ?: error("App not installed: $packageName")
+        val access = sessionAccessLocked()
+        val s = access.session
+        val recreatedNote = sessionRecreatedSuffix(access.recreatedDisplayId)
+        if (context.packageManager.getLaunchIntentForPackage(packageName) == null) {
+            error("${sessionRecreatedPrefix(access.recreatedDisplayId)}App not installed: $packageName")
+        }
         // r8 (Mika parity): occupancy guard + single-task reuse live shell-side. NEW_TASK only, so an
         // existing background task reparents here and finishDisplay hands the SAME task back to main.
         when (val code = requireBinder().startApp(s.displayId, packageName)) {
             0 -> {
                 s.launchedPackage = packageName
                 markInput()
-                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot."
+                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot.$recreatedNote"
             }
             1 -> "REFUSED: $packageName is currently visible on the user's main screen. " +
-                "Ask the user to switch to another app first, then retry launch (occupancy guard)."
-            2 -> error("No launchable activity for $packageName")
-            else -> error("launch failed on display ${s.displayId} (shell startApp=$code) [r10]")
+                "Ask the user to switch to another app first, then retry launch (occupancy guard).$recreatedNote"
+            2 -> error("${sessionRecreatedPrefix(access.recreatedDisplayId)}No launchable activity for $packageName")
+            else -> error(
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}launch failed on display ${s.displayId} " +
+                    "(shell startApp=$code) [r10]"
+            )
         }
     }
 
-    suspend fun tap(x: Int, y: Int): Boolean = opMutex.withLock {
-        val ok = requireBinder().injectTap(requireSession().displayId, x, y)
+    private suspend fun tapLocked(s: VirtualScreenSession, x: Int, y: Int): Boolean {
+        val ok = requireBinder().injectTap(s.displayId, x, y)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "tap",
@@ -927,16 +984,23 @@ class VirtualScreenManager(private val context: Context) {
             )
             markInput()
         }
-        ok
+        return ok
     }
 
-    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = opMutex.withLock {
+    suspend fun tap(x: Int, y: Int): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val ok = tapLocked(access.session, x, y)
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
+    }
+
+    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
         val ms = durationMs.coerceIn(50L, 10_000L)
         val steps = 8
         val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
         val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
         val times = LongArray(steps + 1) { ms * it / steps }
-        val ok = requireBinder().injectStroke(requireSession().displayId, xs, ys, times)
+        val ok = requireBinder().injectStroke(access.session.displayId, xs, ys, times)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "swipe",
@@ -950,24 +1014,26 @@ class VirtualScreenManager(private val context: Context) {
             )
             markInput()
         }
-        ok
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
-    suspend fun key(keyCode: Int): Boolean = opMutex.withLock {
-        val s = requireSession()
+    suspend fun key(keyCode: Int): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val s = access.session
         val ok = requireBinder().injectKey(s.displayId, keyCode, s.launchedPackage)
         if (ok) markInput()
-        ok
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
-    suspend fun text(text: String): Boolean = opMutex.withLock {
-        val s = requireSession()
+    suspend fun text(text: String): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val s = access.session
         val service = requireBinder()
         // r13: 纯 ASCII 只走按键注入；注入失败直接报错，不再误走剪贴板粘贴把已打出的前缀重复一遍
         if (text.all { it.code <= 127 }) {
             val ok = service.injectText(s.displayId, text, s.launchedPackage)
             if (ok) markInput()
-            return@withLock ok
+            return@withLock VirtualScreenInputResult(ok, access.recreatedDisplayId)
         }
         // non-ASCII: borrow the clipboard, paste with Ctrl+V, then restore the user's clipboard.
         // r12: Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
@@ -980,7 +1046,7 @@ class VirtualScreenManager(private val context: Context) {
         if (old != null) {
             runCatching { clipboard.setPrimaryClip(old) }
         }
-        ok
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
     suspend fun showPreview(): Boolean = opMutex.withLock {
