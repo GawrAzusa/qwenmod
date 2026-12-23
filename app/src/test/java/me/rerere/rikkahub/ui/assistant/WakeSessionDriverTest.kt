@@ -705,6 +705,59 @@ class WakeSessionDriverTest {
         rig.driver.onHide()
     }
 
+    private fun TestScope.stopSharingDuringRetry(): Rig {
+        val rig = stalledSharedTurn { null }
+        rig.driver.captureScreen(true)
+        runCurrent()
+        assertTrue(rig.hidden)
+        advanceTimeBy(80)
+        rig.driver.setSharing(false)
+        advanceTimeBy(16) // Let the suspended reader observe the stop on its next poll.
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertTrue(rig.saved.isEmpty())
+        assertTrue("Unexpected send: ${rig.sent}", rig.sent.isEmpty())
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        return rig
+    }
+
+    @Test
+    fun sharingStoppedDuringRetryRequiresAFreshFrameAfterRestart() = runTest {
+        val rig = stopSharingDuringRetry()
+        rig.driver.captureScreen(true)
+        runCurrent()
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        assertTrue(rig.sent.isEmpty())
+
+        val session = rig.share.beginSession(readFrame = {
+            check(rig.hidden)
+            byteArrayOf(1)
+        }) {}
+        rig.driver.captureScreen(true)
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertTrue(rig.sent.isEmpty())
+        session.publish(byteArrayOf(9))
+        advanceTimeBy(40)
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertEquals(listOf("file:///1.jpg"), rig.saved)
+        assertEquals(listOf(UIMessagePart.Image("file:///1.jpg"), UIMessagePart.Text("read this")), rig.sent.single())
+        rig.driver.onHide()
+    }
+
+    @Test
+    fun sharingStoppedDuringRetrySendsTextOnlyOnExplicitChoice() = runTest {
+        val rig = stopSharingDuringRetry()
+        rig.driver.sendTextOnly()
+        runCurrent()
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertTrue(rig.saved.isEmpty())
+        assertEquals(listOf(UIMessagePart.Text("read this")), rig.sent.single())
+        rig.driver.onHide()
+    }
+
     @Test
     fun missingFirstSharedFrameStillReportsConsentStartupTimeout() = runTest {
         val rig = Rig(backgroundScope)

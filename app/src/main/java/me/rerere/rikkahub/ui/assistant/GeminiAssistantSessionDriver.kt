@@ -102,26 +102,26 @@ internal class WakeSessionDriver(
                 }
             }
         }
-        if (screenManager.attachedScreen.value == null && shareController.isSharing.value) {
-            // Consent can finish before the projection worker publishes its first frame.
-            val ready = withTimeoutOrNull(5_000) {
-                combine(shareController.latestFrame, shareController.isSharing) { frame, active ->
-                    frame != null || !active
-                }.first { it }
-            }
-            check(ready == true) { frameTimeoutMessage }
-        }
+        var stalled = false
         while (true) {
+            if (screenManager.attachedScreen.value == null && shareController.isSharing.value) {
+                // Consent (or a restarted share after a stall) can finish before the worker publishes its first frame.
+                val ready = withTimeoutOrNull(5_000) {
+                    combine(shareController.latestFrame, shareController.isSharing) { frame, active ->
+                        frame != null || !active
+                    }.first { it }
+                }
+                check(ready == true) { frameTimeoutMessage }
+            }
             when (val result = screenManager.providePayloadForTurn(shareController, hideOverlay)) {
                 is AssistantScreenPayload -> return result
-                null -> return null
-                ScreenTurnResult.Stalled -> {
-                    // A stale Retry tap after sharing stops is not consent to send text alone.
-                    do {
-                        if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return null
-                    } while (!shareController.isSharing.value)
-                }
+                null -> if (!stalled) return null
+                ScreenTurnResult.Stalled -> stalled = true
             }
+            // Once a shared capture stalls, neither a stale Retry tap nor projection loss mid-Retry may send text alone.
+            do {
+                if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return null
+            } while (!shareController.isSharing.value)
         }
     }
 
