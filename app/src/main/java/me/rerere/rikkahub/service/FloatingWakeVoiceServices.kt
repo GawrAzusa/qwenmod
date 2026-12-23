@@ -110,7 +110,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM
         )
         host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
-        val mode = LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        val mode = LayoutParams.SOFT_INPUT_STATE_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         host.setSoftInputMode(mode)
         if (host.attributes.softInputMode != mode) {
             host.attributes = host.attributes.apply { softInputMode = mode }

@@ -10,6 +10,7 @@ import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.WakeSessionDriver
 import me.rerere.rikkahub.ui.assistant.assistantConversation
@@ -24,6 +25,8 @@ import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatNotificationManager
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.FloatingWakeController
+import me.rerere.rikkahub.service.FloatingWakePrefs
+import me.rerere.rikkahub.service.shouldAutoListenOnWake
 import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.ui.floating.ChatFloatingWindows
 import me.rerere.rikkahub.vscreen.VirtualScreenManager
@@ -77,6 +80,12 @@ val appModule = module {
                 strings = get<Context>()::getString,
                 conversation = chat.assistantConversation(id, get<Context>().getString(R.string.floating_chat_status_failed)),
                 toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved, fromVoiceOverlay = true) },
+                shouldAutoListenOnWake = {
+                    shouldAutoListenOnWake(
+                        autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),
+                        hasSelectedAsrProvider = get<SettingsStore>().awaitLoaded().getSelectedASRProvider() != null,
+                    )
+                },
                 createVoice = { supplier ->
                     AssistantVoiceCoordinator(
                         context = get(), scope = scope, conversationId = id, chatService = chat,

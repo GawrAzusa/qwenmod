@@ -2239,4 +2239,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_asr_android_download_desc">允许 ML Kit 下载缺少的语音模型，可能消耗移动数据。</string>
   <string name="setting_asr_android_offline">系统识别优先离线</string>
   <string name="setting_asr_android_offline_desc">优先使用设备端识别器。系统默认语音服务仍可能联网。</string>
+  <string name="assistant_wake_auto_listen">唤起后默认语音输入</string>
+  <string name="assistant_wake_auto_listen_desc">长按电源键唤起助手时立即开始聆听，关闭后默认弹出键盘打字。</string>
+  <string name="assistant_wake_auto_listen_no_asr">尚未配置语音识别服务，唤起助手时将默认弹出键盘打字。</string>
 </resources>

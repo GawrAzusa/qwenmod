@@ -65,6 +65,7 @@ class WakeSessionDriverTest {
         approval: (String, Boolean) -> Unit = { _, _ -> error("unexpected approval") },
         enqueue: ((List<UIMessagePart>) -> VoiceTurnHandle)? = null,
         strings: (Int) -> String = { "resource:$it" },
+        shouldAutoListenOnWake: suspend () -> Boolean = { true },
         checkAdmission: () -> Unit = {},
     ) : ASRController {
         override val state = MutableStateFlow(ASRState())
@@ -117,6 +118,7 @@ class WakeSessionDriverTest {
             shareController = share,
             conversation = conversation ?: chat,
             toolApproval = approval,
+            shouldAutoListenOnWake = shouldAutoListenOnWake,
             createVoice = { supplier ->
                 AssistantVoiceCoordinator(
                     scope = scope,
@@ -157,6 +159,62 @@ class WakeSessionDriverTest {
         fun finish(text: String) {
             state.value = state.value.copy(voiceTurn = ASRVoiceTurn("turn", true, text))
         }
+    }
+
+    @Test
+    fun voiceWakeStartsListeningWithoutRequestingTypingFocus() = runTest {
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { true })
+        rig.driver.onShow(false)
+        runCurrent()
+        assertEquals(1, rig.recordings)
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+        assertFalse(rig.driver.requestInitialTypingFocus.value)
+    }
+
+    @Test
+    fun typingWakeSkipsMicrophoneEvenWithoutPermissionAndAllowsManualListening() = runTest {
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { false })
+        rig.permission = false
+        rig.driver.onShow(false)
+        runCurrent()
+        assertEquals(0, rig.recordings)
+        assertFalse(rig.driver.state.value.microphoneRequired)
+        assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+        assertNull(rig.driver.state.value.error)
+        assertTrue(rig.driver.requestInitialTypingFocus.value)
+        rig.driver.cancelListening() // Text field gained focus.
+        assertFalse(rig.driver.requestInitialTypingFocus.value)
+        rig.permission = true
+        rig.driver.listen()
+        runCurrent()
+        assertEquals(1, rig.recordings)
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+    }
+
+    @Test
+    fun typingWakeDoesNotFocusFromKeyguardOrDuringGeneration() = runTest {
+        for (keyguard in listOf(true, false)) {
+            val rig = Rig(backgroundScope, shouldAutoListenOnWake = { false })
+            if (!keyguard) rig.chat.value = GeminiAssistantUiState(phase = AssistantPhase.STREAMING)
+            rig.driver.onShow(keyguard)
+            runCurrent()
+            assertFalse(rig.driver.requestInitialTypingFocus.value)
+            assertEquals(0, rig.recordings)
+            assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+        }
+    }
+
+    @Test
+    fun manualMicSupersedesPendingTypingWake() = runTest {
+        val decision = CompletableDeferred<Boolean>()
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { decision.await() })
+        rig.driver.onShow(false)
+        runCurrent()
+        rig.driver.listen()
+        decision.complete(false)
+        runCurrent()
+        assertEquals(1, rig.recordings)
+        assertFalse(rig.driver.requestInitialTypingFocus.value)
     }
 
     @Test

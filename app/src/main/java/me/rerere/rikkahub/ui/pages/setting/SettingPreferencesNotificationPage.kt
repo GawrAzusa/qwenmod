@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +56,7 @@ import me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity
 import me.rerere.rikkahub.companion.CompanionDanmakuStyle
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.AssistantRoleState
 import me.rerere.rikkahub.service.FloatingWakePrefs
@@ -64,8 +66,10 @@ import me.rerere.rikkahub.service.isShizukuWakeReady
 import me.rerere.rikkahub.service.isWakeAccessibilityFallbackEnabled
 import me.rerere.rikkahub.service.requestDefaultAssistantRole
 import me.rerere.rikkahub.service.requestShizukuWakePermission
+import me.rerere.rikkahub.service.shouldAutoListenOnWake
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
@@ -80,6 +84,24 @@ import org.koin.compose.koinInject
 
 private val UPDATE_PAUSE_DAY_OPTIONS = listOf(7, 14, 21)
 private const val MILLIS_PER_DAY = 24 * 60 * 60 * 1_000L
+
+internal fun CardGroupScope.wakeAutoListenItem(context: Context, preference: MutableState<Boolean>, hasAsr: Boolean) {
+    switchItem(
+        checked = shouldAutoListenOnWake(preference.value, hasAsr),
+        onCheckedChange = { enabled ->
+            if (enabled && !hasAsr) {
+                Toast.makeText(context, R.string.assistant_wake_asr_setup, Toast.LENGTH_SHORT).show()
+            } else {
+                FloatingWakePrefs.setAutoListenOnWake(context, enabled)
+                preference.value = enabled
+            }
+        },
+        headlineContent = { Text(stringResource(R.string.assistant_wake_auto_listen)) },
+        supportingContent = {
+            Text(stringResource(if (hasAsr) R.string.assistant_wake_auto_listen_desc else R.string.assistant_wake_auto_listen_no_asr))
+        },
+    )
+}
 
 @Composable
 fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
@@ -122,6 +144,7 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     var wakeShizukuReady by remember { mutableStateOf(isShizukuWakeReady()) }
     var wakeAccessibilityOn by remember { mutableStateOf(isWakeAccessibilityFallbackEnabled(context)) }
     var wakeAssistantRole by remember { mutableStateOf(assistantRoleState(context)) }
+    val wakeAutoListen = remember { mutableStateOf(FloatingWakePrefs.isAutoListenOnWake(context)) }
 
     // 从系统设置页授权回来后刷新
     LifecycleResumeEffect(Unit) {
@@ -130,6 +153,7 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
         wakeShizukuReady = isShizukuWakeReady()
         wakeAccessibilityOn = isWakeAccessibilityFallbackEnabled(context)
         wakeAssistantRole = assistantRoleState(context)
+        wakeAutoListen.value = FloatingWakePrefs.isAutoListenOnWake(context)
         onPauseOrDispose {}
     }
 
@@ -334,6 +358,9 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
                                 Icon(HugeIcons.ArrowRight01, contentDescription = null)
                             },
                         )
+                    }
+                    if (displaySetting.enableFloatingChatWindow || wakeAssistantRole == AssistantRoleState.HELD) {
+                        wakeAutoListenItem(context, wakeAutoListen, settings.getSelectedASRProvider() != null)
                     }
                     item(
                         onClick = { openBatteryOptimizationSettings(context, ignoringBatteryOptimizations) },

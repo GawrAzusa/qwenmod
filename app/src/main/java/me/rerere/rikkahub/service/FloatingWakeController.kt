@@ -47,11 +47,15 @@ private const val VOLUME_EVENT_SCRIPT =
         "timeout 2 getevent -l -p \"\$d\" 2>/dev/null | grep -qE 'KEY_VOLUME(UP|DOWN)' && set -- \"\$@\" \"\$d\"; " +
         "done; [ \"\$#\" -gt 0 ] && exec getevent -l -t \"\$@\""
 
+internal fun shouldAutoListenOnWake(autoListenPref: Boolean, hasSelectedAsrProvider: Boolean): Boolean =
+    autoListenPref && hasSelectedAsrProvider
+
 /** MOD r18.6: 组合键唤起悬浮小窗的本地偏好。 */
 internal object FloatingWakePrefs {
     private const val PREFS = "floating_wake_prefs"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_VOICE_REPLY_ENABLED = "voice_reply_enabled"
+    private const val KEY_AUTO_LISTEN_ON_WAKE = "auto_listen_on_wake"
     private const val KEY_USE_SYSTEM_ASSISTANT = "use_system_assistant"
     private const val KEY_CUSTOM_CONVERSATION = "custom_conversation_id"
     private const val KEY_AUTO_CONVERSATION_PREFIX = "auto_conversation_"
@@ -65,6 +69,13 @@ internal object FloatingWakePrefs {
 
     fun setVoiceReplyEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_VOICE_REPLY_ENABLED, enabled).apply()
+    }
+
+    fun isAutoListenOnWake(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_LISTEN_ON_WAKE, true)
+
+    fun setAutoListenOnWake(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_LISTEN_ON_WAKE, enabled).apply()
     }
 
     fun isEnabled(context: Context): Boolean =

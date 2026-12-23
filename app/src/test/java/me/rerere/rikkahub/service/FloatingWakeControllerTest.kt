@@ -17,6 +17,14 @@ import kotlin.uuid.Uuid
 
 class FloatingWakeControllerTest {
     @Test
+    fun autoListenRequiresBothThePreferenceAndAnAsrProvider() {
+        assertTrue(shouldAutoListenOnWake(true, true))
+        assertFalse(shouldAutoListenOnWake(true, false))
+        assertFalse(shouldAutoListenOnWake(false, true))
+        assertFalse(shouldAutoListenOnWake(false, false))
+    }
+
+    @Test
     fun legacyVolumeWakeStillOpensSameConversationAfterPersistenceFailure() = runTest {
         val id = Uuid.random()
         val events = mutableListOf<String>()

@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
@@ -28,6 +29,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -35,6 +37,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.first
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Fullscreen
@@ -189,6 +192,21 @@ internal fun GeminiAssistantOverlay(
             },
             OverlayActionItem("chat", stringResource(R.string.assistant_overlay_open), HugeIcons.Fullscreen, onClick = onOpenChat),
         )
+        val focusRequester = remember { FocusRequester() }
+        val window = LocalWindowInfo.current
+        LaunchedEffect(driver) {
+            if (driver == null) return@LaunchedEffect
+            driver.requestInitialTypingFocus.first { it }
+            // A retained session can compose before its window regains focus.
+            snapshotFlow { window.isWindowFocused }.first { it }
+            withFrameNanos { }
+            if (!driver.requestInitialTypingFocus.value || driver.state.value.generating) return@LaunchedEffect
+            // The field's focus callback consumes the request via cancelListening().
+            if (focusRequester.requestFocus()) {
+                withFrameNanos { }
+                keyboard?.show()
+            }
+        }
         UnifiedAssistantOverlayCard(
             title = state.status(driver != null), activity = activity,
             draft = draft, onDraftChange = { draft = it },
@@ -206,6 +224,7 @@ internal fun GeminiAssistantOverlay(
             modifier = surface.then(drag), compact = !expanded && driver != null && ttsError == null,
             keyboardOpen = keyboardOpen, hasConversation = state.hasConversation,
             inputEnabled = driver != null,
+            focusRequester = focusRequester,
             partialTranscript = state.partialTranscript,
             onCancelListeningForTyping = { driver?.cancelListening() },
             onMicClick = driver?.let { { tts.stop(); it.listen() } },

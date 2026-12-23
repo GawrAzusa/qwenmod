@@ -42,6 +42,7 @@ data class AssistantScreenSnapshot(val screenshot: Bitmap? = null, val structure
 
 interface GeminiAssistantSessionDriver {
     val state: StateFlow<GeminiAssistantUiState>
+    val requestInitialTypingFocus: StateFlow<Boolean>
     fun onShow(fromKeyguard: Boolean)
     fun onHide()
     fun listen()
@@ -77,6 +78,7 @@ internal class WakeSessionDriver(
     private val shareController: AssistantScreenShareController,
     conversation: Flow<GeminiAssistantUiState>,
     private val toolApproval: (String, Boolean) -> Unit,
+    private val shouldAutoListenOnWake: suspend () -> Boolean,
     createVoice: (suspend () -> AssistantScreenPayload?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
     private val microphoneRequired = MutableStateFlow(false)
@@ -138,7 +140,13 @@ internal class WakeSessionDriver(
     // The UI StateFlow starts with an idle placeholder while the repository runs on Default.
     // Gate auto-start on the first real snapshot, not that placeholder or a second subscription.
     private val liveChat = conversation.stateIn(scope, SharingStarted.Eagerly, null)
-    private var autoListen: Job? = null
+    private var initialInput: Job? = null
+    override val requestInitialTypingFocus = MutableStateFlow(false)
+
+    private fun cancelInitialInput() {
+        initialInput?.cancel()
+        requestInitialTypingFocus.value = false
+    }
 
     private val chatState = combine(
         combine(liveChat.filterNotNull(), voice.submittedTurnId) { chat, turnId ->
@@ -199,15 +207,22 @@ internal class WakeSessionDriver(
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
+        cancelInitialInput()
         if (state.value.generating) return
-        autoListen?.cancel()
-        autoListen = scope.launch {
-            if (!liveChat.filterNotNull().first().generating && !state.value.generating) startOrFinishListening()
+        initialInput = scope.launch {
+            if (liveChat.filterNotNull().first().generating) return@launch
+            val autoListen = shouldAutoListenOnWake()
+            if (liveChat.value?.generating == true || state.value.generating) return@launch
+            if (autoListen) {
+                startOrFinishListening()
+            } else if (!fromKeyguard) {
+                requestInitialTypingFocus.value = true
+            }
         }
     }
 
     override fun listen() {
-        autoListen?.cancel()
+        cancelInitialInput()
         startOrFinishListening()
     }
 
@@ -227,7 +242,7 @@ internal class WakeSessionDriver(
     override fun setTtsEnabled(enabled: Boolean) = voice.setTtsEnabled(enabled)
 
     override fun cancelListening() {
-        autoListen?.cancel()
+        cancelInitialInput()
         voice.cancelListening()
     }
 
@@ -259,7 +274,7 @@ internal class WakeSessionDriver(
     }
 
     override fun send(text: String, onSent: () -> Unit) {
-        autoListen?.cancel()
+        cancelInitialInput()
         voice.submitText(text, allowAttachmentOnly = screenManager.attachedScreen.value != null, onSent = onSent)
     }
 
@@ -268,7 +283,7 @@ internal class WakeSessionDriver(
     override fun approve(toolCallId: String, approved: Boolean) = toolApproval(toolCallId, approved)
 
     override fun onHide() {
-        autoListen?.cancel()
+        cancelInitialInput()
         voice.close()
         shareController.stopSharing()
         screenManager.clear()

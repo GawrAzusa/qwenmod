@@ -2237,4 +2237,7 @@
   <string name="setting_asr_android_download_desc">Allow ML Kit to download missing models. This may use mobile data.</string>
   <string name="setting_asr_android_offline">Prefer offline system recognition</string>
   <string name="setting_asr_android_offline_desc">Try the on-device recognizer first. The default speech service may still use the network.</string>
+  <string name="assistant_wake_auto_listen">Voice input by default on wake</string>
+  <string name="assistant_wake_auto_listen_desc">Start listening when you press and hold the power button to wake the assistant. Turn off to open the keyboard instead.</string>
+  <string name="assistant_wake_auto_listen_no_asr">No speech recognition provider is configured. The assistant opens the keyboard by default.</string>
 </resources>

@@ -37,12 +37,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
 import me.rerere.rikkahub.service.AssistantRoleState
 import me.rerere.rikkahub.service.FloatingWakePrefs
@@ -69,6 +72,7 @@ import me.rerere.rikkahub.utils.openWriteSettingsSettings
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.runtimePermissionGroups
 import me.rerere.rikkahub.utils.runtimePermissionState
+import org.koin.compose.koinInject
 
 private data class SpecialPermissionStates(
     val overlay: Boolean,
@@ -111,6 +115,8 @@ private data class SpecialPermissionRow(
 @Composable
 fun SettingPermissionCheckPage() {
     val context = LocalContext.current
+    val settings by koinInject<SettingsStore>().settingsFlow.collectAsStateWithLifecycle()
+    val wakeAutoListen = remember { mutableStateOf(FloatingWakePrefs.isAutoListenOnWake(context)) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val groups = remember { runtimePermissionGroups() }
 
@@ -128,6 +134,7 @@ fun SettingPermissionCheckPage() {
         specialStates = SpecialPermissionStates.load(context)
         assistantRole = assistantRoleState(context)
         useSystemAssistant = FloatingWakePrefs.isSystemAssistantEnabled(context)
+        wakeAutoListen.value = FloatingWakePrefs.isAutoListenOnWake(context)
     }
 
     // 从系统设置页返回后自动刷新
@@ -384,6 +391,9 @@ fun SettingPermissionCheckPage() {
                             )
                         },
                     )
+                    if (useSystemAssistant) {
+                        wakeAutoListenItem(context, wakeAutoListen, settings.getSelectedASRProvider() != null)
+                    }
                 }
             }
         }
