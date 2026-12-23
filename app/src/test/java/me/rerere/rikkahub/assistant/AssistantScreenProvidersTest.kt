@@ -45,9 +45,9 @@ class AssistantScreenProvidersTest {
         assertFalse(hidden)
         assertEquals(listOf(listOf<Byte>(1), listOf<Byte>(2)), writes)
         assertEquals(listOf("file:///screen1.jpg"), discarded)
-        val payload = manager.providePayloadForTurn(null, hide)
-        assertEquals(UIMessagePart.Image(url = "file:///screen2.jpg"), payload?.part)
-        checkNotNull(payload).commit()
+        val payload = manager.providePayloadForTurn(null, hide) as AssistantScreenPayload
+        assertEquals(UIMessagePart.Image(url = "file:///screen2.jpg"), payload.part)
+        payload.commit()
         manager.clear()
         assertNull(manager.attachedScreen.value)
         assertNull(manager.providePayloadForTurn(null, hide))
@@ -64,7 +64,7 @@ class AssistantScreenProvidersTest {
         manager.setSystemSource { null }
         assertEquals(ScreenCaptureStatus.ATTACHED, manager.captureSingleScreen(hide))
         assertTrue(manager.attachedScreen.value!!.isTextFallback)
-        val payload = checkNotNull(manager.providePayloadForTurn(null, hide))
+        val payload = manager.providePayloadForTurn(null, hide) as AssistantScreenPayload
         assertTrue((payload.part as UIMessagePart.Text).text.contains(text))
         payload.commit()
         text = ""
@@ -90,7 +90,8 @@ class AssistantScreenProvidersTest {
         assertSame(previous, manager.attachedScreen.value)
         assertTrue(discarded.isEmpty())
         manager.confirmExistingAttachment()
-        assertEquals(previous.payload.part, manager.providePayloadForTurn(null, hide)?.part)
+        val payload = manager.providePayloadForTurn(null, hide) as AssistantScreenPayload
+        assertEquals(previous.payload.part, payload.part)
     }
 
     @Test fun overlappingPhoneUseAndCaptureKeepOverlaysHiddenUntilLastRelease() = runTest {
@@ -194,7 +195,7 @@ class AssistantScreenProvidersTest {
                 capture().also { assertSame(clean, share.latestFrame.value?.jpeg) }
             }
         }
-        assertNotNull(payload)
+        assertTrue(payload is AssistantScreenPayload)
         assertEquals(listOf(listOf<Byte>(2)), writes)
         assertFalse(hidden)
         assertArrayEquals(byteArrayOf(0), preview)
@@ -226,7 +227,7 @@ class AssistantScreenProvidersTest {
         val background = async { session.sample() }
         runCurrent()
         assertFalse(background.isCompleted)
-        assertNotNull(turn.await())
+        assertTrue(turn.await() is AssistantScreenPayload)
         background.await()
         assertEquals(listOf(false, true, true, false), reads)
         assertFalse(hidden || phone.acting.value)
@@ -235,22 +236,38 @@ class AssistantScreenProvidersTest {
         share.stopSharing()
     }
 
-    @Test fun stalledReaderFallsBackOnlyWithinTheSameSession() = runTest {
+    @Test fun stalledReaderNeverPersistsThePreHidePreview() = runTest {
         val share = AssistantScreenShareController(store, StandardTestDispatcher(testScheduler)) {}
         val session = share.beginSession(readFrame = { null }) {}
         session.publish(byteArrayOf(5))
-        assertNotNull(share.providePayloadForTurn(hide))
+        val result = share.providePayloadForTurn(hide)
         assertEquals(280L, testScheduler.currentTime)
         assertFalse(hidden)
+        assertTrue("unexpected preview writes: $writes", writes.isEmpty())
+        assertSame(ScreenTurnResult.Stalled, result)
+        assertTrue(share.isSharing.value)
         val pending = async { share.providePayloadForTurn(hide) }
         runCurrent()
         assertTrue(hidden)
         session.ended()
-        share.beginSession {}.publish(byteArrayOf(6))
+        share.beginSession(readFrame = { byteArrayOf(6) }) {}.publish(byteArrayOf(6))
         assertNull(pending.await())
         assertFalse(hidden)
-        assertEquals(listOf(listOf<Byte>(5)), writes)
+        assertTrue(writes.isEmpty())
         share.stopSharing()
+    }
+
+    @Test fun stopOnRestoreRevokesTheJustCapturedFrame() = runTest {
+        val share = AssistantScreenShareController(store, StandardTestDispatcher(testScheduler)) {}
+        val incoming = byteArrayOf(3)
+        share.beginSession(readFrame = { incoming }) {}
+        val result = share.providePayloadForTurn { capture ->
+            hide(capture).also { share.stopSharing() }
+        }
+        assertNull(result)
+        assertFalse(hidden)
+        assertArrayEquals(byteArrayOf(0), incoming)
+        assertTrue(writes.isEmpty())
     }
 
     @Test fun cancelWhileHiddenReleasesBothOverlaysAndReaderWithoutWriting() = runTest {
@@ -296,9 +313,9 @@ class AssistantScreenProvidersTest {
     }
 
     @Test fun sharedFramesStayInRamUntilTurnAndStopWipesAndRejectsLateFrames() = runTest {
-        val share = AssistantScreenShareController(store) {}
+        val share = AssistantScreenShareController(store, StandardTestDispatcher(testScheduler)) {}
         var released = 0
-        val session = share.beginSession { released++ }
+        val session = share.beginSession(readFrame = { byteArrayOf(2) }) { released++ }
         val old = byteArrayOf(1)
         session.publish(old)
         session.publish(byteArrayOf(1))
@@ -308,7 +325,8 @@ class AssistantScreenProvidersTest {
         assertArrayEquals(byteArrayOf(0), old)
         assertTrue(writes.isEmpty())
         assertTrue(share.isSharing.value)
-        assertEquals(UIMessagePart.Image(url = "file:///screen1.jpg"), share.providePayloadForTurn(hide)?.part)
+        val payload = share.providePayloadForTurn(hide) as AssistantScreenPayload
+        assertEquals(UIMessagePart.Image(url = "file:///screen1.jpg"), payload.part)
         assertEquals(listOf(listOf<Byte>(2)), writes)
         share.stopSharing()
         share.stopSharing()
@@ -317,31 +335,33 @@ class AssistantScreenProvidersTest {
         assertArrayEquals(byteArrayOf(0), latest)
         assertNull(share.latestFrame.value)
         assertNull(share.providePayloadForTurn(hide))
-        share.beginSession { released++ }
+        share.beginSession(readFrame = { null }) { released++ }
         session.publish(byteArrayOf(5))
         assertNull(share.latestFrame.value)
         share.stopSharing()
     }
 
     @Test fun singleShotOverridesOnlyOneSharedTurn() = runTest {
-        val share = AssistantScreenShareController(store) {}
+        val share = AssistantScreenShareController(store, StandardTestDispatcher(testScheduler)) {}
         val manager = AssistantScreenContextManager(store) { null }
-        share.beginSession {}.publish(byteArrayOf(7))
+        share.beginSession(readFrame = { byteArrayOf(7) }) {}.publish(byteArrayOf(5))
         manager.setSystemSource { byteArrayOf(4) }
         manager.captureSingleScreen(hide)
-        checkNotNull(manager.providePayloadForTurn(share, hide)).commit()
+        (manager.providePayloadForTurn(share, hide) as AssistantScreenPayload).commit()
         assertEquals(1, writes.size)
-        assertNotNull(manager.providePayloadForTurn(share, hide))
+        assertTrue(manager.providePayloadForTurn(share, hide) is AssistantScreenPayload)
         assertEquals(listOf(listOf<Byte>(4), listOf<Byte>(7)), writes)
         share.stopSharing()
     }
 
     @Test fun stopDuringMaterializationRevokesUnsentFile() = runTest {
         val gate = CompletableDeferred<Unit>()
-        val share = AssistantScreenShareController(ScreenStore({ gate.await(); "file:///pending" }, { discarded.add(it) })) {}
-        share.beginSession {}.publish(byteArrayOf(6))
+        val saving = CompletableDeferred<Unit>()
+        val slowStore = ScreenStore({ saving.complete(Unit); gate.await(); "file:///pending" }, store.delete)
+        val share = AssistantScreenShareController(slowStore, StandardTestDispatcher(testScheduler)) {}
+        share.beginSession(readFrame = { byteArrayOf(6) }) {}
         val pending = async { share.providePayloadForTurn(hide) }
-        runCurrent()
+        saving.await()
         share.stopSharing()
         gate.complete(Unit)
         assertNull(pending.await())

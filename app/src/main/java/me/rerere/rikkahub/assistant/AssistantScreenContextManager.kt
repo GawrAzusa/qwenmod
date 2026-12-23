@@ -23,11 +23,16 @@ typealias HideAssistantOverlay = suspend (suspend () -> ByteArray?) -> ByteArray
 
 enum class ScreenCaptureStatus { IDLE, CAPTURING, ATTACHED, NO_PERMISSION, PROTECTED_SCREEN, CAPTURE_FAILED }
 
+/** No active capture returns null. A stalled share instead requires a decision for this turn. */
+sealed interface ScreenTurnResult {
+    data object Stalled : ScreenTurnResult
+}
+
 class AssistantScreenPayload(
     val part: UIMessagePart,
     internal val commit: () -> Unit = {},
     internal val rollback: () -> Unit = {},
-) {
+) : ScreenTurnResult {
     init {
         require(part is UIMessagePart.Image || part is UIMessagePart.Text)
     }
@@ -197,7 +202,7 @@ class AssistantScreenContextManager internal constructor(
     suspend fun providePayloadForTurn(
         share: AssistantScreenShareController?,
         hideOverlayDuringCapture: HideAssistantOverlay,
-    ): AssistantScreenPayload? {
+    ): ScreenTurnResult? {
         check(status.value == ScreenCaptureStatus.ATTACHED || status.value == ScreenCaptureStatus.IDLE)
         val single = attachment.value ?: return share?.providePayloadForTurn { capture ->
             // FloatingX can be present even with no accessibility service connected.

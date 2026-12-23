@@ -430,8 +430,17 @@ private fun Conversation(state: GeminiAssistantUiState, driver: GeminiAssistantS
     }
     statusMessage?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
     if (state.awaitingScreenDecision) {
+        val sharedTurn = state.captureStatus == ScreenCaptureStatus.IDLE && state.attachedScreen == null
+        if (sharedTurn) {
+            Text(
+                if (state.isSharing) "未能获取不含浮窗的共享画面" else "屏幕共享已停止",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            TextButton(onClick = { driver.captureScreen(true) }) { Text("重试截屏") }
+            if (!sharedTurn || state.isSharing) {
+                TextButton(onClick = { driver.captureScreen(true) }) { Text(if (sharedTurn) "重试" else "重试截屏") }
+            }
             state.attachedScreen?.let { previous ->
                 TextButton(onClick = driver::sendExistingScreen) {
                     Text(if (previous.isTextFallback) "使用已有屏幕文字发送" else "使用已有截图发送")

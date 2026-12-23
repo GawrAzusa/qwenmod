@@ -27,6 +27,7 @@ import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
+import me.rerere.rikkahub.assistant.ScreenTurnResult
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.service.ChatService
@@ -77,22 +78,27 @@ internal class WakeSessionDriver(
     private val microphoneRequired = MutableStateFlow(false)
     private enum class ScreenChoice { RETRY, EXISTING, TEXT_ONLY }
     private val pendingScreenChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
-    private val voice = createVoice payload@{
+    private val voice = createVoice { screenForTurn(frameTimeoutMessage) }
+
+    private suspend fun awaitScreenChoice(): ScreenChoice {
+        val choice = CompletableDeferred<ScreenChoice>()
+        pendingScreenChoice.value = choice
+        return try {
+            choice.await()
+        } finally {
+            pendingScreenChoice.value = null
+        }
+    }
+
+    private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantScreenPayload? {
         // A failed retake keeps the previous preview, but does not authorize sending it.
         while (screenManager.status.first { it != ScreenCaptureStatus.CAPTURING } in captureFailures) {
-            val choice = CompletableDeferred<ScreenChoice>()
-            pendingScreenChoice.value = choice
-            val decision = try {
-                choice.await()
-            } finally {
-                pendingScreenChoice.value = null
-            }
-            when (decision) {
+            when (awaitScreenChoice()) {
                 ScreenChoice.RETRY -> screenManager.retake(hideOverlay)
                 ScreenChoice.EXISTING -> screenManager.confirmExistingAttachment()
                 ScreenChoice.TEXT_ONLY -> {
                     screenManager.clear()
-                    return@payload null
+                    return null
                 }
             }
         }
@@ -105,7 +111,18 @@ internal class WakeSessionDriver(
             }
             check(ready == true) { frameTimeoutMessage }
         }
-        screenManager.providePayloadForTurn(shareController, hideOverlay)
+        while (true) {
+            when (val result = screenManager.providePayloadForTurn(shareController, hideOverlay)) {
+                is AssistantScreenPayload -> return result
+                null -> return null
+                ScreenTurnResult.Stalled -> {
+                    // A stale Retry tap after sharing stops is not consent to send text alone.
+                    do {
+                        if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return null
+                    } while (!shareController.isSharing.value)
+                }
+            }
+        }
     }
 
     init {
@@ -201,7 +218,9 @@ internal class WakeSessionDriver(
     }
 
     override fun sendExistingScreen() {
-        if (screenManager.attachedScreen.value != null) pendingScreenChoice.value?.complete(ScreenChoice.EXISTING)
+        pendingScreenChoice.value?.complete(
+            if (screenManager.attachedScreen.value != null) ScreenChoice.EXISTING else ScreenChoice.RETRY,
+        )
     }
 
     override fun sendTextOnly() {

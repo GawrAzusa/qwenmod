@@ -67,7 +67,7 @@ class AssistantScreenShareController internal constructor(
     @Synchronized
     internal fun beginSession(
         drain: () -> Unit = {},
-        readFrame: (() -> ByteArray?)? = null,
+        readFrame: () -> ByteArray?,
         release: () -> Unit,
     ): Session {
         check(active == null)
@@ -79,7 +79,7 @@ class AssistantScreenShareController internal constructor(
 
     internal inner class Session(
         private val drain: () -> Unit,
-        private val readFrame: (() -> ByteArray?)?,
+        private val readFrame: () -> ByteArray?,
         val release: () -> Unit,
     ) {
         private val readerMutex = Mutex()
@@ -88,35 +88,40 @@ class AssistantScreenShareController internal constructor(
 
         // The periodic worker already runs on Dispatchers.Default.
         suspend fun sample() = readerMutex.withLock {
-            if (isCurrent()) readAndPublish()
+            if (isCurrent()) readFrame()?.let(::publish)
         }
 
-        private fun readAndPublish(): Boolean {
-            val jpeg = readFrame?.invoke() ?: return false
-            publish(jpeg)
-            return true
+        private suspend fun readHiddenFrame(): ByteArray? = withTimeoutOrNull(240) {
+            while (isCurrent()) {
+                val jpeg = readFrame()
+                if (jpeg != null && jpeg.isNotEmpty()) return@withTimeoutOrNull jpeg
+                delay(16)
+            }
+            null
         }
 
         suspend fun copyForTurn(withOverlayHidden: HideAssistantOverlay): ByteArray? = readerMutex.withLock {
             if (!isCurrent()) return null
-            if (readFrame != null) {
-                // Drain BEFORE changing alpha: on a static screen the hide may produce just one frame.
-                drain()
+            // Drain BEFORE changing alpha: on a static screen the hide may produce just one frame.
+            drain()
+            var fresh: ByteArray? = null
+            try {
                 withOverlayHidden {
                     // The host has awaited two display frames. Allow projection to finish compositing.
                     delay(40)
                     withContext(readerDispatcher) {
-                        withTimeoutOrNull(240) {
-                            while (isCurrent() && !readAndPublish()) delay(16)
-                        }
+                        val jpeg = readHiddenFrame() ?: return@withContext
+                        // Copy the hidden read, never the preview. publish may wipe a duplicate.
+                        fresh = jpeg.copyOf()
+                        publish(jpeg)
                     }
                     null
                 }
-            }
-            // Keep the sampler excluded until the turn owns its copy. A stalled projection can
-            // reuse its last RAM frame, but never one from another session.
-            synchronized(this@AssistantScreenShareController) {
-                if (active === this) frame.value?.jpeg?.copyOf() else null
+                if (!isCurrent()) return null
+                fresh.also { fresh = null }
+            } finally {
+                // A stop or cancellation during overlay restoration revokes the unclaimed copy.
+                fresh?.fill(0)
             }
         }
 
@@ -149,9 +154,10 @@ class AssistantScreenShareController internal constructor(
         session?.release?.invoke()
     }
 
-    suspend fun providePayloadForTurn(withOverlayHidden: HideAssistantOverlay): AssistantScreenPayload? {
+    suspend fun providePayloadForTurn(withOverlayHidden: HideAssistantOverlay): ScreenTurnResult? {
         val session = synchronized(this) { active } ?: return null
-        val copy = session.copyForTurn(withOverlayHidden) ?: return null
+        val copy = session.copyForTurn(withOverlayHidden)
+            ?: return if (session.isCurrent()) ScreenTurnResult.Stalled else null
         return try {
             currentCoroutineContext().ensureActive()
             if (!session.isCurrent()) return null

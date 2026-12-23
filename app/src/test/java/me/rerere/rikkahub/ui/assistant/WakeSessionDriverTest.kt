@@ -3,7 +3,6 @@ package me.rerere.rikkahub.ui.assistant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -11,6 +10,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -92,7 +93,9 @@ class WakeSessionDriverTest {
                 byteArrayOf(2)
             }, { "" })
         }
-        val share = AssistantScreenShareController(store, Dispatchers.Unconfined) { consent = it }
+        val share = AssistantScreenShareController(
+            store, StandardTestDispatcher(scope.coroutineContext[TestCoroutineScheduler]),
+        ) { consent = it }
         val driver: GeminiAssistantSessionDriver = WakeSessionDriver(
             scope, MutableStateFlow(AssistantScreenSnapshot()),
             hideOverlay = { capture ->
@@ -563,7 +566,7 @@ class WakeSessionDriverTest {
         runCurrent()
         assertEquals(UIMessagePart.Image("file:///1.jpg"), rig.sent.single().first())
         assertNull(driver.state.value.attachedScreen)
-        rig.share.beginSession {}.publish(byteArrayOf(2))
+        rig.share.beginSession(readFrame = { byteArrayOf(2) }) {}.publish(byteArrayOf(5))
         session.inbox.pause()
         driver.send("blocked") { error("not accepted") }
         runCurrent()
@@ -572,6 +575,7 @@ class WakeSessionDriverTest {
         rejectOnSend = true
         checks = 0
         driver.send("race") { error("not accepted") }
+        advanceTimeBy(40)
         runCurrent()
         assertEquals(listOf("file:///1.jpg", "file:///2.jpg"), rig.saved)
         assertEquals(listOf("file:///2.jpg"), rig.discarded)
@@ -630,6 +634,89 @@ class WakeSessionDriverTest {
             assertEquals(if (action == "existing") emptyList() else listOf("file:///1.jpg"), rig.discarded)
             driver.onHide()
         }
+    }
+
+    private fun TestScope.stalledSharedTurn(readFrame: () -> ByteArray? = { null }): Rig {
+        val rig = Rig(backgroundScope)
+        rig.share.beginSession(readFrame = {
+            check(rig.hidden)
+            readFrame()
+        }) {}.publish(byteArrayOf(5))
+        rig.driver.send("read this") {}
+        advanceTimeBy(280)
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertTrue(rig.saved.isEmpty())
+        assertTrue(rig.sent.isEmpty())
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        assertNull(rig.driver.state.value.attachedScreen)
+        assertEquals("read this", rig.driver.state.value.transcript)
+        return rig
+    }
+
+    @Test
+    fun stalledSharedTurnRetriesWithOnlyTheFreshHiddenFrame() = runTest {
+        var next: ByteArray? = null
+        val rig = stalledSharedTurn { next }
+        next = byteArrayOf(7)
+        rig.driver.captureScreen(true)
+        runCurrent()
+        assertTrue(rig.hidden)
+        advanceTimeBy(40)
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertEquals(listOf("file:///7.jpg"), rig.saved)
+        assertEquals(listOf(UIMessagePart.Image("file:///7.jpg"), UIMessagePart.Text("read this")), rig.sent.single())
+        rig.driver.onHide()
+    }
+
+    @Test
+    fun stalledSharedTurnSendsOnlyTextOnExplicitChoiceAndKeepsSharing() = runTest {
+        val rig = stalledSharedTurn()
+        rig.driver.sendTextOnly()
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("read this")), rig.sent.single())
+        assertTrue(rig.saved.isEmpty())
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertTrue(rig.driver.state.value.isSharing)
+        rig.driver.onHide()
+    }
+
+    @Test
+    fun existingWithoutAnAttachmentRetriesAndEmptyFramesStillRequireAChoice() = runTest {
+        val rig = stalledSharedTurn { byteArrayOf() }
+        rig.driver.sendExistingScreen()
+        runCurrent()
+        assertTrue(rig.hidden)
+        advanceTimeBy(280)
+        runCurrent()
+        assertFalse(rig.hidden)
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        rig.driver.setSharing(false)
+        rig.driver.captureScreen(true)
+        runCurrent()
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        rig.driver.stopGeneration()
+        runCurrent()
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertTrue(rig.saved.isEmpty())
+        assertTrue(rig.sent.isEmpty())
+        rig.driver.onHide()
+    }
+
+    @Test
+    fun missingFirstSharedFrameStillReportsConsentStartupTimeout() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.share.beginSession(readFrame = { error("still waiting for the first preview") }) {}
+        rig.driver.send("read this") {}
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals("frame timeout", rig.driver.state.value.error)
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertTrue(rig.saved.isEmpty())
+        assertTrue(rig.sent.isEmpty())
+        rig.driver.onHide()
     }
 
     @Test
