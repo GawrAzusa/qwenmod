@@ -1283,6 +1283,12 @@
   <string name="tool_ui_shell_default">Shell</string>
   <string name="tool_ui_shell_timeout">timeout</string>
   <string name="tool_ui_shell_exit">exit %s</string>
+  <string name="tool_ui_shizuku_shell">Shizuku Shell: %s</string>
+  <string name="tool_ui_shizuku_shell_default">Shizuku Shell</string>
+  <string name="tool_ui_shizuku_shell_batch">Shizuku Shell · %1$d commands (%2$d need confirmation)</string>
+  <string name="tool_ui_shizuku_shell_readonly">Read-only</string>
+  <string name="tool_ui_shizuku_shell_confirm">Confirm</string>
+  <string name="tool_ui_shizuku_shell_blocked">Blocked</string>
   <string name="tool_ui_speaking">Speaking: %s</string>
   <string name="tool_ui_voice_message">Send voice message</string>
   <string name="tool_ui_replay">Replay</string>

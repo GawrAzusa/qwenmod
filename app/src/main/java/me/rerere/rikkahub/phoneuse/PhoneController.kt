@@ -12,8 +12,12 @@ import me.rerere.rikkahub.data.datastore.Settings
 /** 进度条、滑块等节点的取值范围；[type] 是 int / float / percent / unknown */
 data class PhoneRangeInfo(val type: String, val min: Float, val max: Float, val current: Float)
 
-/** 列表或网格容器本身的信息；行列数为 -1 时表示未知 */
-data class PhoneCollectionInfo(val rowCount: Int, val columnCount: Int, val hierarchical: Boolean)
+/**
+ * 列表或网格容器本身的信息；行列数为 -1 时表示未知。
+ * r37 A11Y-6: Android RecyclerView 的 GridLayoutManager 会把 itemCount 填进 CollectionInfo.rowCount
+ * （观测值 5x2→8x2→12x2 随加载变化），不再把它当"行数"输出；按 itemCount + columnCount 两个明确字段上报。
+ */
+data class PhoneCollectionInfo(val itemCount: Int, val columnCount: Int, val hierarchical: Boolean)
 
 /** 列表或网格里某个子项的位置（都是 0 开始的索引） */
 data class PhoneCollectionItemInfo(
@@ -71,6 +75,12 @@ data class PhoneElement(
     val collectionItem: PhoneCollectionItemInfo? = null,
     /** 节点支持的已知动作，如 click / long_click / expand / collapse / select / dismiss */
     val actions: List<String> = emptyList(),
+    /** r37 A11Y-4: 所属窗口在 [PhoneScreen.windows] 里的层级下标（0 最上层） */
+    val window: Int? = null,
+    /** r37 A11Y-4: 所属窗口的原始 window layer，便于对照 */
+    val layer: Int? = null,
+    /** r37.1 A11Y-4: 同窗口内的绘制顺序（DFS 进入序号，越大越靠后/越靠上层） */
+    val paintOrder: Int? = null,
 )
 
 data class PhoneScreen(
@@ -84,6 +94,12 @@ data class PhoneScreen(
     val elements: List<PhoneElement>,
     /** 元素太多时只保留前面的一部分 */
     val truncated: Boolean,
+    /** r37 A11Y-4: 本次采集的窗口层级，最上层在前；多窗口元素按 w= 标注，被遮窗口的元素不再列出 */
+    val windows: List<PhoneWindowLayer> = emptyList(),
+    /** r37 A11Y-4: 无障碍树里检测到 touch_outside 类遮罩层，或同窗口视图级遮挡 */
+    val overlay: Boolean = false,
+    /** r37.1 A11Y-4: 遮罩来源说明，如 touch_outside / view_overlap / touch_outside+view_overlap */
+    val overlayReason: String? = null,
 )
 
 data class PhoneApp(val packageName: String, val label: String)

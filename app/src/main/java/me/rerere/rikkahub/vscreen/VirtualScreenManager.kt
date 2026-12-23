@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Message
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.Surface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,6 +69,10 @@ data class VirtualScreenSession(
     val width: Int,
     val height: Int,
     var launchedPackage: String? = null,
+    /** r34.2 VF-8: 硬事件标记——launch 切走/切回或观察到窗口失焦后恢复时置 true，成功注入后清零 */
+    var focusProbeDue: Boolean = false,
+    /** r34.2 VF-8: 上一次观察到的窗口 active+focused 状态，用于识别窗口恢复事件 */
+    var lastWindowActive: Boolean? = null,
 )
 
 /** r13: 预览帧带递增序号，复用同一个 Bitmap 时 StateFlow 也能正常发出每一次更新 */
@@ -82,6 +87,57 @@ data class VirtualScreenShot(
     val width: Int,
     val height: Int,
     val actionSummary: String? = null,
+    /** r31 VR-1: 本次操作静默重建虚拟屏时的 displayId；null 表示复用原会话 */
+    val recreatedDisplayId: Int? = null,
+)
+
+/** r31 VR-1: 输入类操作结果，附带静默重建虚拟屏的 displayId 供工具层提示模型 */
+data class VirtualScreenInputResult(
+    val ok: Boolean,
+    val recreatedDisplayId: Int? = null,
+    /** r33 VF-1: 仅 text 动作携带，说明注入方式与回读校验结果 */
+    val textReport: VirtualScreenTextReport? = null,
+)
+
+/** r33 VF-1: 文本注入 + 控件树回读校验的诊断，直接进工具返回值。 */
+data class VirtualScreenTextReport(
+    val mode: String,
+    val policy: String,
+    val multiline: Boolean?,
+    val injectedLength: Int,
+    val newlinesFlattened: Int,
+    val tabsFlattened: Int,
+    /** r33.1 VF-5: 注入前被归一为 LF 的 CR 数量（含实际 \r 与字面量 "\\r"） */
+    val crNormalized: Int,
+    val crLiteralNormalized: Int,
+    val verify: String,
+    /** r33.1 VF-7: true=确认落地，false=未落地/不匹配，null=无法判定 */
+    val applied: Boolean?,
+    val beforeLength: Int?,
+    val afterLength: Int?,
+    val expectedPreview: String?,
+    val actualPreview: String?,
+    val field: String?,
+    /** r35 VF-8: 写撤探针结论 LIVE/STALE/SKIPPED/UNAVAILABLE；SKIPPED=按设计未探，UNAVAILABLE=探了但无可靠结论 */
+    val focusProbe: String = TextInputPolicy.FocusProbe.SKIPPED.name,
+    val note: String? = null,
+)
+
+private data class FocusSnapshot(
+    val focused: Boolean,
+    val password: Boolean,
+    val multiline: Boolean,
+    val text: String,
+    val textLength: Int,
+    val truncated: Boolean,
+    val field: String,
+    /** r34.1 VF-8: inspectFocus 的树/窗口静态字段（仅诊断） */
+    val liveFocus: Boolean? = null,
+    val bounds: List<Int>? = null,
+    val windowFocused: Boolean = false,
+    val windowActive: Boolean = false,
+    val selectionStart: Int = -1,
+    val selectionEnd: Int = -1,
 )
 
 /** MOD r18.5: 最近一次点按/滑动/节点操作（逻辑屏幕坐标），仅用于给模型的截图副本上画标记 */
@@ -116,12 +172,16 @@ data class VirtualScreenNode(
     val focused: Boolean,
     val enabled: Boolean,
     val password: Boolean,
+    /** r37.2 A11Y-4: 被同窗口上层视图/遮罩盖住；click 已置 false，tap_node 会拒绝 */
+    val covered: Boolean = false,
+    /** r37.2 A11Y-4: 有遮挡时的 DFS 绘制顺序（越大越靠上层） */
+    val z: Int? = null,
 ) {
     val cx: Int get() = (left + right) / 2
     val cy: Int get() = (top + bottom) / 2
     fun label(): String = text.ifBlank { desc }.ifBlank { resourceId.substringAfterLast('/') }.ifBlank { className }
     fun signature(): String =
-        "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled"
+        "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled|$covered"
 }
 
 data class VirtualScreenTree(
@@ -133,6 +193,11 @@ data class VirtualScreenTree(
     val truncatedBy: List<String>,
     val nodes: List<VirtualScreenNode>,
     val windowTitles: List<String>,
+    /** r35 VF-2: 当前逻辑屏尺寸（像素），tree bounds 与 tap/swipe 共用这一套像素坐标 */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** r31 VR-1: 本次读树前静默重建虚拟屏时的 displayId；null 表示复用原会话 */
+    val recreatedDisplayId: Int? = null,
 ) {
     fun signature(): String = buildString {
         append(packageName.orEmpty())
@@ -317,7 +382,10 @@ class VirtualScreenManager(private val context: Context) {
         return service
     }
 
-    suspend fun create(width: Int, height: Int, dpi: Int): VirtualScreenSession = opMutex.withLock {
+    suspend fun create(width: Int, height: Int, dpi: Int): VirtualScreenSession =
+        opMutex.withLock { createLocked(width, height, dpi) }
+
+    private suspend fun createLocked(width: Int, height: Int, dpi: Int): VirtualScreenSession {
         destroyLocked()
         // r10: default to the MAIN display's size/density. A mismatch makes the cross-display
         // move-back a configuration change, which apps like WeChat answer by rebuilding their UI
@@ -354,7 +422,7 @@ class VirtualScreenManager(private val context: Context) {
         reader.setOnImageAvailableListener({ scheduleFrame() }, handler)
         handler.post { scheduleFrame() }
         Log.i(TAG, "virtual display created: id=$id ${w}x$h dpi=$d")
-        s
+        return s
     }
 
     /** r13: 同一时间只保留一条待执行的取帧消息；onImageAvailable 高频触发时不会堆积成连续拷贝尖峰 */
@@ -529,9 +597,9 @@ class VirtualScreenManager(private val context: Context) {
         session = null
         sessionToken++
         if (s != null) {
-            // r8: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
+            // r32: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
             // plain release remains the fallback if the shell side cannot inspect/move tasks.
-            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId) }
+            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId, handoffFlags()) }
                 .getOrElse {
                     runCatching { binder?.releaseDisplay(s.displayId) }
                     null
@@ -562,7 +630,8 @@ class VirtualScreenManager(private val context: Context) {
 
     /** Latest full-res frame as PNG; waits for the first frame after creation/launch. */
     suspend fun screenshot(): VirtualScreenShot = opMutex.withLock {
-        val s = session ?: error("No virtual screen session. Call create first.")
+        val access = sessionAccessLocked()
+        val s = access.session
         runCatching { binder?.pokeDisplay(s.displayId) }
         val requestAt = SystemClock.uptimeMillis()
         retryUntil = maxOf(retryUntil, requestAt + 1500L)
@@ -611,8 +680,8 @@ class VirtualScreenManager(private val context: Context) {
                 )
             }.getOrDefault("")
             error(
-                "No frame received from the virtual display yet [r10]. The launched app may still be on the main screen " +
-                    "(existing task); try launch again or screenshot after a tap.\n--- diag ---\n$diag"
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}No frame received from the virtual display yet [r10]. " +
+                    "The launched app may still be on the main screen (existing task); try launch again or screenshot after a tap.\n--- diag ---\n$diag"
             )
         }
         try {
@@ -664,6 +733,7 @@ class VirtualScreenManager(private val context: Context) {
                     width = size.first,
                     height = size.second,
                     actionSummary = drawnSummary,
+                    recreatedDisplayId = access.recreatedDisplayId,
                 )
             } finally {
                 if (upright !== b) upright.recycle()
@@ -675,20 +745,35 @@ class VirtualScreenManager(private val context: Context) {
 
     /** r15: 读取当前虚拟屏控件树（副屏读树），并把结果缓存给 tap_node 用 */
     suspend fun inspectTree(): VirtualScreenTree = opMutex.withLock {
-        val s = requireSession()
+        val access = sessionAccessLocked()
+        val s = access.session
         currentRotation = queryRotation(s)
-        val raw = requireBinder().inspectDisplay(s.displayId)
-        val tree = parseTree(raw, s)
+        val tree = try {
+            val raw = requireBinder().inspectDisplay(s.displayId)
+            parseTree(raw, s)
+        } catch (t: Throwable) {
+            throw withRecreatedPrefix(t, access.recreatedDisplayId)
+        }
         lastInspect = tree
-        tree
+        tree.copy(recreatedDisplayId = access.recreatedDisplayId)
     }
 
-    /** r15: 点按最近一次 inspect 里的第 index 个节点中心 */
-    suspend fun tapInspectNode(index: Int): Pair<Boolean, String> {
-        val tree = lastInspect
-        val node = tree?.nodes?.firstOrNull { it.index == index }
-            ?: return false to "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values."
-        val ok = tap(node.cx, node.cy)
+    /** r15: 点按最近一次 inspect 里的第 index 个节点中心（r31: 无会话时先静默重建，再提示节点已失效） */
+    suspend fun tapInspectNode(index: Int): Pair<Boolean, String> = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val recreatedNote = sessionRecreatedSuffix(access.recreatedDisplayId)
+        val node = lastInspect?.nodes?.firstOrNull { it.index == index }
+            ?: return@withLock false to (
+                "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values." +
+                    recreatedNote
+                )
+        if (node.covered) {
+            return@withLock false to (
+                "Node #$index is covered by an upper overlay/window (covered=true, not clickable). " +
+                    "Call inspect again and tap a visible node, or close the overlay first." + recreatedNote
+                )
+        }
+        val ok = tapLocked(access.session, node.cx, node.cy)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "node",
@@ -702,8 +787,9 @@ class VirtualScreenManager(private val context: Context) {
                 nodeBounds = intArrayOf(node.left, node.top, node.right, node.bottom),
             )
         }
-        return ok to if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
+        val result = if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
         else "tap injection failed for node #$index"
+        ok to (result + recreatedNote)
     }
 
     /** r18.5: 在截图副本上画出最近动作的十字/圆圈、滑动箭头/节点框和文字标签 */
@@ -871,6 +957,8 @@ class VirtualScreenManager(private val context: Context) {
                     focused = bool("focused"),
                     enabled = !n.containsKey("enabled") || bool("enabled"),
                     password = bool("password"),
+                    covered = bool("covered"),
+                    z = str("z").toIntOrNull(),
                 )
             }
         }
@@ -879,7 +967,10 @@ class VirtualScreenManager(private val context: Context) {
             it.jsonPrimitive.contentOrNull
         } ?: emptyList()
         val count = obj["node_count"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: nodes.size
-        return VirtualScreenTree(raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles)
+        return VirtualScreenTree(
+            raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles,
+            width = s.width, height = s.height,
+        )
     }
 
     /** r12: 记录一次输入/启动动作，截图据此判断是否需要等新帧 */
@@ -890,30 +981,67 @@ class VirtualScreenManager(private val context: Context) {
         scheduleFrame()
     }
 
-    private fun requireSession(): VirtualScreenSession =
-        session ?: error("No virtual screen session. Call create first.")
+    private data class SessionAccess(
+        val session: VirtualScreenSession,
+        val recreatedDisplayId: Int? = null,
+    )
+
+    /** r31 VR-1: 需要会话的操作发现会话已被销毁时，静默按默认参数重建并继续。 */
+    private suspend fun sessionAccessLocked(): SessionAccess {
+        session?.let { return SessionAccess(it) }
+        val created = createLocked(0, 0, 0)
+        Log.i(TAG, "session missing during operation: recreated displayId=${created.displayId}")
+        return SessionAccess(created, created.displayId)
+    }
+
+    private fun sessionRecreatedSuffix(displayId: Int?): String =
+        displayId?.let {
+            "\nsession_recreated: displayId=$it (previous screen state was lost; re-navigate if needed)"
+        }.orEmpty()
+
+    private fun sessionRecreatedPrefix(displayId: Int?): String =
+        displayId?.let { "session_recreated: displayId=$it; " }.orEmpty()
+
+    private fun withRecreatedPrefix(t: Throwable, displayId: Int?): Throwable {
+        if (displayId == null || t is kotlinx.coroutines.CancellationException) return t
+        return IllegalStateException(
+            "session_recreated: displayId=$displayId; ${t.message ?: t.javaClass.simpleName}",
+            t,
+        )
+    }
 
     suspend fun launch(packageName: String): String = opMutex.withLock {
-        val s = requireSession()
-        context.packageManager.getLaunchIntentForPackage(packageName)
-            ?: error("App not installed: $packageName")
+        val access = sessionAccessLocked()
+        val s = access.session
+        val recreatedNote = sessionRecreatedSuffix(access.recreatedDisplayId)
+        if (context.packageManager.getLaunchIntentForPackage(packageName) == null) {
+            error("${sessionRecreatedPrefix(access.recreatedDisplayId)}App not installed: $packageName")
+        }
         // r8 (Mika parity): occupancy guard + single-task reuse live shell-side. NEW_TASK only, so an
         // existing background task reparents here and finishDisplay hands the SAME task back to main.
         when (val code = requireBinder().startApp(s.displayId, packageName)) {
             0 -> {
+                // r34.2 VF-8: 应用切换（切走或切回）是硬恢复事件，下一次 text 前必须做同通路探针
+                if (s.launchedPackage != null && s.launchedPackage != packageName) {
+                    s.focusProbeDue = true
+                }
+                if (s.launchedPackage != packageName) s.lastWindowActive = null
                 s.launchedPackage = packageName
                 markInput()
-                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot."
+                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot.$recreatedNote"
             }
             1 -> "REFUSED: $packageName is currently visible on the user's main screen. " +
-                "Ask the user to switch to another app first, then retry launch (occupancy guard)."
-            2 -> error("No launchable activity for $packageName")
-            else -> error("launch failed on display ${s.displayId} (shell startApp=$code) [r10]")
+                "Ask the user to switch to another app first, then retry launch (occupancy guard).$recreatedNote"
+            2 -> error("${sessionRecreatedPrefix(access.recreatedDisplayId)}No launchable activity for $packageName")
+            else -> error(
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}launch failed on display ${s.displayId} " +
+                    "(shell startApp=$code) [r10]"
+            )
         }
     }
 
-    suspend fun tap(x: Int, y: Int): Boolean = opMutex.withLock {
-        val ok = requireBinder().injectTap(requireSession().displayId, x, y)
+    private suspend fun tapLocked(s: VirtualScreenSession, x: Int, y: Int): Boolean {
+        val ok = requireBinder().injectTap(s.displayId, x, y)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "tap",
@@ -927,16 +1055,23 @@ class VirtualScreenManager(private val context: Context) {
             )
             markInput()
         }
-        ok
+        return ok
     }
 
-    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = opMutex.withLock {
+    suspend fun tap(x: Int, y: Int): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val ok = tapLocked(access.session, x, y)
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
+    }
+
+    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
         val ms = durationMs.coerceIn(50L, 10_000L)
         val steps = 8
         val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
         val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
         val times = LongArray(steps + 1) { ms * it / steps }
-        val ok = requireBinder().injectStroke(requireSession().displayId, xs, ys, times)
+        val ok = requireBinder().injectStroke(access.session.displayId, xs, ys, times)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "swipe",
@@ -950,37 +1085,262 @@ class VirtualScreenManager(private val context: Context) {
             )
             markInput()
         }
-        ok
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
-    suspend fun key(keyCode: Int): Boolean = opMutex.withLock {
-        val s = requireSession()
+    suspend fun key(keyCode: Int): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val s = access.session
         val ok = requireBinder().injectKey(s.displayId, keyCode, s.launchedPackage)
         if (ok) markInput()
-        ok
+        VirtualScreenInputResult(ok, access.recreatedDisplayId)
     }
 
-    suspend fun text(text: String): Boolean = opMutex.withLock {
-        val s = requireSession()
+    private fun readFocus(service: IVirtualScreen, displayId: Int): FocusSnapshot? {
+        val raw = runCatching { service.inspectFocus(displayId) }.getOrNull() ?: return null
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        if (obj["status"]?.jsonPrimitive?.contentOrNull != "ok") return null
+        if (obj["found"]?.jsonPrimitive?.contentOrNull != "true") return null
+        fun str(key: String) = obj[key]?.jsonPrimitive?.contentOrNull.orEmpty()
+        fun bool(key: String) = obj[key]?.jsonPrimitive?.contentOrNull == "true"
+        val cls = str("class")
+        val resId = str("id").substringAfterLast('/')
+        val field = listOfNotNull(
+            cls.takeIf { it.isNotBlank() },
+            resId.takeIf { it.isNotBlank() },
+        ).joinToString("#")
+        val text = str("text")
+        val liveFocus = obj["live_focus"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        val selectionStart = obj["selection_start"]?.jsonPrimitive?.intOrNull ?: -1
+        val selectionEnd = obj["selection_end"]?.jsonPrimitive?.intOrNull ?: -1
+        val bounds = (obj["bounds"] as? JsonArray)?.mapNotNull {
+            it.jsonPrimitive.contentOrNull?.toIntOrNull()
+        }?.takeIf { it.size == 4 }
+        return FocusSnapshot(
+            focused = bool("focused"),
+            password = bool("password"),
+            multiline = bool("multiline"),
+            text = text,
+            textLength = str("text_length").toIntOrNull() ?: text.length,
+            truncated = bool("truncated"),
+            field = field,
+            liveFocus = liveFocus,
+            bounds = bounds,
+            windowFocused = bool("window_focused"),
+            windowActive = bool("window_active"),
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd,
+        )
+    }
+
+    private fun FocusSnapshot.toPolicyFocus(): TextInputPolicy.FocusText = TextInputPolicy.FocusText(
+        password = password,
+        multiline = multiline,
+        text = text,
+        truncated = truncated,
+        focused = focused,
+        liveFocus = liveFocus,
+        selectionStart = selectionStart,
+        selectionEnd = selectionEnd,
+    )
+
+    private fun buildTextReport(
+        plan: TextInputPolicy.TextInjectionPlan,
+        before: FocusSnapshot?,
+        after: FocusSnapshot?,
+        verdict: TextInputPolicy.ReadbackVerdict,
+        noteOverride: String? = null,
+        focusProbe: TextInputPolicy.FocusProbe = TextInputPolicy.FocusProbe.SKIPPED,
+    ): VirtualScreenTextReport {
+        val mismatch = verdict.verify == "mismatch"
+        return VirtualScreenTextReport(
+            mode = plan.mode,
+            policy = plan.policy,
+            multiline = plan.multiline,
+            injectedLength = plan.sent.length,
+            newlinesFlattened = plan.newlinesFlattened,
+            tabsFlattened = plan.tabsFlattened,
+            crNormalized = plan.crNormalized,
+            crLiteralNormalized = plan.crLiteralNormalized,
+            verify = verdict.verify,
+            applied = verdict.applied,
+            beforeLength = before?.textLength,
+            afterLength = after?.textLength,
+            expectedPreview = if (mismatch) TextInputPolicy.preview(plan.sent) else null,
+            actualPreview = if (mismatch) TextInputPolicy.preview(after?.text.orEmpty()) else null,
+            field = before?.field?.ifBlank { null } ?: after?.field?.ifBlank { null },
+            focusProbe = focusProbe.name,
+            note = noteOverride ?: verdict.note,
+        )
+    }
+
+    suspend fun text(text: String): VirtualScreenInputResult = opMutex.withLock {
+        val access = sessionAccessLocked()
+        val s = access.session
         val service = requireBinder()
-        // r13: 纯 ASCII 只走按键注入；注入失败直接报错，不再误走剪贴板粘贴把已打出的前缀重复一遍
-        if (text.all { it.code <= 127 }) {
-            val ok = service.injectText(s.displayId, text, s.launchedPackage)
-            if (ok) markInput()
-            return@withLock ok
+        // r33 VF-1: 注入前先读焦点输入框的 multiline flag，注入后回读原文校验换行/制表符是否落地
+        val before = readFocus(service, s.displayId)
+        // r34.2 VF-8: 窗口从失焦/失活状态恢复是硬事件，置脏等待写撤探针（不靠时间窗口猜）
+        before?.let {
+            val active = it.windowFocused && it.windowActive
+            if (s.lastWindowActive == false && active) s.focusProbeDue = true
+            s.lastWindowActive = active
         }
-        // non-ASCII: borrow the clipboard, paste with Ctrl+V, then restore the user's clipboard.
-        // r12: Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
+        val plan = TextInputPolicy.plan(text, before?.multiline)
+        val beforePolicy = before?.toPolicyFocus()
+        if (plan.sent.isEmpty()) {
+            val verdict = TextInputPolicy.emptyContentVerdict()
+            val report = buildTextReport(plan, before, before, verdict, noteOverride = "empty_content")
+            return@withLock VirtualScreenInputResult(true, access.recreatedDisplayId, report)
+        }
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val old = runCatching { clipboard.primaryClip }.getOrNull()
-        clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", text))
-        val ok = service.injectCtrlV(s.displayId, s.launchedPackage)
-        if (ok) markInput()
-        delay(800)
-        if (old != null) {
-            runCatching { clipboard.setPrimaryClip(old) }
+        val paste = plan.mode == "paste"
+        // Android 10+ 后台读不到剪贴板会返回 null；读不到旧内容时不要还原成空串，否则会把用户的剪贴板清空。
+        val oldClip = if (paste) runCatching { clipboard.primaryClip }.getOrNull() else null
+        var clipBorrowed = false
+        // r34.2 VF-8: 探针与正式注入必须同通路：严格按正式 plan.mode 决定 paste(Ctrl+V) 还是 keys(injectText)
+        fun injectPayload(payload: String): Boolean = if (paste) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("qianwen", payload))
+            clipBorrowed = true
+            service.injectCtrlV(s.displayId, s.launchedPackage)
+        } else {
+            service.injectText(s.displayId, payload, s.launchedPackage)
         }
-        ok
+        fun injectOnce(): Boolean = injectPayload(plan.sent)
+        var focusProbe = TextInputPolicy.FocusProbe.SKIPPED
+        try {
+            // r34.2 VF-8 / r35：写撤探针——只在恢复事件后首次注入前探；平时不探，回报 SKIPPED。
+            // r35 四态：决定探但注入失败/读不到/异形变化 -> UNAVAILABLE；不归入 SKIPPED。
+            if (s.focusProbeDue && TextInputPolicy.canProbeFocus(beforePolicy)) {
+                val b = beforePolicy!!
+                val sentinel = TextInputPolicy.FOCUS_PROBE_SENTINEL
+                val expected = TextInputPolicy.textWithSentinel(b.text, b.selectionStart, sentinel)
+                if (expected == null || !injectPayload(sentinel)) {
+                    focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE
+                } else {
+                    markInput()
+                    delay(if (paste) 700 else 250)
+                    val probed = readFocus(service, s.displayId)
+                    val probedPolicy = probed?.toPolicyFocus()
+                    val probedText = probedPolicy?.takeIf { !it.password && !it.truncated }?.text
+                    when (TextInputPolicy.classifyProbeReadback(b.text, expected, probedText)) {
+                        TextInputPolicy.ProbeReadback.STALE -> {
+                            // 哨兵没落地，字段保持原样，无需清理
+                            focusProbe = TextInputPolicy.FocusProbe.STALE
+                        }
+                        TextInputPolicy.ProbeReadback.SENTINEL_LANDED -> {
+                            var deleted = true
+                            repeat(sentinel.length) {
+                                val ok = runCatching {
+                                    service.injectKey(s.displayId, KeyEvent.KEYCODE_DEL, s.launchedPackage)
+                                }.getOrDefault(false)
+                                if (!ok) deleted = false
+                                delay(60)
+                            }
+                            if (deleted) markInput()
+                            delay(250)
+                            val restored = readFocus(service, s.displayId)
+                            val restoredOk = restored != null && !restored.password &&
+                                !restored.truncated && restored.text == b.text
+                            focusProbe = TextInputPolicy.FocusProbe.LIVE
+                            if (!restoredOk) {
+                                // 探针证明了通路是通的，但哨兵没删干净：不能继续正式注入，避免把脏内容留在用户输入框
+                                val report = buildTextReport(
+                                    plan, before, restored,
+                                    TextInputPolicy.ReadbackVerdict(
+                                        "mismatch", "focus_probe_cleanup_failed", applied = false
+                                    ),
+                                    focusProbe = focusProbe,
+                                )
+                                return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
+                            }
+                        }
+                        TextInputPolicy.ProbeReadback.UNREADABLE -> {
+                            val report = buildTextReport(
+                                plan, before, probed,
+                                TextInputPolicy.ReadbackVerdict(
+                                    "mismatch", "focus_probe_readback_unavailable", applied = false
+                                ),
+                                focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE,
+                            )
+                            return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
+                        }
+                        TextInputPolicy.ProbeReadback.UNEXPECTED -> {
+                            val report = buildTextReport(
+                                plan, before, probed,
+                                TextInputPolicy.ReadbackVerdict(
+                                    "mismatch", "focus_probe_unexpected_change", applied = false
+                                ),
+                                focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE,
+                            )
+                            return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
+                        }
+                    }
+                }
+            }
+            val injected = injectOnce()
+            if (!injected) {
+                // r35 VF-9: 无字段且前后都读不到 -> focus_not_found；有字段但注入接口失败 -> injection_failed
+                val afterFailed = readFocus(service, s.displayId)
+                val verdict = TextInputPolicy.injectionFailedVerdict(
+                    beforePolicy, afterFailed?.toPolicyFocus()
+                )
+                val report = buildTextReport(
+                    plan, before, afterFailed, verdict,
+                    focusProbe = focusProbe,
+                )
+                return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
+            }
+            markInput()
+            // 粘贴后留足时间让目标 App 处理剪贴板；再回读焦点输入框原文（保留换行/制表符）
+            delay(if (paste) 700 else 250)
+            var after = readFocus(service, s.displayId)
+            var verdict = TextInputPolicy.verify(plan.sent, beforePolicy, after?.toPolicyFocus())
+            var noteOverride: String? = null
+            // r34.2 VF-8 真值表：首次 mismatch 且字段原文严格一字未变 → 重读最新 bounds → 补一次 tap → 仅重试一次。
+            // 不再看 before.focused（避免假聚焦布尔值把重试和 note 一起静默吞掉）；部分落地不重试。
+            if (verdict.verify == "mismatch" &&
+                TextInputPolicy.shouldRefocusRetry(plan.sent, beforePolicy, after?.toPolicyFocus())
+            ) {
+                val fresh = readFocus(service, s.displayId)
+                val bounds = fresh?.bounds
+                val sameField = fresh != null && fresh.field == before?.field
+                if (sameField && bounds != null && bounds[2] > bounds[0] && bounds[3] > bounds[1]) {
+                    val cx = (bounds[0] + bounds[2]) / 2
+                    val cy = (bounds[1] + bounds[3]) / 2
+                    if (tapLocked(s, cx, cy)) {
+                        delay(300)
+                        val retried = injectOnce()
+                        if (retried) {
+                            markInput()
+                            delay(if (paste) 700 else 250)
+                            val after2 = readFocus(service, s.displayId)
+                            val verdict2 = TextInputPolicy.verify(
+                                plan.sent, beforePolicy, after2?.toPolicyFocus()
+                            )
+                            after = after2
+                            verdict = verdict2
+                            // 重试后：match 才算 refocus_retry；仍一字未变=幻影；已变但仍 mismatch=原 mismatch（note=null）
+                            noteOverride = TextInputPolicy.retryNote(beforePolicy, after2?.toPolicyFocus(), verdict2)
+                        }
+                    }
+                }
+            }
+            // r33.1 VF-7: 读不到焦点输入框（focus_not_found / focus_lost_after_injection）说明按键没有落点，
+            // 不能报成功；其他 mismatch 也返回失败；密码框/截断仍按“已尝试但无法判定”返回。
+            val ok = when (verdict.verify) {
+                "mismatch", "not_sent" -> false
+                "unavailable" -> verdict.applied != false
+                else -> true
+            }
+            if (ok) s.focusProbeDue = false
+            val report = buildTextReport(plan, before, after, verdict, noteOverride, focusProbe)
+            VirtualScreenInputResult(ok, access.recreatedDisplayId, report)
+        } finally {
+            if (clipBorrowed && oldClip != null) {
+                runCatching { clipboard.setPrimaryClip(oldClip) }
+            }
+        }
     }
 
     suspend fun showPreview(): Boolean = opMutex.withLock {
@@ -1012,6 +1372,37 @@ class VirtualScreenManager(private val context: Context) {
         set(value) {
             prefs.edit().putBoolean("auto_destroy", value).apply()
         }
+
+    /** r32 VR-2: 移交前等 idle / 关弹窗 / 滚回顶部（默认开，保留 prefs 开关供后续设置页接入）。 */
+    var handoffCleanupEnabled: Boolean
+        get() = prefs.getBoolean("handoff_cleanup", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_cleanup", value).apply()
+        }
+
+    /** r32 VR-3: 跑腿新开的 App 移交后 finish 掉，不留在 recents。 */
+    var recentsHygieneEnabled: Boolean
+        get() = prefs.getBoolean("handoff_recents_hygiene", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_recents_hygiene", value).apply()
+        }
+
+    /** r32 VR-4: 主屏前台 App 未变化时静默销毁，不移动任务、不抢焦点。 */
+    var handoffFocusGuardEnabled: Boolean
+        get() = prefs.getBoolean("handoff_focus_guard", true)
+        set(value) {
+            prefs.edit().putBoolean("handoff_focus_guard", value).apply()
+        }
+
+    private fun handoffFlags(): Int {
+        var flags = 0
+        if (handoffCleanupEnabled) {
+            flags = flags or HandoffPolicy.FLAGS_CLEANUP
+        }
+        if (recentsHygieneEnabled) flags = flags or HandoffPolicy.FLAG_RECENTS_HYGIENE
+        if (handoffFocusGuardEnabled) flags = flags or HandoffPolicy.FLAG_FOCUS_GUARD
+        return flags
+    }
 
     /** Called at assistant turn end: never keep a virtual screen alive between tasks. */
     suspend fun autoDestroy() {

@@ -1,5 +1,6 @@
 package me.rerere.workspace
 
+import android.system.Os
 import java.io.File
 import java.nio.file.Files
 
@@ -142,10 +143,26 @@ class RootfsPatcher {
         listOf("tmp", "var/tmp", "root").forEach { path ->
             File(linuxDir, path).mkdirs()
         }
-        listOf(File(linuxDir, "tmp"), File(linuxDir, "var/tmp")).forEach { dir ->
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
+        listOf("tmp", "var/tmp").forEach { path ->
+            val dir = File(linuxDir, path)
+            val dirPath = dir.toPath()
+            // Rootfs 里可能是指向绝对路径的软链，宿主机解析不到，软链目标由自己的条目处理
+            if (Files.isSymbolicLink(dirPath)) return@forEach
+            // 只设 rwx 会让所有人可写且无粘滞位，Claude Code 等工具会拒绝在这里建 socket；必须是 1777
+            val modeApplied = runCatching {
+                Files.setAttribute(dirPath, "unix:mode", STICKY_TEMP_DIR_MODE)
+            }.isSuccess
+            if (!modeApplied) {
+                // 某些 Android NIO 实现不支持 unix:mode，直接走 libc chmod；再不行才退化到 Java 权限 API
+                val chmodApplied = runCatching {
+                    Os.chmod(dir.absolutePath, STICKY_TEMP_DIR_MODE)
+                }.isSuccess
+                if (!chmodApplied) {
+                    dir.setReadable(true, false)
+                    dir.setWritable(true, false)
+                    dir.setExecutable(true, false)
+                }
+            }
         }
         File(linuxDir, "root").apply {
             setReadable(true, true)
@@ -168,6 +185,9 @@ class RootfsPatcher {
     private companion object {
         private const val MAX_DNS_SERVERS = 3
         private const val DEFAULT_HOSTNAME = "localhost"
+
+        /** Sticky temp dir mode: octal 1777 (rwxrwxrwt); Kotlin has no octal literals, so use binary flags. */
+        private const val STICKY_TEMP_DIR_MODE = 0b001_111_111_111
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val LOCAL_RESOLVERS = setOf(
             "127.0.0.1",

@@ -25,6 +25,7 @@ import me.rerere.rikkahub.phoneuse.PhoneController
 import me.rerere.rikkahub.phoneuse.PhoneElement
 import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
 import me.rerere.rikkahub.phoneuse.PhoneKey
+import me.rerere.rikkahub.phoneuse.PhoneLayerPolicy
 import me.rerere.rikkahub.phoneuse.PhoneNodeAction
 import me.rerere.rikkahub.phoneuse.PhonePoint
 import me.rerere.rikkahub.phoneuse.PhoneScreen
@@ -98,7 +99,10 @@ internal fun buildPhoneUseTool(
             Operate the user's Android phone: read the screen, tap, swipe, type and open apps.
             Workflow: open_app (or press home) first, then observe to get the on-screen elements, then act.
             Each element line shows flags: clickable, editable, scrollable, selected, disabled, password, state, error,
-            range, grid/row/col and extra node actions. Prefer node actions (click, long_click, scroll_forward,
+            range, items/cols/row/col and extra node actions. Multiple windows are listed top-to-bottom with their
+            layer; when more than one window is present each element carries w=<window>. Elements covered by a
+            higher window or a touch_outside modal mask are omitted and are NOT clickable. Single-window view-level
+            overlays are also detected; in that case Overlay(...) and per-element z=<paint order> are shown. Prefer node actions (click, long_click, scroll_forward,
             scroll_backward, expand, collapse, select, dismiss) on 'element'; they are more reliable than coordinates.
             Touch gestures: tap, long_press, swipe, scroll, drag (press-hold then drag for drag and drop),
             zoom_in / zoom_out (two-finger pinch) and gesture (custom multi-finger, multi-step paths).
@@ -513,13 +517,35 @@ private fun PhoneScreen.appName() = when {
 internal fun describe(screen: PhoneScreen): String = buildString {
     appendLine("App: ${screen.appName()}")
     if (screen.keyboardVisible) appendLine("Keyboard: visible")
+    // r37 A11Y-4: 多窗口/遮罩时给出窗口层级，避免把被遮住的下层窗口元素当成可点击
+    val multiWindow = screen.windows.size > 1
+    if (screen.windows.isNotEmpty() && (multiWindow || screen.overlay)) {
+        append("Windows (top to bottom): ")
+        screen.windows.forEachIndexed { i, layer ->
+            if (i > 0) append("; ")
+            append("[${layer.z}] ${layer.window.packageName ?: "unknown"} ")
+            append("${PhoneLayerPolicy.typeName(layer.window.type)} layer=${layer.window.layer}")
+            if (layer.window.focused) append(" focused")
+            if (layer.window.active) append(" active")
+            if (layer.window.touchOutside) append(" touch_outside")
+            if (layer.covered) append(" COVERED(by ${layer.coveredBy})")
+        }
+        appendLine()
+    }
+    if (screen.overlay) {
+        val reason = screen.overlayReason ?: "mask"
+        appendLine("Overlay($reason): covered lower-layer/view-level elements are omitted and not clickable; z= is paint order inside the window.")
+    }
     if (screen.elements.isEmpty()) {
         append("No elements found. The screen may still be loading (wait), or needs a screenshot.")
         return@buildString
     }
     appendLine("Elements as [index] type \"label\" (or #resource-id when unlabeled) flags @(x,y):")
     screen.elements.forEach { element ->
-        append("[${element.index}] ${element.className}")
+        append("[${element.index}] ")
+        if (multiWindow && element.window != null) append("w=${element.window} ")
+        if (screen.overlay && element.paintOrder != null) append("z=${element.paintOrder} ")
+        append(element.className)
         if (element.label.isNotEmpty()) {
             append(" \"${element.label}\"")
         } else {
@@ -542,8 +568,9 @@ internal fun describe(screen: PhoneScreen): String = buildString {
             append(" range=${formatNumber(range.current)}/${formatNumber(range.min)}-${formatNumber(range.max)}")
         }
         element.collection?.let { collection ->
-            if (collection.rowCount > 0 || collection.columnCount > 0) {
-                append(" grid=${collection.rowCount}x${collection.columnCount}")
+            if (collection.itemCount > 0 || collection.columnCount > 0) {
+                append(" items=${collection.itemCount}")
+                if (collection.columnCount > 0) append(" cols=${collection.columnCount}")
             }
         }
         element.collectionItem?.let { item ->

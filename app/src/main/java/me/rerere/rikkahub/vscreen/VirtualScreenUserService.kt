@@ -42,6 +42,10 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     // shell-uid process: report com.android.shell so system services accept our calls (Mika/scrcpy pattern)
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
+    // r32 VR-4: 建屏时主屏前台包名；finish 时对比，未变化则静默销毁、不移交
+    private val mainForegroundAtCreate = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    // r32 VR-3: startApp 之前主屏 recents 里已存在的包名（用户在用的 App，保留现场）
+    private val preExistingPackages = java.util.concurrent.ConcurrentHashMap<Int, MutableSet<String>>()
     // r15: 方向同步（Mika DisplayOrientationWatch 移植）
     @Volatile private var orientationWatch: DisplayOrientationWatch? = null
     private val requestedOrientations = java.util.concurrent.ConcurrentHashMap<Int, Int>()
@@ -104,6 +108,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         )
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
+        mainForegroundAtCreate[id] = mainForegroundPackage()
         setFullscreenWindowingMode(id)
         ensureOrientationWatch()
         setImePolicy(id)
@@ -113,6 +118,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
 
     override fun releaseDisplay(displayId: Int) {
         synchronized(displays) { displays.remove(displayId) }?.release()
+        mainForegroundAtCreate.remove(displayId)
+        preExistingPackages.remove(displayId)
         val empty = synchronized(displays) { displays.isEmpty() }
         if (empty) closeOrientationWatch()
     }
@@ -125,6 +132,13 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
             return "{\"status\":\"error\",\"code\":\"unknown_display\"}"
         }
         return ScreenInspect.inspect(displayId, getDisplayRotation(displayId))
+    }
+
+    override fun inspectFocus(displayId: Int): String {
+        if (!ownDisplay(displayId)) {
+            return "{\"status\":\"error\",\"code\":\"unknown_display\"}"
+        }
+        return ScreenInspect.focusInfo(displayId)
     }
 
     private fun ensureOrientationWatch() {
@@ -490,6 +504,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         if (!ownDisplay(displayId)) return 3
         return try {
             if (inUseOnMainScreen(packageName)) return 1
+            // r32 VR-3: 记录该包在 Agent 启动前是否已在主屏 recents/后台存在（用户本来就在用）
+            val existedBeforeLaunch = tasksOn(0).any { packageName in packagesOf(it) }
             // unhide tasks a previous finish left hidden on main (Mika resumeKept equivalent)
             for (row in tasksOn(0)) {
                 if (packageName in packagesOf(row)) {
@@ -507,29 +523,176 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
                     "--windowingMode", "1",
                 )
             )
-            if (out.startsWith("exit=0")) 0 else 3
+            if (out.startsWith("exit=0")) {
+                if (existedBeforeLaunch) {
+                    val set = preExistingPackages.computeIfAbsent(displayId) {
+                        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+                    }
+                    set.add(packageName)
+                }
+                0
+            } else 3
         } catch (t: Throwable) {
             3
         }
     }
 
-    override fun finishDisplay(displayId: Int): String {
+    /** r32 VR-4: 主屏当前最顶层可见任务的包名，用于比较用户是否切走了 App。 */
+    private fun mainForegroundPackage(): String {
+        val rows = runCatching { tasksOn(0) }.getOrDefault(emptyList())
+        val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull()
+        val row = rows.firstOrNull { visibleField?.getBoolean(it) != false } ?: rows.firstOrNull()
+        return row?.let { packagesOf(it).firstOrNull() }.orEmpty()
+    }
+
+    /** r32 VR-3: 从 recents 移除/结束 task；反射 removeTask 失败再用 am 兜底。 */
+    private fun removeTaskById(taskId: Int): Boolean {
+        val methods = runCatching {
+            taskManager.javaClass.methods.filter {
+                it.name == "removeTask" || it.name == "removeTaskWithFlags"
+            }
+        }.getOrDefault(emptyList())
+        for (method in methods) {
+            val ok = runCatching {
+                method.isAccessible = true
+                when (method.parameterTypes.size) {
+                    1 -> method.invoke(taskManager, taskId)
+                    2 -> method.invoke(taskManager, taskId, 0)
+                    else -> return@runCatching false
+                }
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return exec(arrayOf("am", "stack", "remove", "$taskId")).startsWith("exit=0") ||
+            exec(arrayOf("am", "task", "remove", "$taskId")).startsWith("exit=0")
+    }
+
+    /**
+     * r32 VR-3: Agent 新开的跑腿 App 先按 keepBehind 挪到主屏后台再 finish，不留在 recents；
+     * remove 失败则送回虚拟屏随 release 销毁，保证不污染用户最近任务。
+     */
+    private fun retireTask(row: Any, displayId: Int): String {
+        val id = taskInfo.getField("taskId").getInt(row)
+        val kept = keepBehind(row)
+        if (kept == "closed") return "closed"
+        if (removeTaskById(id)) return "finished"
+        val token = taskToken(row)
+        if (token != null) transact { w -> wctCall(w, "setHidden", token, true) }
+        moveRoot(id, displayId)
+        return "closed"
+    }
+
+    /** r36 VR-9: 主屏当前可见任务数；拿不到任务信息时返回 0，由调用方按分屏歧义 fail-closed。 */
+    private fun mainVisibleTaskCount(): Int {
+        val rows = tasksOn(0)
+        if (rows.isEmpty()) return 0
+        val visibleField = runCatching { taskInfo.getField("isVisible") }.getOrNull() ?: return 1
+        return rows.count { runCatching { visibleField.getBoolean(it) }.getOrDefault(true) }
+    }
+
+    override fun finishDisplay(displayId: Int, flags: Int): String {
         if (!ownDisplay(displayId)) return "display not owned"
+        val mainFgBefore = mainForegroundAtCreate[displayId].orEmpty()
+        val guardOn = (flags and HandoffPolicy.FLAG_FOCUS_GUARD) != 0
+        // r36 VR-9: topResumedActivity 切换期会抖动——双采样，中间隔 300ms；两次不一致直接 fail-closed
+        val sample1 = runCatching { mainForegroundPackage() }.getOrDefault("")
+        val sample2 = if (guardOn) {
+            runCatching { Thread.sleep(300L) }
+            runCatching { mainForegroundPackage() }.getOrDefault("")
+        } else {
+            sample1
+        }
+        val mainFgSamples = if (guardOn) listOf(sample1, sample2) else listOf(sample1)
+        val targetPackages = runCatching {
+            tasksOn(displayId).flatMap { packagesOf(it) }.toSet()
+        }.getOrDefault(emptySet())
+        val mainState = if (guardOn) {
+            val visibleTasks = runCatching { mainVisibleTaskCount() }.getOrDefault(0)
+            ScreenInspect.mainScreenState().copy(splitAmbiguous = visibleTasks != 1)
+        } else {
+            HandoffPolicy.MainState()
+        }
+        val decision = HandoffPolicy.decideHandoff(
+            mainForegroundAtCreate = mainFgBefore,
+            foregroundSamples = mainFgSamples,
+            handoffPackages = targetPackages,
+            mainState = mainState,
+            flags = flags,
+        )
         val fates = mutableListOf<String>()
+        if (!decision.allow) {
+            // VR-4 / VR-9: 静默销毁；VR-8: app 任务同样走 retire 出口，不能只在 recents 里留个 discarded
+            try {
+                val idField = taskInfo.getField("taskId")
+                val typeField = runCatching { taskInfo.getField("topActivityType") }.getOrNull()
+                for (row in tasksOn(displayId)) {
+                    val id = idField.getInt(row)
+                    val pkgs = packagesOf(row).joinToString("/").ifEmpty { "task$id" }
+                    val type = runCatching { typeField?.getInt(row) }.getOrNull()
+                    val standard = type == null || type == 0 || type == 1
+                    val exit = HandoffPolicy.taskExit(
+                        handoff = false, standard = standard,
+                        wasOnMainBeforeLaunch = false, flags = flags,
+                    )
+                    val op = when (exit) {
+                        HandoffPolicy.TaskExit.DISCARD_RETIRE -> retireTask(row, displayId)
+                        else -> ""
+                    }
+                    fates += "$pkgs#$id:${HandoffPolicy.taskFateLabel(exit, op)}"
+                }
+            } catch (t: Throwable) {
+                fates += "inspect_failed:${t.javaClass.simpleName}"
+            }
+            releaseDisplay(displayId)
+            val reason = decision.reason.name.lowercase()
+            return "handoff=skipped($reason:${mainFgBefore.ifEmpty { "?" }}->" +
+                "${decision.mainForegroundNow.ifEmpty { "?" }}); " +
+                "fates=${fates.joinToString(",").ifEmpty { "-" }}"
+        }
+        // VR-2: 销毁前整理落地页——等 idle、关弹窗/权限框/广告、滚回顶部
+        var cleanupSummary = ""
+        val cleanupFlags = flags and HandoffPolicy.FLAGS_CLEANUP
+        if (cleanupFlags != 0) {
+            val cleanup = ScreenInspect.handoffCleanup(
+                displayId,
+                cleanupFlags,
+                back = { injectKey(displayId, KeyEvent.KEYCODE_BACK, null) },
+                swipe = { x1, y1, x2, y2 ->
+                    injectStroke(
+                        displayId,
+                        intArrayOf(x1, x2),
+                        intArrayOf(y1, y2),
+                        longArrayOf(0L, 300L),
+                    )
+                },
+            )
+            cleanupSummary = cleanup.summary()
+        }
         val movedIds = mutableListOf<Int>()
         val notes = mutableListOf<String>()
+        val preExisting = preExistingPackages[displayId]?.toSet().orEmpty()
         try {
             val idField = taskInfo.getField("taskId")
             val typeField = runCatching { taskInfo.getField("topActivityType") }.getOrNull()
             for (row in tasksOn(displayId)) {
                 val id = idField.getInt(row)
-                val pkgs = packagesOf(row).joinToString("/").ifEmpty { "task$id" }
+                val packages = packagesOf(row)
+                val pkgs = packages.joinToString("/").ifEmpty { "task$id" }
                 val type = runCatching { typeField?.getInt(row) }.getOrNull()
                 // undefined/standard = app pages; home/recents/assistant die with the display
                 val standard = type == null || type == 0 || type == 1
-                val fate = if (standard) keepBehind(row) else "closed"
+                val wasOnMainBeforeLaunch = packages.any { it in preExisting }
+                val exit = HandoffPolicy.taskExit(handoff = true, standard, wasOnMainBeforeLaunch, flags)
+                val op = when (exit) {
+                    HandoffPolicy.TaskExit.KEEP_BEHIND -> keepBehind(row)
+                    HandoffPolicy.TaskExit.RETIRE_FINISH -> retireTask(row, displayId)
+                    HandoffPolicy.TaskExit.DISCARD_RETIRE -> retireTask(row, displayId)
+                    HandoffPolicy.TaskExit.CLOSE -> ""
+                }
+                val fate = HandoffPolicy.taskFateLabel(exit, op)
                 fates += "$pkgs#$id:$fate"
-                if (fate != "closed") movedIds += id
+                if (exit == HandoffPolicy.TaskExit.KEEP_BEHIND && fate != "closed") movedIds += id
             }
             settleBehind(movedIds)
         } catch (t: Throwable) {
@@ -558,7 +721,9 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         } catch (t: Throwable) {
             notes += "post-check failed: ${t.javaClass.simpleName}"
         }
-        return "fates=${fates.joinToString(",").ifEmpty { "-" }}" +
+        return "handoff=yes(main_fg=${mainFgBefore.ifEmpty { "?" }}->${decision.mainForegroundNow.ifEmpty { "?" }})" +
+            (if (cleanupSummary.isEmpty()) "" else "; cleanup=$cleanupSummary") +
+            "; fates=${fates.joinToString(",").ifEmpty { "-" }}" +
             if (notes.isEmpty()) "" else "; ${notes.joinToString("; ")}"
     }
 

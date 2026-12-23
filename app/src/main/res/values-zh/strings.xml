@@ -1258,6 +1258,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_ui_shell_default">Shell</string>
   <string name="tool_ui_shell_timeout">timeout</string>
   <string name="tool_ui_shell_exit">exit %s</string>
+  <string name="tool_ui_shizuku_shell">Shizuku Shell: %s</string>
+  <string name="tool_ui_shizuku_shell_default">Shizuku Shell</string>
+  <string name="tool_ui_shizuku_shell_batch">Shizuku Shell · %1$d 条命令（%2$d 条需确认）</string>
+  <string name="tool_ui_shizuku_shell_readonly">只读</string>
+  <string name="tool_ui_shizuku_shell_confirm">需确认</string>
+  <string name="tool_ui_shizuku_shell_blocked">禁止</string>
   <string name="tool_ui_speaking">朗读: %s</string>
   <string name="tool_ui_voice_message">发送语音消息</string>
   <string name="tool_ui_replay">重播</string>

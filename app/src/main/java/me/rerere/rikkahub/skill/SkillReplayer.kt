@@ -65,9 +65,9 @@ object SkillReplayer {
                 "click", "long_click" -> {
                     val preSig = tree.signature()
                     val ok = if (step.action == "long_click") {
-                        manager.swipe(node.cx, node.cy, node.cx, node.cy, 700L)
+                        manager.swipe(node.cx, node.cy, node.cx, node.cy, 700L).ok
                     } else {
-                        manager.tap(node.cx, node.cy)
+                        manager.tap(node.cx, node.cy).ok
                     }
                     if (!ok) return diverged(skill, i, step, tree, "点击注入失败")
                     delay(450)
@@ -86,7 +86,7 @@ object SkillReplayer {
                 }
                 "text" -> {
                     val input = step.inputText.orEmpty()
-                    if (!manager.tap(node.cx, node.cy)) {
+                    if (!manager.tap(node.cx, node.cy).ok) {
                         return diverged(skill, i, step, tree, "点输入框失败")
                     }
                     delay(250)
@@ -95,7 +95,7 @@ object SkillReplayer {
                         repeat(minOf(node.text.length, 80)) { manager.key(67) } // KEYCODE_DEL
                         delay(150)
                     }
-                    if (!manager.text(input)) {
+                    if (!manager.text(input).ok) {
                         return diverged(skill, i, step, tree, "文字输入失败（输入框可能没聚焦）")
                     }
                     delay(400)

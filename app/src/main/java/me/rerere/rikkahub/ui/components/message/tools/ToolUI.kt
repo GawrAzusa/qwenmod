@@ -110,6 +110,7 @@ object ToolUIRegistry {
         ReadFileToolUI,
         WriteFileToolUI,
         ShellToolUI,
+        ShizukuShellToolUI,
         PhoneUseToolUI,
     ).plus(MemoryFileToolUI.all).associateBy { it.toolName }
 
