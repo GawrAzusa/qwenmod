@@ -66,10 +66,15 @@ internal fun buildVirtualScreenTool(
         index i and bounds) -> tap_node(index) / tap(x,y) -> inspect again ...; use screenshot when
         the tree has no target or for visual checks. Tree inspect is faster and more reliable than
         guessing pixel coordinates from screenshots, and supports typing/reading text/labels.
-        Coordinates are pixels of the CURRENT virtual screen image (see screenshot size), NOT the main
-        screen. The virtual screen follows app orientation automatically: when an app switches to
-        landscape, screenshots/tree/bounds/input all use the rotated logical size, and the preview
-        window aspect follows too.
+        Coordinates: tap/swipe take LOGICAL PIXELS of the CURRENT virtual screen (origin top-left,
+        0..width x 0..height; see screenshot's "WxH pixels"), NOT the main screen and NOT a 0..1000
+        visual grid. Vision models often normalize what they see to a 1000x1000 grid: if you estimate
+        a point (gx,gy) on that grid, convert it first:
+        x_px = round(gx * screen_width / 1000), y_px = round(gy * screen_height / 1000).
+        Tree bounds are already in the same logical pixels; tap_node(index) uses them automatically and
+        needs no conversion. The virtual screen follows app orientation automatically: when an app
+        switches to landscape, screenshots/tree/bounds/input all use the rotated logical size, and the
+        preview window aspect follows too.
         launch REFUSES while the app is visible on the user's main screen (occupancy guard): ask the
         user to switch away first, then retry. At destroy / turn end, handoff only happens when the
         user's main-screen foreground app changed since the screen was created; before handing off,
@@ -91,7 +96,11 @@ internal fun buildVirtualScreenTool(
         accidental IME submit. Before injection all CR forms (\r, \r\n, and literal "\\r" escapes) are
         normalized to LF and reported as cr_normalized=N. After injection it reads the focused field's
         raw text back and reports mode/policy/readback (match|mismatch|suppressed|unavailable),
-        applied=true|false|unknown, and field length before→after. If no focused editable field exists
+        applied=true|false|unknown, and field length before→after. focus_probe is
+        LIVE|STALE|SKIPPED|UNAVAILABLE: LIVE/STALE are real write-and-undo probe results on the same
+        path as injection; SKIPPED means not probed by design (no app-switch recovery event or field
+        is not safe to probe); UNAVAILABLE means the probe was attempted but gave no reliable result.
+        If no focused editable field exists
         (focus_not_found) or readback mismatches, the action returns an error with applied=false and
         escaped expected/actual previews; it never claims text was sent when focus was missing.
         Long-text acceptance must use this text action's readback, NOT inspect: inspect's node text is
@@ -126,13 +135,31 @@ internal fun buildVirtualScreenTool(
                     )
                 })
                 put("package_name", buildJsonObject { put("type", "string") })
-                put("x", buildJsonObject { put("type", "integer") })
-                put("y", buildJsonObject { put("type", "integer") })
+                put("x", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Logical screenshot pixel x (0..screen width), NOT 0..1000 grid; convert grid estimates first")
+                })
+                put("y", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Logical screenshot pixel y (0..screen height), NOT 0..1000 grid; convert grid estimates first")
+                })
                 put("index", buildJsonObject { put("type", "integer") })
-                put("x1", buildJsonObject { put("type", "integer") })
-                put("y1", buildJsonObject { put("type", "integer") })
-                put("x2", buildJsonObject { put("type", "integer") })
-                put("y2", buildJsonObject { put("type", "integer") })
+                put("x1", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Swipe start x in logical screenshot pixels, NOT 0..1000 grid")
+                })
+                put("y1", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Swipe start y in logical screenshot pixels, NOT 0..1000 grid")
+                })
+                put("x2", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Swipe end x in logical screenshot pixels, NOT 0..1000 grid")
+                })
+                put("y2", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Swipe end y in logical screenshot pixels, NOT 0..1000 grid")
+                })
                 put("duration_ms", buildJsonObject { put("type", "integer") })
                 put("key_code", buildJsonObject { put("type", "integer") })
                 put("text", buildJsonObject { put("type", "string") })
@@ -155,7 +182,7 @@ internal fun buildVirtualScreenTool(
                     val session = manager.session
                     text(
                         buildJsonObject {
-                            put("build", "r32")
+                            put("build", "r35")
                             put("last_finish_summary", manager.lastFinishSummary ?: "")
                             put("auto_destroy", manager.autoDestroyEnabled)
                             put("handoff_cleanup", manager.handoffCleanupEnabled)
@@ -194,8 +221,12 @@ internal fun buildVirtualScreenTool(
                 "screenshot" -> {
                     val shot = manager.screenshot()
                     val note = buildString {
-                        append("Virtual screen screenshot, ${shot.width}x${shot.height} pixels. ")
-                        append("Use these pixel coordinates for tap/swipe (origin top-left).")
+                        append("Virtual screen screenshot, ${shot.width}x${shot.height} pixels (logical size, origin top-left). ")
+                        append("tap/swipe take pixels in THIS ${shot.width}x${shot.height} space. ")
+                        append("If your visual estimate is on a 1000x1000 normalized grid (gx,gy), convert first: ")
+                        append("x = round(gx * ${shot.width} / 1000), y = round(gy * ${shot.height} / 1000); ")
+                        append("never pass 0..1000 grid values directly to tap/swipe. ")
+                        append("Tree bounds use the same ${shot.width}x${shot.height} pixel space; tap_node(index) needs no conversion.")
                         shot.actionSummary?.let {
                             append(" Last action overlay: $it (magenta mark drawn only on this returned screenshot; verify it matches the target and not the real screen).")
                         }
@@ -213,10 +244,15 @@ internal fun buildVirtualScreenTool(
                     val tree = manager.inspectTree()
                     text(
                         tree.raw + "\n\n(hint: use tap_node with index i from this tree; " +
-                            "root_package=${tree.packageName.orEmpty()}, rotation=${tree.rotation}. " +
+                            "root_package=${tree.packageName.orEmpty()}, rotation=${tree.rotation}, " +
+                            "screen_size=${tree.width}x${tree.height} pixels. " +
+                            "Tree bounds and tap/swipe share these ${tree.width}x${tree.height} logical pixels (origin top-left); " +
+                            "a 1000x1000 visual-grid point converts via x=round(gx*${tree.width}/1000), y=round(gy*${tree.height}/1000). " +
+                            "Nodes with opaque_container=true have no accessibility semantics (likely WebView/Flutter/custom view; no i) " +
+                            "and recommend=screenshot: use the vision channel for that region. " +
                             "Password fields hide text. Inspect text is clipped for structure (see text_len/text_truncated); " +
                             "exact long-text verification must use the text action's readback, not inspect. " +
-                            "If the tree has no usable node, fall back to screenshot.)" +
+                            "If the tree has no usable node or recommend=screenshot, fall back to screenshot.)" +
                             virtualScreenRecreatedNote(tree.recreatedDisplayId)
                     )
                 }

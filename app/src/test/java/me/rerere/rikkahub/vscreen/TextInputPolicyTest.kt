@@ -226,6 +226,35 @@ class TextInputPolicyTest {
     }
 
     @Test
+    fun `r35 focus probe enum splits skipped and unavailable with no unknown`() {
+        val names = TextInputPolicy.FocusProbe.values().map { it.name }.toSet()
+        assertEquals(setOf("LIVE", "STALE", "SKIPPED", "UNAVAILABLE"), names)
+        assertFalse(names.contains("UNKNOWN"))
+        assertEquals(TextInputPolicy.FocusProbe.SKIPPED, TextInputPolicy.FocusProbe.valueOf("SKIPPED"))
+        assertEquals(TextInputPolicy.FocusProbe.UNAVAILABLE, TextInputPolicy.FocusProbe.valueOf("UNAVAILABLE"))
+    }
+
+    @Test
+    fun `r35 vf9 no field injection failure uses focus_not_found while real field failure stays injection_failed`() {
+        val noField = TextInputPolicy.injectionFailedVerdict(null, null)
+        assertEquals("unavailable", noField.verify)
+        assertEquals("focus_not_found", noField.note)
+        assertEquals(false, noField.applied)
+
+        val field = TextInputPolicy.FocusText(
+            password = false, multiline = false, text = "abc", selectionStart = 3, selectionEnd = 3
+        )
+        val withBefore = TextInputPolicy.injectionFailedVerdict(field, null)
+        assertEquals("not_sent", withBefore.verify)
+        assertEquals("injection_failed", withBefore.note)
+        assertEquals(false, withBefore.applied)
+
+        val withAfter = TextInputPolicy.injectionFailedVerdict(null, field)
+        assertEquals("not_sent", withAfter.verify)
+        assertEquals("injection_failed", withAfter.note)
+    }
+
+    @Test
     fun `r34_1 empty content is a noted no-op`() {
         val verdict = TextInputPolicy.verify("", null, null)
         assertEquals("match", verdict.verify)

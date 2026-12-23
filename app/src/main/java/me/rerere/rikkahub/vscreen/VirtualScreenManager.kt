@@ -118,8 +118,8 @@ data class VirtualScreenTextReport(
     val expectedPreview: String?,
     val actualPreview: String?,
     val field: String?,
-    /** r34.2 VF-8: 写撤探针结论 LIVE/STALE/UNKNOWN；UNKNOWN=未触发恢复事件/探不了/异常 */
-    val focusProbe: String = TextInputPolicy.FocusProbe.UNKNOWN.name,
+    /** r35 VF-8: 写撤探针结论 LIVE/STALE/SKIPPED/UNAVAILABLE；SKIPPED=按设计未探，UNAVAILABLE=探了但无可靠结论 */
+    val focusProbe: String = TextInputPolicy.FocusProbe.SKIPPED.name,
     val note: String? = null,
 )
 
@@ -189,6 +189,9 @@ data class VirtualScreenTree(
     val truncatedBy: List<String>,
     val nodes: List<VirtualScreenNode>,
     val windowTitles: List<String>,
+    /** r35 VF-2: 当前逻辑屏尺寸（像素），tree bounds 与 tap/swipe 共用这一套像素坐标 */
+    val width: Int = 0,
+    val height: Int = 0,
     /** r31 VR-1: 本次读树前静默重建虚拟屏时的 displayId；null 表示复用原会话 */
     val recreatedDisplayId: Int? = null,
 ) {
@@ -952,7 +955,10 @@ class VirtualScreenManager(private val context: Context) {
             it.jsonPrimitive.contentOrNull
         } ?: emptyList()
         val count = obj["node_count"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: nodes.size
-        return VirtualScreenTree(raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles)
+        return VirtualScreenTree(
+            raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles,
+            width = s.width, height = s.height,
+        )
     }
 
     /** r12: 记录一次输入/启动动作，截图据此判断是否需要等新帧 */
@@ -1132,7 +1138,7 @@ class VirtualScreenManager(private val context: Context) {
         after: FocusSnapshot?,
         verdict: TextInputPolicy.ReadbackVerdict,
         noteOverride: String? = null,
-        focusProbe: TextInputPolicy.FocusProbe = TextInputPolicy.FocusProbe.UNKNOWN,
+        focusProbe: TextInputPolicy.FocusProbe = TextInputPolicy.FocusProbe.SKIPPED,
     ): VirtualScreenTextReport {
         val mismatch = verdict.verify == "mismatch"
         return VirtualScreenTextReport(
@@ -1189,14 +1195,17 @@ class VirtualScreenManager(private val context: Context) {
             service.injectText(s.displayId, payload, s.launchedPackage)
         }
         fun injectOnce(): Boolean = injectPayload(plan.sent)
-        var focusProbe = TextInputPolicy.FocusProbe.UNKNOWN
+        var focusProbe = TextInputPolicy.FocusProbe.SKIPPED
         try {
-            // r34.2 VF-8: 写撤探针——只在恢复事件后首次注入前探；平时不探，回报 UNKNOWN
+            // r34.2 VF-8 / r35：写撤探针——只在恢复事件后首次注入前探；平时不探，回报 SKIPPED。
+            // r35 四态：决定探但注入失败/读不到/异形变化 -> UNAVAILABLE；不归入 SKIPPED。
             if (s.focusProbeDue && TextInputPolicy.canProbeFocus(beforePolicy)) {
                 val b = beforePolicy!!
                 val sentinel = TextInputPolicy.FOCUS_PROBE_SENTINEL
                 val expected = TextInputPolicy.textWithSentinel(b.text, b.selectionStart, sentinel)
-                if (expected != null && injectPayload(sentinel)) {
+                if (expected == null || !injectPayload(sentinel)) {
+                    focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE
+                } else {
                     markInput()
                     delay(if (paste) 700 else 250)
                     val probed = readFocus(service, s.displayId)
@@ -1240,7 +1249,7 @@ class VirtualScreenManager(private val context: Context) {
                                 TextInputPolicy.ReadbackVerdict(
                                     "mismatch", "focus_probe_readback_unavailable", applied = false
                                 ),
-                                focusProbe = TextInputPolicy.FocusProbe.UNKNOWN,
+                                focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE,
                             )
                             return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
                         }
@@ -1250,7 +1259,7 @@ class VirtualScreenManager(private val context: Context) {
                                 TextInputPolicy.ReadbackVerdict(
                                     "mismatch", "focus_probe_unexpected_change", applied = false
                                 ),
-                                focusProbe = TextInputPolicy.FocusProbe.UNKNOWN,
+                                focusProbe = TextInputPolicy.FocusProbe.UNAVAILABLE,
                             )
                             return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)
                         }
@@ -1259,9 +1268,13 @@ class VirtualScreenManager(private val context: Context) {
             }
             val injected = injectOnce()
             if (!injected) {
+                // r35 VF-9: 无字段且前后都读不到 -> focus_not_found；有字段但注入接口失败 -> injection_failed
+                val afterFailed = readFocus(service, s.displayId)
+                val verdict = TextInputPolicy.injectionFailedVerdict(
+                    beforePolicy, afterFailed?.toPolicyFocus()
+                )
                 val report = buildTextReport(
-                    plan, before, null,
-                    TextInputPolicy.ReadbackVerdict("not_sent", "injection_failed", applied = false),
+                    plan, before, afterFailed, verdict,
                     focusProbe = focusProbe,
                 )
                 return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, report)

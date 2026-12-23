@@ -20,8 +20,12 @@ internal object TextInputPolicy {
         val selectionEnd: Int = -1,
     )
 
-    /** r34.2 VF-8: 写撤探针的真实通路判读结果；UNKNOWN=未探/探针不可用/异常。 */
-    enum class FocusProbe { LIVE, STALE, UNKNOWN }
+    /**
+     * r35 VF-8: 写撤探针结论。
+     * LIVE/STALE = 实测结论；SKIPPED = 按设计未探（未触发恢复硬事件或字段不适合安全探针）；
+     * UNAVAILABLE = 决定探了但无可靠结论（哨兵注入失败/回读不可读/回读异形变化）。
+     */
+    enum class FocusProbe { LIVE, STALE, SKIPPED, UNAVAILABLE }
 
     /** r34.2 VF-8: 哨兵注入后的回读分类，严格按全文相等，不做长度差近似。 */
     enum class ProbeReadback { STALE, SENTINEL_LANDED, UNREADABLE, UNEXPECTED }
@@ -88,6 +92,18 @@ internal object TextInputPolicy {
             crLiteralNormalized = literalCr,
         )
     }
+
+    /**
+     * r35 VF-9: 注入返回失败时的统一签名。
+     * 无字段且注入前后都读不到焦点（选择器/自绘 app 都可能这样）统一归 focus_not_found；
+     * 有字段但注入接口返回 false 才是 injection_failed。
+     */
+    fun injectionFailedVerdict(before: FocusText?, after: FocusText?): ReadbackVerdict =
+        if (before == null && after == null) {
+            ReadbackVerdict("unavailable", "focus_not_found", applied = false)
+        } else {
+            ReadbackVerdict("not_sent", "injection_failed", applied = false)
+        }
 
     /**
      * r34.2 VF-8: 写撤探针前置条件。

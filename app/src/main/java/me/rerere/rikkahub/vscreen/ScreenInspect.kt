@@ -54,6 +54,8 @@ internal object ScreenInspect {
     private const val MAX_DEPTH = 50
     private const val MAX_TEXT = 160
     private const val MAX_FOCUS_TEXT = 20_000
+    /** r35 VF-2: 每次读树最多附带多少个无语义大盒子提示，避免大量自定义控件撑爆输出。 */
+    private const val MAX_OPAQUE = 12
     private const val IDLE_MS = 150L
     private const val IDLE_TIMEOUT_MS = 700L
     private const val WATCHDOG_MS = 12_000L
@@ -510,6 +512,10 @@ internal object ScreenInspect {
                 put("rotation", rotation)
                 put("captured_at_uptime_ms", SystemClock.uptimeMillis())
                 put("node_count", budget.nodes)
+                put("opaque_containers", budget.opaqueContainers)
+                if (budget.nodes == 0 || budget.opaqueContainers > 0) {
+                    put("recommend", "screenshot")
+                }
                 put("truncated", budget.truncated)
                 put("truncated_by", buildJsonArray { budget.truncatedBy.forEach { add(it) } })
                 put("windows", outWindows)
@@ -527,7 +533,9 @@ internal object ScreenInspect {
         val nodes = mutableListOf<kotlinx.serialization.json.JsonElement>()
         if (root != null) {
             try {
-                collect(root, nodes, budget, depth = 0, inSecret = false)
+                val rootRect = Rect().also(root::getBoundsInScreen)
+                val referenceArea = (rootRect.width().toLong() * rootRect.height().toLong()).coerceAtLeast(1L)
+                collect(root, nodes, budget, depth = 0, inSecret = false, referenceAreaPx = referenceArea)
             } finally {
                 recycle(root)
             }
@@ -543,20 +551,26 @@ internal object ScreenInspect {
         }
     }
 
+    /**
+     * r35 VF-2: 返回本子树是否输出了可操作的语义节点。
+     * 一个可见但自身无语义的大盒子，如果其子树也没有任何语义节点（WebView/Flutter/自绘等），
+     * 就追加一条不带 i 的 opaque_container 诊断节点，并建议调用方改走截图通道。
+     */
     private fun collect(
         info: AccessibilityNodeInfo,
         out: MutableList<kotlinx.serialization.json.JsonElement>,
         budget: Budget,
         depth: Int,
         inSecret: Boolean,
-    ) {
+        referenceAreaPx: Long,
+    ): Boolean {
         if (budget.nodes >= MAX_NODES) {
             budget.cut("nodes")
-            return
+            return false
         }
         if (depth >= MAX_DEPTH) {
             budget.cut("depth")
-            return
+            return false
         }
         val password = inSecret || info.isPassword
         // r33.1 VF-6: 原文长度与截断标志显式输出，避免把 inspect 的裁剪文本当成完整内容
@@ -579,8 +593,10 @@ internal object ScreenInspect {
         val enabled = info.isEnabled
         val meaningful = password || text.isNotEmpty() || desc.isNotEmpty() ||
             clickable || longClickable || editable || scrollable || checkable
+        var selfSemantic = false
         if (visible && meaningful && budget.charge(80L + text.length + desc.length + resId.length)) {
             val i = budget.nodes++
+            selfSemantic = true
             out.add(buildJsonObject {
                 if (rawText.isNotEmpty()) put("text_len", rawText.length)
                 if (textTruncated) {
@@ -606,6 +622,7 @@ internal object ScreenInspect {
                 if (password) put("password", true)
             })
         }
+        var childSemantic = false
         val count = info.childCount
         for (idx in 0 until count) {
             if (budget.nodes >= MAX_NODES || budget.output > 28_000L) {
@@ -614,11 +631,35 @@ internal object ScreenInspect {
             }
             val child = runCatching { info.getChild(idx) }.getOrNull() ?: continue
             try {
-                collect(child, out, budget, depth + 1, password)
+                if (collect(child, out, budget, depth + 1, password, referenceAreaPx)) {
+                    childSemantic = true
+                }
             } finally {
                 recycle(child)
             }
         }
+        if (!selfSemantic && !childSemantic && visible && !meaningful &&
+            budget.nodes < MAX_NODES && budget.output <= 28_000L &&
+            budget.opaqueContainers < MAX_OPAQUE &&
+            ScreenGeometry.isOpaqueCandidate(
+                rect.width().toLong() * rect.height().toLong(), referenceAreaPx
+            ) &&
+            budget.charge(180L)
+        ) {
+            budget.opaqueContainers++
+            out.add(buildJsonObject {
+                put("class", shortClass(cls))
+                if (resId.isNotEmpty()) put("id", resId)
+                put("bounds", buildJsonArray {
+                    add(JsonPrimitive(rect.left)); add(JsonPrimitive(rect.top))
+                    add(JsonPrimitive(rect.right)); add(JsonPrimitive(rect.bottom))
+                })
+                put("opaque_container", true)
+                put("likely", ScreenGeometry.classifyOpaque(cls))
+                put("recommend", "screenshot")
+            })
+        }
+        return selfSemantic || childSemantic
     }
 
     private fun clip(s: String?): String {
@@ -640,6 +681,7 @@ internal object ScreenInspect {
 
     private class Budget {
         var nodes = 0
+        var opaqueContainers = 0
         var output = 0L
         val truncatedBy = LinkedHashSet<String>()
         val truncated: Boolean get() = truncatedBy.isNotEmpty()
