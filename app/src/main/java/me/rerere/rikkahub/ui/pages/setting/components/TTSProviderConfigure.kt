@@ -235,7 +235,10 @@ private fun CardGroupScope.openAITTSItems(
     }
 
     // Voice
-    val voices = listOf("alloy", "echo", "fable", "onyx", "nova", "shimmer")
+    val voices = listOf(
+        "marin", "cedar", "alloy", "ash", "ballad", "coral",
+        "echo", "sage", "shimmer", "verse", "fable", "onyx"
+    )
 
     formItem(
         headlineContent = { Text(stringResource(R.string.setting_tts_page_voice)) },

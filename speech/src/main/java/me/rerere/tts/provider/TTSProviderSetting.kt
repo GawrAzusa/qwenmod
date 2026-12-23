@@ -21,8 +21,8 @@ sealed class TTSProviderSetting {
         override var name: String = "OpenAI TTS",
         val apiKey: String = "",
         val baseUrl: String = "https://api.openai.com/v1",
-        val model: String = "gpt-4o-mini-tts",
-        val voice: String = "alloy"
+        val model: String = "gpt-realtime-2.1-mini",
+        val voice: String = "marin"
     ) : TTSProviderSetting() {
         override fun copyProvider(
             id: Uuid,

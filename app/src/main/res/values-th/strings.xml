@@ -981,7 +981,7 @@
   <string name="setting_tts_page_model">โมเดล</string>
   <string name="setting_tts_page_model_description">โมเดล TTS ที่จะใช้</string>
   <string name="setting_tts_page_model_placeholder_gemini">gemini-2.5-flash-preview-tts</string>
-  <string name="setting_tts_page_model_placeholder_openai">gpt-4o-mini-tts</string>
+  <string name="setting_tts_page_model_placeholder_openai">gpt-realtime-2.1-mini</string>
   <string name="setting_tts_page_more_options_content_description">ตัวเลือกเพิ่มเติม</string>
   <string name="setting_tts_page_name">ชื่อ</string>
   <string name="setting_tts_page_name_description">ชื่อที่กำหนดเองสำหรับผู้ให้บริการ TTS นี้</string>

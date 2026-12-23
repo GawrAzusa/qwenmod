@@ -933,7 +933,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_tts_page_model">モデル</string>
   <string name="setting_tts_page_model_description">使用するTTSモデル</string>
   <string name="setting_tts_page_model_placeholder_gemini">gemini-2.5-flash-preview-tts</string>
-  <string name="setting_tts_page_model_placeholder_openai">gpt-4o-mini-tts</string>
+  <string name="setting_tts_page_model_placeholder_openai">gpt-realtime-2.1-mini</string>
   <string name="setting_tts_page_more_options_content_description">その他のオプション</string>
   <string name="setting_tts_page_name">名前</string>
   <string name="setting_tts_page_name_description">このTTSプロバイダーのカスタム名</string>
