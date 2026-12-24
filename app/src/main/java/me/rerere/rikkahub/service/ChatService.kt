@@ -57,6 +57,10 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
+import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
+import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -237,6 +241,7 @@ class ChatService(
     private val draftStore: ChatDraftStore,
     private val ttsManager: TTSManager,
     private val providerManager: ProviderManager,
+    private val toolSelectionState: ToolSelectionSessionState,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -707,7 +712,50 @@ class ChatService(
                 finishInterruptedPendingTools(session)
 
                 val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
-                val processedContent = queued.parts.replaceUserRegexes(assistant)
+                var processedContent = queued.parts.replaceUserRegexes(assistant)
+
+                // MOD r38: `/tools all` / `/tools <server>` 在请求构造前本地拦截，命令本身不发给模型、不写持久设置。
+                val commandText = processedContent
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                val parsedToolCommand = ToolCommandParser.parse(commandText)
+                if (parsedToolCommand != null) {
+                    val command = parsedToolCommand.command
+                    processedContent = buildList {
+                        if (parsedToolCommand.remainder.isNotBlank()) {
+                            add(UIMessagePart.Text(parsedToolCommand.remainder))
+                        }
+                        addAll(processedContent.filterNot { it is UIMessagePart.Text })
+                    }
+                    val hasContent = processedContent.any { part ->
+                        part !is UIMessagePart.Text || part.text.isNotBlank()
+                    }
+                    if (!hasContent) {
+                        toolSelectionState.registerNextTurnOverride(conversationId.toString(), command)
+                        val targetLabel = when (command) {
+                            ExplicitToolCommand.All -> "全量工具"
+                            is ExplicitToolCommand.Server -> "MCP server ${command.name} 的全部工具"
+                        }
+                        val ack = UIMessage(
+                            role = MessageRole.ASSISTANT,
+                            parts = listOf(UIMessagePart.Text("已为下一轮启用${targetLabel}，仅下一轮生效。")),
+                        )
+                        session.update { it.copy(messageNodes = it.messageNodes + ack.toMessageNode()) }
+                        session.flush()
+                        session.submittingMessage = null
+                        session.deliverTurnResult(
+                            queued,
+                            TurnResult.Finished(AgentFinishReason.Completed),
+                            _generationDoneFlow,
+                        )
+                        return@launchGenerationJob
+                    }
+                    toolSelectionState.registerTurnOverride(
+                        conversationId = conversationId.toString(),
+                        userMessageId = queued.id.toString(),
+                        command = command,
+                    )
+                }
 
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
@@ -1155,6 +1203,7 @@ class ChatService(
             val reason = checkNotNull(finishReason)
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {
+                recordToolTurnOutcome(turn, session.state.value)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
                 if (turn.assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(session.state.value)
@@ -1206,6 +1255,36 @@ class ChatService(
         } catch (e: Exception) {
             Log.w(TAG, "Failed to save turn checkpoint for ${session.id}", e)
         }
+    }
+
+    /** R38：一轮结束时把最终助手消息里的未知工具/参数错误/缺工具文本并入本轮 miss，再更新连续计数。 */
+    private fun recordToolTurnOutcome(turn: ChatTurnContext, conversation: Conversation) {
+        val conversationKey = turn.conversationId.toString()
+        val userMessageId = turn.routingSnapshot.userMessageId
+        val assistant = conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+        if (assistant != null) {
+            val text = assistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+            val calls = assistant.parts.filterIsInstance<UIMessagePart.Tool>().map { tool ->
+                val output = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                tool.toolName to output.ifBlank { null }
+            }
+            val classification = ToolRouterMissClassifier.classify(
+                assistantText = text,
+                toolCalls = calls,
+                selectedNames = turn.tools.map { it.name }.toSet(),
+                availableNames = turn.allTools.map { it.name }.toSet(),
+                unavailableNames = turn.unavailableToolNames,
+            )
+            toolSelectionState.markTurnMiss(conversationKey, userMessageId, classification.kinds)
+        }
+        toolSelectionState.recordTurnOutcome(
+            conversationId = conversationKey,
+            userMessageId = userMessageId,
+            mode = turn.toolSelection.mode,
+            missCounted = toolSelectionState.hasCountedMiss(conversationKey, userMessageId),
+            hadMiss = toolSelectionState.hasAnyMiss(conversationKey, userMessageId),
+            truncatedDomainCount = turn.toolSelection.truncatedDomains.size,
+        )
     }
 
     // 模型不支持工具调用时，搜索和 MCP 工具都不会生效，提醒一下

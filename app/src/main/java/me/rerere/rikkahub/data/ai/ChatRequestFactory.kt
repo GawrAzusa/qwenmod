@@ -10,6 +10,7 @@ import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
 import me.rerere.ai.agent.RetryPolicy
 import me.rerere.ai.agent.StepRequest
+import me.rerere.ai.agent.StepRecovery
 import me.rerere.ai.agent.expandNotices
 import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.MessageRole
@@ -41,6 +42,17 @@ import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
+import me.rerere.rikkahub.data.ai.tools.createRequestToolsTool
+import me.rerere.rikkahub.data.ai.tools.selector.ConversationRoutingSnapshot
+import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
+import me.rerere.rikkahub.data.ai.tools.selector.FullEscapeReason
+import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
+import me.rerere.rikkahub.data.ai.prompts.EnvironmentPrompt
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
+import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
@@ -71,7 +83,13 @@ class ChatTurnContext(
     val conversationSystemPrompt: String?,
     val workspaceCwd: String?,
     val memories: List<MemoryFile>,
-    val tools: List<Tool>,
+    var tools: List<Tool>,
+    val allTools: List<Tool>,
+    val unavailableToolNames: Set<String>,
+    val toolSelection: ToolSelectionResult,
+    val routingSnapshot: ConversationRoutingSnapshot,
+    val manifest: ToolManifest = ToolManifest.EMPTY,
+    var selfHealUsed: Boolean = false,
 )
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
@@ -83,6 +101,8 @@ class ChatRequestFactory(
     private val memoryRepository: MemoryRepository,
     templateTransformer: TemplateTransformer,
     workspaceRepository: WorkspaceRepository,
+    private val toolSelectionState: ToolSelectionSessionState,
+    private val toolRouterLogger: ToolRouterLogger,
 ) {
     private val inputTransformers: List<InputMessageTransformer> = listOf(
         TimeReminderTransformer,
@@ -107,7 +127,46 @@ class ChatRequestFactory(
         val model = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
-        return ChatTurnContext(
+        val snapshot = ConversationToolSelectionExtractor.extract(
+            conversation = conversation,
+            enabledSkillNames = assistant.enabledSkills,
+        )
+        val creation = chatToolFactory.createToolsWithRouting(
+            settings = settings,
+            assistant = assistant,
+            model = model,
+            conversationId = conversation.id,
+            workspaceCwd = conversation.workspaceCwd,
+            snapshot = snapshot,
+        )
+        val turnRef = arrayOfNulls<ChatTurnContext>(1)
+        val requestToolRef = arrayOfNulls<Tool>(1)
+        val selectedTools = creation.selectedTools.toMutableList()
+        // R38.6 ①：清单注入时同时挂上 request_tools；模型点菜后把对应 schema 加进本轮后续 step。
+        val requestToolsTool: Tool? = if (creation.manifest.injected) {
+            createRequestToolsTool(
+                availableSpecs = creation.availableSpecs,
+                allToolsByName = creation.allAvailableTools.associateBy { it.name },
+                activeToolNames = { selectedTools.map { it.name }.toSet() },
+                onAdded = { added ->
+                    selectedTools += added
+                    turnRef[0]?.tools = selectedTools + listOfNotNull(requestToolRef[0])
+                },
+                onRequested = { request, added, skipped ->
+                    toolRouterLogger.logToolRequest(
+                        conversationId = conversation.id.toString(),
+                        snapshot = snapshot,
+                        request = request,
+                        added = added,
+                        skipped = skipped,
+                    )
+                },
+            )
+        } else {
+            null
+        }
+        requestToolRef[0] = requestToolsTool
+        val turn = ChatTurnContext(
             settings = settings,
             assistant = assistant,
             model = model,
@@ -116,14 +175,15 @@ class ChatRequestFactory(
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
             memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
-            tools = chatToolFactory.createTools(
-                settings = settings,
-                assistant = assistant,
-                model = model,
-                conversationId = conversation.id,
-                workspaceCwd = conversation.workspaceCwd,
-            ),
+            tools = selectedTools + listOfNotNull(requestToolsTool),
+            allTools = creation.allAvailableTools,
+            unavailableToolNames = creation.unavailableNames,
+            toolSelection = creation.selection,
+            routingSnapshot = creation.snapshot,
+            manifest = creation.manifest,
         )
+        turnRef[0] = turn
+        return turn
     }
 
     /**
@@ -171,6 +231,72 @@ class ChatRequestFactory(
                 }
 
             override suspend fun pendingParts() = takePendingParts()
+
+            override suspend fun recoverStep(
+                message: UIMessage,
+                base: UIMessage,
+                activeTools: List<Tool>,
+            ): StepRecovery? {
+                val newParts = if (base.parts.size <= message.parts.size) {
+                    message.parts.drop(base.parts.size)
+                } else {
+                    message.parts
+                }
+                val text = newParts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val calls = newParts.filterIsInstance<UIMessagePart.Tool>().map { tool ->
+                    val output = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                    tool.toolName to output.ifBlank { null }
+                }
+                val classification = ToolRouterMissClassifier.classify(
+                    assistantText = text,
+                    toolCalls = calls,
+                    selectedNames = activeTools.map { it.name }.toSet(),
+                    availableNames = turn.allTools.map { it.name }.toSet(),
+                    unavailableNames = turn.unavailableToolNames,
+                )
+                if (classification.kinds.isEmpty()) return null
+
+                val conversationKey = turn.conversationId.toString()
+                toolSelectionState.markTurnMiss(
+                    conversationId = conversationKey,
+                    userMessageId = turn.routingSnapshot.userMessageId,
+                    kinds = classification.kinds,
+                )
+                val canSelfHeal = classification.selfHealRequested && !turn.selfHealUsed
+                toolRouterLogger.logRouterMiss(
+                    conversationId = conversationKey,
+                    snapshot = turn.routingSnapshot,
+                    result = turn.toolSelection,
+                    classification = classification,
+                    selfHealAttempted = canSelfHeal,
+                )
+                if (!canSelfHeal) {
+                    Log.w(TAG, "R38 step miss without self-heal: ${classification.kinds}")
+                    return null
+                }
+                turn.selfHealUsed = true
+                turn.tools = turn.allTools
+                val supersededParts = if (base.parts.size <= message.parts.size) message.parts.drop(base.parts.size) else message.parts
+                val supersededTextChars = supersededParts.filterIsInstance<UIMessagePart.Text>().sumOf { it.text.length }
+                val supersededCalls = supersededParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName }
+                toolRouterLogger.logSelfHeal(
+                    conversationId = conversationKey,
+                    snapshot = turn.routingSnapshot,
+                    kind = classification.kinds.joinToString("+") { it.name },
+                    fullToolNames = turn.allTools.map { it.name },
+                    supersededTextChars = supersededTextChars,
+                    supersededToolCalls = supersededCalls,
+                )
+                Log.w(
+                    TAG,
+                    "R38 self-heal: kinds=${classification.kinds} missing=${classification.missingTools} " +
+                        "full=${turn.allTools.size} supersededChars=$supersededTextChars supersededCalls=$supersededCalls",
+                )
+                return StepRecovery(
+                    tools = turn.allTools,
+                    reason = FullEscapeReason.SELF_HEAL.wireName,
+                )
+            }
 
             override suspend fun awaitRedirect() = awaitRedirect()
 
@@ -248,6 +374,17 @@ class ChatRequestFactory(
                 if (effectiveSystemPrompt.isNotBlank()) {
                     append(effectiveSystemPrompt)
                 }
+                // R38.7 #4：日期/时区动态文本统一放 system prompt，工具定义保持稳定
+                run {
+                    val zone = java.time.ZoneId.systemDefault()
+                    val now = java.time.ZonedDateTime.now(zone)
+                    appendLine()
+                    append(EnvironmentPrompt.build(
+                        today = now.toLocalDate().toLocalString(true),
+                        timeZoneId = zone.id,
+                        utcOffset = now.offset.id,
+                    ))
+                }
 
                 // 记忆
                 if (assistant.enableMemory) {
@@ -258,6 +395,11 @@ class ChatRequestFactory(
                 turn.tools.forEach { tool ->
                     appendLine()
                     append(tool.systemPrompt(turn.model, messages))
+                }
+                // R38.6 ①：可用未注入工具名清单（无 schema），只在普通路由轮实际注入时拼接
+                if (turn.manifest.injected) {
+                    appendLine()
+                    append(turn.manifest.text)
                 }
             }
             if (system.isNotBlank()) {

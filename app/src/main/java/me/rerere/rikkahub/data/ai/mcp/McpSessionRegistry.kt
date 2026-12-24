@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
@@ -58,6 +59,12 @@ private class McpSession(initialConfig: McpServerConfig) {
     val lifecycleMutex = Mutex()
     var reconnectJob: Job? = null
     var reconnectAttempt: Int = 0
+    @Volatile
+    var degraded: Boolean = false
+    @Volatile
+    var degradedAt: Long = 0L
+    @Volatile
+    var degradedReason: String? = null
 }
 
 private sealed interface ConnectResult {
@@ -97,6 +104,8 @@ internal class McpSessionRegistry(
     private val httpClient: HttpClient,
     private val oauthCoordinator: McpOAuthCoordinator,
     private val statusStore: McpStatusStore,
+    private val toolCatalog: McpToolCatalog,
+    private val routerLogger: ToolRouterLogger,
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
 
@@ -111,6 +120,7 @@ internal class McpSessionRegistry(
 
         (sessions.keys - activeConfigs.keys).forEach { configId ->
             val detached = sessions.remove(configId) ?: return@forEach
+            toolCatalog.removeServer(configId)
             oauthCoordinator.forget(configId)
             statusStore.remove(configId)
             appScope.launch { closeSession(detached) }
@@ -188,6 +198,7 @@ internal class McpSessionRegistry(
 
     suspend fun removeClient(config: McpServerConfig) {
         val session = sessions.remove(config.id)
+        toolCatalog.removeServer(config.id)
         oauthCoordinator.forget(config.id)
         if (session != null) closeSession(session)
         statusStore.remove(config.id)
@@ -236,18 +247,17 @@ internal class McpSessionRegistry(
 
             try {
                 sdkClient.connect(transport)
-                val syncedConfig = syncTools(session, sdkClient, config)
-                if (sessions[config.id] !== session ||
-                    !hasSameConnectionParameters(config, syncedConfig)
-                ) {
+                syncTools(session, sdkClient, config)
+                if (sessions[config.id] !== session) {
                     closeClient(sdkClient, config.commonOptions.name)
                     return@withLock ConnectResult.Stale
                 }
 
-                session.config = syncedConfig
-                session.connectedConfig = syncedConfig
+                session.config = config
+                session.connectedConfig = config
                 session.client = sdkClient
                 session.reconnectAttempt = 0
+                recoverSession(session, config, toolCatalog.getTools(config.id).size)
                 statusStore.update(config.id, McpStatus.Connected)
                 Log.i(TAG, "Connected MCP server ${config.id} (${config.commonOptions.name})")
                 ConnectResult.Success
@@ -258,9 +268,11 @@ internal class McpSessionRegistry(
                 closeClient(sdkClient, config.commonOptions.name)
                 Log.e(TAG, "Failed to connect MCP server ${config.id}", e)
                 if (oauthCoordinator.needsAuthorization(config, e)) {
+                    degradeSession(session, config, "needs_authorization")
                     statusStore.update(config.id, McpStatus.NeedsAuthorization)
                     ConnectResult.NeedsAuthorization
                 } else {
+                    degradeSession(session, config, "connect_failed")
                     statusStore.update(config.id, McpStatus.Error.from(e))
                     ConnectResult.Failed
                 }
@@ -275,24 +287,20 @@ internal class McpSessionRegistry(
             return
         }
 
-        var reconnectConfig: McpServerConfig? = null
         withContext(Dispatchers.IO) {
             session.lifecycleMutex.withLock {
                 val sdkClient = session.client ?: return@withLock
                 val connectedConfig = session.connectedConfig ?: return@withLock
                 statusStore.update(config.id, McpStatus.Connecting)
                 try {
-                    val syncedConfig = syncTools(session, sdkClient, session.config)
-                    session.config = syncedConfig
-                    if (hasSameConnectionParameters(connectedConfig, syncedConfig)) {
-                        session.connectedConfig = syncedConfig
-                        statusStore.update(config.id, McpStatus.Connected)
-                    } else {
-                        reconnectConfig = syncedConfig
-                    }
+                    syncTools(session, sdkClient, session.config)
+                    session.connectedConfig = connectedConfig
+                    recoverSession(session, session.config, toolCatalog.getTools(config.id).size)
+                    statusStore.update(config.id, McpStatus.Connected)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    degradeSession(session, session.config, "tool_sync_failed")
                     if (oauthCoordinator.needsAuthorization(config, e)) {
                         statusStore.update(config.id, McpStatus.NeedsAuthorization)
                     } else {
@@ -301,29 +309,18 @@ internal class McpSessionRegistry(
                 }
             }
         }
-        reconnectConfig?.let { addClient(it) }
     }
 
+    /** R38.2 #5：tools/list 发现结果只写入独立声明层，不回写 Settings.mcpServers。 */
     private suspend fun syncTools(
         session: McpSession,
         sdkClient: Client,
         connectionConfig: McpServerConfig,
-    ): McpServerConfig {
+    ) {
         val serverTools = sdkClient.listTools().tools
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
-        var updatedConfig = connectionConfig
-        settingsStore.update { old ->
-            old.copy(
-                mcpServers = old.mcpServers.map { storedConfig ->
-                    if (storedConfig.id != connectionConfig.id) return@map storedConfig
-                    val tools = mergeTools(storedConfig.commonOptions.tools, serverTools)
-                    storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
-                        .also { updatedConfig = it }
-                }
-            )
-        }
-        session.config = updatedConfig
-        return updatedConfig
+        val discovered = mergeTools(emptyList(), serverTools)
+        toolCatalog.replaceServerTools(connectionConfig.id, discovered)
     }
 
     private fun installTransportCallbacks(
@@ -333,12 +330,48 @@ internal class McpSessionRegistry(
     ) {
         transport.onClose {
             Log.i(TAG, "Transport closed for ${config.id} (${config.commonOptions.name})")
-            requestReconnect(config.id, sdkClient)
+            requestReconnect(config.id, sdkClient, reason = "transport_closed")
         }
         transport.onError { error ->
             Log.e(TAG, "Transport error for ${config.id}: ${error.message}")
-            if (!isSseStreamGiveUpError(error)) requestReconnect(config.id, sdkClient)
+            if (!isSseStreamGiveUpError(error)) {
+                requestReconnect(config.id, sdkClient, reason = "transport_error")
+            }
         }
+    }
+
+    /** 单 server 降级：整族摘除并写一条 mcp_degraded；同一轮故障只记一次。 */
+    private fun degradeSession(session: McpSession, config: McpServerConfig, reason: String) {
+        val removed = toolCatalog.removeServer(config.id)
+        if (!session.degraded) {
+            val now = System.currentTimeMillis()
+            session.degraded = true
+            session.degradedAt = now
+            session.degradedReason = reason
+            routerLogger.logMcpDegraded(
+                serverId = config.id,
+                serverName = config.commonOptions.name,
+                reason = reason,
+                removedTools = removed,
+            )
+        }
+    }
+
+    /** 降级恢复下半联：仅对已降级过的 server 写 mcp_recovered，并带恢复耗时。 */
+    private fun recoverSession(session: McpSession, config: McpServerConfig, registeredCount: Int) {
+        if (!session.degraded) return
+        val durationMs = (System.currentTimeMillis() - session.degradedAt).coerceAtLeast(0L)
+        val reason = session.degradedReason ?: "unknown"
+        session.degraded = false
+        session.degradedAt = 0L
+        session.degradedReason = null
+        routerLogger.logMcpRecovered(
+            serverId = config.id,
+            serverName = config.commonOptions.name,
+            degradedReason = reason,
+            recoveredAfterMs = durationMs,
+            registeredCount = registeredCount,
+        )
     }
 
     /** 合并重复的 onError/onClose 通知，并保证每个 Session 最多只有一个重连任务。 */
@@ -346,6 +379,7 @@ internal class McpSessionRegistry(
         configId: Uuid,
         sourceClient: Client?,
         retryAfterFailure: Boolean = false,
+        reason: String = "transport_closed",
     ) {
         appScope.launch {
             val session = sessions[configId] ?: return@launch
@@ -356,6 +390,9 @@ internal class McpSessionRegistry(
                     return@withLock
                 }
                 if (session.reconnectJob?.isActive == true) return@withLock
+
+                // 连接已不可用：先把整族工具从候选池摘除，重连成功后再由 tools/list 整族恢复。
+                degradeSession(session, session.config, reason)
 
                 val attempt = session.reconnectAttempt + 1
                 if (attempt > MAX_RECONNECT_ATTEMPTS) {
@@ -403,7 +440,7 @@ internal class McpSessionRegistry(
             }
         }
 
-        if (retry) requestReconnect(session.config.id, sourceClient = null, retryAfterFailure = true)
+        if (retry) requestReconnect(session.config.id, sourceClient = null, retryAfterFailure = true, reason = "reconnect_failed")
     }
 
     private suspend fun closeSession(session: McpSession) = withContext(Dispatchers.IO) {

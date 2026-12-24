@@ -371,6 +371,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_page_request_logs)) },
                     )
                     item(
+                        onClick = { navController.navigate(Screen.SettingToolRouter) },
+                        leadingContent = { CardGroupIcon(HugeIcons.ServerStack01, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text("查看路由统计并按 app_version 切片导出 events.jsonl") },
+                        headlineContent = { Text("工具路由观测") },
+                    )
+                    item(
                         onClick = { navController.navigate(Screen.SettingDonate) },
                         leadingContent = { CardGroupIcon(HugeIcons.InLove, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_donate_desc)) },

@@ -52,6 +52,16 @@ interface AgentHooks {
     suspend fun finishStep(message: UIMessage, newPartsFrom: Int): UIMessage = message
 
     /**
+     * MOD r38: 工具路由自愈。返回非空时撤回刚生成的这一步（保留更早步骤），换用 [StepRecovery.tools] 重试一次。
+     * 默认不介入；只在非最终回答步骤调用，调用方需自行保证每轮最多一次。
+     */
+    suspend fun recoverStep(
+        message: UIMessage,
+        base: UIMessage,
+        activeTools: List<Tool>,
+    ): StepRecovery? = null
+
+    /**
      * 请求模型之前、[prepareStep] 之前调用，返回要追加到本轮助手消息末尾的 part，通常是 [UIMessagePart.Notice]。
      *
      * 只在轮到模型回复时调用：新的一轮开始时，一批工具执行完之后，或消息以通知结尾时；续写已有的回复时不调用，
@@ -83,6 +93,11 @@ interface AgentHooks {
 data class StepRequest(
     val messages: List<UIMessage>,
     val params: TextGenerationParams,
+)
+
+data class StepRecovery(
+    val tools: List<Tool>,
+    val reason: String,
 )
 
 sealed interface AgentEvent {

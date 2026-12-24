@@ -25,6 +25,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.BuildConfig
 import java.net.NetworkInterface
 import java.util.Locale
 import java.util.TimeZone
@@ -36,8 +37,8 @@ internal fun buildDeviceInfoTool(context: Context): Tool = Tool(
         screen (on, locked, brightness, auto brightness, refresh rate, timeout, orientation),
         network (Wi-Fi/cellular/ethernet/VPN, connected, validated, metered, airplane mode, IP addresses),
         audio (music/ring/alarm volume, ringer mode, music playing), Do Not Disturb mode,
-        device model and Android version, memory and storage usage (internal and shared storage), uptime.
-        Use this when the user asks about battery, network, screen, volume, DND or overall device status.
+        device model, Android version, app version name/code, memory and storage usage (internal and shared storage), uptime.
+        Use this when the user asks about battery, network, screen, volume, DND, app version or overall device status.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -185,6 +186,9 @@ private fun readDeviceInfo(context: Context): JsonObject = buildJsonObject {
         put("timezone", TimeZone.getDefault().id)
         put("security_patch", Build.VERSION.SECURITY_PATCH ?: "")
     })
+
+    put("app_version_name", BuildConfig.VERSION_NAME)
+    put("app_version_code", BuildConfig.VERSION_CODE.toIntOrNull() ?: 0)
 
     val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
     if (activityManager != null) {

@@ -17,6 +17,8 @@ import me.rerere.rikkahub.ui.assistant.assistantConversation
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.service.AssistantOverlayCoordinator
@@ -170,6 +172,10 @@ val appModule = module {
         )
     }
 
+    single { ToolSelectionSessionState() }
+
+    single { ToolRouterLogger(get()) }
+
     single {
         ChatToolFactory(
             context = get(),
@@ -180,6 +186,8 @@ val appModule = module {
             skillManager = get(),
             workspaceRepository = get(),
             backgroundShellManager = get(),
+            toolSelectionState = get(),
+            toolRouterLogger = get(),
         )
     }
 
@@ -199,6 +207,8 @@ val appModule = module {
             memoryRepository = get(),
             templateTransformer = get(),
             workspaceRepository = get(),
+            toolSelectionState = get(),
+            toolRouterLogger = get(),
         )
     }
 
@@ -220,6 +230,7 @@ val appModule = module {
             draftStore = get(),
             ttsManager = get(),
             providerManager = get(),
+            toolSelectionState = get(),
         )
     }
 

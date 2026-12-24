@@ -1,15 +1,23 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import me.rerere.ai.core.InputSchema
 import kotlin.uuid.Uuid
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class McpCommonOptions(
     val enable: Boolean = true,
     val name: String = "",
     val headers: List<Pair<String, String>> = emptyList(),
+    /**
+     * 旧版配置兼容字段：R38.2 #5 起工具声明迁到 [McpToolCatalog] 独立层，主配置不再落盘。
+     * 解码旧 JSON 时仍可读入（用于启动迁移），默认空值不参与序列化。
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     val tools: List<McpTool> = emptyList(),
     val oauth: McpOAuthState? = null,
 )

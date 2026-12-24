@@ -24,6 +24,8 @@ import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.ai.tools.selector.McpToolRouting
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.model.Assistant
@@ -43,6 +45,8 @@ class McpManager(
     private val settingsStore: SettingsStore,
     private val appScope: AppScope,
     private val filesManager: FilesManager,
+    private val toolCatalog: McpToolCatalog,
+    private val routerLogger: ToolRouterLogger,
 ) {
     private val okHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -85,10 +89,18 @@ class McpManager(
         httpClient = httpClient,
         oauthCoordinator = oauthCoordinator,
         statusStore = statusStore,
+        toolCatalog = toolCatalog,
+        routerLogger = routerLogger,
     )
 
     init {
         appScope.launch {
+            // R38.2 #5：先把旧配置里的 tools 声明迁出主配置，再建立会话与运行时发现。
+            val initial = settingsStore.awaitLoaded()
+            val migrated = McpLegacyConfigMigration.migrate(initial.mcpServers, toolCatalog)
+            if (migrated != initial.mcpServers) {
+                settingsStore.update { it.copy(mcpServers = migrated) }
+            }
             settingsStore.settingsFlow
                 .map { settings -> settings.mcpServers }
                 .distinctUntilChanged()
@@ -99,19 +111,47 @@ class McpManager(
     val syncingStatus: StateFlow<Map<Uuid, McpStatus>>
         get() = statusStore.status
 
+    /** 当前已连接 MCP server 的运行时工具声明（独立于主配置，断连整族摘除）。 */
+    val activeTools: StateFlow<Map<Uuid, List<McpTool>>>
+        get() = toolCatalog.activeTools
+
+    fun getTools(serverId: Uuid): List<McpTool> = toolCatalog.getTools(serverId)
+
+    fun updateToolPreference(serverId: Uuid, tool: McpTool) {
+        toolCatalog.updatePreference(serverId, tool)
+    }
+
     fun getClient(config: McpServerConfig): Client? = sessionRegistry.getClient(config.id)
+
+    /** R38：只有连接且首次工具同步成功后才对外可见，用于可用性过滤和 unavailable_tool 分类。 */
+    fun isServerConnected(serverId: Uuid): Boolean = sessionRegistry.getClient(serverId) != null
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
 
     fun getAllAvailableTools(assistant: Assistant): List<Triple<Uuid, String, McpTool>> {
         val settings = settingsStore.settingsFlow.value
         return settings.mcpServers
-            .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
+            .filter { it.commonOptions.enable && it.id in assistant.mcpServers && isServerConnected(it.id) }
             .flatMap { server ->
-                server.commonOptions.tools
-                    .filter { tool -> tool.enable }
+                toolCatalog.getEnabledTools(server.id)
                     .map { tool -> Triple(server.id, server.commonOptions.name, tool) }
             }
+    }
+
+    /**
+     * 未连接 server 的已知工具名，用于 unavailable_tool 分类；
+     * 这些工具不会进入候选池（已随断连整族摘除）。
+     */
+    fun getUnavailableToolNames(assistant: Assistant): Set<String> {
+        val settings = settingsStore.settingsFlow.value
+        return settings.mcpServers
+            .filter { it.commonOptions.enable && it.id in assistant.mcpServers && !isServerConnected(it.id) }
+            .flatMap { server ->
+                toolCatalog.getKnownToolNames(server.id).map { toolName ->
+                    McpToolRouting.fullToolName(server.commonOptions.name, toolName)
+                }
+            }
+            .toSet()
     }
 
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): List<UIMessagePart> {
