@@ -159,14 +159,15 @@ internal fun UnifiedAssistantOverlayCard(
     var cardBounds by remember { mutableStateOf(Rect.Zero) }
     var handleBounds by remember { mutableStateOf(Rect.Zero) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            Modifier.size(AssistantHandleSize).onGloballyPositioned {
-                handleBounds = it.boundsInWindow()
-                onBoundsChanged(cardBounds, handleBounds)
-            },
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(Modifier.size(32.dp, 4.dp).background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape))
+        Box(Modifier.height(16.dp), contentAlignment = Alignment.Center) {
+            Box(
+                Modifier.size(AssistantHandleSize)
+                    .onGloballyPositioned {
+                        handleBounds = it.boundsInWindow()
+                        onBoundsChanged(cardBounds, handleBounds)
+                    }
+                    .background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape)
+            )
         }
         Surface(
             modifier = Modifier.onGloballyPositioned {

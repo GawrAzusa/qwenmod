@@ -194,15 +194,23 @@ class AssistantDragPhysicsTest {
     fun onlyTheCenteredHandleIsTouchableAboveTheCardAndTheOrbHasNoHandle() {
         val surface = Rect(10f, 116f, 344f, 400f)
         val halfWidth = AssistantHandleSize.width.value / 2
+        val halfHeight = AssistantHandleSize.height.value / 2
+        val centerY = surface.top - 8f // Center of the 16dp spacer at density 1.
         val handle = Rect(
-            surface.center.x - halfWidth, surface.top - AssistantHandleSize.height.value,
-            surface.center.x + halfWidth, surface.top,
+            surface.center.x - halfWidth, centerY - halfHeight,
+            surface.center.x + halfWidth, centerY + halfHeight,
         )
         val region = touchableRects(surface, handle)
-        assertEquals(listOf(IntRect(10, 116, 344, 400), IntRect(153, 100, 201, 116)), region)
+        assertEquals(listOf(IntRect(10, 116, 344, 400), IntRect(161, 106, 193, 110)), region)
         fun hit(x: Int, y: Int) = region.any { it.contains(IntOffset(x, y)) }
+        assertTrue(hit(161, 106))
         assertTrue(hit(177, 108))
-        assertTrue(hit(153, 100))
+        assertTrue(hit(192, 109))
+        assertFalse(hit(153, 100))
+        assertFalse(hit(160, 108))
+        assertFalse(hit(193, 108))
+        assertFalse(hit(177, 105))
+        assertFalse(hit(177, 110))
         assertTrue(hit(50, 116))
         assertTrue(hit(320, 350))
         assertFalse(hit(50, 108))

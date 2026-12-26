@@ -125,7 +125,7 @@ class AssistantAttachmentActivity : ComponentActivity() {
             }
             importAssistantFiles(
                 app.cacheDir, selection, sources,
-                create = { staged -> manager.createChatFilesByContents(staged.map { it.toUri() }).map { it.toString() } },
+                promote = { file, name, mime -> manager.promoteStagedChatFile(file, name, mime).toString() },
                 delete = { urls -> manager.deleteChatFiles(urls.map { it.toUri() }) },
             )
         }
@@ -172,56 +172,48 @@ internal data class AttachmentResult(val parts: List<UIMessagePart> = emptyList(
 
 internal class AttachmentSource(val name: String, val mime: String, val open: () -> InputStream)
 
-/** FilesManager creates its destination before opening the stream. Never give it a provider URI. */
+/** Stage one provider stream at a time; the batch owns promoted files until it returns. */
 internal suspend fun importAssistantFiles(
     cacheDir: File,
     mode: Mode,
     sources: List<AttachmentSource>,
-    create: (List<File>) -> List<String>,
+    promote: (File, String, String) -> String,
     delete: (List<String>) -> Unit,
 ): AttachmentResult {
     if (mode == Mode.DOCUMENT && sources.any { !isAllowedFileType(it.name, it.mime) }) {
         return AttachmentResult(error = R.string.assistant_overlay_attachment_unsupported)
     }
     val context = currentCoroutineContext()
-    val directory = File(cacheDir, "assistant_import_${Uuid.random()}")
-    check(directory.mkdir())
+    val created = mutableListOf<String>()
     try {
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        val staged = sources.mapIndexed { index, source ->
+        val parts = sources.map { source ->
             context.ensureActive()
-            // file:// has no DISPLAY_NAME. Preserve lastPathSegment, even for duplicate names.
-            val name = source.name.replace('/', '_').replace('\\', '_').replace('\u0000', '_')
-                .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
-            val parent = File(directory, index.toString())
-            check(parent.mkdir())
-            val file = File(parent, name)
-            source.open().use { input ->
-                file.outputStream().use { output ->
-                    while (true) {
-                        context.ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        output.write(buffer, 0, count)
+            val staged = File.createTempFile("assistant_import_", null, cacheDir)
+            val url = try {
+                source.open().use { input ->
+                    staged.outputStream().use { output ->
+                        while (true) {
+                            context.ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                        }
                     }
                 }
+                context.ensureActive()
+                promote(staged, source.name, source.mime).also { created += it }
+            } finally {
+                staged.delete()
             }
-            file
-        }
-        context.ensureActive()
-        val copied = create(staged)
-        // FilesManager skips failed entries. Never associate a file with another document's metadata.
-        if (copied.size != sources.size) {
-            delete(copied)
-            return AttachmentResult(error = R.string.assistant_overlay_attachment_failed)
-        }
-        return AttachmentResult(copied.mapIndexed { index, url ->
-            val source = sources[index]
             if (mode == Mode.DOCUMENT) UIMessagePart.Document(url, source.name, source.mime)
             else UIMessagePart.Image(url)
-        })
-    } finally {
-        directory.deleteRecursively()
+        }
+        context.ensureActive()
+        return AttachmentResult(parts)
+    } catch (t: Throwable) {
+        if (created.isNotEmpty()) delete(created)
+        throw t
     }
 }
 

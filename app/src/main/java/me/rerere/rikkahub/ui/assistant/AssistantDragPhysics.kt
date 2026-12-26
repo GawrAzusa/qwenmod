@@ -116,7 +116,7 @@ internal fun touchableBounds(rect: Rect, hidden: Boolean): IntRect {
     )
 }
 
-internal val AssistantHandleSize = DpSize(48.dp, 16.dp)
+internal val AssistantHandleSize = DpSize(32.dp, 4.dp)
 
 /** Keep disjoint targets separate: a bounding box would also grab both transparent shoulders. */
 internal fun touchableRects(surface: Rect, handle: Rect = Rect.Zero): List<IntRect> = buildList {

@@ -35,6 +35,26 @@ class FilesManager(
     companion object {
         private const val TAG = "FilesManager"
 
+        // Until registration returns a URI, only the promoter can roll back this destination.
+        internal inline fun <T> promoteStagedFile(
+            staged: File,
+            dest: File,
+            copy: (File, File) -> Unit = { from, to -> from.copyTo(to, overwrite = true) },
+            register: () -> T,
+        ): T {
+            check(!dest.exists())
+            try {
+                if (!staged.renameTo(dest)) {
+                    copy(staged, dest)
+                    staged.delete()
+                }
+                return register()
+            } catch (t: Throwable) {
+                dest.delete()
+                throw t
+            }
+        }
+
         /**
          * MOD r25 (F-RDATA-20)：聊天附件只可能落在这几个托管目录里，
          * 删除也只允许碰这些目录，避免 `databases/`、`datastore/`、`skills/` 被删。
@@ -115,6 +135,17 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
+    internal fun promoteStagedChatFile(staged: File, displayName: String, mimeType: String?): Uri {
+        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
+        dir.mkdirs()
+        val dest = dir.resolve(buildUuidFileName(displayName, mimeType))
+        require(dest.parentFile == dir)
+        return promoteStagedFile(staged, dest) {
+            trackManagedFile(FileFolders.UPLOAD, dest, displayName, mimeType ?: guessMimeType(dest, displayName))
+            dest.toUri()
+        }
+    }
+
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
         val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
@@ -122,13 +153,14 @@ class FilesManager(
             dir.mkdirs()
         }
         uris.forEach { uri ->
+            var created: File? = null
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
+                if (!file.exists() && file.createNewFile()) {
+                    created = file
                 }
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
@@ -146,6 +178,7 @@ class FilesManager(
                 )
                 newUris.add(file.toUri())
             }.onFailure {
+                created?.delete()
                 it.printStackTrace()
                 Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
                 Logging.log(
