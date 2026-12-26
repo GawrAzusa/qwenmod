@@ -8,6 +8,7 @@ import android.util.Log
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -22,6 +23,13 @@ import android.view.Surface
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "VscreenService"
+
+// android.view.Display 的隐藏常量
+private const val DEFAULT_DISPLAY_GROUP = 0
+private const val INVALID_DISPLAY_GROUP = -1
+
+private const val WAKE_TIMEOUT_MS = 1_000L
+private const val WAKE_POLL_MS = 40L
 
 /**
  * MOD: runs inside a Shizuku UserService process (shell uid, or root when Shizuku runs as root).
@@ -46,6 +54,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     private val displays = HashMap<Int, VirtualDisplay>()
     // r41 #12: 只有带 FLAG_OWN_DISPLAY_GROUP 的虚拟屏才独立受控，避免误操作主屏显示组
     private val ownDisplayGroup = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    private val pauseSignals = java.util.concurrent.ConcurrentHashMap<Int, PauseSignal>()
     // r32 VR-4: 建屏时主屏前台包名；finish 时对比，未变化则静默销毁、不移交
     private val mainForegroundAtCreate = java.util.concurrent.ConcurrentHashMap<Int, String>()
     // r32 VR-3: startApp 之前主屏 recents 里已存在的包名（用户在用的 App，保留现场）
@@ -70,49 +79,42 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         }
     }
 
-    // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (some are hidden constants)
-    private val flagPublic = 1 shl 0
-    private val flagOwnContentOnly = 1 shl 3
-    private val flagSupportsTouch = 1 shl 6
-    private val flagRotatesWithContent = 1 shl 7
-    private val flagDestroyContentOnRemoval = 1 shl 8
-    private val flagTrusted = 1 shl 10
-    private val flagOwnDisplayGroup = 1 shl 11
-    private val flagAlwaysUnlocked = 1 shl 12
-    private val flagTouchFeedbackDisabled = 1 shl 13
-    private val flagOwnFocus = 1 shl 14
-    private val flagStealTopFocusDisabled = 1 shl 16
+    /** 记录系统是否因熄灭虚拟屏而停止投影 */
+    private class PauseSignal : VirtualDisplay.Callback() {
+        @Volatile
+        var isPaused = false
+            private set
 
-    private fun displayFlags(trusted: Boolean): Int {
-        var flags = flagPublic or flagOwnContentOnly or flagSupportsTouch or
-            flagRotatesWithContent or flagDestroyContentOnRemoval
-        if (Build.VERSION.SDK_INT >= 33) {
-            flags = flags or flagTouchFeedbackDisabled
-            if (trusted) flags = flags or flagTrusted or flagOwnDisplayGroup or flagAlwaysUnlocked
+        override fun onPaused() {
+            isPaused = true
         }
-        if (Build.VERSION.SDK_INT >= 34 && trusted) {
-            flags = flags or flagOwnFocus or flagStealTopFocusDisabled
+
+        override fun onResumed() {
+            isPaused = false
         }
-        return flags
     }
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+        val pauseSignal = PauseSignal()
+        val callbackHandler = Handler(Looper.getMainLooper())
+        var grantedFlags = 0
         // let non-security exceptions propagate across binder so the client sees the real cause
-        return try {
-            buildDisplay(surface, width, height, dpi, trusted = true)
-        } catch (t: SecurityException) {
-            // some ROMs deny ADD_TRUSTED_DISPLAY to shell: retry without trusted-only flags
-            buildDisplay(surface, width, height, dpi, trusted = false)
+        val vd = VirtualDisplayFlags.createFirstAllowed(
+            attempts = VirtualDisplayFlags.attempts(Build.VERSION.SDK_INT),
+            onDenied = { flags, cause ->
+                Log.w(TAG, "virtual display flags 0x${flags.toString(16)} denied: ${cause.message}")
+            },
+        ) { flags ->
+            grantedFlags = flags
+            displayManager.createVirtualDisplay(
+                "qianwen-vscreen", width, height, dpi, surface, flags, pauseSignal, callbackHandler
+            )
         }
-    }
-
-    private fun buildDisplay(surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean): Int {
-        val vd = displayManager.createVirtualDisplay(
-            "qianwen-vscreen", width, height, dpi, surface, displayFlags(trusted)
-        )
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
-        ownDisplayGroup[id] = trusted
+        pauseSignals[id] = pauseSignal
+        ownDisplayGroup[id] = isInOwnDisplayGroup(vd.display, grantedFlags)
+        Log.i(TAG, "display $id created: flags=0x${grantedFlags.toString(16)} ownGroup=${ownDisplayGroup[id]}")
         mainForegroundAtCreate[id] = mainForegroundPackage()
         setFullscreenWindowingMode(id)
         ensureOrientationWatch()
@@ -121,8 +123,26 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         return id
     }
 
+    /** 以系统实际分配的显示组为准，读不到（Android 12 之前没有显示组）时按建屏成功的 flag 判断 */
+    private fun isInOwnDisplayGroup(display: Display, grantedFlags: Int): Boolean {
+        val groupId = runCatching {
+            val infoClass = Class.forName("android.view.DisplayInfo")
+            val info = infoClass.getConstructor().newInstance()
+            Display::class.java.getMethod("getDisplayInfo", infoClass).invoke(display, info)
+            infoClass.getField("displayGroupId").getInt(info)
+        }.onFailure { Log.w(TAG, "read display group failed", it) }.getOrDefault(INVALID_DISPLAY_GROUP)
+        return if (groupId == INVALID_DISPLAY_GROUP) {
+            grantedFlags and VirtualDisplayFlags.OWN_DISPLAY_GROUP != 0
+        } else {
+            groupId != DEFAULT_DISPLAY_GROUP
+        }
+    }
+
+    override fun hasOwnDisplayGroup(displayId: Int): Boolean = ownDisplayGroup[displayId] == true
+
     override fun releaseDisplay(displayId: Int) {
         ownDisplayGroup.remove(displayId)
+        pauseSignals.remove(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
         mainForegroundAtCreate.remove(displayId)
         preExistingPackages.remove(displayId)
@@ -137,7 +157,9 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         if (!ownDisplay(displayId)) {
             return "{\"status\":\"error\",\"code\":\"unknown_display\"}"
         }
-        return ScreenInspect.inspect(displayId, getDisplayRotation(displayId))
+        return ScreenInspect.inspect(
+            displayId, getDisplayRotation(displayId), getDisplayState(displayId), hasOwnDisplayGroup(displayId)
+        )
     }
 
     override fun inspectFocus(displayId: Int): String {
@@ -254,8 +276,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
 
     /** Keep the virtual display awake: userActivity on a PowerManager bound to its displayId. */
     override fun pokeDisplay(displayId: Int) {
-        // 非独立显示组（trusted 降级）与主屏共享电源组，不能替主屏重置 idle 计时
-        if (ownDisplayGroup[displayId] != true) return
+        // 非独立显示组与主屏共享电源组，不能替主屏重置 idle 计时
+        if (!hasOwnDisplayGroup(displayId)) return
         runCatching {
             val pm = powerManagerForDisplay(displayId) ?: return
             // 3 参公开版 userActivity(long when, int event, int flags)：按 PM 绑定 context 的 displayId 上报
@@ -271,48 +293,63 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     override fun getDisplayState(displayId: Int): Int {
         val vd = synchronized(displays) { displays[displayId] } ?: return Display.STATE_UNKNOWN
         // r41 #12: 直接读自己的 VirtualDisplay；DisplayManager.getDisplay 对虚拟屏可能拿不到而恒返回 UNKNOWN
-        return runCatching { vd.display?.state ?: Display.STATE_UNKNOWN }
+        val reported = runCatching { vd.display?.state ?: Display.STATE_UNKNOWN }
             .getOrDefault(Display.STATE_UNKNOWN)
+        // 每次都要新建 PowerManager：Android 14、15 按实例缓存 isInteractive 的结果，单个电源组睡醒时缓存不会失效
+        val pm = powerManagerForDisplay(displayId)
+        return DisplayPowerPolicy.resolveState(
+            sdkInt = Build.VERSION.SDK_INT,
+            reported = reported,
+            projectionPaused = pauseSignals[displayId]?.isPaused == true,
+            groupInteractive = pm?.let { isGroupInteractive(it, displayId) },
+            globalInteractive = runCatching { pm?.isInteractive }
+                .onFailure { Log.w(TAG, "read interactive state failed", it) }
+                .getOrNull(),
+        )
+    }
+
+    private fun isGroupInteractive(pm: PowerManager, displayId: Int): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        return runCatching {
+            PowerManager::class.java.getMethod("isInteractive", Int::class.javaPrimitiveType)
+                .invoke(pm, displayId) as Boolean
+        }.onFailure { Log.w(TAG, "read power group state($displayId) failed", it) }.getOrNull()
     }
 
     /** r41 #12: 输入/截图前唤醒虚拟屏；返回唤醒尝试后的 display state。 */
     override fun wakeDisplay(displayId: Int): Int {
         if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
-        var state = getDisplayState(displayId)
-        if (state == Display.STATE_ON) return state
-        // 先 poke：仅 AWAKE 状态会重置 idle 计时
-        repeat(2) {
-            pokeDisplay(displayId)
-            SystemClock.sleep(80)
-            state = getDisplayState(displayId)
-            if (state == Display.STATE_ON) return state
-        }
-        // 已进入 DOZE/ASLEEP 时 userActivity 不会唤醒；用带 ACQUIRE_CAUSES_WAKEUP 的显示组 wake lock 唤醒
-        if (ownDisplayGroup[displayId] == true) {
-            runCatching {
-                val pm = powerManagerForDisplay(displayId) ?: run {
-                    Log.w(TAG, "wake lock($displayId) skipped: no display PowerManager")
-                    return@runCatching
+        val before = getDisplayState(displayId)
+        // 和主屏同一个电源组时，唤醒锁会把用户的主屏点亮，只如实返回睡眠状态
+        if (!DisplayPowerPolicy.isAsleep(before) || !hasOwnDisplayGroup(displayId)) return before
+        // 睡着后 userActivity 不起作用，用带 ACQUIRE_CAUSES_WAKEUP 的 wake lock 只唤醒这块屏所在的显示组
+        runCatching {
+            val pm = powerManagerForDisplay(displayId) ?: run {
+                Log.w(TAG, "wake lock($displayId) skipped: no display PowerManager")
+                return before
+            }
+            @Suppress("DEPRECATION")
+            val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
+            val lock = newWakeLockForDisplay(pm, flags, "qianwen:vscreen-wake:$displayId", displayId)
+            lock.setReferenceCounted(false)
+            try {
+                lock.acquire(WAKE_TIMEOUT_MS)
+                // 点亮是异步的，等睡眠迹象消失
+                val deadline = SystemClock.uptimeMillis() + WAKE_TIMEOUT_MS
+                while (
+                    DisplayPowerPolicy.isAsleep(getDisplayState(displayId)) && SystemClock.uptimeMillis() < deadline
+                ) {
+                    SystemClock.sleep(WAKE_POLL_MS)
                 }
-                @Suppress("DEPRECATION")
-                val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
-                val lock = newWakeLockForDisplay(pm, flags, "qianwen:vscreen-wake:$displayId", displayId)
-                lock.setReferenceCounted(false)
-                try {
-                    lock.acquire(500)
-                    SystemClock.sleep(120)
-                    state = getDisplayState(displayId)
-                } finally {
-                    runCatching { lock.release() }
-                        .onFailure { Log.w(TAG, "release wake lock($displayId) failed", it) }
-                }
-                Log.i(TAG, "display $displayId wake lock requested -> state=$state")
-            }.onFailure { Log.w(TAG, "wake lock($displayId) failed", it) }
-        }
-        if (state == Display.STATE_ON) return state
+            } finally {
+                runCatching { lock.release() }
+                    .onFailure { Log.w(TAG, "release wake lock($displayId) failed", it) }
+            }
+        }.onFailure { Log.w(TAG, "wake lock($displayId) failed", it) }
         pokeDisplay(displayId)
-        SystemClock.sleep(80)
-        return getDisplayState(displayId)
+        val after = getDisplayState(displayId)
+        Log.i(TAG, "display $displayId wake requested: state=$before -> $after")
+        return after
     }
 
     private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }

@@ -196,6 +196,9 @@ internal fun buildVirtualScreenTool(
                                 put("display_id", session.displayId)
                                 put("size", "${session.width}x${session.height}")
                                 put("foreground_app", session.launchedPackage ?: "")
+                                val power = manager.readDisplayPower(session.displayId)
+                                put("display_state", power.label)
+                                power.note?.let { put("display_note", it) }
                             }
                         }.toString()
                     )

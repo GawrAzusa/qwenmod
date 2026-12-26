@@ -214,6 +214,8 @@ data class VirtualScreenTree(
     val height: Int = 0,
     /** r31 VR-1: 本次读树前静默重建虚拟屏时的 displayId；null 表示复用原会话 */
     val recreatedDisplayId: Int? = null,
+    /** 读树时虚拟屏睡着的原因，醒着为 null */
+    val displayNote: String? = null,
 ) {
     fun signature(): String = buildString {
         append(packageName.orEmpty())
@@ -317,7 +319,7 @@ class VirtualScreenManager(private val context: Context) {
             .daemon(false)
             .processNameSuffix("vscreen")
             // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
-            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 15)
+            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 16)
     }
 
     init {
@@ -683,9 +685,7 @@ class VirtualScreenManager(private val context: Context) {
         val displayNote = consumeAwakeNotice()
         if (!awake) {
             error(
-                "${sessionRecreatedPrefix(access.recreatedDisplayId)}Virtual display is not awake" +
-                    (displayNote?.let { " ($it)" } ?: "") +
-                    "; wake attempt failed. Call status / retry create, or tap once.",
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}Virtual display is not awake: ${displayNote.orEmpty()}",
             )
         }
         val requestAt = SystemClock.uptimeMillis()
@@ -789,7 +789,7 @@ class VirtualScreenManager(private val context: Context) {
                     height = size.second,
                     actionSummary = drawnSummary,
                     recreatedDisplayId = access.recreatedDisplayId,
-                    displayNote = displayNote ?: "display_state=ON",
+                    displayNote = displayNote ?: "display_state=${readDisplayPower(s.displayId).label}",
                 )
             } finally {
                 if (upright !== b) upright.recycle()
@@ -805,7 +805,10 @@ class VirtualScreenManager(private val context: Context) {
         val s = access.session
         currentRotation = queryRotation(s)
         val tree = try {
-            val raw = requireBinder().inspectDisplay(s.displayId)
+            val service = requireBinder()
+            // 唤不醒也照读，控件树里带着 display_state
+            ensureDisplayAwake(service, s.displayId)
+            val raw = service.inspectDisplay(s.displayId)
             parseTree(raw, s)
         } catch (t: Throwable) {
             throw withRecreatedPrefix(t, access.recreatedDisplayId)
@@ -1024,6 +1027,7 @@ class VirtualScreenManager(private val context: Context) {
         return VirtualScreenTree(
             raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles,
             width = logicalW, height = logicalH,
+            displayNote = obj["display_note"]?.jsonPrimitive?.contentOrNull,
         )
     }
 
@@ -1071,9 +1075,17 @@ class VirtualScreenManager(private val context: Context) {
         if (context.packageManager.getLaunchIntentForPackage(packageName) == null) {
             error("${sessionRecreatedPrefix(access.recreatedDisplayId)}App not installed: $packageName")
         }
+        val service = requireBinder()
+        if (!ensureDisplayAwake(service, s.displayId)) {
+            error(
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}$packageName was not launched: " +
+                    consumeAwakeNotice().orEmpty()
+            )
+        }
+        val awakeNote = consumeAwakeNotice()?.let { " [$it]" }.orEmpty()
         // r8 (Mika parity): occupancy guard + single-task reuse live shell-side. NEW_TASK only, so an
         // existing background task reparents here and finishDisplay hands the SAME task back to main.
-        when (val code = requireBinder().startApp(s.displayId, packageName)) {
+        when (val code = service.startApp(s.displayId, packageName)) {
             0 -> {
                 // r34.2 VF-8: 应用切换（切走或切回）是硬恢复事件，下一次 text 前必须做同通路探针
                 if (s.launchedPackage != null && s.launchedPackage != packageName) {
@@ -1082,7 +1094,7 @@ class VirtualScreenManager(private val context: Context) {
                 if (s.launchedPackage != packageName) s.lastWindowActive = null
                 s.launchedPackage = packageName
                 markInput()
-                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot.$recreatedNote"
+                "Launched $packageName on virtual display ${s.displayId} [r10]. Wait ~2s for the app to draw, then screenshot.$awakeNote$recreatedNote"
             }
             1 -> "REFUSED: $packageName is currently visible on the user's main screen. " +
                 "Ask the user to switch to another app first, then retry launch (occupancy guard).$recreatedNote"
@@ -1094,39 +1106,34 @@ class VirtualScreenManager(private val context: Context) {
         }
     }
 
-    private fun displayStateLabel(state: Int): String = when (state) {
-        Display.STATE_ON -> "ON"
-        Display.STATE_OFF -> "OFF"
-        Display.STATE_DOZE, Display.STATE_DOZE_SUSPEND -> "DOZE"
-        else -> "UNKNOWN($state)"
-    }
-
     /**
      * r41 #12: 输入/截图前检查电源状态并尽最大努力唤醒。
-     * 返回 true 表示可继续注入：STATE_ON 正常；STATE_UNKNOWN 是部分 ROM 虚拟屏不报电源状态
-     * （画面照常渲染），按可用处理并照常 poke；只有明确 OFF/DOZE 且唤醒后仍不是 ON 才返回 false。
+     * 返回 true 表示可继续注入。没有睡眠迹象就放行，STATE_UNKNOWN 也算（照常 poke）；
+     * 睡着的先唤醒，唤醒后仍睡着返回 false，原因在 [awakeNotice]
      */
     private fun ensureDisplayAwake(service: IVirtualScreen, displayId: Int): Boolean {
         awakeNotice = null
         val before = runCatching { service.getDisplayState(displayId) }.getOrDefault(Display.STATE_UNKNOWN)
-        if (before == Display.STATE_ON) return true
-        if (before == Display.STATE_UNKNOWN) {
-            // 状态 API 不可用：不硬拦截，照常重置 idle 计时后放行
-            runCatching { service.pokeDisplay(displayId) }
+        if (!DisplayPowerPolicy.isAsleep(before)) {
+            if (before == Display.STATE_UNKNOWN) runCatching { service.pokeDisplay(displayId) }
             return true
         }
         val after = runCatching { service.wakeDisplay(displayId) }.getOrDefault(before)
-        if (after == Display.STATE_ON || after == Display.STATE_UNKNOWN) {
-            runCatching { service.pokeDisplay(displayId) }
-            awakeNotice = if (after == Display.STATE_ON) {
-                "display_state=ON (woke from ${displayStateLabel(before)})"
-            } else {
-                "display_state=UNKNOWN (wake sent after ${displayStateLabel(before)}; assumed active)"
-            }
-            return true
-        }
-        awakeNotice = "display_state=${displayStateLabel(after)} (still asleep after wake attempt; input/screenshot may be blank)"
-        return false
+        val hasOwnDisplayGroup = runCatching { service.hasOwnDisplayGroup(displayId) }.getOrDefault(true)
+        val outcome = DisplayPowerPolicy.wakeOutcome(before, after, hasOwnDisplayGroup)
+        awakeNotice = outcome.notice
+        return outcome.awake
+    }
+
+    /** 只读取虚拟屏的电源状态，不尝试唤醒；服务断开或读取失败时状态为 UNKNOWN */
+    internal fun readDisplayPower(displayId: Int): DisplayPowerStatus {
+        val unknown = DisplayPowerPolicy.readOnlyStatus(Display.STATE_UNKNOWN, hasOwnDisplayGroup = true)
+        val service = binder ?: return unknown
+        return runCatching {
+            DisplayPowerPolicy.readOnlyStatus(
+                service.getDisplayState(displayId), service.hasOwnDisplayGroup(displayId)
+            )
+        }.onFailure { Log.w(TAG, "read display power($displayId) failed", it) }.getOrDefault(unknown)
     }
 
     private fun consumeAwakeNotice(): String? = awakeNotice.also { awakeNotice = null }

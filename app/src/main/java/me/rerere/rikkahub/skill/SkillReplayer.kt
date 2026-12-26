@@ -64,12 +64,12 @@ object SkillReplayer {
             when (step.action) {
                 "click", "long_click" -> {
                     val preSig = tree.signature()
-                    val ok = if (step.action == "long_click") {
-                        manager.swipe(node.cx, node.cy, node.cx, node.cy, 700L).ok
+                    val result = if (step.action == "long_click") {
+                        manager.swipe(node.cx, node.cy, node.cx, node.cy, 700L)
                     } else {
-                        manager.tap(node.cx, node.cy).ok
+                        manager.tap(node.cx, node.cy)
                     }
-                    if (!ok) return diverged(skill, i, step, tree, "点击注入失败")
+                    if (!result.ok) return diverged(skill, i, step, tree, "点击注入失败", result.note)
                     delay(450)
                     var after = runCatching { manager.inspectTree() }.getOrNull()
                     var tries = 0
@@ -86,17 +86,17 @@ object SkillReplayer {
                 }
                 "text" -> {
                     val input = step.inputText.orEmpty()
-                    if (!manager.tap(node.cx, node.cy).ok) {
-                        return diverged(skill, i, step, tree, "点输入框失败")
-                    }
+                    val focus = manager.tap(node.cx, node.cy)
+                    if (!focus.ok) return diverged(skill, i, step, tree, "点输入框失败", focus.note)
                     delay(250)
                     if (node.editable && !node.password && node.text.isNotEmpty() && node.text != input) {
                         manager.key(123) // KEYCODE_MOVE_END
                         repeat(minOf(node.text.length, 80)) { manager.key(67) } // KEYCODE_DEL
                         delay(150)
                     }
-                    if (!manager.text(input).ok) {
-                        return diverged(skill, i, step, tree, "文字输入失败（输入框可能没聚焦）")
+                    val typed = manager.text(input)
+                    if (!typed.ok) {
+                        return diverged(skill, i, step, tree, "文字输入失败（输入框可能没聚焦）", typed.note)
                     }
                     delay(400)
                     tree = runCatching { manager.inspectTree() }.getOrNull() ?: tree
@@ -162,7 +162,16 @@ object SkillReplayer {
         return best.first
     }
 
-    private fun diverged(skill: Skill, index: Int, step: SkillStep, tree: VirtualScreenTree, why: String): String {
+    /** [note] 是失败操作带回的电源状态说明；没有时看读树那一刻屏是不是睡着，免得把熄屏当成录制过期 */
+    internal fun diverged(
+        skill: Skill,
+        index: Int,
+        step: SkillStep,
+        tree: VirtualScreenTree,
+        why: String,
+        note: String? = null,
+    ): String {
+        val displayCause = note ?: tree.displayNote
         val remaining = skill.steps.drop(index).take(12).mapIndexed { i, s -> "${index + i + 1}. ${describe(s)}" }
         val seen = tree.nodes.asSequence()
             .map { it.label() }
@@ -175,7 +184,7 @@ object SkillReplayer {
             put("skill", skill.name)
             put("done", index)
             put("total", skill.steps.size)
-            put("reason", why)
+            put("reason", if (displayCause == null) why else "$why：$displayCause")
             put("expected", describe(step))
             put("seen_package", tree.packageName ?: "")
             put("seen_texts", seen)

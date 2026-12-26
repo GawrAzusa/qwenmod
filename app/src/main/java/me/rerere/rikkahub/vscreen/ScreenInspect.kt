@@ -66,12 +66,12 @@ internal object ScreenInspect {
     private const val IDLE_TIMEOUT_MS = 700L
     private const val WATCHDOG_MS = 12_000L
 
-    fun inspect(displayId: Int, rotation: Int): String {
+    fun inspect(displayId: Int, rotation: Int, displayState: Int, hasOwnDisplayGroup: Boolean): String {
         val result = AtomicReference<String?>(null)
         val worker = Thread({
             val thread = HandlerThread("qianwen-inspect").apply { start() }
             try {
-                result.set(inspectInternal(thread.looper, displayId, rotation))
+                result.set(inspectInternal(thread.looper, displayId, rotation, displayState, hasOwnDisplayGroup))
             } catch (t: Throwable) {
                 result.set(failure("screen_unavailable"))
             } finally {
@@ -654,7 +654,13 @@ internal object ScreenInspect {
         }
     }
 
-    private fun inspectInternal(looper: Looper, displayId: Int, rotation: Int): String {
+    private fun inspectInternal(
+        looper: Looper,
+        displayId: Int,
+        rotation: Int,
+        displayState: Int,
+        hasOwnDisplayGroup: Boolean,
+    ): String {
         val access = UiAutomationAccess.detect() ?: return failure("unsupported")
         val automation = try {
             access.create(looper)
@@ -694,6 +700,11 @@ internal object ScreenInspect {
                 put("status", "ok")
                 put("display_id", displayId)
                 put("rotation", rotation)
+                put("display_state", DisplayPowerPolicy.stateLabel(displayState))
+                if (DisplayPowerPolicy.isAsleep(displayState)) {
+                    // 睡着的屏控件树还能读，但内容可能过时，点按会失败
+                    put("display_note", DisplayPowerPolicy.asleepReason(hasOwnDisplayGroup))
+                }
                 put("captured_at_uptime_ms", SystemClock.uptimeMillis())
                 put("node_count", budget.nodes)
                 put("opaque_containers", budget.opaqueContainers)
