@@ -12,6 +12,8 @@ class ToolSelectionSessionState {
         var escalationRemaining: Int = 0,
         var lastMessageId: String? = null,
         var lastResult: ToolSelectionResult? = null,
+        // 记忆/日历等多步工作流域一旦被命中，本会话后续轮次保留整族（避免同话题换措辞后写族被剥掉）
+        var stickyFamilyDomain: String? = null,
         val overrides: MutableMap<String, ExplicitToolCommand> = mutableMapOf(),
         val nextTurnOverride: MutableMap<String, ExplicitToolCommand> = mutableMapOf(),
         val outcomeRecorded: ArrayDeque<String> = ArrayDeque(),
@@ -70,14 +72,29 @@ class ToolSelectionSessionState {
                 ?: state.overrides.remove(input.userMessageId)
                 ?: state.nextTurnOverride.remove(conversationId)
             val useEscalation = state.escalationRemaining > 0 && override == null && input.fullEscapeReason == null
+            val stickyFamilyNames = state.stickyFamilyDomain?.let { domain ->
+                input.availableSpecs
+                    .filter { it.domain == domain && !it.core }
+                    .map { it.name }
+            }.orEmpty()
             val result = ToolSelectionEngine.select(
                 input = input.copy(
                     explicitCommand = override,
                     escalationActive = useEscalation,
+                    stickyToolNames = (stickyFamilyNames + input.stickyToolNames).distinct(),
                 ),
                 k = k,
                 domainQuota = domainQuota,
             )
+            val selectedFamilyDomains = input.availableSpecs.asSequence()
+                .filter { it.domain in BuiltInToolRouting.FAMILY_DOMAINS && !it.core && it.name in result.selectedNames }
+                .map { it.domain }
+                .toSet()
+            if (selectedFamilyDomains.isNotEmpty()) {
+                state.stickyFamilyDomain = state.stickyFamilyDomain
+                    ?.takeIf { it in selectedFamilyDomains }
+                    ?: selectedFamilyDomains.first()
+            }
             if (result.mode == ToolInjectionMode.FULL_ESCAPE &&
                 result.fullEscapeReason == FullEscapeReason.ESCALATION
             ) {
@@ -166,6 +183,7 @@ class ToolSelectionSessionState {
                 escalationRemaining = state.escalationRemaining,
                 lastMessageId = state.lastMessageId,
                 lastResult = state.lastResult,
+                stickyFamilyDomain = state.stickyFamilyDomain,
             )
         }
     }
@@ -175,6 +193,7 @@ class ToolSelectionSessionState {
         val escalationRemaining: Int,
         val lastMessageId: String?,
         val lastResult: ToolSelectionResult?,
+        val stickyFamilyDomain: String? = null,
     )
 
     companion object {

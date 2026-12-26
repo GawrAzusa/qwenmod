@@ -269,6 +269,7 @@ class ChatRequestFactory(
                     result = turn.toolSelection,
                     classification = classification,
                     selfHealAttempted = canSelfHeal,
+                    attemptedTools = calls.map { it.first },
                 )
                 if (!canSelfHeal) {
                     Log.w(TAG, "R38 step miss without self-heal: ${classification.kinds}")
@@ -295,6 +296,16 @@ class ChatRequestFactory(
                 return StepRecovery(
                     tools = turn.allTools,
                     reason = FullEscapeReason.SELF_HEAL.wireName,
+                )
+            }
+
+            override suspend fun onToolCallDropped(toolName: String) {
+                toolRouterLogger.logToolCallDropped(
+                    conversationId = turn.conversationId.toString(),
+                    snapshot = turn.routingSnapshot,
+                    toolName = toolName,
+                    reason = if (toolName in turn.allTools.map { it.name }) "not_injected" else "unknown_tool",
+                    activeToolNames = turn.tools.map { it.name },
                 )
             }
 

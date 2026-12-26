@@ -61,6 +61,9 @@ interface AgentHooks {
         activeTools: List<Tool>,
     ): StepRecovery? = null
 
+    /** MOD r40: 模型调用了当前步骤未注入/不存在的工具，执行前留一条可观测记录。 */
+    suspend fun onToolCallDropped(toolName: String) {}
+
     /**
      * 请求模型之前、[prepareStep] 之前调用，返回要追加到本轮助手消息末尾的 part，通常是 [UIMessagePart.Notice]。
      *

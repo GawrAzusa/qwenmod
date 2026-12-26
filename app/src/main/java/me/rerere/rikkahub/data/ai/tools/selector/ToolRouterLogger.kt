@@ -106,6 +106,7 @@ class ToolRouterLogger(context: Context) {
         result: ToolSelectionResult,
         classification: ToolSelectionSessionState.MissClassification,
         selfHealAttempted: Boolean,
+        attemptedTools: List<String> = emptyList(),
     ) {
         val kinds = classification.kinds.map { it.name }
         val json = baseEvent("router_miss", conversationId, snapshot).apply {
@@ -118,6 +119,7 @@ class ToolRouterLogger(context: Context) {
             put("truncated_by_k", JSONArray(result.truncatedByK))
             put("truncated_domains", JSONArray(result.truncatedDomains.toList()))
             put("kinds", JSONArray(kinds))
+            put("attempted_tools", JSONArray(attemptedTools))
             put("missing_tools", JSONArray(classification.missingTools))
             // R38.7：② 前置数据——把“存在且可用但本轮未注入”的 miss 单列埋点，供后续判断是否值得做自动补入
             put("not_injected", RouterMissKind.MISSING_INJECTED_TOOL in classification.kinds)
@@ -168,6 +170,22 @@ class ToolRouterLogger(context: Context) {
             put("superseded", true)
             put("superseded_text_chars", supersededTextChars)
             put("superseded_tool_calls", JSONArray(supersededToolCalls))
+        }
+        append(json)
+    }
+
+    /** MOD r40: 模型调用了一个本轮未注入或根本不存在的工具，最终落地为工具错误时记录。 */
+    fun logToolCallDropped(
+        conversationId: String,
+        snapshot: ConversationRoutingSnapshot?,
+        toolName: String,
+        reason: String,
+        activeToolNames: List<String>,
+    ) {
+        val json = baseEvent("tool_call_dropped", conversationId, snapshot).apply {
+            put("tool", toolName)
+            put("reason", reason)
+            put("injected", JSONArray(activeToolNames))
         }
         append(json)
     }

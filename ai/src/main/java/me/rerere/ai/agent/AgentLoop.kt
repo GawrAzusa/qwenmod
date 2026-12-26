@@ -359,7 +359,12 @@ internal class AgentLoop(
         }
 
     private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> = try {
-        val definition = findTool(tool.toolName) ?: error("Tool ${tool.toolName} not found")
+        val definition = findTool(tool.toolName)
+        if (definition == null) {
+            // MOD r40: 缺失工具不再静默变成一般错误，先交给上层落路由事件便于追踪模型尝试调用的名字
+            hooks.onToolCallDropped(tool.toolName)
+            error("Tool ${tool.toolName} not found")
+        }
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
         definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }

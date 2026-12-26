@@ -48,6 +48,8 @@ object ToolRouterStats {
         // R38.7：not_injected 单独统计（来自 router_miss）与技能映射核对
         val notInjectedEvents: Int = 0,
         val notInjectedTools: Map<String, Int> = emptyMap(),
+        val toolCallDroppedEvents: Int = 0,
+        val toolCallDroppedTools: Map<String, Int> = emptyMap(),
         val skillUnmappedSelections: Int = 0,
         val skillInvalidToolSelections: Int = 0,
         val skillUnmappedSkills: Map<String, Int> = emptyMap(),
@@ -99,6 +101,12 @@ object ToolRouterStats {
                 "not_injected 事件：$notInjectedEvents" +
                     if (notInjectedTools.isEmpty()) "" else "（" + notInjectedTools.entries.sortedByDescending { it.value }.joinToString("，") { "${it.key}=${it.value}" } + "）"
             )
+            if (toolCallDroppedEvents > 0) {
+                appendLine(
+                    "工具调用丢弃事件：$toolCallDroppedEvents（" +
+                        toolCallDroppedTools.entries.sortedByDescending { it.value }.joinToString("，") { "${it.key}=${it.value}" } + "）"
+                )
+            }
             appendLine(
                 "技能映射：无声明 $skillUnmappedSelections 轮" +
                     if (skillUnmappedSkills.isEmpty()) "" else "（" + skillUnmappedSkills.entries.sortedByDescending { it.value }.joinToString("，") { "${it.key}=${it.value}" } + "）" +
@@ -153,6 +161,8 @@ object ToolRouterStats {
         var taskFallbackTurns = 0
         var taskFallbackExtraTokenEst = 0L
         var toolRequestEvents = 0
+        var toolCallDroppedEvents = 0
+        val toolCallDroppedTools = linkedMapOf<String, Int>()
         var notInjectedEvents = 0
         val notInjectedTools = linkedMapOf<String, Int>()
         var skillUnmappedSelections = 0
@@ -232,6 +242,10 @@ object ToolRouterStats {
                     }
                 }
                 "self_heal" -> selfHeal++
+                "tool_call_dropped" -> {
+                    toolCallDroppedEvents++
+                    obj.str("tool")?.let { toolCallDroppedTools[it] = (toolCallDroppedTools[it] ?: 0) + 1 }
+                }
                 "tool_request" -> toolRequestEvents++
                 "mcp_degraded" -> {
                     mcpDegraded++
@@ -280,6 +294,8 @@ object ToolRouterStats {
             toolRequestEvents = toolRequestEvents,
             notInjectedEvents = notInjectedEvents,
             notInjectedTools = notInjectedTools,
+            toolCallDroppedEvents = toolCallDroppedEvents,
+            toolCallDroppedTools = toolCallDroppedTools,
             skillUnmappedSelections = skillUnmappedSelections,
             skillInvalidToolSelections = skillInvalidToolSelections,
             skillUnmappedSkills = skillUnmappedSkills,

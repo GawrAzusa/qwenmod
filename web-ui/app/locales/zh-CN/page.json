@@ -28,6 +28,7 @@
       "no_message_description": "当前会话还没有消息"
     },
     "welcome_prompt": "有什么可以帮助你的？",
+    "load_earlier": "显示更早的 {{count}} 条消息",
     "user": {
       "default_name": "用户"
     },

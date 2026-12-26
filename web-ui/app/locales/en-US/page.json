@@ -28,6 +28,7 @@
       "no_message_description": "This conversation does not have any messages yet"
     },
     "welcome_prompt": "How can I help you?",
+    "load_earlier": "Show earlier {{count}} messages",
     "user": {
       "default_name": "User"
     },

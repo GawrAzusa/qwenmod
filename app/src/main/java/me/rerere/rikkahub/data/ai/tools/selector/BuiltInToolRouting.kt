@@ -271,19 +271,26 @@ object BuiltInToolRouting {
             primary = listOf(
                 "记住这个", "帮我记住", "记住我", "记下这件事", "保存到记忆", "写入记忆",
                 "写进记忆", "记录到记忆", "存到记忆", "记一下", "记下来", "remember this",
+                "补录记忆", "补录到记忆", "补录一条", "补一下记忆", "重新写入", "再试写", "再写一次",
             ),
             secondary = listOf("记住", "记下", "保存记忆", "save memory"),
             negative = listOf("记住了吗", "还记得"),
         ),
         spec(
             "memory_append", "memory",
-            primary = listOf("追加记忆", "补充记忆", "往记忆里加", "添加记忆", "追加到记忆", "添加一条"),
+            primary = listOf(
+                "追加记忆", "补充记忆", "往记忆里加", "添加记忆", "追加到记忆", "添加一条",
+                "补录", "补录一条记忆", "补充一条记忆", "加一条记忆", "往记忆里补",
+            ),
             secondary = listOf("追加", "补充"),
             negative = listOf("添加日程"),
         ),
         spec(
             "memory_str_replace", "memory",
-            primary = listOf("替换记忆", "修改记忆", "更新记忆", "改一下记忆", "改记忆", "更正记忆"),
+            primary = listOf(
+                "替换记忆", "修改记忆", "更新记忆", "改一下记忆", "改记忆", "更正记忆",
+                "修正记忆", "补全记忆", "精简记忆", "精简一下记忆", "改一下记忆内容", "更新一下记忆",
+            ),
             secondary = listOf("修改", "替换"),
             negative = listOf("修改文件", "改日程"),
         ),

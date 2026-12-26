@@ -136,6 +136,29 @@ class ToolSelectionSessionStateTest {
     }
 
     @Test
+    fun `memory family stays sticky across follow up turns in same conversation`() {
+        val state = ToolSelectionSessionState()
+        val memoryInput = { id: String, text: String ->
+            ToolSelectionInput(
+                userMessageId = id,
+                userText = text,
+                availableSpecs = BuiltInToolRouting.specs,
+            )
+        }
+        val first = state.select("memory", memoryInput("m1", "帮我记住：我养了一只猫"))
+        assertTrue(first.selectedNames.contains("memory_write"))
+        assertEquals("memory", state.debugSnapshot("memory")?.stickyFamilyDomain)
+
+        val followUp = state.select("memory", memoryInput("m2", "好的，谢谢"))
+        assertTrue(followUp.selectedNames.contains("memory_write"))
+        assertTrue(followUp.selectedNames.contains("memory_str_replace"))
+
+        val otherConversation = state.select("other", memoryInput("m3", "好的，谢谢"))
+        assertFalse(otherConversation.selectedNames.contains("memory_write"))
+        assertEquals(null, state.debugSnapshot("other")?.stickyFamilyDomain)
+    }
+
+    @Test
     fun `miss classifier separates self healable unavailable hallucinated and invalid params`() {
         val missing = ToolRouterMissClassifier.classify(
             assistantText = "",
