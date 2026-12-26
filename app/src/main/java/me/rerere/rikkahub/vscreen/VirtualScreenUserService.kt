@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
@@ -219,11 +220,32 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     override fun pokeDisplay(displayId: Int) {
         runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            // r41 #12: TOUCH event (1) 而不是 OTHER (0)，部分 ROM 只把真实触摸/按键事件计入超时重置
             pm.javaClass.getMethod(
                 "userActivity", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
-            ).invoke(pm, displayId, SystemClock.uptimeMillis(), 0, 0)
+            ).invoke(pm, displayId, SystemClock.uptimeMillis(), 1, 0)
         }
+    }
+
+    override fun getDisplayState(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
+        return runCatching { displayManager.getDisplay(displayId)?.state ?: Display.STATE_UNKNOWN }
+            .getOrDefault(Display.STATE_UNKNOWN)
+    }
+
+    /** r41 #12: 输入/截图前唤醒虚拟屏；返回唤醒尝试后的 display state。 */
+    override fun wakeDisplay(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
+        var state = getDisplayState(displayId)
+        if (state == Display.STATE_ON) return state
+        repeat(3) {
+            pokeDisplay(displayId)
+            SystemClock.sleep(120)
+            state = getDisplayState(displayId)
+            if (state == Display.STATE_ON) return state
+        }
+        return state
     }
 
     private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
@@ -607,40 +629,63 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         val targetPackages = runCatching {
             tasksOn(displayId).flatMap { packagesOf(it) }.toSet()
         }.getOrDefault(emptySet())
-        val mainState = if (guardOn) {
+        // r41 #8: 先用空 MainState 做纯逻辑预判；只有可能移交时才去读主屏节点树，
+        // 避免主线程被卡死，也避免主屏没被切走时还要读 RikkaHub 自己的窗口。
+        val predecision = HandoffPolicy.decideHandoff(
+            mainForegroundAtCreate = mainFgBefore,
+            foregroundSamples = mainFgSamples,
+            handoffPackages = targetPackages,
+            mainState = HandoffPolicy.MainState(),
+            flags = flags,
+        )
+        val mainState = if (guardOn && predecision.allow) {
             val visibleTasks = runCatching { mainVisibleTaskCount() }.getOrDefault(0)
             ScreenInspect.mainScreenState().copy(splitAmbiguous = visibleTasks != 1)
         } else {
             HandoffPolicy.MainState()
         }
-        val decision = HandoffPolicy.decideHandoff(
-            mainForegroundAtCreate = mainFgBefore,
-            foregroundSamples = mainFgSamples,
-            handoffPackages = targetPackages,
-            mainState = mainState,
-            flags = flags,
-        )
+        val decision = if (guardOn && predecision.allow) {
+            HandoffPolicy.decideHandoff(
+                mainForegroundAtCreate = mainFgBefore,
+                foregroundSamples = mainFgSamples,
+                handoffPackages = targetPackages,
+                mainState = mainState,
+                flags = flags,
+            )
+        } else {
+            predecision
+        }
         val fates = mutableListOf<String>()
         if (!decision.allow) {
             // VR-4 / VR-9: 静默销毁；VR-8: app 任务同样走 retire 出口，不能只在 recents 里留个 discarded
+            val preExisting = preExistingPackages[displayId]?.toSet().orEmpty()
+            val movedIds = mutableListOf<Int>()
             try {
                 val idField = taskInfo.getField("taskId")
                 val typeField = runCatching { taskInfo.getField("topActivityType") }.getOrNull()
                 for (row in tasksOn(displayId)) {
                     val id = idField.getInt(row)
-                    val pkgs = packagesOf(row).joinToString("/").ifEmpty { "task$id" }
+                    val packages = packagesOf(row)
+                    val pkgs = packages.joinToString("/").ifEmpty { "task$id" }
                     val type = runCatching { typeField?.getInt(row) }.getOrNull()
                     val standard = type == null || type == 0 || type == 1
+                    // r41 #7: 主屏原本在用、只是被 AI 借来在副屏打开的应用，跳过移交也要还给主屏后台
+                    val wasOnMainBeforeLaunch = packages.any { it in preExisting }
                     val exit = HandoffPolicy.taskExit(
                         handoff = false, standard = standard,
-                        wasOnMainBeforeLaunch = false, flags = flags,
+                        wasOnMainBeforeLaunch = wasOnMainBeforeLaunch, flags = flags,
                     )
                     val op = when (exit) {
+                        HandoffPolicy.TaskExit.KEEP_BEHIND -> keepBehind(row)
+                        HandoffPolicy.TaskExit.RETIRE_FINISH,
                         HandoffPolicy.TaskExit.DISCARD_RETIRE -> retireTask(row, displayId)
-                        else -> ""
+                        HandoffPolicy.TaskExit.CLOSE -> ""
                     }
-                    fates += "$pkgs#$id:${HandoffPolicy.taskFateLabel(exit, op)}"
+                    val fate = HandoffPolicy.taskFateLabel(exit, op)
+                    fates += "$pkgs#$id:$fate"
+                    if (exit == HandoffPolicy.TaskExit.KEEP_BEHIND && fate != "closed") movedIds += id
                 }
+                settleBehind(movedIds)
             } catch (t: Throwable) {
                 fates += "inspect_failed:${t.javaClass.simpleName}"
             }

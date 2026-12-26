@@ -119,10 +119,15 @@ class HandoffPolicyTest {
                 }
             }
         }
-        // 不移交（含 fail-closed 静默销毁）：app 任务必须走与 finished 相同的 retire 出口，不能只写 discarded
+        // 不移交（含 fail-closed 静默销毁）：用户原本在用的 App 退回主屏后台保留现场（r41 #7）；
+        // Agent 新开的 App 仍走 retire 出口，不能只写 discarded
         assertEquals(
-            HandoffPolicy.TaskExit.DISCARD_RETIRE,
+            HandoffPolicy.TaskExit.KEEP_BEHIND,
             HandoffPolicy.taskExit(false, standard = true, wasOnMainBeforeLaunch = true, flags = HandoffPolicy.DEFAULT_FLAGS),
+        )
+        assertEquals(
+            HandoffPolicy.TaskExit.KEEP_BEHIND,
+            HandoffPolicy.taskExit(false, standard = true, wasOnMainBeforeLaunch = true, flags = 0),
         )
         assertEquals(
             HandoffPolicy.TaskExit.DISCARD_RETIRE,

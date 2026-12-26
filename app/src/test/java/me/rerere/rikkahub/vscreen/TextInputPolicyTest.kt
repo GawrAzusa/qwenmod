@@ -53,12 +53,22 @@ class TextInputPolicyTest {
     }
 
     @Test
-    fun `literal backslash r sequences are normalized and counted`() {
-        val plan = TextInputPolicy.plan("""line1\r\nline2\rline3""", multiline = true)
-        assertEquals("line1\nline2\nline3", plan.sent)
-        assertEquals(2, plan.crNormalized)
-        assertEquals(2, plan.crLiteralNormalized)
-        assertEquals("multiline_clipboard", plan.policy)
+    fun `literal backslash r sequences are preserved verbatim`() {
+        val input = """line1\r\nline2\rline3"""
+        val plan = TextInputPolicy.plan(input, multiline = true)
+        assertEquals(input, plan.sent)
+        assertEquals(0, plan.crNormalized)
+        assertEquals(0, plan.crLiteralNormalized)
+        assertEquals("as_is", plan.policy)
+    }
+
+    @Test
+    fun `windows path with backslash r is not mangled`() {
+        val input = """C:\reports\run.txt"""
+        val plan = TextInputPolicy.plan(input, multiline = false)
+        assertEquals(input, plan.sent)
+        assertEquals("as_is", plan.policy)
+        assertEquals("keys", plan.mode)
     }
 
     @Test
@@ -80,14 +90,14 @@ class TextInputPolicyTest {
         val noFocus = TextInputPolicy.verify("text", null, null)
         assertEquals("unavailable", noFocus.verify)
         assertEquals("focus_not_found", noFocus.note)
-        assertEquals(false, noFocus.applied)
+        assertEquals(null, noFocus.applied)
         val lostFocus = TextInputPolicy.verify(
             "text",
             TextInputPolicy.FocusText(password = false, multiline = false, text = "old"),
             null,
         )
         assertEquals("focus_lost_after_injection", lostFocus.note)
-        assertEquals(false, lostFocus.applied)
+        assertEquals(null, lostFocus.applied)
         assertFalse(TextInputPolicy.preview("a\n\tb").contains("\n"))
         assertTrue(TextInputPolicy.preview("a\n\tb").contains("\\n"))
     }

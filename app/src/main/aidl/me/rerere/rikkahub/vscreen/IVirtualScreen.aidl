@@ -17,6 +17,9 @@ interface IVirtualScreen {
     // r9: diagnostics - all tasks on all displays (display/task/pkg/visible/top), no session needed
     String listTasks();
     void pokeDisplay(int displayId);
+    // r41 #12: virtual display power state (Display.STATE_*) and best-effort wake before input
+    int getDisplayState(int displayId);
+    int wakeDisplay(int displayId);
     boolean injectTap(int displayId, int x, int y);
     boolean injectStroke(int displayId, in int[] xs, in int[] ys, in long[] times);
     boolean injectKey(int displayId, int keyCode, String packageName);

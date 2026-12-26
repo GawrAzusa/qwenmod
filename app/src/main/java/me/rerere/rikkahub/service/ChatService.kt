@@ -1184,9 +1184,12 @@ class ChatService(
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()
                     // MOD r6: 一轮结束（含取消）自动销毁后台虚拟屏，不跨任务保留
-                    runCatching {
-                        org.koin.java.KoinJavaComponent.getKoin()
-                            .get<me.rerere.rikkahub.vscreen.VirtualScreenManager>().autoDestroy()
+                    // r41 #8: 销毁会做 binder/节点读取，挪到 IO 线程避免阻塞主线程并在主线程等自身窗口死锁
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            org.koin.java.KoinJavaComponent.getKoin()
+                                .get<me.rerere.rikkahub.vscreen.VirtualScreenManager>().autoDestroy()
+                        }
                     }
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
                     appEventBus.emit(

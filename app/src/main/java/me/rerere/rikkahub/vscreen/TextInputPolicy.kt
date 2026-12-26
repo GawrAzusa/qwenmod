@@ -37,8 +37,9 @@ internal object TextInputPolicy {
         val multiline: Boolean?,
         val newlinesFlattened: Int,
         val tabsFlattened: Int,
-        /** r33.1 VF-5: 实际 CR 与字面量 "\r" 转义统一归一为 LF 的数量 */
+        /** 实际 CR / CRLF 归一为 LF 的数量 */
         val crNormalized: Int,
+        /** r41 #10: 字面量反斜杠+r 不再特殊处理，历史字段保留恒为 0 供事件兼容 */
         val crLiteralNormalized: Int,
     )
 
@@ -56,15 +57,8 @@ internal object TextInputPolicy {
      */
     fun plan(input: String, multiline: Boolean?): TextInjectionPlan {
         val actualCr = input.count { it == '\r' }
-        var normalized = input.replace("\r\n", "\n").replace('\r', '\n')
-        var literalCr = 0
-        val literalCrlf = Regex("""\\r\\n""")
-        literalCr += literalCrlf.findAll(normalized).count()
-        if (literalCr > 0) normalized = literalCrlf.replace(normalized, "\n")
-        val literalCrOnly = Regex("""\\r""")
-        val crOnlyCount = literalCrOnly.findAll(normalized).count()
-        literalCr += crOnlyCount
-        if (crOnlyCount > 0) normalized = literalCrOnly.replace(normalized, "\n")
+        // r41 #10: 只归一真实 CR；Windows 路径/正则/代码里的字面量 \r 必须原样保留
+        val normalized = input.replace("\r\n", "\n").replace('\r', '\n')
         val newlines = normalized.count { it == '\n' }
         val tabs = normalized.count { it == '\t' }
         val hasShape = newlines > 0 || tabs > 0
@@ -88,8 +82,8 @@ internal object TextInputPolicy {
             multiline = multiline,
             newlinesFlattened = if (flattened) newlines else 0,
             tabsFlattened = if (flattened) tabs else 0,
-            crNormalized = actualCr + literalCr,
-            crLiteralNormalized = literalCr,
+            crNormalized = actualCr,
+            crLiteralNormalized = 0,
         )
     }
 
@@ -189,8 +183,9 @@ internal object TextInputPolicy {
     ): ReadbackVerdict {
         if (sent.isEmpty()) return emptyContentVerdict()
         if (after == null) {
+            // r41 #10: 注入接口已返回成功却回读不到焦点，不能断言未落地，按 unknown 处理
             val note = if (before != null) "focus_lost_after_injection" else "focus_not_found"
-            return ReadbackVerdict("unavailable", note, applied = false)
+            return ReadbackVerdict("unavailable", note, applied = null)
         }
         if (after.password) return ReadbackVerdict("suppressed", "password_field", applied = null)
         if (after.truncated && sent.length > after.text.length) {
