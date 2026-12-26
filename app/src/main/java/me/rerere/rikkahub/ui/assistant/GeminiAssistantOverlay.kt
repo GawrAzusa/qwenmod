@@ -358,7 +358,8 @@ private fun ColumnScope.Conversation(state: GeminiAssistantUiState, driver: Gemi
     if (!state.hasConversation) return
     if (state.transcript.isNotBlank()) {
         var promptExpanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
-        val toggle = if (state.transcript.length > 24 || '\n' in state.transcript) {
+        var promptOverflows by remember(state.userMessageId, state.transcript) { mutableStateOf(false) }
+        val toggle = if (promptExpanded || promptOverflows || '\n' in state.transcript) {
             Modifier.clickable { promptExpanded = !promptExpanded }
         } else Modifier
         Surface(
@@ -369,8 +370,12 @@ private fun ColumnScope.Conversation(state: GeminiAssistantUiState, driver: Gemi
         ) {
             Text(
                 state.transcript, toggle.padding(horizontal = 10.dp, vertical = 5.dp),
-                style = MaterialTheme.typography.bodySmall, maxLines = if (promptExpanded) 6 else 1,
-                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = if (promptExpanded) Int.MAX_VALUE else 1,
+                overflow = if (promptExpanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                onTextLayout = { result ->
+                    if (!promptExpanded) promptOverflows = result.hasVisualOverflow
+                },
             )
         }
     }

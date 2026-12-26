@@ -74,11 +74,28 @@ class GeminiAssistantUiStateTest {
     }
 
     @Test
-    fun composerExpandsOnlyForLongOrMultilineDrafts() {
+    fun draftIsMultilineOnlyForLongTextOrExplicitLineBreaks() {
         assertFalse(shouldUseMultilineComposer(""))
         assertFalse(shouldUseMultilineComposer("文".repeat(24)))
         assertTrue(shouldUseMultilineComposer("文".repeat(25)))
         assertTrue(shouldUseMultilineComposer("a\n"))
+    }
+
+    @Test
+    fun wakeAndLiveDictationKeepTheInputAboveTheActions() {
+        assertTrue(shouldUseTwoRowComposer(compact = true, listening = false, draft = ""))
+        assertTrue(shouldUseTwoRowComposer(compact = true, listening = true, draft = ""))
+        assertTrue(shouldUseTwoRowComposer(compact = false, listening = true, draft = "short"))
+    }
+
+    @Test
+    fun idleCardKeepsOneRowUntilEnterOrTheDraftLengthThreshold() {
+        fun twoRows(draft: String) = shouldUseTwoRowComposer(compact = false, listening = false, draft = draft)
+        assertFalse(twoRows(""))
+        assertFalse(twoRows("short"))
+        assertFalse(twoRows("文".repeat(24)))
+        assertTrue(twoRows("short\n"))
+        assertTrue(twoRows("文".repeat(25)))
     }
 
     @Test

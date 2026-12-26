@@ -114,6 +114,8 @@ internal data class OverlayActivity(
     val hasReply: Boolean = false,
 )
 
+internal val AssistantHandleSpacerHeight = 14.dp
+
 /** The root includes the external handle, not the backdrop or the rest of the window. */
 @Composable
 internal fun UnifiedAssistantOverlayCard(
@@ -166,11 +168,11 @@ internal fun UnifiedAssistantOverlayCard(
     val readingSlim = !compact && !initialFocusRequested && shouldUseReadingSlimBar(
         replyScrollValue, activity, inputFocused, plusMenuOpen, draft, state.hasAttachments, readingSlimDismissed,
     )
-    val multiline = shouldUseMultilineComposer(draft)
+    val twoRows = shouldUseTwoRowComposer(compact, activity.listening, draft)
     var cardBounds by remember { mutableStateOf(Rect.Zero) }
     var handleBounds by remember { mutableStateOf(Rect.Zero) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.height(14.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.height(AssistantHandleSpacerHeight), contentAlignment = Alignment.Center) {
             Box(
                 Modifier.size(AssistantHandleSize)
                     .onGloballyPositioned {
@@ -213,7 +215,8 @@ internal fun UnifiedAssistantOverlayCard(
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val short = maxHeight < (if (state.hasAttachments) 248.dp else 196.dp)
                     val outerScroll = if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier
-                    val maxLines = if (!multiline) 1 else if (short || plusMenuOpen) 2 else 3
+                    val maxLines = if (!twoRows) 1 else if (short || plusMenuOpen) 2 else 3
+                    val screenIconOnly = state.hasConversation || draft.isNotEmpty() || maxWidth < 360.dp
                     val columns = if (maxWidth >= 400.dp) 4 else 3
                     val trayHeight = (maxHeight - if (state.hasAttachments) 168.dp else 120.dp).coerceIn(88.dp, 258.dp)
                     Column(outerScroll.padding(bottom = 6.dp)) {
@@ -227,7 +230,7 @@ internal fun UnifiedAssistantOverlayCard(
                         if (state.hasAttachments && driver != null) AttachmentStrip(state, driver)
                         val buttonSize = if (readingSlim) 32.dp else 36.dp
                         ComposerLayout(
-                            multiline = multiline, readingSlim = readingSlim,
+                            twoRows = twoRows, readingSlim = readingSlim,
                             leading = {
                                 val rotation by animateFloatAsState(
                                     if (plusMenuOpen) 45f else 0f, motion.defaultSpatialSpec(), label = "more",
@@ -244,7 +247,7 @@ internal fun UnifiedAssistantOverlayCard(
                                 }
                                 if (!readingSlim) {
                                     ScreenAction(
-                                        iconOnly = state.hasConversation || draft.isNotEmpty(),
+                                        iconOnly = screenIconOnly,
                                         enabled = driver != null && !state.sending,
                                     ) { onMenuChange(false); driver?.captureScreen(false) }
                                 }
@@ -316,7 +319,7 @@ internal fun UnifiedAssistantOverlayCard(
 
 @Composable
 private fun ComposerLayout(
-    multiline: Boolean,
+    twoRows: Boolean,
     readingSlim: Boolean,
     leading: @Composable () -> Unit,
     input: @Composable RowScope.() -> Unit,
@@ -325,12 +328,12 @@ private fun ComposerLayout(
     // Move only the actions: keep the editor, selection and IME in the same composition slot.
     val row = Modifier.fillMaxWidth().height(if (readingSlim) 32.dp else 40.dp)
     Column(Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())) {
-        Row(if (multiline) Modifier.fillMaxWidth() else row, verticalAlignment = Alignment.CenterVertically) {
-            if (!multiline) leading()
+        Row(if (twoRows) Modifier.fillMaxWidth() else row, verticalAlignment = Alignment.CenterVertically) {
+            if (!twoRows) leading()
             input()
-            if (!multiline) trailing()
+            if (!twoRows) trailing()
         }
-        if (multiline) {
+        if (twoRows) {
             Row(row, verticalAlignment = Alignment.CenterVertically) {
                 leading()
                 Spacer(Modifier.weight(1f))
@@ -359,6 +362,10 @@ private fun ReplyViewport(
     var contentHeight by remember { mutableIntStateOf(0) }
     var expanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
     val expandable = canExpandReply(text, contentHeight > compactPx)
+    var capsuleHeightPx by remember { mutableIntStateOf(0) }
+    val bottomClearance = if (expandable) with(LocalDensity.current) {
+        if (capsuleHeightPx > 0) capsuleHeightPx.toDp() + 8.dp else 28.dp
+    } else 0.dp
     val limit by animateDpAsState(
         replyHeightDp(usableHeight.value, expandable && expanded).dp,
         MaterialTheme.motionScheme.defaultSpatialSpec(), label = "reply viewport",
@@ -370,7 +377,7 @@ private fun ReplyViewport(
         // Measure only the body: the capsule clearance must not itself cause overflow.
         Column(
             Modifier.fillMaxWidth().verticalScroll(scroll)
-                .padding(bottom = if (expandable) 26.dp else 0.dp)
+                .padding(bottom = bottomClearance)
                 .onSizeChanged { contentHeight = it.height },
             verticalArrangement = Arrangement.spacedBy(6.dp), content = body,
         )
@@ -384,12 +391,14 @@ private fun ReplyViewport(
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                 Surface(
                     onClick = { expanded = !expanded },
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 2.dp),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 2.dp)
+                        .onSizeChanged { capsuleHeightPx = it.height },
                     shape = CircleShape, color = colors.surfaceContainerHighest.copy(alpha = 0.94f),
                 ) {
                     Text(
                         stringResource(if (expanded) R.string.assistant_overlay_collapse_reply else R.string.assistant_overlay_expand_reply),
                         style = MaterialTheme.typography.labelSmall, color = colors.primary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -553,7 +562,9 @@ private fun OverlayInput(
                 onFocusChange(it.isFocused)
                 if (it.isFocused) onCancelListeningForTyping()
             },
-            textStyle = style, cursorBrush = SolidColor(colors.primary), singleLine = maxLines == 1, maxLines = maxLines,
+            textStyle = style, cursorBrush = SolidColor(colors.primary),
+            // Limit visible lines without turning hardware Enter into an IME send action.
+            singleLine = false, maxLines = maxLines,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
             decorationBox = { field ->

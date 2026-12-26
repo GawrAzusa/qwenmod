@@ -192,32 +192,38 @@ class AssistantDragPhysicsTest {
 
     @Test
     fun onlyTheCenteredHandleIsTouchableAboveTheCardAndTheOrbHasNoHandle() {
-        val surface = Rect(10f, 116f, 344f, 400f)
+        val surface = Rect(10f, 114f, 344f, 400f)
         val halfWidth = AssistantHandleSize.width.value / 2
         val halfHeight = AssistantHandleSize.height.value / 2
-        val centerY = surface.top - 8f // Center of the 16dp spacer at density 1.
+        val centerY = surface.top - AssistantHandleSpacerHeight.value / 2
         val handle = Rect(
             surface.center.x - halfWidth, centerY - halfHeight,
             surface.center.x + halfWidth, centerY + halfHeight,
         )
         val region = touchableRects(surface, handle)
-        assertEquals(listOf(IntRect(10, 116, 344, 400), IntRect(161, 106, 193, 110)), region)
+        val handleBounds = IntRect(161, 105, 193, 109)
+        assertEquals(listOf(IntRect(10, 114, 344, 400), handleBounds), region)
         fun hit(x: Int, y: Int) = region.any { it.contains(IntOffset(x, y)) }
-        assertTrue(hit(161, 106))
-        assertTrue(hit(177, 108))
-        assertTrue(hit(192, 109))
+        assertTrue(hit(161, 105))
+        assertTrue(hit(177, 107))
+        assertTrue(hit(192, 108))
         assertFalse(hit(153, 100))
-        assertFalse(hit(160, 108))
-        assertFalse(hit(193, 108))
-        assertFalse(hit(177, 105))
-        assertFalse(hit(177, 110))
-        assertTrue(hit(50, 116))
+        assertFalse(hit(160, 107))
+        assertFalse(hit(193, 107))
+        assertFalse(hit(177, 104))
+        assertFalse(hit(177, 109))
+        assertTrue(hit(50, 114))
         assertTrue(hit(320, 350))
         assertFalse(hit(50, 108))
-        assertFalse(hit(152, 115))
-        assertFalse(hit(201, 115))
+        assertFalse(hit(152, 113))
+        assertFalse(hit(201, 113))
         assertFalse(hit(320, 108))
         assertFalse(hit(177, 99))
+        // Independently reported bounds must also preserve a one-pixel gap above the card.
+        assertEquals(
+            listOf(IntRect(10, 110, 344, 400), handleBounds),
+            touchableRects(Rect(10f, 110f, 344f, 400f), handle),
+        )
         assertEquals(listOf(IntRect(250, 120, 310, 180)), touchableRects(Rect(250f, 120f, 310f, 180f)))
     }
 

@@ -20,6 +20,9 @@ internal fun canExpandReply(text: String, overflows: Boolean): Boolean =
 internal fun shouldUseMultilineComposer(draft: String): Boolean =
     draft.length > 24 || '\n' in draft
 
+internal fun shouldUseTwoRowComposer(compact: Boolean, listening: Boolean, draft: String): Boolean =
+    compact || listening || shouldUseMultilineComposer(draft)
+
 internal fun shouldUseReadingSlimBar(
     replyScrollValue: Int,
     activity: OverlayActivity,
