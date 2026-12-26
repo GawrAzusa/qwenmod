@@ -235,6 +235,7 @@ class ConversationSession(
 
     // 从队列取出到写入会话历史之间，附件仍需作为有效引用保留。
     @Volatile
+    @set:Synchronized
     var submittingMessage: QueuedMessage? = null
 
     /** MOD r14: 这一轮来自早安简报通知；完成后据此附带语音和偶尔的日常照片 */
@@ -301,24 +302,33 @@ class ConversationSession(
         replyMessageId.value = message.id
     }
 
+    // Dispatch and approval coroutines capture the original immutable message. The live
+    // slot, not that snapshot, determines where their results go after Maximize.
+    @Synchronized
+    internal fun isHandedOff(message: QueuedMessage): Boolean = message.assistantOwned &&
+        activeJobs.values.any { it.turnId == message.id && it.owner == null }
+
     @Synchronized
     internal fun canResumeAssistantTurn(owner: QueuedMessage): Boolean =
-        assistantTurn === owner && turn?.cancelled == false && owner.reply?.isActive == true &&
-            activeJobs.none { (job, slot) -> slot.owner === owner && job.isCancelled }
+        isHandedOff(owner) || (assistantTurn === owner && turn?.cancelled == false && owner.reply?.isActive == true &&
+            activeJobs.none { (job, slot) -> slot.owner === owner && job.isCancelled })
 
     @Synchronized
     internal fun bindAssistantApproval(owner: QueuedMessage, toolCallId: String): Uuid? {
-        if (!canResumeAssistantTurn(owner)) return null
-        val reply = turn?.currentReply(state.value) ?: return null
+        val reply = when {
+            isHandedOff(owner) -> state.value.voiceTurnReplies(owner.id).lastOrNull()
+            canResumeAssistantTurn(owner) -> turn?.currentReply(state.value)
+            else -> null
+        } ?: return null
         if (reply.getTools().none { it.toolCallId == toolCallId && it.isPending }) return null
         return reply.id
     }
 
     private class JobSlot(
         val turnId: Uuid?,
-        val owner: QueuedMessage?,
+        var owner: QueuedMessage?,
         var activity: SessionActivity,
-        val hideFromFloatingOverlay: Boolean,
+        var hideFromFloatingOverlay: Boolean,
         val startedAt: Long = System.currentTimeMillis(),
     )
 
@@ -469,9 +479,19 @@ class ConversationSession(
         val id = requireNotNull(
             inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned, queueHint = queueHint)
         )
-        return VoiceTurnHandle(id, reply) {
+        var handedOff = false
+        return VoiceTurnHandle(id, reply, handoffToApp = {
+            synchronized(this) {
+                if (assistantOwned && !handedOff) {
+                    handedOff = true
+                    releaseAssistantOwnership(id)
+                    reply.complete(null)
+                }
+            }
+        }) {
             // Dispatch moves an item from the inbox into the job slot under this same lock.
             val removed = synchronized(this) {
+                if (handedOff) return@synchronized null
                 when (id) {
                     activeSlot?.turnId -> {
                         val job = getJob()
@@ -489,6 +509,21 @@ class ConversationSession(
             }
             if (removed != null) onRemoved(removed)
         }
+    }
+
+    // Under the dispatch lock, release every publisher/approval slot for this turn only.
+    // Do not call cancelAssistantTurn: pending tools must remain actionable in ChatPage.
+    private fun releaseAssistantOwnership(id: Uuid) {
+        inbox.handoffVoiceTurn(id)
+        submittingMessage?.takeIf { it.id == id }?.let { submittingMessage = it.forFullChat() }
+        if (assistantTurn?.id == id) turn = null
+        activeJobs.values.forEach { slot ->
+            if (slot.owner?.id == id) {
+                slot.owner = null
+                slot.hideFromFloatingOverlay = false
+            }
+        }
+        publishJob(getJob())
     }
 
     // Called under the job-slot lock. Revoke pending actions before a late approval can resume them.
@@ -582,6 +617,7 @@ internal fun Conversation.voiceTurnReplies(turnId: Uuid): Sequence<UIMessage> = 
 internal class VoiceTurnHandle(
     val turnId: Uuid,
     val completion: Deferred<String?>,
+    val handoffToApp: () -> Unit = {},
     private val cancelTurn: () -> Unit,
 ) {
     fun cancel() = cancelTurn()

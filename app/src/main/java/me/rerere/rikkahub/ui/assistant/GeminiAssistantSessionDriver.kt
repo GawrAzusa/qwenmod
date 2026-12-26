@@ -46,7 +46,7 @@ interface GeminiAssistantSessionDriver {
     val state: StateFlow<GeminiAssistantUiState>
     val requestInitialTypingFocus: StateFlow<Boolean>
     fun onShow(fromKeyguard: Boolean)
-    fun onHide()
+    fun onHide(handoffToFullChat: Boolean = false)
     fun listen()
     fun setTtsEnabled(enabled: Boolean)
     fun cancelListening()
@@ -352,9 +352,9 @@ internal class WakeSessionDriver(
 
     override fun approve(toolCallId: String, approved: Boolean) = toolApproval(toolCallId, approved)
 
-    override fun onHide() {
+    override fun onHide(handoffToFullChat: Boolean) {
         cancelInitialInput()
-        voice.close()
+        voice.close(handoffInFlightTurn = handoffToFullChat)
         shareController.stopSharing()
         if (AssistantAttachmentBridge.detach(this)) {
             currentScreen.setSystemAssistScreenshot(null)

@@ -824,6 +824,57 @@ class WakeSessionDriverTest {
     }
 
     @Test
+    fun maximizingPreservesPendingApprovalAndLetsChatResumeIt() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.onHide(handoffToFullChat = true)
+        runCurrent()
+        assertNull(turn.session.assistantTurn)
+        assertNull(turn.handle.completion.await())
+        assertEquals("tool", turn.session.state.value.pendingToolCalls.single().toolCallId)
+        turn.driver.approve("tool", true)
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
+        assertTrue(turn.rig.spoken.isEmpty())
+    }
+
+    @Test
+    fun maximizingBeforeOrDuringApprovalStreamTransfersTheSameJobWithoutSpeaking() = runTest {
+        for (alreadyStreaming in listOf(false, true)) {
+            val turn = pauseForApproval()
+            turn.driver.setTtsEnabled(true)
+            turn.driver.approve("tool", true)
+            if (alreadyStreaming) runCurrent()
+            val job = checkNotNull(turn.session.getJob())
+            assertNull(turn.session.backgroundTrackableJob.value)
+            turn.driver.onHide(handoffToFullChat = true)
+            runCurrent()
+            assertNull(turn.session.assistantTurn)
+            assertTrue(job.isActive)
+            assertSame(job, turn.session.backgroundTrackableJob.value)
+            assertNull(turn.handle.completion.await())
+            turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+            runCurrent()
+            assertTrue(job.isCompleted && !job.isCancelled)
+            assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
+            assertTrue(turn.rig.spoken.isEmpty())
+        }
+    }
+
+    @Test
+    fun ordinaryCloseStillCancelsOwnedStream() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val job = checkNotNull(turn.session.getJob())
+        turn.driver.onHide()
+        runCurrent()
+        assertTrue(job.isCancelled)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+    }
+
+    @Test
     fun stopInterruptsTheOwnedApprovalContinuation() = runTest {
         val turn = pauseForApproval()
         turn.driver.approve("tool", true)

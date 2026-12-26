@@ -155,7 +155,7 @@ internal suspend fun ConversationSession.deliverTurnResult(
     result: TurnResult?,
     generationDone: MutableSharedFlow<Uuid>,
 ) {
-    val reply = message?.reply
+    val reply = message?.takeUnless { isHandedOff(it) }?.reply
     if (reply == null) {
         generationDone.emit(id)
         return
@@ -202,7 +202,7 @@ internal fun ConversationSession.launchToolApproval(
                 if (owner != null && !canResumeAssistantTurn(owner)) return@afterPreviousGeneration
                 if (!updated.isAwaitingToolApproval) {
                     deliverTurnResult(owner, continueTurn(), generationDone)
-                } else if (owner == null) {
+                } else if (owner == null || isHandedOff(owner)) {
                     generationDone.emit(id)
                 }
             }

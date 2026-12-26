@@ -217,16 +217,18 @@ class AssistantVoiceCoordinator internal constructor(
     fun interruptResponse() = reset()
 
     // Dismissing the voice UI must not cancel unrelated work in a retained chat.
-    fun close() {
-        reset()
+    fun close(handoffInFlightTurn: Boolean = false) {
+        reset(handoffInFlightTurn)
         last.value = ""
     }
 
-    private fun reset() {
+    private fun reset(handoffInFlightTurn: Boolean = false) {
         val owned = inFlightTurn
+        // Disarm the waiter's cancellation hook before detaching or stopping it.
         inFlightTurn = null
+        if (handoffInFlightTurn) owned?.handoffToApp()
         turn?.cancel()
-        owned?.cancel()
+        if (!handoffInFlightTurn) owned?.cancel()
         partial.value = ""
         failedReplyTurnId = null
         failure.value = null

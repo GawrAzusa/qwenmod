@@ -7,12 +7,15 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +39,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
@@ -50,6 +54,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -107,7 +112,8 @@ internal fun GeminiAssistantOverlay(
     wakePulseId: Int,
     onRetry: () -> Unit,
     onClose: () -> Unit,
-    onOpenChat: () -> Unit,
+    onLaunchFullChat: (IntRect) -> Boolean,
+    onFinishOpenChat: () -> Unit,
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
@@ -238,11 +244,26 @@ internal fun GeminiAssistantOverlay(
                 onClose()
             }
         }
+        var maximizeOriginRect by remember { mutableStateOf<IntRect?>(null) }
+        var maximizeStartRadius by remember { mutableStateOf(28.dp) }
+        val maximizing = maximizeOriginRect != null
+        val maximizeExpand = remember { Animatable(0f) }
+        val maximizeReveal = remember { Animatable(1f) }
+        LaunchedEffect(maximizing) {
+            if (!maximizing) return@LaunchedEffect
+            try {
+                maximizeExpand.animateTo(1f, tween(240, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)))
+                maximizeReveal.animateTo(0f, tween(95, easing = LinearOutSlowInEasing))
+            } finally {
+                // Even a cancelled transition must release the voice window above RouteActivity.
+                onFinishOpenChat()
+            }
+        }
         // Keep the visual morph on cardRect, but don't republish insets for every animated width.
         val settledCardSize = IntSize(targetWidth, cardSize.height)
         val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
         val bounds = when {
-            imploding -> emptyList()
+            imploding || maximizing -> emptyList()
             pill -> listOf(orbRect)
             else -> with(density) { assistantCardTouchableRects(settledCardRect) }
         }
@@ -251,6 +272,20 @@ internal fun GeminiAssistantOverlay(
         val t = morph.value.coerceIn(0f, 1f)
         val travel = lerpIntRect(orbRect, cardRect, t)
         val compact = cardMode == AssistantMode.LISTENING_CAPSULE
+        val handleSpacer = with(density) { AssistantHandleSpacerHeight.roundToPx() }
+        val triggerOpenChat: () -> Unit = open@{
+            if (maximizeOriginRect != null || imploding || driver == null) return@open
+            tts.stop()
+            menuOpen = false
+            focus.clearFocus()
+            keyboard?.hide()
+            val origin = assistantCardSurfaceRect(cardRect, handleSpacer)
+            if (onLaunchFullChat(origin)) {
+                maximizeStartRadius = if (compact) 58.dp else 28.dp
+                maximizeOriginRect = origin
+                onTouchableBoundsChanged(emptyList())
+            }
+        }
         val surface = Modifier.layout { measurable, constraints ->
             val child = measurable.measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {
@@ -259,8 +294,8 @@ internal fun GeminiAssistantOverlay(
         }.width(width.coerceAtMost(with(density) { cardSpace.width.toDp() }))
             .heightIn(max = usableHeight)
             .onSizeChanged { if (it.width > 0 && it.height > 0) lastCardSize = it }
-            .then(if (!pill) dragCard else Modifier.clearAndSetSemantics { })
-            .blockPointerInputWhen(pill)
+            .then(if (!pill && !maximizing) dragCard else Modifier.clearAndSetSemantics { })
+            .blockPointerInputWhen(pill || maximizing)
             .graphicsLayer {
                 val f = entrance.value
                 transformOrigin = TransformOrigin(0.5f, 1f)
@@ -269,7 +304,14 @@ internal fun GeminiAssistantOverlay(
                 translationY = 24.dp.toPx() * (1f - f)
                 alpha = f.coerceIn(0f, 1f)
             }.graphicsLayer {
-                if (t < 0.996f) {
+                val origin = maximizeOriginRect
+                if (origin != null) {
+                    val progress = maximizeExpand.value
+                    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+                    translationX = (rect.left - cardRect.left).toFloat()
+                    translationY = (rect.top - cardRect.top - handleSpacer).toFloat()
+                    alpha = (1f - progress / 0.38f).coerceIn(0f, 1f)
+                } else if (t < 0.996f) {
                     val delta = travel.center - cardRect.center
                     translationX = delta.x.toFloat()
                     translationY = delta.y.toFloat()
@@ -317,8 +359,8 @@ internal fun GeminiAssistantOverlay(
         val focusRequester = remember { FocusRequester() }
         val window = LocalWindowInfo.current
         val currentlyMinimized by rememberUpdatedState(pill)
-        LaunchedEffect(driver) {
-            if (driver == null) return@LaunchedEffect
+        LaunchedEffect(driver, maximizing) {
+            if (driver == null || maximizing) return@LaunchedEffect
             driver.requestInitialTypingFocus.first { it }
             // A retained session can compose before its window regains focus.
             snapshotFlow { window.isWindowFocused && !currentlyMinimized && morph.value >= 0.98f }.first { it }
@@ -330,7 +372,16 @@ internal fun GeminiAssistantOverlay(
                 keyboard?.show()
             }
         }
-        if (!pill || t > 0.004f) {
+        // Keep the actual card above the expanding surface until its contents fade out.
+        maximizeOriginRect?.let { origin ->
+            MaximizeContainerTransformOverlay(
+                origin, windowSize, maximizeStartRadius,
+                expand = { maximizeExpand.value }, reveal = { maximizeReveal.value },
+                title = state.status(driver != null), preview = reply.ifBlank { state.transcript },
+            )
+        }
+        val cardFaded by remember { derivedStateOf { maximizeExpand.value >= 0.38f } }
+        if (!cardFaded && (!pill || t > 0.004f)) {
             UnifiedAssistantOverlayCard(
                 title = state.status(driver != null), activity = activity, state = state, driver = driver,
                 draft = draft, onDraftChange = onDraftChange,
@@ -343,7 +394,7 @@ internal fun GeminiAssistantOverlay(
                         keyboard?.hide()
                     }
                 },
-                onOpenChat = onOpenChat,
+                onOpenChat = triggerOpenChat,
                 onMinimize = { menuOpen = false; minimized = true }, onClose = onClose,
                 modifier = surface, compact = compact, usableHeight = usableHeight,
                 replyText = reply, playing = playing, plusMenuOpen = menuOpen, onMenuChange = { menuOpen = it },
@@ -362,12 +413,12 @@ internal fun GeminiAssistantOverlay(
                     if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
                 } else {
                     if (state.microphoneRequired) MicrophonePermission(onClose)
-                    Conversation(state, driver, onOpenChat)
+                    Conversation(state, driver, triggerOpenChat)
                 }
             }
         }
-        if (pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
-        if (pill || t < 0.996f) {
+        if (!maximizing && pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
+        if (!maximizing && (pill || t < 0.996f)) {
             UnifiedFloatingMiniOrb(
                 activity, onClick = restore,
                 modifier = Modifier.absoluteOffset { orbRect.topLeft }.size(60.dp)
@@ -384,6 +435,53 @@ internal fun GeminiAssistantOverlay(
                         scaleY = scaleX
                     },
             )
+        }
+    }
+}
+
+internal fun assistantCardSurfaceRect(cardRect: IntRect, handleSpacerPx: Int): IntRect =
+    cardRect.copy(top = (cardRect.top + handleSpacerPx).coerceAtMost(cardRect.bottom))
+
+internal fun lerpMaximizeContainerRect(startSurfaceRect: IntRect, windowSize: IntSize, progress: Float): IntRect =
+    lerpIntRect(startSurfaceRect, IntRect(IntOffset.Zero, windowSize), progress)
+
+@Composable
+private fun MaximizeContainerTransformOverlay(
+    origin: IntRect,
+    windowSize: IntSize,
+    startRadius: Dp,
+    expand: () -> Float,
+    reveal: () -> Float,
+    title: String,
+    preview: String,
+) {
+    val progress = expand()
+    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    Surface(
+        modifier = Modifier.absoluteOffset { rect.topLeft }
+            .size(with(density) { rect.width.toDp() }, with(density) { rect.height.toDp() })
+            .graphicsLayer { alpha = reveal() }
+            .clearAndSetSemantics { },
+        shape = RoundedCornerShape(lerp(startRadius, 0.dp, progress)),
+        shadowElevation = lerp(6.dp, 0.dp, progress),
+        color = lerpColor(colors.surfaceContainer, colors.background, progress),
+        contentColor = colors.onSurface,
+    ) {
+        Column(
+            Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp)
+                .graphicsLayer { alpha = ((progress - 0.12f) / 0.55f).coerceIn(0f, 1f) },
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.weight(1f))
+            if (preview.isNotBlank()) {
+                Text(
+                    preview, Modifier.padding(bottom = 16.dp), maxLines = 3,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Spacer(Modifier.fillMaxWidth().height(48.dp).background(colors.surfaceContainerHigh, CircleShape))
         }
     }
 }

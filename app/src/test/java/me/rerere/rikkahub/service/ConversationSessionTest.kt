@@ -52,6 +52,52 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `handoff unblocks only the matching queued voice item and preserves queue order`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val parts = listOf(UIMessagePart.Text("voice"))
+        val first = session.enqueueVoiceTurn(parts) {}
+        val next = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED) { error("removed") }
+        next.handoffToApp()
+        next.cancel() // A late callback from the old wake cannot withdraw the transferred message.
+        val (untouched, transferred) = session.inbox.state.value.messages
+        assertSame(first.completion, untouched.reply)
+        assertTrue(untouched.assistantOwned)
+        assertEquals(next.turnId, transferred.id)
+        assertEquals(parts, transferred.parts)
+        assertNull(transferred.reply)
+        assertFalse(transferred.assistantOwned)
+        assertEquals(QueueHint.NONE, transferred.queueHint)
+        assertTrue(queuedMessageAction(transferred, InputPhase.Streaming).enabled)
+        assertNull(next.completion.await())
+        first.cancel()
+    }
+
+    @Test
+    fun `handoff during submission preserves later stream publications and job identity`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        session.submittingMessage = queued
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        handle.handoffToApp()
+        handle.cancel()
+        assertNull(checkNotNull(session.submittingMessage).reply)
+        assertFalse(checkNotNull(session.submittingMessage).assistantOwned)
+        assertNull(session.assistantTurn)
+        assertSame(job, session.backgroundTrackableJob.value)
+        assertTrue(job.isActive)
+        val reply = UIMessage.assistant("still streaming")
+        session.publishReply(job, Uuid.random(), reply)
+        assertEquals(reply, session.state.value.currentMessages.last())
+        job.complete(Unit)
+        assertNull(session.backgroundTrackableJob.value)
+    }
+
+    @Test
     fun `voice handle withdraws only its queued item and never cancels an unrelated job`() = runTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})

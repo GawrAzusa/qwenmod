@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service
 
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.assist.AssistContent
 import android.app.assist.AssistStructure
@@ -223,6 +224,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var sampledScreenshot: Bitmap? = null
     private var touchable = emptyList<IntRect>()
     private var hidden by mutableStateOf(false)
+    private var openingFullChat = false
     private var sessionMinimized = false
     private var wakePulseId by mutableStateOf(0)
 
@@ -273,7 +275,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         }
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
-        if (sessionMinimized) {
+        if (sessionMinimized || openingFullChat) {
             host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_NOT_FOCUSABLE)
         } else {
             host.clearFlags(LayoutParams.FLAG_NOT_FOCUSABLE)
@@ -318,9 +320,42 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         super.onBackPressed()
     }
 
+    private fun launchFullChat(sourceBounds: IntRect): Boolean {
+        val id = conversationId ?: return false
+        if (openingFullChat) return false
+        val intent = conversationIntent(context, id.toString())
+        val options = window.window?.decorView?.let { decor ->
+            ActivityOptions.makeScaleUpAnimation(
+                decor, sourceBounds.left, sourceBounds.top,
+                sourceBounds.width.coerceAtLeast(1), sourceBounds.height.coerceAtLeast(1),
+            ).toBundle()
+        }
+        // The framework only accepts an assistant launch while the session is still shown.
+        try {
+            if (Build.VERSION.SDK_INT >= 34 && options != null) {
+                startAssistantActivity(intent, options)
+            } else {
+                startAssistantActivity(intent)
+            }
+        } catch (e: RuntimeException) {
+            Log.w("FloatingWakeVoice", "Assistant launch failed; trying a new task", e)
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options)
+            } catch (fallback: RuntimeException) {
+                Log.w("FloatingWakeVoice", "Unable to open full chat", fallback)
+                return false
+            }
+        }
+        // System hide can beat the animation (even before its first composition).
+        openingFullChat = true
+        enforceHostWindowFlags()
+        return true
+    }
+
     // Read the changing conversation, audio level and draft in a separate restart scope.
     @Composable
     private fun WakeAssistantContent() {
+        val wakeToken = sessionToken
         GeminiAssistantOverlay(
             state = ui,
             driver = driver,
@@ -334,8 +369,14 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 endWake()
                 finish()
             },
-            onOpenChat = {
-                conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
+            onLaunchFullChat = ::launchFullChat,
+            onFinishOpenChat = {
+                // Disposal of a previous composition must never finish a replacement wake.
+                if (openingFullChat && wakeToken === sessionToken) {
+                    endWake(handoffToFullChat = true)
+                    hide()
+                    finish()
+                }
             },
             onMinimizedChanged = { minimized ->
                 if (sessionMinimized != minimized) {
@@ -559,7 +600,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         outInsets.contentInsets.setEmpty()
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
         outInsets.touchableRegion.setEmpty()
-        if (hidden || scope == null) return
+        if (hidden || openingFullChat || scope == null) return
         for (rect in touchable) {
             outInsets.touchableRegion.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
         }
@@ -602,8 +643,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (acceptingContext) screen.value = screen.value.copy(structure = structure)
     }
 
-    private fun endWake(incomingResume: String? = null) {
-        driver?.onHide()
+    private fun endWake(incomingResume: String? = null, handoffToFullChat: Boolean = openingFullChat) {
+        openingFullChat = false
+        driver?.onHide(handoffToFullChat = handoffToFullChat)
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
         sessionMinimized = false
@@ -628,9 +670,11 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onHide() {
+        val interruptedHandoff = openingFullChat
         endWake()
         lifecycle.currentState = Lifecycle.State.CREATED
         super.onHide()
+        if (interruptedHandoff) finish()
     }
 
     override fun onDestroy() {

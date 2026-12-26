@@ -105,6 +105,18 @@ class PowerAssistantOverlayTest {
     }
 
     @Test
+    fun maximizeExpandsFromVisibleCardWithoutHandleToEveryDisplayEdge() {
+        val card = IntRect(16, 480, 384, 680)
+        val origin = assistantCardSurfaceRect(card, 14)
+        assertEquals(IntRect(16, 494, 384, 680), origin)
+        assertEquals(card.bottom, assistantCardSurfaceRect(card, 220).top)
+        val window = IntSize(400, 800)
+        assertEquals(origin, lerpMaximizeContainerRect(origin, window, 0f))
+        assertEquals(IntRect(8, 247, 392, 740), lerpMaximizeContainerRect(origin, window, 0.5f))
+        assertEquals(IntRect(0, 0, 400, 800), lerpMaximizeContainerRect(origin, window, 1f))
+    }
+
+    @Test
     fun orbAndCardShareEndpointsAndMidpointInBothDirections() {
         val orb = IntRect(320, 100, 380, 160)
         val card = IntRect(16, 480, 384, 680)
