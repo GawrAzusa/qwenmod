@@ -4,8 +4,6 @@ import android.app.Application
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -151,8 +149,7 @@ internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult,
     }
 }
 
-private fun isAppInForeground() =
-    ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+private fun isAppInForeground() = AppForegroundTracker.isResumed()
 
 /** One playback route for both the initial job and every continuation. */
 internal suspend fun ConversationSession.deliverTurnResult(
@@ -162,19 +159,15 @@ internal suspend fun ConversationSession.deliverTurnResult(
     appInForeground: () -> Boolean = ::isAppInForeground,
 ) {
     val reply = message?.reply
-    if (reply == null) {
-        generationDone.emit(id)
+    if (reply != null && !isHandedOff(message)) {
+        reply.completeVoiceReply(checkNotNull(result)) {
+            state.value.voiceTurnReplies(message.id)
+                .joinToString("\n") { it.toText() }.trim()
+        }
         return
     }
-    if (isHandedOff(message)) {
-        // Chat-page auto-play can still be collecting after the activity stops.
-        if (appInForeground()) generationDone.emit(id)
-        return
-    }
-    reply.completeVoiceReply(checkNotNull(result)) {
-        state.value.voiceTurnReplies(message.id)
-            .joinToString("\n") { it.toText() }.trim()
-    }
+    val handedOffVoice = consumeHandedOffVoiceDelivery(message, result)
+    if (!handedOffVoice || appInForeground()) generationDone.emit(id)
 }
 
 /** Bind before starting: an approval can arrive while the previous job is still flushing. */

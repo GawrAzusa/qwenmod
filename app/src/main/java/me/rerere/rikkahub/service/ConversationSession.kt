@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -308,6 +309,26 @@ class ConversationSession(
     internal fun isHandedOff(message: QueuedMessage): Boolean = message.assistantOwned &&
         activeJobs.values.any { it.turnId == message.id && it.owner == null }
 
+    // ChatPage approvals no longer carry an owner after Maximize, including partial decisions.
+    private var handedOffVoiceApprovalActive = false
+
+    @Synchronized
+    internal fun consumeHandedOffVoiceDelivery(message: QueuedMessage?, result: TurnResult?): Boolean {
+        val fromHandoff = if (message == null) {
+            handedOffVoiceApprovalActive
+        } else {
+            message.handedOffFromVoice || isHandedOff(message)
+        }
+        if (fromHandoff) {
+            handedOffVoiceApprovalActive = when (result) {
+                is TurnResult.Finished -> result.reason is AgentFinishReason.AwaitingApproval
+                is TurnResult.Failed -> false
+                null -> state.value.isAwaitingToolApproval
+            }
+        }
+        return fromHandoff
+    }
+
     @Synchronized
     internal fun canResumeAssistantTurn(owner: QueuedMessage): Boolean =
         isHandedOff(owner) || (assistantTurn === owner && turn?.cancelled == false && owner.reply?.isActive == true &&
@@ -406,6 +427,9 @@ class ConversationSession(
         val owner = message?.takeIf { it.assistantOwned }
         val chained = !cancelPrevious && sharesCancellationWith(owner)
         if (job != null) {
+            if (message != null && !message.handedOffFromVoice && !message.assistantOwned) {
+                handedOffVoiceApprovalActive = false
+            }
             val slot = JobSlot(
                 message?.id ?: turnId, owner, activity,
                 hideFromFloatingOverlay = owner != null || hideFromFloatingOverlay,
@@ -516,9 +540,13 @@ class ConversationSession(
     private fun releaseAssistantOwnership(id: Uuid) {
         inbox.handoffVoiceTurn(id)
         submittingMessage?.takeIf { it.id == id }?.let { submittingMessage = it.forFullChat() }
-        if (assistantTurn?.id == id) turn = null
+        if (assistantTurn?.id == id) {
+            handedOffVoiceApprovalActive = true
+            turn = null
+        }
         activeJobs.values.forEach { slot ->
             if (slot.owner?.id == id) {
+                handedOffVoiceApprovalActive = true
                 slot.owner = null
                 slot.hideFromFloatingOverlay = false
             }

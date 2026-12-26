@@ -29,11 +29,13 @@ data class QueuedMessage(
     val assistantOwned: Boolean = false,
     /** MOD r18: 排队原因，面板显式展示；不会再静默降级成普通队列。 */
     val queueHint: QueueHint = QueueHint.NONE,
+    val handedOffFromVoice: Boolean = false,
 ) : InboxItem
 
 internal fun QueuedMessage.forFullChat() = copy(
     assistantOwned = false,
     reply = null,
+    handedOffFromVoice = true,
     queueHint = if (queueHint == QueueHint.VOICE_TURN_REQUIRED) QueueHint.NONE else queueHint,
 )
 

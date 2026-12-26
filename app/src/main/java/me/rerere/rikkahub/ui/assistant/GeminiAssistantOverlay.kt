@@ -244,6 +244,7 @@ internal fun GeminiAssistantOverlay(
             }
         }
         var maximizeOriginRect by remember { mutableStateOf<IntRect?>(null) }
+        var maximizeCardOffset by remember { mutableStateOf<IntOffset?>(null) }
         val maximizing = maximizeOriginRect != null
         val maximizeExpand = remember { Animatable(0f) }
         LaunchedEffect(maximizing) {
@@ -272,11 +273,11 @@ internal fun GeminiAssistantOverlay(
         val triggerOpenChat: () -> Unit = open@{
             if (maximizeOriginRect != null || imploding || driver == null) return@open
             tts.stop()
-            menuOpen = false
             focus.clearFocus()
             keyboard?.hide()
             val origin = assistantCardSurfaceRect(cardRect, handleSpacer)
             if (onLaunchFullChat(origin)) {
+                maximizeCardOffset = cardRect.topLeft
                 maximizeOriginRect = origin
                 onTouchableBoundsChanged(emptyList())
             }
@@ -284,7 +285,8 @@ internal fun GeminiAssistantOverlay(
         val surface = Modifier.layout { measurable, constraints ->
             val child = measurable.measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {
-                child.place(cardPosition(IntSize(child.width, child.height)))
+                val placed = maximizeCardOffset ?: cardPosition(IntSize(child.width, child.height))
+                child.place(placed)
             }
         }.width(width.coerceAtMost(with(density) { cardSpace.width.toDp() }))
             .heightIn(max = usableHeight)
@@ -301,7 +303,9 @@ internal fun GeminiAssistantOverlay(
             }.graphicsLayer {
                 val origin = maximizeOriginRect
                 if (origin != null) {
-                    applyMaximizeTransform(origin, cardRect, handleSpacer, windowSize, maximizeExpand.value)
+                    applyMaximizeTransform(
+                        origin, checkNotNull(maximizeCardOffset), handleSpacer, windowSize, maximizeExpand.value,
+                    )
                 } else if (t < 0.996f) {
                     val delta = travel.center - cardRect.center
                     translationX = delta.x.toFloat()
@@ -434,20 +438,50 @@ internal fun assistantCardSurfaceRect(cardRect: IntRect, handleSpacerPx: Int): I
 internal fun lerpMaximizeContainerRect(startSurfaceRect: IntRect, windowSize: IntSize, progress: Float): IntRect =
     lerpIntRect(startSurfaceRect, IntRect(IntOffset.Zero, windowSize), progress)
 
+internal data class MaximizeLayerTransform(
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+    val translationY: Float,
+)
+
+internal fun computeMaximizeLayerTransform(
+    origin: IntRect,
+    placedCardOffset: IntOffset,
+    liveCardSize: IntSize,
+    handleSpacer: Int,
+    windowSize: IntSize,
+    progress: Float,
+): MaximizeLayerTransform {
+    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    val liveSurfaceWidth = liveCardSize.width.coerceAtLeast(1)
+    val liveSurfaceHeight = (liveCardSize.height - handleSpacer).coerceAtLeast(1)
+    val scaleY = rect.height.toFloat() / liveSurfaceHeight
+    return MaximizeLayerTransform(
+        scaleX = rect.width.toFloat() / liveSurfaceWidth,
+        scaleY = scaleY,
+        translationX = (rect.left - placedCardOffset.x).toFloat(),
+        // The handle spacer is part of the scaled column, but not the visible surface.
+        translationY = rect.top - placedCardOffset.y - handleSpacer * scaleY,
+    )
+}
+
 internal fun GraphicsLayerScope.applyMaximizeTransform(
     origin: IntRect,
-    cardRect: IntRect,
+    placedCardOffset: IntOffset,
     handleSpacer: Int,
     windowSize: IntSize,
     progress: Float,
 ) {
-    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    val transform = computeMaximizeLayerTransform(
+        origin, placedCardOffset, IntSize(size.width.roundToInt(), size.height.roundToInt()),
+        handleSpacer, windowSize, progress,
+    )
     transformOrigin = TransformOrigin(0f, 0f)
-    scaleX = rect.width.toFloat() / origin.width.coerceAtLeast(1)
-    scaleY = rect.height.toFloat() / origin.height.coerceAtLeast(1)
-    translationX = (rect.left - cardRect.left).toFloat()
-    // The handle spacer is part of the scaled column, but not the visible surface.
-    translationY = rect.top - cardRect.top - handleSpacer * scaleY
+    scaleX = transform.scaleX
+    scaleY = transform.scaleY
+    translationX = transform.translationX
+    translationY = transform.translationY
     shape = RoundedCornerShape(lerp(AssistantCardCornerRadius, 0.dp, progress))
     clip = true
     alpha = (1f - progress / 0.55f).coerceIn(0f, 1f)

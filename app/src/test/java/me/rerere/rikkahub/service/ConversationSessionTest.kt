@@ -74,6 +74,65 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `voice handed off in the queue checks foreground when dispatched`() = runTest {
+        for (foreground in listOf(false, true)) {
+            val id = Uuid.random()
+            val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+            val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+            handle.handoffToApp()
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = CompletableDeferred<Unit>()
+            session.setJob(job, message = queued)
+            val done = MutableSharedFlow<Uuid>(replay = 1)
+            session.deliverTurnResult(queued, TurnResult.Finished(AgentFinishReason.Completed), done) { foreground }
+            job.complete(Unit)
+            assertEquals(if (foreground) listOf(id) else emptyList(), done.replayCache)
+        }
+    }
+
+    @Test
+    fun `queued handoff survives partial approvals until the final delivery`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+        handle.handoffToApp()
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        val toolIds = setOf("first", "second", "last")
+        val tools = toolIds.map {
+            UIMessagePart.Tool(it, "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        }
+        session.publishReply(job, Uuid.random(), UIMessage.assistant("").copy(parts = tools))
+        val done = MutableSharedFlow<Uuid>(replay = 3)
+        val pending = TurnResult.Finished(AgentFinishReason.AwaitingApproval(toolIds))
+        session.deliverTurnResult(queued, pending, done) { false }
+        job.complete(Unit)
+        assertTrue(done.replayCache.isEmpty())
+        val completed = TurnResult.Finished(AgentFinishReason.Completed)
+        for (toolId in toolIds) {
+            session.launchToolApproval(
+                toolId, ToolApprovalState.Approved, done,
+                appInForeground = { toolId == "first" },
+                createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
+                initialize = {},
+                continueTurn = {
+                    assertEquals("last", toolId)
+                    completed
+                },
+                onFailure = { throw it },
+            )
+            runCurrent()
+            // Only the foreground partial approval notifies chat, not the next decision or completion.
+            assertEquals(listOf(session.id), done.replayCache)
+        }
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        session.deliverTurnResult(null, completed, done) { false }
+        assertEquals(listOf(session.id, session.id), done.replayCache)
+    }
+
+    @Test
     fun `handoff during submission preserves later stream publications and job identity`() = runTest {
         val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})

@@ -826,18 +826,34 @@ class WakeSessionDriverTest {
     }
 
     @Test
-    fun maximizingPreservesPendingApprovalAndLetsChatResumeIt() = runTest {
-        val turn = pauseForApproval()
-        turn.driver.onHide(handoffToFullChat = true)
-        runCurrent()
-        assertNull(turn.session.assistantTurn)
-        assertNull(turn.handle.completion.await())
-        assertEquals("tool", turn.session.state.value.pendingToolCalls.single().toolCallId)
-        turn.driver.approve("tool", true)
-        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
-        runCurrent()
-        assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
-        assertTrue(turn.rig.spoken.isEmpty())
+    fun maximizingPreservesPendingApprovalAndChecksForegroundWhenChatResumesIt() = runTest {
+        for (foreground in listOf(false, true)) {
+            val turn = pauseForApproval()
+            turn.driver.onHide(handoffToFullChat = true)
+            runCurrent()
+            val session = turn.session
+            assertNull(session.assistantTurn)
+            assertNull(turn.handle.completion.await())
+            assertEquals("tool", session.state.value.pendingToolCalls.single().toolCallId)
+            turn.driver.approve("tool", true)
+            runCurrent()
+            turn.foreground = foreground
+            val completed = TurnResult.Finished(AgentFinishReason.Completed)
+            turn.result.complete(completed)
+            runCurrent()
+            assertEquals("final answer", session.state.value.currentMessages.last().toText())
+            assertEquals(if (foreground) listOf(session.id) else emptyList(), turn.globalPlayback.replayCache)
+            assertTrue(turn.rig.spoken.isEmpty())
+
+            session.inbox.enqueue(listOf(UIMessagePart.Text("ordinary")))
+            val ordinary = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = CompletableDeferred<Unit>()
+            session.setJob(job, message = ordinary)
+            val done = MutableSharedFlow<Uuid>(replay = 1)
+            session.deliverTurnResult(ordinary, completed, done) { false }
+            job.complete(Unit)
+            assertEquals(listOf(session.id), done.replayCache)
+        }
     }
 
     @Test
