@@ -24,6 +24,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -38,12 +39,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterExport
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.compose.koinInject
@@ -56,6 +60,9 @@ import java.io.File
 fun SettingToolRouterPage() {
     val context = LocalContext.current
     val logger: ToolRouterLogger = koinInject()
+    val settingsStore: SettingsStore = koinInject()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val recordUserText = settings.toolRouterRecordUserText
     val scope = rememberCoroutineScope()
     var versions by remember { mutableStateOf<List<ToolRouterExport.EventVersionInfo>>(emptyList()) }
     var filter by remember { mutableStateOf<String?>(null) }
@@ -79,6 +86,10 @@ fun SettingToolRouterPage() {
     LaunchedEffect(Unit) { reload() }
     LaunchedEffect(filter, versions) {
         statsText = withContext(Dispatchers.IO) { logger.readStats(filter).format() }
+    }
+
+    fun setRecordUserText(enabled: Boolean) {
+        scope.launch { settingsStore.update { it.copy(toolRouterRecordUserText = enabled) } }
     }
 
     fun exportZip() {
@@ -162,6 +173,21 @@ fun SettingToolRouterPage() {
             }
 
             item {
+                CardGroup {
+                    item(
+                        onClick = { setRecordUserText(!recordUserText) },
+                        headlineContent = { Text("记录聊天内容") },
+                        supportingContent = {
+                            Text("开启后，事件里会保存你每条消息的前 500 字，方便排查为什么选错工具。关闭时不保存，导出时也会去掉以前保存的内容。")
+                        },
+                        trailingContent = {
+                            Switch(checked = recordUserText, onCheckedChange = ::setRecordUserText)
+                        },
+                    )
+                }
+            }
+
+            item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -171,6 +197,20 @@ fun SettingToolRouterPage() {
                         Text(
                             "按版本切片导出 events.jsonl / events.jsonl.1，同时生成 events-export-manifest.json 并打包为 ZIP。",
                             style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            text = if (recordUserText) {
+                                "导出文件包含聊天内容：已保存的消息原文会一起导出，分享前请先确认。"
+                            } else {
+                                "导出文件不含消息原文，但仍包含会话和消息 ID、命中的关键词、工具名、技能名、" +
+                                    "MCP 服务名、附件类型，以及模型用 request_tools 请求工具时填的参数。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (recordUserText) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                         )
                         if (versions.isEmpty()) {
                             Text("暂无事件记录", style = MaterialTheme.typography.bodyMedium)
