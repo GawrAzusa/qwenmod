@@ -17,6 +17,7 @@ import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
+import me.rerere.rikkahub.service.wakeWindowTakesKeys
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -76,6 +77,14 @@ class PowerAssistantOverlayTest {
         assertFalse(shouldDismissWakeOnSystemClose(minimized = true, pickingAttachment = false))
         assertFalse(shouldDismissWakeOnSystemClose(minimized = false, pickingAttachment = true))
         assertFalse(shouldDismissWakeOnSystemClose(minimized = true, pickingAttachment = true))
+    }
+
+    @Test
+    fun onlyAVisibleExpandedWindowTakesKeys() {
+        assertTrue(wakeWindowTakesKeys(minimized = false, passThrough = false))
+        assertFalse(wakeWindowTakesKeys(minimized = true, passThrough = false))
+        assertFalse(wakeWindowTakesKeys(minimized = false, passThrough = true))
+        assertFalse(wakeWindowTakesKeys(minimized = true, passThrough = true))
     }
 
     @Test

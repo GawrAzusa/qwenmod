@@ -158,13 +158,16 @@ internal suspend fun ConversationSession.deliverTurnResult(
     generationDone: MutableSharedFlow<Uuid>,
     appInForeground: () -> Boolean = ::isAppInForeground,
 ) {
-    val reply = message?.reply
-    if (reply != null && !isHandedOff(message)) {
-        reply.completeVoiceReply(checkNotNull(result)) {
-            state.value.voiceTurnReplies(message.id)
-                .joinToString("\n") { it.toText() }.trim()
+    // 判断和送出在同一把锁里，不会刚判断完就被移交，把结果送给已经不等的一方
+    synchronized(this) {
+        val reply = message?.reply
+        if (reply != null && !isHandedOff(message)) {
+            reply.completeVoiceReply(checkNotNull(result)) {
+                state.value.voiceTurnReplies(message.id)
+                    .joinToString("\n") { it.toText() }.trim()
+            }
+            return
         }
-        return
     }
     val handedOffVoice = consumeHandedOffVoiceDelivery(message, result)
     if (!handedOffVoice || appInForeground()) generationDone.emit(id)
@@ -794,10 +797,7 @@ class ChatService(
                 InputPhase.AwaitingApproval -> QueueHint.VOICE_TURN_REQUIRED
             }
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint) { removed ->
-                cleanupQueuedAttachments(removed)
-                dispatchInbox(conversationId)
-            }
+            val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint)
             dispatchInbox(conversationId)
             handle
         }
@@ -2137,6 +2137,22 @@ class ChatService(
         message: UIMessage,
     ) {
         deleteMessage(conversationId, message.id, failIfMissing = false)
+    }
+
+    /** 见 [ConversationSession.ordinaryTask] */
+    internal fun getOrdinaryTask(conversationId: Uuid): SessionActivity? =
+        sessionManager.get(conversationId)?.ordinaryTask
+
+    /** 见 [ConversationSession.cancelFromAssistant] */
+    internal fun cancelFromAssistant(conversationId: Uuid): Boolean =
+        sessionManager.get(conversationId)?.cancelFromAssistant { withdrawn ->
+            cleanupQueuedAttachments(withdrawn)
+            dispatchInbox(conversationId)
+        } == true
+
+    /** 见 [ConversationSession.releaseAssistantOwnership] */
+    internal fun releaseAssistantOwnership(conversationId: Uuid) {
+        sessionManager.get(conversationId)?.releaseAssistantOwnership()
     }
 
     // 不清理会话缓存

@@ -176,7 +176,6 @@ class AssistantVoiceCoordinator internal constructor(
     internal var failedReplyTurnId: Uuid? = null
         private set
     private var turn: Job? = null
-    private var inFlightTurn: VoiceTurnHandle? = null
     private val submitted = MutableStateFlow<Uuid?>(null)
     val submittedTurnId = submitted.asStateFlow()
     private var finish = MutableStateFlow<Endpoint?>(null)
@@ -216,19 +215,14 @@ class AssistantVoiceCoordinator internal constructor(
 
     fun interruptResponse() = reset()
 
-    // Dismissing the voice UI must not cancel unrelated work in a retained chat.
-    fun close(handoffInFlightTurn: Boolean = false) {
-        reset(handoffInFlightTurn)
+    /** 收起窗口：停止录音、等待和朗读；已经发出的回合归会话管，这里不碰 */
+    fun close() {
+        reset()
         last.value = ""
     }
 
-    private fun reset(handoffInFlightTurn: Boolean = false) {
-        val owned = inFlightTurn
-        // Disarm the waiter's cancellation hook before detaching or stopping it.
-        inFlightTurn = null
-        if (handoffInFlightTurn) owned?.handoffToApp()
+    private fun reset() {
         turn?.cancel()
-        if (!handoffInFlightTurn) owned?.cancel()
         partial.value = ""
         failedReplyTurnId = null
         failure.value = null
@@ -252,7 +246,6 @@ class AssistantVoiceCoordinator internal constructor(
                     last.value = text
                     val handle = enqueue(text)
                     val reply = if (handle == null) null else {
-                        inFlightTurn = handle
                         submitted.value = handle.turnId
                         onSent()
                         try {
@@ -266,10 +259,6 @@ class AssistantVoiceCoordinator internal constructor(
                             failure.value = localizeGenerationFailure(e)
                             phase.value = AssistantVoicePhase.ERROR
                             return@launch
-                        } finally {
-                            // The host may cancel the wake scope directly, without an explicit interrupt.
-                            if (!isActive && inFlightTurn === handle) handle.cancel()
-                            inFlightTurn = null
                         }
                     }
                     currentCoroutineContext().ensureActive()

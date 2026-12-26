@@ -53,7 +53,6 @@ class AssistantVoiceCoordinatorTest {
         val sent = mutableListOf<List<UIMessagePart>>()
         val reply = CompletableDeferred<String?>()
         var permission = true
-        var interrupted = false
         val spoken = mutableListOf<String>()
         var playbackStopped = false
         var attachments: List<UIMessagePart> = emptyList()
@@ -73,7 +72,7 @@ class AssistantVoiceCoordinatorTest {
             send = {
                 check(!reject) { "rejected" }
                 sent.add(it)
-                VoiceTurnHandle(Uuid.random(), reply) { interrupted = true }
+                VoiceTurnHandle(Uuid.random(), reply)
             },
             autoPlay = { autoPlay },
             speak = { spoken.add(it); try { awaitCancellation() } finally { playbackStopped = true } },
@@ -191,15 +190,22 @@ class AssistantVoiceCoordinatorTest {
         assertTrue(r.spoken.isEmpty())
     }
 
-    @Test fun synchronousCancellationAndScopeTeardownTargetTheSubmittedTurn() = runTest {
-        for (interrupt in listOf(true, false)) {
+    @Test fun closingAndScopeTeardownStopWaitingButLeaveTheSubmittedTurnToTheSession() = runTest {
+        for (close in listOf(true, false)) {
             val job = Job()
-            val r = Rig(CoroutineScope(job + UnconfinedTestDispatcher(testScheduler)))
+            val r = Rig(CoroutineScope(job + UnconfinedTestDispatcher(testScheduler)), autoPlay = true)
+            r.voice.setTtsEnabled(true)
             r.voice.submitText("voice")
             assertEquals(1, r.sent.size)
-            if (interrupt) r.voice.interruptResponse() else job.cancel()
-            assertTrue(r.interrupted)
+            if (close) {
+                r.voice.close()
+                assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+                assertEquals("", r.voice.lastUserTranscript.value)
+            }
             job.cancel()
+            assertTrue(r.reply.isActive)
+            r.reply.complete("late")
+            assertTrue(r.spoken.isEmpty())
         }
     }
 
@@ -273,7 +279,7 @@ class AssistantVoiceCoordinatorTest {
         assertEquals(listOf(UIMessagePart.Text("done")), r.sent.single())
         r.voice.interruptResponse()
         runCurrent()
-        assertTrue(r.interrupted)
+        assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
     }
 
     @Test fun manualStopAndEmptyFinalNeverSendPartial() = runTest {

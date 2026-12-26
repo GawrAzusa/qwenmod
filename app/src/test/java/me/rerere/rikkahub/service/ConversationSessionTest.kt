@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -56,13 +57,21 @@ class ConversationSessionTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
         val parts = listOf(UIMessagePart.Text("voice"))
-        val first = session.enqueueVoiceTurn(parts) {}
-        val next = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED) { error("removed") }
-        next.handoffToApp()
-        next.cancel() // A late callback from the old wake cannot withdraw the transferred message.
-        val (untouched, transferred) = session.inbox.state.value.messages
-        assertSame(first.completion, untouched.reply)
-        assertTrue(untouched.assistantOwned)
+        val chatPage = session.enqueueVoiceTurn(
+            parts, assistantOwned = false, queueHint = QueueHint.VOICE_TURN_REQUIRED,
+        )
+        val next = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED)
+        val compressing = session.enqueueVoiceTurn(parts, queueHint = QueueHint.COMPRESSING)
+        session.releaseAssistantOwnership()
+        // A late callback from the old wake cannot withdraw the transferred message.
+        assertFalse(session.cancelFromAssistant { error("removed") })
+        val (untouched, transferred, last) = session.inbox.state.value.messages
+        assertSame(chatPage.completion, untouched.reply)
+        assertFalse(untouched.handedOffFromVoice)
+        assertEquals(QueueHint.VOICE_TURN_REQUIRED, untouched.queueHint)
+        assertEquals(compressing.turnId, last.id)
+        assertFalse(last.assistantOwned)
+        assertEquals(QueueHint.COMPRESSING, last.queueHint)
         assertEquals(next.turnId, transferred.id)
         assertEquals(parts, transferred.parts)
         assertNull(transferred.reply)
@@ -70,7 +79,7 @@ class ConversationSessionTest {
         assertEquals(QueueHint.NONE, transferred.queueHint)
         assertTrue(queuedMessageAction(transferred, InputPhase.Streaming).enabled)
         assertNull(next.completion.await())
-        first.cancel()
+        assertTrue(chatPage.completion.isActive)
     }
 
     @Test
@@ -78,8 +87,8 @@ class ConversationSessionTest {
         for (foreground in listOf(false, true)) {
             val id = Uuid.random()
             val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
-            val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
-            handle.handoffToApp()
+            session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice")))
+            session.releaseAssistantOwnership()
             val queued = (session.inbox.takeNext() as InboxTurn.Message).message
             val job = CompletableDeferred<Unit>()
             session.setJob(job, message = queued)
@@ -95,8 +104,8 @@ class ConversationSessionTest {
         val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
         session.initialize(load = { initial })
-        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
-        handle.handoffToApp()
+        session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice")))
+        session.releaseAssistantOwnership()
         val queued = (session.inbox.takeNext() as InboxTurn.Message).message
         val job = CompletableDeferred<Unit>()
         session.setJob(job, message = queued)
@@ -137,13 +146,13 @@ class ConversationSessionTest {
         val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
         session.initialize(load = { initial })
-        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+        session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice")))
         val queued = (session.inbox.takeNext() as InboxTurn.Message).message
         session.submittingMessage = queued
         val job = CompletableDeferred<Unit>()
         session.setJob(job, message = queued)
-        handle.handoffToApp()
-        handle.cancel()
+        session.releaseAssistantOwnership()
+        assertFalse(session.cancelFromAssistant { error("already handed off") })
         assertNull(checkNotNull(session.submittingMessage).reply)
         assertFalse(checkNotNull(session.submittingMessage).assistantOwned)
         assertNull(session.assistantTurn)
@@ -161,11 +170,11 @@ class ConversationSessionTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
         val parts = listOf(UIMessagePart.Text("voice"))
-        val handle = session.enqueueVoiceTurn(parts) {}
+        val handle = session.enqueueVoiceTurn(parts)
         val queued = (session.inbox.takeNext() as InboxTurn.Message).message
         val job = CompletableDeferred<Unit>()
         session.setJob(job, message = queued)
-        handle.handoffToApp()
+        session.releaseAssistantOwnership()
         val done = MutableSharedFlow<Uuid>(replay = 3)
         val result = TurnResult.Finished(AgentFinishReason.Completed)
         session.deliverTurnResult(queued, result, done) { false }
@@ -180,35 +189,35 @@ class ConversationSessionTest {
     }
 
     @Test
-    fun `voice handle withdraws only its queued item and never cancels an unrelated job`() = runTest {
+    fun `ending the assistant withdraws only its own input and never cancels an unrelated job`() = runTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
-        val other = backgroundScope.launch { awaitCancellation() }
-        session.setJob(other, turnId = Uuid.random())
-        val parts = listOf(UIMessagePart.Image("file:///screen.jpg"), UIMessagePart.Text("voice"))
         val discarded = mutableListOf<QueuedMessage>()
-        val queued = session.enqueueVoiceTurn(parts) { discarded.add(it) }
-        val own = session.enqueueVoiceTurn(parts) { error("already dispatched") }
-        queued.cancel()
-        assertEquals(queued.turnId, discarded.single().id)
-        assertNull(queued.completion.await())
-        assertTrue(other.isActive)
-        assertFalse(own.completion.isCompleted)
-        other.cancel()
-        runCurrent()
+        fun end() = session.cancelFromAssistant { discarded.add(it) }
+        val parts = listOf(UIMessagePart.Image("file:///screen.jpg"), UIMessagePart.Text("voice"))
+        val own = session.enqueueVoiceTurn(parts)
         val dispatched = (session.inbox.takeNext() as InboxTurn.Message).message
         assertEquals(own.turnId, dispatched.id)
         assertEquals(parts, dispatched.parts)
         val job = backgroundScope.launch { awaitCancellation() }
-        session.setJob(job, turnId = dispatched.id)
-        queued.cancel()
-        assertTrue(job.isActive)
-        own.cancel()
+        session.setJob(job, message = dispatched)
+        val queued = List(2) { session.enqueueVoiceTurn(parts) }
+        val chatPage = session.enqueueVoiceTurn(parts, assistantOwned = false)
+        assertTrue(end())
         assertTrue(job.isCancelled)
-        val successor = backgroundScope.launch { awaitCancellation() }
-        session.setJob(successor)
-        own.cancel()
-        assertTrue(successor.isActive)
+        assertTrue(own.completion.isCancelled)
+        assertEquals(queued.map { it.turnId }, discarded.map { it.id })
+        queued.forEach { assertNull(it.completion.await()) }
+        assertEquals(chatPage.turnId, session.inbox.state.value.messages.single().id)
+        assertTrue(chatPage.completion.isActive)
+        runCurrent()
+
+        val other = backgroundScope.launch { awaitCancellation() }
+        session.setJob(other)
+        assertFalse(end())
+        session.enqueueVoiceTurn(parts)
+        assertTrue(end())
+        assertTrue(other.isActive)
         assertFalse(session.inbox.state.value.paused)
     }
 
@@ -706,11 +715,12 @@ class ConversationSessionTest {
 
     private suspend fun TestScope.pauseForApproval(
         store: FakeConversationStore = FakeConversationStore(),
+        onGenerationFinished: (Uuid, Throwable?) -> Unit = { _, _ -> },
     ): Pair<ConversationSession, VoiceTurnHandle> {
         val initial = Conversation.ofId(Uuid.random())
-        val session = ConversationSession(initial.id, initial, backgroundScope, store, {})
+        val session = ConversationSession(initial.id, initial, backgroundScope, store, {}, onGenerationFinished)
         session.initialize(load = { initial })
-        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question"))) { error("already dispatched") }
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")))
         val queued = (session.inbox.takeNext() as InboxTurn.Message).message
         val tool = UIMessagePart.Tool("first", "lookup", "{}", approvalState = ToolApprovalState.Pending)
         val reply = UIMessage.assistant("").copy(parts = listOf(tool))
@@ -723,9 +733,18 @@ class ConversationSessionTest {
         return session to handle
     }
 
-    private fun TestScope.approve(session: ConversationSession, toolId: String, resume: suspend () -> TurnResult) {
+    private fun TestScope.approve(
+        session: ConversationSession,
+        toolId: String,
+        generationDone: MutableSharedFlow<Uuid> = MutableSharedFlow(),
+        fromAssistant: Boolean = false,
+        foreground: Boolean = true,
+        resume: suspend () -> TurnResult,
+    ) {
         session.launchToolApproval(
-            toolId, ToolApprovalState.Approved, MutableSharedFlow(),
+            toolId, ToolApprovalState.Approved, generationDone,
+            hideFromFloatingOverlay = fromAssistant,
+            appInForeground = { foreground },
             createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
             initialize = { check(session.isInitialized) },
             continueTurn = resume,
@@ -777,7 +796,7 @@ class ConversationSessionTest {
             it.copy(messageNodes = it.messageNodes.dropLast(1) + node.copy(messages = node.messages + alternate))
         }
 
-        handle.cancel()
+        session.cancelFromAssistant { error("already dispatched") }
         save.complete(Unit)
         runCurrent()
         assertTrue(handle.completion.isCancelled)
@@ -788,7 +807,7 @@ class ConversationSessionTest {
         assertTrue(output.text.contains("cancelled"))
         assertEquals(alternate, saved.messages.last())
         session.checkVoiceAdmission { "next turn blocked: $it" }
-        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next"))) {}
+        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next")))
         assertEquals(next.turnId, (session.inbox.takeNext() as InboxTurn.Message).message.id)
     }
 
@@ -800,7 +819,7 @@ class ConversationSessionTest {
         val publisher = checkNotNull(session.getJob())
         var resumed = false
 
-        handle.cancel()
+        session.cancelFromAssistant { error("already dispatched") }
         approve(session, "second") {
             resumed = true
             TurnResult.Finished(AgentFinishReason.Completed)
@@ -823,7 +842,7 @@ class ConversationSessionTest {
         assertFalse(saved.isPending)
         assertTrue((saved.output.single() as UIMessagePart.Text).text.contains("cancelled"))
         session.checkVoiceAdmission { "next turn blocked: $it" }
-        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next"))) {}
+        val next = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("next")))
         assertEquals(next.turnId, (session.inbox.takeNext() as InboxTurn.Message).message.id)
     }
 
@@ -847,7 +866,7 @@ class ConversationSessionTest {
         val (session, handle) = pauseDuringCheckpointSave(save)
         val publisher = checkNotNull(session.getJob())
         approve(session, "second") { error("withdrawn approval must not run") }
-        handle.cancel()
+        session.cancelFromAssistant { error("already dispatched") }
         runCurrent()
         assertTrue(handle.completion.isCancelled)
         assertTrue(publisher.isCancelled)
@@ -895,7 +914,7 @@ class ConversationSessionTest {
         session.update { it.upsertMessage(it.messageNodes.last().id, alternate) }
         assertTrue(handle.completion.isCancelled)
         assertNull(session.assistantTurn)
-        handle.cancel()
+        session.cancelFromAssistant { error("already dispatched") }
         runCurrent()
         assertTrue(approval.isCancelled)
         assertTrue(compression.isActive)
@@ -1164,14 +1183,379 @@ class ConversationSessionTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
         val parts = listOf(UIMessagePart.Text("voice turn"))
-        val handle = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED) {}
+        val handle = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED)
         try {
             val queued = session.inbox.state.value.messages.single()
             assertEquals(handle.turnId, queued.id)
             assertEquals(QueueHint.VOICE_TURN_REQUIRED, queued.queueHint)
         } finally {
-            handle.cancel()
+            session.cancelFromAssistant {}
             session.cleanup()
+        }
+    }
+
+    private suspend fun TestScope.ordinaryApproval(): ConversationSession {
+        val tool = UIMessagePart.Tool("old", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        val initial = Conversation.ofId(Uuid.random()).updateCurrentMessages(
+            listOf(UIMessage.user("earlier"), UIMessage.assistant("").copy(parts = listOf(tool))),
+        )
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        return session
+    }
+
+    @Test
+    fun `leaving hands a running reply over to the conversation`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")))
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        val reply = UIMessage.assistant("part")
+        val nodeId = Uuid.random()
+        session.update { it.updateCurrentMessages(listOf(UIMessage.user("question").copy(id = queued.id))) }
+        session.publishReply(job, nodeId, reply)
+        assertNull(session.backgroundTrackableJob.value)
+
+        session.releaseAssistantOwnership()
+
+        assertSame(job, session.getJob())
+        assertTrue(job.isActive)
+        assertSame(job, session.backgroundTrackableJob.value)
+        assertNull(session.assistantTurn)
+        assertTrue(handle.completion.isCompleted)
+        assertNull(handle.completion.await())
+        // 普通回合切换分支时不取消生成，切走后的回复也继续写回原来的节点
+        val alternate = UIMessage.assistant("other branch")
+        session.update { it.upsertMessage(nodeId, alternate) }
+        session.publishReply(job, nodeId, reply.copy(parts = listOf(UIMessagePart.Text("part two"))))
+        assertTrue(job.isActive)
+        val node = session.state.value.messageNodes.last()
+        assertEquals(listOf("part two", "other branch"), node.messages.map { it.toText() })
+        job.complete(Unit)
+        runCurrent()
+        assertNull(session.getJob())
+        assertNull(session.backgroundTrackableJob.value)
+    }
+
+    @Test
+    fun `leaving keeps a pending approval and the approved reply runs as an ordinary turn`() = runTest {
+        val (session, _) = pauseForApproval()
+        session.releaseAssistantOwnership()
+        assertNull(session.assistantTurn)
+        assertEquals("first", session.state.value.pendingToolCalls.single().toolCallId)
+
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        val result = CompletableDeferred<TurnResult>()
+        approve(session, "first", generationDone) { result.await() }
+        runCurrent()
+        assertNotNull(session.getJob())
+        assertSame(session.getJob(), session.backgroundTrackableJob.value)
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertNull(session.getJob())
+        assertEquals(listOf(session.id), generationDone.replayCache)
+    }
+
+    @Test
+    fun `leaving right after an approval does not lose the decision`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, _) = pauseDuringCheckpointSave(save)
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        val result = CompletableDeferred<TurnResult>()
+        // 上一段还在落库，批准只排在后面，还没有写进会话
+        approve(session, "second", generationDone) { result.await() }
+        assertEquals("second", session.state.value.pendingToolCalls.single().toolCallId)
+
+        session.releaseAssistantOwnership()
+        save.complete(Unit)
+        runCurrent()
+
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        assertNotNull(session.getJob())
+        assertSame(session.getJob(), session.backgroundTrackableJob.value)
+        result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertNull(session.getJob())
+        assertEquals(listOf(session.id), generationDone.replayCache)
+    }
+
+    @Test
+    fun `leaving while an approval is being saved still continues the reply`() = runTest {
+        val store = FakeConversationStore()
+        val (session, _) = pauseForApproval(store)
+        val saving = CompletableDeferred<Unit>()
+        val save = CompletableDeferred<Unit>()
+        store.beforeWrite = {
+            saving.complete(Unit)
+            save.await()
+        }
+        var resumed = false
+        approve(session, "first") {
+            resumed = true
+            TurnResult.Finished(AgentFinishReason.Completed)
+        }
+        runCurrent()
+        assertTrue(saving.isCompleted)
+        assertFalse(resumed)
+
+        session.releaseAssistantOwnership()
+        save.complete(Unit)
+        runCurrent()
+        assertTrue(resumed)
+        assertNull(session.getJob())
+    }
+
+    @Test
+    fun `leaving after a cancel neither revives nor shows the turn that is still saving`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, handle) = pauseDuringCheckpointSave(save)
+        val publisher = checkNotNull(session.getJob())
+        val beforeCancel = session.state.value
+        session.cancelFromAssistant { error("already dispatched") }
+
+        session.releaseAssistantOwnership()
+
+        // 收尾的任务手里还可能是取消前的内容，写回来也不能让提问复活
+        session.update { beforeCancel }
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        assertSame(publisher, session.getJob())
+        assertNull(session.backgroundTrackableJob.value)
+        assertTrue(handle.completion.isCancelled)
+        approve(session, "second") { error("cancelled reply must not resume") }
+        save.complete(Unit)
+        runCurrent()
+        assertNull(session.assistantTurn)
+        assertNull(session.getJob())
+        val tool = session.state.value.currentMessages.last().getTools().single()
+        assertTrue((tool.output.single() as UIMessagePart.Text).text.contains("cancelled"))
+    }
+
+    @Test
+    fun `leaving does not take a withdrawn reply away from the turn that is still saving it`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val (session, handle) = pauseDuringCheckpointSave(save)
+        val publisher = checkNotNull(session.getJob())
+        approve(session, "second") { error("withdrawn approval must not run") }
+        // 切换分支先取消排在后面的批准，它退出时才轮到还在落库的任务
+        val alternate = UIMessage.assistant("other branch")
+        session.update { it.upsertMessage(it.messageNodes.last().id, alternate) }
+        assertTrue(handle.completion.isCancelled)
+        assertTrue(publisher.isActive)
+
+        session.releaseAssistantOwnership()
+        val current = session.state.value
+        session.publishReply(publisher, Uuid.random(), UIMessage.assistant("late"))
+        assertEquals(current, session.state.value)
+        runCurrent()
+        assertTrue(publisher.isCancelled)
+        assertSame(publisher, session.getJob())
+        assertNull(session.backgroundTrackableJob.value)
+        save.complete(Unit)
+        runCurrent()
+        assertNull(session.getJob())
+    }
+
+    @Test
+    fun `a cancelled voice reply is not announced as an ordinary one`() = runTest {
+        for (deleteReply in listOf(false, true)) {
+            val initial = Conversation.ofId(Uuid.random())
+            val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+            session.initialize(load = { initial })
+            session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")))
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+            val job = backgroundScope.launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        val result = TurnResult.Finished(AgentFinishReason.Completed)
+                        session.deliverTurnResult(queued, result, generationDone) { true }
+                    }
+                }
+            }
+            session.setJob(job, message = queued)
+            runCurrent()
+            session.update { it.updateCurrentMessages(listOf(UIMessage.user("question").copy(id = queued.id))) }
+            session.publishReply(job, Uuid.random(), UIMessage.assistant("partial"))
+            if (deleteReply) {
+                session.update { it.copy(messageNodes = it.messageNodes.take(1)) }
+            } else {
+                session.cancelFromAssistant { error("already dispatched") }
+            }
+            session.releaseAssistantOwnership()
+            runCurrent()
+            assertTrue(job.isCompleted)
+            assertTrue(generationDone.replayCache.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a chat page voice reply goes to its waiter only`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")), assistantOwned = false)
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        session.setJob(backgroundScope.launch { awaitCancellation() }, message = queued)
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        session.deliverTurnResult(queued, TurnResult.Finished(AgentFinishReason.Completed), generationDone) { true }
+        assertEquals("", handle.completion.await())
+        assertTrue(generationDone.replayCache.isEmpty())
+    }
+
+    @Test
+    fun `an approval continues the own turn even though its waiter already failed`() = runTest {
+        val (session, _) = pauseForApproval()
+        checkNotNull(session.assistantTurn?.reply).completeExceptionally(IllegalStateException("earlier task failed"))
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        var resumed = false
+        approve(session, "first", generationDone) {
+            resumed = true
+            TurnResult.Finished(AgentFinishReason.Completed)
+        }
+        runCurrent()
+        assertTrue(resumed)
+        assertTrue(generationDone.replayCache.isEmpty())
+        assertNull(session.assistantTurn)
+    }
+
+    @Test
+    fun `ending the assistant while its question is open lets the queue move on`() = runTest {
+        val finished = mutableListOf<Throwable?>()
+        val (session, handle) = pauseForApproval(onGenerationFinished = { _, cause -> finished.add(cause) })
+        finished.clear()
+        assertTrue(session.cancelFromAssistant { error("nothing is queued") })
+        assertTrue(finished.single() is CancellationException)
+        assertTrue(handle.completion.isCancelled)
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        assertFalse(session.cancelFromAssistant { error("nothing is queued") })
+    }
+
+    @Test
+    fun `a turn that ends without a result releases its waiter`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")))
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = (session.inbox.takeNext() as InboxTurn.Message).message)
+        job.complete(Unit)
+        runCurrent()
+        assertTrue(handle.completion.isCancelled)
+        assertNull(session.assistantTurn)
+    }
+
+    @Test
+    fun `an earlier task approved in the assistant stays with it until the assistant leaves`() = runTest {
+        val session = ordinaryApproval()
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        val result = CompletableDeferred<TurnResult>()
+        approve(session, "old", generationDone, fromAssistant = true, foreground = false) { result.await() }
+        runCurrent()
+        val task = checkNotNull(session.getJob())
+        assertNull(session.assistantTurn)
+        assertNull(session.backgroundTrackableJob.value)
+
+        session.releaseAssistantOwnership()
+        assertSame(task, session.getJob())
+        assertTrue(task.isActive)
+        assertSame(task, session.backgroundTrackableJob.value)
+        // 它不是语音回合，应用在后台时照样通知聊天页
+        result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertEquals(listOf(session.id), generationDone.replayCache)
+    }
+
+    @Test
+    fun `a reply regenerated after stopping a handed off turn is not voice`() = runTest {
+        val (session, _) = pauseForApproval()
+        approve(session, "first") { awaitCancellation() }
+        runCurrent()
+        session.releaseAssistantOwnership()
+        session.cancelJobs()
+        runCurrent()
+        assertNull(session.getJob())
+        val result = TurnResult.Finished(AgentFinishReason.AwaitingApproval(setOf("lookup")))
+        assertFalse(session.consumeHandedOffVoiceDelivery(null, result))
+    }
+
+    @Test
+    fun `leaving does not show an approved task that was already stopped`() = runTest {
+        val session = ordinaryApproval()
+        val drained = CompletableDeferred<Unit>()
+        approve(session, "old", fromAssistant = true) {
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { drained.await() }
+            }
+        }
+        runCurrent()
+        val task = checkNotNull(session.getJob())
+        session.cancelJobs()
+
+        session.releaseAssistantOwnership()
+        assertSame(task, session.getJob())
+        assertNull(session.backgroundTrackableJob.value)
+        drained.complete(Unit)
+        runCurrent()
+        assertNull(session.getJob())
+    }
+
+    @Test
+    fun `only a live task outside the assistant turn counts as ordinary`() = runTest {
+        val (session, _) = pauseForApproval()
+        val owner = checkNotNull(session.assistantTurn)
+        assertNull(session.ordinaryTask)
+        val compression = CompletableDeferred<Unit>()
+        session.setJob(compression, activity = SessionActivity.Compressing)
+        assertEquals(SessionActivity.Compressing, session.ordinaryTask)
+        approve(session, "first") { awaitCancellation() }
+        assertNull(session.ordinaryTask)
+        // 压缩也占着没有归属的任务槽，不能当成这一轮已经移交
+        assertFalse(session.isHandedOff(owner))
+        compression.complete(Unit)
+        runCurrent()
+        assertNotNull(session.getJob())
+        assertNull(session.ordinaryTask)
+
+        session.releaseAssistantOwnership()
+        assertTrue(session.isHandedOff(owner))
+        assertEquals(SessionActivity.Generating, session.ordinaryTask)
+        val task = checkNotNull(session.getJob())
+        task.cancel()
+        assertNull(session.ordinaryTask)
+        runCurrent()
+        assertNull(session.getJob())
+        assertNull(session.ordinaryTask)
+    }
+
+    @Test
+    fun `leaving after one of two approvals announces the pause like an ordinary turn`() = runTest {
+        for ((assistantOwned, leave) in listOf(true to true, true to false, false to false)) {
+            val initial = Conversation.ofId(Uuid.random())
+            val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+            session.initialize(load = { initial })
+            session.enqueueVoiceTurn(listOf(UIMessagePart.Text("question")), assistantOwned)
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = CompletableDeferred<Unit>()
+            session.setJob(job, message = queued)
+            session.update { it.updateCurrentMessages(listOf(UIMessage.user("question").copy(id = queued.id))) }
+            val tools = listOf("first", "second").map {
+                UIMessagePart.Tool(it, "lookup", "{}", approvalState = ToolApprovalState.Pending)
+            }
+            session.publishReply(job, Uuid.random(), UIMessage.assistant("").copy(parts = tools))
+            val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+            approve(session, "first", generationDone) { error("second is still pending") }
+
+            if (leave) session.releaseAssistantOwnership()
+            job.complete(Unit)
+            runCurrent()
+            assertEquals("second", session.state.value.pendingToolCalls.single().toolCallId)
+            assertEquals(!assistantOwned || leave, generationDone.replayCache == listOf(session.id))
         }
     }
 }

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.di
 
 import android.content.Context
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -84,6 +85,13 @@ val appModule = module {
                 strings = get<Context>()::getString,
                 conversation = chat.assistantConversation(id, get<Context>().getString(R.string.floating_chat_status_failed)),
                 toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved, fromVoiceOverlay = true) },
+                ordinaryTask = { chat.getOrdinaryTask(id) },
+                cancelOwnTurns = { chat.cancelFromAssistant(id) },
+                stopConversation = { get<AppScope>().launch { chat.stopGeneration(id) } },
+                releaseConversation = {
+                    chat.releaseAssistantOwnership(id)
+                    get<ChatFloatingTracker>().syncForeground()
+                },
                 shouldAutoListenOnWake = {
                     shouldAutoListenOnWake(
                         autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),

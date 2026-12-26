@@ -304,12 +304,12 @@ class ConversationSession(
     }
 
     // Dispatch and approval coroutines capture the original immutable message. The live
-    // slot, not that snapshot, determines where their results go after Maximize.
+    // slot, not that snapshot, determines where their results go once the assistant leaves.
     @Synchronized
     internal fun isHandedOff(message: QueuedMessage): Boolean = message.assistantOwned &&
         activeJobs.values.any { it.turnId == message.id && it.owner == null }
 
-    // ChatPage approvals no longer carry an owner after Maximize, including partial decisions.
+    // ChatPage approvals no longer carry an owner after a handoff, including partial decisions.
     private var handedOffVoiceApprovalActive = false
 
     @Synchronized
@@ -331,7 +331,7 @@ class ConversationSession(
 
     @Synchronized
     internal fun canResumeAssistantTurn(owner: QueuedMessage): Boolean =
-        isHandedOff(owner) || (assistantTurn === owner && turn?.cancelled == false && owner.reply?.isActive == true &&
+        isHandedOff(owner) || (assistantTurn === owner && turn?.cancelled == false &&
             activeJobs.none { (job, slot) -> slot.owner === owner && job.isCancelled })
 
     @Synchronized
@@ -349,6 +349,7 @@ class ConversationSession(
         val turnId: Uuid?,
         var owner: QueuedMessage?,
         var activity: SessionActivity,
+        // 助手自己的回合和在助手里批准的任务，助手离开时清掉
         var hideFromFloatingOverlay: Boolean,
         val startedAt: Long = System.currentTimeMillis(),
     )
@@ -359,8 +360,7 @@ class ConversationSession(
     private val _backgroundTrackableJob = MutableStateFlow<Job?>(null)
     val backgroundTrackableJob: StateFlow<Job?> = _backgroundTrackableJob.asStateFlow()
 
-    // Visibility belongs to the exact job, including when a retained slot is restored. Voice
-    // approvals of ordinary replies stay hidden without taking over their cancellation.
+    // 能不能在悬浮窗显示跟着具体的任务走，恢复保留下来的任务时也一样
     private fun publishJob(job: Job?) {
         _generationJob.value = job
         _backgroundTrackableJob.value = job?.takeUnless { activeJobs.getValue(it).hideFromFloatingOverlay }
@@ -419,7 +419,6 @@ class ConversationSession(
         job: Job?,
         cancelPrevious: Boolean = true,
         activity: SessionActivity = SessionActivity.Generating,
-        turnId: Uuid? = null,
         message: QueuedMessage? = null,
         hideFromFloatingOverlay: Boolean = false,
     ) {
@@ -431,7 +430,7 @@ class ConversationSession(
                 handedOffVoiceApprovalActive = false
             }
             val slot = JobSlot(
-                message?.id ?: turnId, owner, activity,
+                message?.id, owner, activity,
                 hideFromFloatingOverlay = owner != null || hideFromFloatingOverlay,
             )
             activeJobs[job] = slot
@@ -466,17 +465,14 @@ class ConversationSession(
                     publishJob(retained?.key)
                     if (owner != null && assistantTurn === owner) {
                         val reply = checkNotNull(owner.reply)
+                        // 等结果的一方可能早就失败了，这一轮有没有结束只看回复里还有没有待审批的工具
+                        val waiting = turn?.currentReply(state.value)?.getTools().orEmpty().any { it.isPending }
                         when {
                             cause is CancellationException -> cancelAssistantTurn()
                             cause != null -> reply.completeExceptionally(cause)
-                            reply.isActive -> {
-                                val current = turn?.currentReply(state.value)
-                                if (current == null || current.getTools().none { it.isPending }) reply.cancel()
-                            }
+                            !waiting -> reply.cancel()
                         }
-                        if (reply.isCompleted && assistantTurn === owner && retained?.value?.owner !== owner) {
-                            turn = null
-                        }
+                        if (!waiting && assistantTurn === owner && retained?.value?.owner !== owner) turn = null
                     }
                     if (retained == null) notifyGenerationFinished(cause)
                 }
@@ -497,62 +493,62 @@ class ConversationSession(
         parts: List<UIMessagePart>,
         assistantOwned: Boolean = true,
         queueHint: QueueHint = QueueHint.NONE,
-        onRemoved: (QueuedMessage) -> Unit,
     ): VoiceTurnHandle {
         val reply = CompletableDeferred<String?>()
         val id = requireNotNull(
             inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned, queueHint = queueHint)
         )
-        var handedOff = false
-        return VoiceTurnHandle(id, reply, handoffToApp = {
-            synchronized(this) {
-                if (assistantOwned && !handedOff) {
-                    handedOff = true
-                    releaseAssistantOwnership(id)
-                    reply.complete(null)
-                }
-            }
-        }) {
-            // Dispatch moves an item from the inbox into the job slot under this same lock.
-            val removed = synchronized(this) {
-                if (handedOff) return@synchronized null
-                when (id) {
-                    activeSlot?.turnId -> {
-                        val job = getJob()
-                        if (assistantTurn?.id == id) cancelAssistantTurn()
-                        job?.cancel()
-                        null
-                    }
-                    assistantTurn?.id -> {
-                        cancelAssistantTurn()
-                        notifyGenerationFinished(CancellationException())
-                        null
-                    }
-                    else -> inbox.remove(id) as? QueuedMessage
-                }
-            }
-            if (removed != null) onRemoved(removed)
-        }
+        return VoiceTurnHandle(id, reply)
     }
 
-    // Under the dispatch lock, release every publisher/approval slot for this turn only.
-    // Do not call cancelAssistantTurn: pending tools must remain actionable in ChatPage.
-    private fun releaseAssistantOwnership(id: Uuid) {
-        inbox.handoffVoiceTurn(id)
-        submittingMessage?.takeIf { it.id == id }?.let { submittingMessage = it.forFullChat() }
-        if (assistantTurn?.id == id) {
+    /**
+     * 助手窗口结束或按下停止：撤回它排队的输入，取消正在跑或等审批的自有回合并撤销待审批的工具，
+     * 普通任务不受影响；返回助手有没有东西可取消。派发在同一把锁里把输入从队列移进任务槽，不会漏掉
+     */
+    internal fun cancelFromAssistant(onWithdrawn: (QueuedMessage) -> Unit): Boolean {
+        val (withdrawn, owner) = synchronized(this) {
+            val withdrawn = inbox.removeAssistantMessages()
+            val owner = assistantTurn
+            if (owner != null) {
+                val job = getJob()?.takeIf { activeSlot?.owner === owner }
+                cancelAssistantTurn()
+                if (job != null) job.cancel() else notifyGenerationFinished(CancellationException())
+            }
+            withdrawn to owner
+        }
+        withdrawn.forEach(onWithdrawn)
+        return owner != null || withdrawn.isNotEmpty()
+    }
+
+    /**
+     * 助手窗口离开：自己的回合不取消，移交给对话，待审批的工具也留着；
+     * 正在跑的任务重新可以在悬浮窗显示
+     */
+    @Synchronized
+    internal fun releaseAssistantOwnership() {
+        inbox.handoffVoiceTurns()
+        val owner = turn?.takeUnless { it.cancelled }?.owner
+        if (owner != null) {
+            submittingMessage?.takeIf { it.id == owner.id }?.let { submittingMessage = it.forFullChat() }
             handedOffVoiceApprovalActive = true
             turn = null
         }
-        activeJobs.values.forEach { slot ->
-            if (slot.owner?.id == id) {
-                handedOffVoiceApprovalActive = true
+        activeJobs.forEach { (job, slot) ->
+            // 没有自己的回合时，处理的是在助手里批准的普通任务
+            // 已经取消、还在收尾的任务维持原样，否则悬浮窗会显示一个刚停掉的任务
+            if (job.isActive && slot.owner === owner) {
                 slot.owner = null
                 slot.hideFromFloatingOverlay = false
             }
         }
         publishJob(getJob())
+        owner?.reply?.complete(null)
     }
+
+    /** 占着任务槽的普通任务在做什么；助手自己的回合和已经取消的任务不算 */
+    @get:Synchronized
+    internal val ordinaryTask: SessionActivity?
+        get() = activeSlot?.takeIf { it.owner == null && isGenerating }?.activity
 
     // Called under the job-slot lock. Revoke pending actions before a late approval can resume them.
     private fun cancelAssistantTurn() {
@@ -584,6 +580,8 @@ class ConversationSession(
     fun cancelJobs(): List<Job> = activeJobs.keys.toList().also { jobs ->
         _steerGateOpen.value = false
         cancelAssistantTurn()
+        // 移交出去的回合也停了，之后重新生成的回复不算语音回合
+        handedOffVoiceApprovalActive = false
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }
@@ -641,15 +639,11 @@ internal fun Conversation.voiceTurnReplies(turnId: Uuid): Sequence<UIMessage> = 
     .takeWhile { !it.isVoiceTurnInput }
     .filter { it.role == MessageRole.ASSISTANT && !it.isNoticeOnly }
 
-/** Success carries only this item's text; withdrawal returns null and generation failures throw. */
-internal class VoiceTurnHandle(
-    val turnId: Uuid,
-    val completion: Deferred<String?>,
-    val handoffToApp: () -> Unit = {},
-    private val cancelTurn: () -> Unit,
-) {
-    fun cancel() = cancelTurn()
-}
+/**
+ * 只用来等结果：成功时是这一条的回复文本，撤回或移交给对话时是 null，取消或生成失败时抛出。
+ * 前一个任务失败或等审批时也会抛出，这一条仍在排队，之后可能照常运行
+ */
+internal class VoiceTurnHandle(val turnId: Uuid, val completion: Deferred<String?>)
 
 enum class SessionActivity {
     /** 生成回复：发送、重新生成、审批后继续 */

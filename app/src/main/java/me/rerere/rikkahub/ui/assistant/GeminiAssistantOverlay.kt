@@ -111,6 +111,7 @@ internal fun GeminiAssistantOverlay(
     wakePulseId: Int,
     onRetry: () -> Unit,
     onClose: () -> Unit,
+    onLeave: () -> Unit,
     onLaunchFullChat: (IntRect) -> Boolean,
     onFinishOpenChat: () -> Unit,
     onNewChat: () -> Unit,
@@ -125,6 +126,12 @@ internal fun GeminiAssistantOverlay(
     val tts = rememberCustomTtsState()
     val speaking by tts.isSpeaking.collectAsStateWithLifecycle()
     val ttsError by tts.error.collectAsStateWithLifecycle()
+    val view = LocalView.current
+    val keepScreenOn = state.keepScreenOn(readingAloud = speaking)
+    DisposableEffect(view, keepScreenOn) {
+        view.keepScreenOn = keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
     val activity = OverlayActivity(
         generating = state.generating, listening = state.listening || state.voiceBusy, audioLevel = state.audioLevel,
         error = state.error != null || ttsError != null, pendingTools = state.pendingTools.isNotEmpty(),
@@ -154,7 +161,6 @@ internal fun GeminiAssistantOverlay(
         val direction = LocalLayoutDirection.current
         val bars = WindowInsets.systemBars.union(WindowInsets.displayCutout)
         val ime = WindowInsets.ime.getBottom(density)
-        val view = LocalView.current
         // Recompute the input region after the final IME placement, even if the editor stays idle.
         LaunchedEffect(view, ime) {
             withFrameNanos { view.rootView.requestApplyInsets() }
@@ -405,7 +411,7 @@ internal fun GeminiAssistantOverlay(
                 if (driver == null) {
                     if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
                 } else {
-                    if (state.microphoneRequired) MicrophonePermission(onClose)
+                    if (state.microphoneRequired) MicrophonePermission(onLeave)
                     Conversation(state, driver, triggerOpenChat)
                 }
             }
@@ -624,7 +630,7 @@ internal fun WakeScreenZoomEffect(
 }
 
 @Composable
-private fun MicrophonePermission(onClose: () -> Unit) {
+private fun MicrophonePermission(onLeave: () -> Unit) {
     val context = LocalContext.current
     Text(stringResource(R.string.assistant_wake_microphone_hint), style = MaterialTheme.typography.bodyMedium)
     FilledTonalButton(onClick = {
@@ -632,7 +638,7 @@ private fun MicrophonePermission(onClose: () -> Unit) {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
             context.startActivity(intent)
-            onClose()
+            onLeave()
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(context, R.string.assistant_wake_microphone_hint, Toast.LENGTH_LONG).show()
         } catch (_: SecurityException) {
