@@ -27,6 +27,8 @@ import me.rerere.workspace.SafeDelete
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+internal data class StagedChatFile(val file: File, val displayName: String, val mimeType: String?)
+
 class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
@@ -35,24 +37,42 @@ class FilesManager(
     companion object {
         private const val TAG = "FilesManager"
 
-        // Until registration returns a URI, only the promoter can roll back this destination.
-        internal inline fun <T> promoteStagedFile(
-            staged: File,
-            dest: File,
+        // Registration launches independent IO jobs. Only start them once every move succeeds.
+        internal fun promoteStagedFiles(
+            dir: File,
+            items: List<StagedChatFile>,
+            fileName: (String, String?) -> String,
             copy: (File, File) -> Unit = { from, to -> from.copyTo(to, overwrite = true) },
-            register: () -> T,
-        ): T {
-            check(!dest.exists())
+            register: (File, String, String) -> Unit,
+        ): List<File> {
+            val promoted = mutableListOf<Triple<File, String, String>>()
+            val remainingStaged = items.map { it.file }.toMutableList()
             try {
-                if (!staged.renameTo(dest)) {
-                    copy(staged, dest)
-                    staged.delete()
+                dir.mkdirs()
+                for (item in items) {
+                    val dest = dir.resolve(fileName(item.displayName, item.mimeType))
+                    require(dest.parentFile == dir)
+                    check(!dest.exists())
+                    try {
+                        if (!item.file.renameTo(dest)) {
+                            copy(item.file, dest)
+                            item.file.delete()
+                        }
+                        val mime = item.mimeType ?: FileUtils.guessMimeType(dest, item.displayName)
+                        promoted += Triple(dest, item.displayName, mime)
+                    } catch (t: Throwable) {
+                        // This destination isn't in promoted yet (e.g. a partial fallback write).
+                        dest.delete()
+                        throw t
+                    }
                 }
-                return register()
             } catch (t: Throwable) {
-                dest.delete()
+                promoted.forEach { it.first.delete() }
+                remainingStaged.forEach { it.delete() }
                 throw t
             }
+            promoted.forEach { (dest, name, mime) -> register(dest, name, mime) }
+            return promoted.map { it.first }
         }
 
         /**
@@ -135,15 +155,11 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
-    internal fun promoteStagedChatFile(staged: File, displayName: String, mimeType: String?): Uri {
+    internal fun promoteStagedChatFiles(items: List<StagedChatFile>): List<Uri> {
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
-        dir.mkdirs()
-        val dest = dir.resolve(buildUuidFileName(displayName, mimeType))
-        require(dest.parentFile == dir)
-        return promoteStagedFile(staged, dest) {
-            trackManagedFile(FileFolders.UPLOAD, dest, displayName, mimeType ?: guessMimeType(dest, displayName))
-            dest.toUri()
-        }
+        return promoteStagedFiles(dir, items, ::buildUuidFileName) { dest, displayName, mime ->
+            trackManagedFile(FileFolders.UPLOAD, dest, displayName, mime)
+        }.map { it.toUri() }
     }
 
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
@@ -577,6 +593,8 @@ class FilesManager(
                         updatedAt = now,
                     )
                 )
+                // A cancelled delivery may have deleted this UUID and its row during insert.
+                if (!file.exists()) repository.deleteByPath(relativePath)
             }.onFailure {
                 Log.e(TAG, "trackManagedFile: Failed to track file ${file.absolutePath}", it)
                 Logging.log(

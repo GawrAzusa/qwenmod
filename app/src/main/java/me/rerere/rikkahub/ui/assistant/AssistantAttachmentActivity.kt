@@ -30,6 +30,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.StagedChatFile
 import me.rerere.rikkahub.service.FloatingWakeVoiceInteractionService
 import me.rerere.rikkahub.ui.assistant.AssistantAttachmentBridge.Mode
 import me.rerere.rikkahub.utils.isAllowedFileType
@@ -117,15 +118,15 @@ class AssistantAttachmentActivity : ComponentActivity() {
         val app = applicationContext
         val manager = files
         val selection = mode
-        transfer.start(requestId, app::getString, manager::discardAssistantFiles) {
+        transfer.start(requestId, app::getString, manager::discardAssistantFiles) { staging ->
             val sources = uris.map { uri ->
                 val name = manager.getFileNameFromUri(uri) ?: uri.lastPathSegment.orEmpty()
                 val mime = manager.getFileMimeType(uri) ?: "application/octet-stream"
                 AttachmentSource(name, mime) { checkNotNull(app.contentResolver.openInputStream(uri)) }
             }
             importAssistantFiles(
-                app.cacheDir, selection, sources,
-                promote = { file, name, mime -> manager.promoteStagedChatFile(file, name, mime).toString() },
+                app.cacheDir, selection, sources, staging,
+                promoteBatch = { items -> manager.promoteStagedChatFiles(items).map { it.toString() } },
                 delete = { urls -> manager.deleteChatFiles(urls.map { it.toUri() }) },
             )
         }
@@ -172,27 +173,77 @@ internal data class AttachmentResult(val parts: List<UIMessagePart> = emptyList(
 
 internal class AttachmentSource(val name: String, val mime: String, val open: () -> InputStream)
 
-/** Stage one provider stream at a time; the batch owns promoted files until it returns. */
+/** Only completed cache files are shared with cancel(). Never hold the lock across provider IO. */
+internal class StagingSession {
+    private val lock = Any()
+    private val staged = mutableListOf<StagedChatFile>()
+    private var aborted = false
+    private var promoting = false
+
+    fun abort() = synchronized(lock) {
+        aborted = true
+        staged.forEach { it.file.delete() }
+        staged.clear()
+    }
+
+    fun stage(item: StagedChatFile) = synchronized(lock) {
+        if (aborted) {
+            item.file.delete()
+            throw CancellationException("Attachment import cancelled")
+        }
+        check(!promoting)
+        staged += item
+    }
+
+    fun promote(
+        promoteBatch: (List<StagedChatFile>) -> List<String>,
+        delete: (List<String>) -> Unit,
+    ): List<String> {
+        val snapshot = synchronized(lock) {
+            if (aborted) throw CancellationException("Attachment import cancelled")
+            promoting = true
+            staged.toList().also { staged.clear() }
+        }
+        // The promoter owns the snapshot, including rollback of an incomplete batch.
+        val cancelled: Boolean
+        val urls = try {
+            promoteBatch(snapshot)
+        } finally {
+            cancelled = synchronized(lock) {
+                promoting = false
+                aborted
+            }
+        }
+        if (cancelled) {
+            delete(urls)
+            throw CancellationException("Attachment import cancelled")
+        }
+        return urls
+    }
+}
+
 internal suspend fun importAssistantFiles(
     cacheDir: File,
     mode: Mode,
     sources: List<AttachmentSource>,
-    promote: (File, String, String) -> String,
+    staging: StagingSession = StagingSession(),
+    promoteBatch: (List<StagedChatFile>) -> List<String>,
     delete: (List<String>) -> Unit,
 ): AttachmentResult {
     if (mode == Mode.DOCUMENT && sources.any { !isAllowedFileType(it.name, it.mime) }) {
         return AttachmentResult(error = R.string.assistant_overlay_attachment_unsupported)
     }
     val context = currentCoroutineContext()
-    val created = mutableListOf<String>()
+    var created = emptyList<String>()
     try {
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        val parts = sources.map { source ->
+        for (source in sources) {
             context.ensureActive()
-            val staged = File.createTempFile("assistant_import_", null, cacheDir)
-            val url = try {
+            val temp = File.createTempFile("assistant_import_", null, cacheDir)
+            var completed = false
+            try {
                 source.open().use { input ->
-                    staged.outputStream().use { output ->
+                    temp.outputStream().use { output ->
                         while (true) {
                             context.ensureActive()
                             val count = input.read(buffer)
@@ -202,16 +253,23 @@ internal suspend fun importAssistantFiles(
                     }
                 }
                 context.ensureActive()
-                promote(staged, source.name, source.mime).also { created += it }
+                staging.stage(StagedChatFile(temp, source.name, source.mime))
+                completed = true
             } finally {
-                staged.delete()
+                if (!completed) temp.delete()
             }
+        }
+        context.ensureActive()
+        created = staging.promote(promoteBatch, delete)
+        context.ensureActive()
+        val parts = sources.mapIndexed { index, source ->
+            val url = created[index]
             if (mode == Mode.DOCUMENT) UIMessagePart.Document(url, source.name, source.mime)
             else UIMessagePart.Image(url)
         }
-        context.ensureActive()
         return AttachmentResult(parts)
     } catch (t: Throwable) {
+        staging.abort()
         if (created.isNotEmpty()) delete(created)
         throw t
     }
@@ -222,12 +280,14 @@ internal class AssistantAttachmentTransfer(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val resume: (String) -> Unit = { FloatingWakeVoiceInteractionService.resumeAttachments(it) },
 ) : ViewModel() {
+    private val staging = StagingSession()
     var cameraFile: File? = null
     var cameraUri: Uri? = null
     var copy: Job? = null
         private set
 
     fun cancel(requestId: String) {
+        staging.abort()
         copy?.cancel()
         // A blocked provider may not return promptly. Release the live or detached draft now.
         AssistantAttachmentBridge.complete(requestId, emptyList(), null, resume)
@@ -237,13 +297,13 @@ internal class AssistantAttachmentTransfer(
         requestId: String,
         strings: (Int) -> String,
         discard: (List<UIMessagePart>) -> Unit,
-        load: suspend () -> AttachmentResult,
+        load: suspend (StagingSession) -> AttachmentResult,
     ) {
         copy = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var result = AttachmentResult()
             try {
                 // Capture ownership inside IO: prompt cancellation can drop a withContext return value.
-                withContext(io) { result = load() }
+                withContext(io) { result = load(staging) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -267,6 +327,7 @@ internal class AssistantAttachmentTransfer(
     }
 
     override fun onCleared() {
+        staging.abort()
         cameraFile?.delete()
     }
 }
