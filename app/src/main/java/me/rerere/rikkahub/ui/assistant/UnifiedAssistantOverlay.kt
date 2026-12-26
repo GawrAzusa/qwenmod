@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,16 +38,15 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.DropShadowPainter
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -62,9 +62,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -118,6 +121,19 @@ internal val AssistantHandleSpacerHeight = 14.dp
 internal val AssistantHeaderHeight = 36.dp
 internal val AssistantDragChromeHeight = AssistantHandleSpacerHeight + AssistantHeaderHeight
 
+// Publish the settled layout, never the transient graphics-layer transform or the shoulders.
+internal fun Density.assistantCardTouchableRects(card: IntRect): List<IntRect> {
+    val spacer = AssistantHandleSpacerHeight.roundToPx().coerceAtMost(card.height)
+    val width = AssistantHandleSize.width.roundToPx().coerceAtMost(card.width)
+    val height = AssistantHandleSize.height.roundToPx().coerceAtMost(spacer)
+    val left = card.left + (card.width - width) / 2
+    val top = card.top + (spacer - height) / 2
+    return listOf(
+        card.copy(top = card.top + spacer),
+        IntRect(left, top, left + width, top + height),
+    ).filterNot { it.isEmpty }
+}
+
 /** The root includes the external handle, not the backdrop or the rest of the window. */
 @Composable
 internal fun UnifiedAssistantOverlayCard(
@@ -142,7 +158,6 @@ internal fun UnifiedAssistantOverlayCard(
     focusRequester: FocusRequester,
     micLabel: String,
     stopLabel: String,
-    onBoundsChanged: (card: Rect, handle: Rect) -> Unit,
     modifier: Modifier = Modifier,
     body: @Composable ColumnScope.() -> Unit,
 ) {
@@ -171,24 +186,11 @@ internal fun UnifiedAssistantOverlayCard(
         replyScrollValue, activity, inputFocused, plusMenuOpen, draft, state.hasAttachments, readingSlimDismissed,
     )
     val twoRows = shouldUseTwoRowComposer(compact, activity.listening, draft)
-    var cardBounds by remember { mutableStateOf(Rect.Zero) }
-    var handleBounds by remember { mutableStateOf(Rect.Zero) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.height(AssistantHandleSpacerHeight), contentAlignment = Alignment.Center) {
-            Box(
-                Modifier.size(AssistantHandleSize)
-                    .onGloballyPositioned {
-                        handleBounds = it.boundsInWindow()
-                        onBoundsChanged(cardBounds, handleBounds)
-                    }
-                    .background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape)
-            )
+            Box(Modifier.size(AssistantHandleSize).background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape))
         }
         Surface(
-            modifier = Modifier.onGloballyPositioned {
-                cardBounds = it.boundsInWindow()
-                onBoundsChanged(cardBounds, handleBounds)
-            },
             shape = RoundedCornerShape(radius), color = colors.surfaceContainer, contentColor = colors.onSurface,
             shadowElevation = 6.dp,
         ) {
@@ -660,6 +662,26 @@ private fun OverlayPlusTileTray(actions: List<OverlayActionItem>, columns: Int, 
                 repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
+    }
+}
+
+@Composable
+internal fun OrbDismissTarget(center: Offset, captured: Boolean) {
+    val scale = remember { Animatable(0f) }
+    LaunchedEffect(captured) {
+        scale.animateTo(if (captured) 68f / 56f else 1f, spring(dampingRatio = 0.74f, stiffness = 520f))
+    }
+    val colors = MaterialTheme.colorScheme
+    val background by animateColorAsState(if (captured) colors.errorContainer else colors.surfaceContainerHighest)
+    val tint by animateColorAsState(if (captured) colors.error else colors.onSurface)
+    Box(
+        Modifier.absoluteOffset { (center - Offset(28.dp.toPx(), 28.dp.toPx())).round() }
+            .size(56.dp)
+            .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
+            .background(background, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(HugeIcons.Cancel01, null, Modifier.size(28.dp), tint = tint)
     }
 }
 

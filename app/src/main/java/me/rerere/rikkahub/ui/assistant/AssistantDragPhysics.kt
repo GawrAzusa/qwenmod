@@ -50,6 +50,11 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
         }
     }
 
+    fun orbDismissTargetCenter(density: Float): Offset = Offset(
+        bars.left + width / 2f,
+        (bars.top + height - 36f * density).coerceAtLeast(bars.top + 36f * density),
+    )
+
     fun surfaceWidth(mode: AssistantMode, density: Float): Int {
         val safeWidthDp = width / density
         val dp = when (mode) {
@@ -106,6 +111,17 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
 
     fun release(position: IntOffset, size: IntSize, minimized: Boolean): IntOffset =
         resolveAnchor(captureAnchor(position, size, minimized), size, minimized)
+}
+
+internal fun isWithinOrbDismissZone(orbCenter: Offset, targetCenter: Offset, captureRadiusPx: Float): Boolean =
+    (orbCenter - targetCenter).getDistance() <= captureRadiusPx
+
+internal fun lerpIntRect(start: IntRect, end: IntRect, fraction: Float): IntRect {
+    fun interpolate(a: Int, b: Int) = (a + (b - a) * fraction).roundToInt()
+    return IntRect(
+        interpolate(start.left, end.left), interpolate(start.top, end.top),
+        interpolate(start.right, end.right), interpolate(start.bottom, end.bottom),
+    )
 }
 
 internal fun touchableBounds(rect: Rect, hidden: Boolean): IntRect {

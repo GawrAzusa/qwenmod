@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Region
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
@@ -21,6 +22,7 @@ import android.view.Window
 import android.view.WindowManager.LayoutParams
 import android.widget.FrameLayout
 import androidx.annotation.RequiresApi
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +64,33 @@ import kotlin.uuid.Uuid
 
 private const val RESUME_STASH = "resume_attachment_stash"
 private const val STASH_REQUEST = "attachment_request"
+
+internal fun shouldDismissWakeOnSystemClose(minimized: Boolean, pickingAttachment: Boolean): Boolean =
+    !minimized && !pickingAttachment
+
+internal fun isLightLuminanceSample(argbPixels: IntArray): Boolean {
+    if (argbPixels.isEmpty()) return false
+    val luminance = argbPixels.sumOf { pixel ->
+        0.2126 * (pixel shr 16 and 255) + 0.7152 * (pixel shr 8 and 255) + 0.0722 * (pixel and 255)
+    }
+    return luminance / argbPixels.size / 255.0 > 0.55
+}
+
+private fun Bitmap.lightBarSamples(): Pair<Boolean, Boolean>? = runCatching {
+    if (isRecycled) return null
+    // Scaling can return the original. Only the private software copy belongs to us.
+    val sample = Bitmap.createScaledBitmap(this, 8, 8, true).copy(Bitmap.Config.ARGB_8888, false)
+    try {
+        val strip = IntArray(8)
+        fun lightAt(y: Int): Boolean {
+            sample.getPixels(strip, 0, 8, 0, y, 8, 1)
+            return isLightLuminanceSample(strip)
+        }
+        lightAt(0) to lightAt(7)
+    } finally {
+        sample.recycle()
+    }
+}.getOrNull()
 
 class FloatingWakeVoiceInteractionService : VoiceInteractionService() {
     companion object {
@@ -174,7 +203,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var fromKeyguard = false
     private var screen = MutableStateFlow(AssistantScreenSnapshot())
     private var touchable = emptyList<IntRect>()
-    private var hidden = false
+    private var hidden by mutableStateOf(false)
+    private var sessionMinimized = false
+    private var wakePulseId by mutableStateOf(0)
 
     private var acceptingContext = true
 
@@ -189,28 +220,65 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         lifecycle.currentState = Lifecycle.State.CREATED
     }
 
+    private fun applyBarAppearance(host: Window) {
+        val fallback = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
+            Configuration.UI_MODE_NIGHT_YES
+        val (lightTop, lightBottom) = screen.value.screenshot?.lightBarSamples() ?: (fallback to fallback)
+        WindowCompat.getInsetsController(host, host.decorView).apply {
+            isAppearanceLightStatusBars = lightTop
+            isAppearanceLightNavigationBars = lightBottom
+        }
+    }
+
     // Reassert after show/attachment: only Compose should move the card for the IME.
+    @Suppress("DEPRECATION")
     private fun enforceHostWindowFlags(): Window {
         val host = requireNotNull(window.window)
+        val decor = host.decorView
+        val previousFlags = host.attributes.flags
+        val previousMode = host.attributes.softInputMode
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        host.clearFlags(
-            LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM
-        )
-        host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        if (sessionMinimized) {
+            host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_NOT_FOCUSABLE)
+        } else {
+            host.clearFlags(LayoutParams.FLAG_NOT_FOCUSABLE)
+            host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        }
+        host.addFlags(LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        host.clearFlags(LayoutParams.FLAG_TRANSLUCENT_STATUS or LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
+        host.statusBarColor = Color.TRANSPARENT
+        host.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) host.navigationBarDividerColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            host.isStatusBarContrastEnforced = false
+            host.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.setDecorFitsSystemWindows(host, false)
+        applyBarAppearance(host)
         val mode = LayoutParams.SOFT_INPUT_STATE_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         host.setSoftInputMode(mode)
         if (host.attributes.softInputMode != mode) {
             host.attributes = host.attributes.apply { softInputMode = mode }
         }
-        // The attached decor can retain a separate copy of the session's initial pan mode.
-        val decor = host.decorView
+        // The attached decor can retain a separate copy of the initial flags and pan mode.
         val attached = decor.layoutParams as? LayoutParams
-        if (decor.isAttachedToWindow && attached != null && attached.softInputMode != mode) {
-            attached.softInputMode = mode
-            host.windowManager.updateViewLayout(decor, attached)
+        val flags = host.attributes.flags
+        if (decor.isAttachedToWindow && (previousFlags != flags || previousMode != mode ||
+                attached?.flags != flags || attached.softInputMode != mode)) {
+            host.windowManager.updateViewLayout(decor, host.attributes)
         }
-        WindowCompat.setDecorFitsSystemWindows(host, false)
         return host
+    }
+
+    override fun onCloseSystemDialogs() {
+        if (!shouldDismissWakeOnSystemClose(sessionMinimized, AssistantAttachmentBridge.isPicking.value)) return
+        super.onCloseSystemDialogs()
+    }
+
+    override fun onBackPressed() {
+        if (sessionMinimized) return
+        super.onBackPressed()
     }
 
     override fun onCreateContentView(): View {
@@ -229,12 +297,15 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             val wake = scope ?: return@setContent
             RikkahubTheme {
                 key(wake) {
+                    val currentScreen by screen.collectAsState()
                     GeminiAssistantOverlay(
                         state = ui,
                         driver = driver,
                         draft = draft,
                         onDraftChange = { draft = it },
-                        nativeInvocation = FloatingWakeVoiceInteractionService.nativeInvocationEnabled,
+                        wakePulseId = wakePulseId,
+                        wakeScreenshot = currentScreen.screenshot,
+                        captureHidden = hidden,
                         onRetry = startup::retry,
                         onPickAttachment = ::pickAttachment,
                         onNewChat = { startup.begin(newChat = true) },
@@ -246,6 +317,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                             conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
                         },
                         onMinimizedChanged = { minimized ->
+                            if (sessionMinimized != minimized) {
+                                sessionMinimized = minimized
+                                enforceHostWindowFlags()
+                            }
                             sessionToken?.let { token ->
                                 KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
                                     ?.onVoiceSessionMinimizedChanged(token, minimized)
@@ -331,7 +406,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
             return
         }
-        if (request == null) AssistantAttachmentBridge.discard()
+        if (stash == null) {
+            sessionMinimized = false
+            AssistantAttachmentBridge.discard()
+        }
+        // Each new scope gets a fresh composition; never replay an old pulse on restore.
+        wakePulseId = if (request == null && !newChat && !fromKeyguard) wakePulseId + 1 else 0
         val koin = KoinJavaComponent.getKoin()
         val coordinator = koin.get<AssistantOverlayCoordinator>()
         val acting = koin.get<PhoneUseManager>().acting
@@ -424,7 +504,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (acceptingContext) screen.value = screen.value.copy(screenshot = screenshot)
+        if (!acceptingContext) return
+        screen.value = screen.value.copy(screenshot = screenshot)
+        window.window?.let(::applyBarAppearance)
     }
 
     @RequiresApi(29)
@@ -441,6 +523,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
+        sessionMinimized = false
         acceptingContext = false
         scope?.cancel()
         scope = null
