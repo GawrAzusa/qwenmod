@@ -25,21 +25,21 @@ class TtsSynthesizer(
             ttsManager.generateSpeech(setting, TTSRequest(text = chunk.text))
         )
     }
+}
 
-    private suspend fun collectToResponse(flow: Flow<AudioChunk>): TTSResponse {
-        var format: AudioFormat? = null
-        var sampleRate: Int? = null
-        val output = ByteArrayOutputStream()
-        flow.collect { chunk ->
-            if (format == null) format = chunk.format
-            if (sampleRate == null) sampleRate = chunk.sampleRate
-            output.write(chunk.data)
-        }
-        return TTSResponse(
-            audioData = output.toByteArray(),
-            format = format ?: AudioFormat.MP3,
-            sampleRate = sampleRate
-        )
+internal suspend fun collectToResponse(flow: Flow<AudioChunk>): TTSResponse {
+    var format: AudioFormat? = null
+    var sampleRate: Int? = null
+    val output = ByteArrayOutputStream()
+    flow.collect { chunk ->
+        if (format == null) format = chunk.format
+        if (sampleRate == null) sampleRate = chunk.sampleRate
+        output.write(chunk.data)
     }
+    return TTSResponse(
+        audioData = output.toByteArray(),
+        format = format ?: AudioFormat.MP3,
+        sampleRate = sampleRate
+    )
 }
 

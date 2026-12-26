@@ -1,11 +1,18 @@
 package me.rerere.tts.provider.providers
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.tts.controller.collectToResponse
+import me.rerere.tts.controller.retryingSynthesis
 import me.rerere.tts.model.AudioFormat
 import me.rerere.tts.provider.TTSProviderException
 import me.rerere.tts.provider.TTSProviderSetting
@@ -28,6 +35,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
+import java.net.ProtocolException
 import java.util.Base64
 
 class OpenAITTSProviderTest {
@@ -149,6 +158,113 @@ class OpenAITTSProviderTest {
         }
     }
 
+    private fun realtimeFailure(canSend: Boolean = true, event: WebSocketListener.(WebSocket) -> Unit): Throwable {
+        val provider = OpenAITTSProvider(OkHttpClient(), WebSocket.Factory { request, listener ->
+            object : FakeWebSocket(request) {
+                init { listener.event(this) }
+                override fun send(text: String) = canSend
+            }
+        })
+        val setting = TTSProviderSetting.OpenAI(apiKey = "test-key", model = "gpt-realtime-2.1-mini")
+        return checkNotNull(runCatching { runBlocking { provider.generateSpeech(setting, "测试").toList() } }.exceptionOrNull())
+    }
+
+    private fun WebSocketListener.audio(webSocket: WebSocket, pcm: ByteArray) = onMessage(
+        webSocket, """{"type":"response.output_audio.delta","delta":"${Base64.getEncoder().encodeToString(pcm)}"}""",
+    )
+
+    private fun upgradeResponse(webSocket: WebSocket, code: Int) = Response.Builder()
+        .request(webSocket.request()).protocol(Protocol.HTTP_1_1).code(code).message("rejected").build()
+
+    @Test
+    fun `dropped realtime connection fails like any other network error`() {
+        assertTrue(realtimeFailure { onFailure(it, IOException("connection reset"), null) } is IOException)
+        assertTrue(realtimeFailure(canSend = false) { onMessage(it, """{"type":"session.created"}""") } is IOException)
+        for (code in listOf(1001, 1005, 1011, 1013)) {
+            assertTrue("$code", realtimeFailure { onClosing(it, code, "") } is IOException)
+        }
+        val overloaded = realtimeFailure { onFailure(it, ProtocolException("Expected 101"), upgradeResponse(it, 503)) }
+        assertTrue((overloaded as TTSProviderException).isRetryable)
+    }
+
+    @Test
+    fun `retry after a mid-stream drop starts over without repeating the received audio`() = runTest {
+        val full = byteArrayOf(1, 2, 3, 4)
+        var attempts = 0
+        val provider = OpenAITTSProvider(OkHttpClient(), WebSocket.Factory { request, listener ->
+            val attempt = ++attempts
+            object : FakeWebSocket(request) {
+                init {
+                    if (attempt == 1) {
+                        listener.audio(this, full.copyOf(2))
+                        listener.onFailure(this, IOException("connection reset"), null)
+                    } else {
+                        listener.audio(this, full)
+                        listener.onMessage(this, """{"type":"response.done","response":{"status":"completed"}}""")
+                    }
+                }
+            }
+        })
+        val setting = TTSProviderSetting.OpenAI(apiKey = "test-key", model = "gpt-realtime-2.1-mini")
+        val response = retryingSynthesis(onRetry = { _, _, _ -> }) {
+            collectToResponse(provider.generateSpeech(setting, "测试"))
+        }
+        assertEquals(2, attempts)
+        assertArrayEquals(full, response.audioData)
+    }
+
+    @Test
+    fun `retry gives up at once on a rejected key and after three dropped connections`() = runTest {
+        for ((expected, event) in listOf<Pair<Int, WebSocketListener.(WebSocket) -> Unit>>(
+            1 to { onFailure(it, ProtocolException("Expected 101"), upgradeResponse(it, 401)) },
+            3 to { onFailure(it, IOException("connection reset"), null) },
+        )) {
+            var attempts = 0
+            val failure = runCatching {
+                retryingSynthesis(onRetry = { _, _, _ -> }) {
+                    attempts++
+                    throw realtimeFailure(event = event)
+                }
+            }.exceptionOrNull()
+            assertEquals("$failure", expected, attempts)
+        }
+    }
+
+    @Test
+    fun `cancelling a synthesis is not retried as a dropped connection`() = runTest {
+        var attempts = 0
+        val provider = OpenAITTSProvider(OkHttpClient(), WebSocket.Factory { request, listener ->
+            attempts++
+            object : FakeWebSocket(request) {
+                init { listener.audio(this, byteArrayOf(1, 2)) }
+                // 和 OkHttp 一样，取消连接后会再收到一次网络失败
+                override fun cancel() = listener.onFailure(this, IOException("Canceled"), null)
+            }
+        })
+        val setting = TTSProviderSetting.OpenAI(apiKey = "test-key", model = "gpt-realtime-2.1-mini")
+        var failure: Throwable? = null
+        val synthesis = launch {
+            failure = runCatching {
+                retryingSynthesis(onRetry = { _, _, _ -> }) { collectToResponse(provider.generateSpeech(setting, "测试")) }
+            }.exceptionOrNull()
+        }
+        runCurrent()
+        synthesis.cancelAndJoin()
+        assertEquals(1, attempts)
+        assertTrue("$failure", failure is CancellationException)
+    }
+
+    @Test
+    fun `rejected realtime connection stays permanent`() {
+        val unauthorized = realtimeFailure { onFailure(it, ProtocolException("Expected 101"), upgradeResponse(it, 401)) }
+        assertEquals(401, (unauthorized as TTSProviderException).statusCode)
+        assertFalse(unauthorized.isRetryable)
+        for (code in listOf(1008, 3000)) {
+            val rejected = realtimeFailure { onClosing(it, code, "invalid_api_key") }
+            assertFalse("$code", (rejected as TTSProviderException).isRetryable)
+        }
+    }
+
     @Test
     fun `legacySpeech routes non-realtime models to HTTP audio speech endpoint`() = runBlocking {
         var capturedRequest: Request? = null
@@ -186,7 +302,11 @@ class OpenAITTSProviderTest {
         override fun queueSize(): Long = 0L
         override fun send(text: String): Boolean = true
         override fun send(bytes: ByteString): Boolean = true
-        override fun close(code: Int, reason: String?): Boolean = true
+        // 和 OkHttp 一样拒绝不能主动发送的关闭码
+        override fun close(code: Int, reason: String?): Boolean {
+            require(code in 1000..4999 && code !in 1004..1006 && code !in 1015..2999) { "Code $code is reserved" }
+            return true
+        }
         override fun cancel() = Unit
     }
 }
