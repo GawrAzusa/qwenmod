@@ -496,9 +496,10 @@ class FilesManager(
         repository.deleteById(id) > 0
     }
 
+    /** 清空 [folder]。[protectedPaths] 没有默认值，调用方必须想清楚哪些文件还在用，设置引用的用 [pathsReferencedBy] 收集 */
     suspend fun deleteAll(
         folder: String = FileFolders.UPLOAD,
-        protectedPaths: Set<String> = emptySet(),
+        protectedPaths: Set<String>,
     ): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, folder)
         val entries = dir.listFiles()
@@ -542,10 +543,11 @@ class FilesManager(
         false
     }
 
+    /** 清理 [folder] 里早于 [cutoffMillis] 的文件，[protectedPaths] 的含义同 [deleteAll] */
     suspend fun deleteOlderThan(
         folder: String = FileFolders.UPLOAD,
         cutoffMillis: Long,
-        protectedPaths: Set<String> = emptySet(),
+        protectedPaths: Set<String>,
     ): Boolean = withContext(Dispatchers.IO) {
         var allDeleted = true
         repository.listByFolder(folder).first()
