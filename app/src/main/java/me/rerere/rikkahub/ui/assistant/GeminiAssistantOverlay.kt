@@ -75,6 +75,7 @@ import me.rerere.hugeicons.stroke.ImageAdd01
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.hugeicons.stroke.StopCircle
+import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
@@ -318,6 +319,13 @@ internal fun GeminiAssistantOverlay(
                 }
             }
         val playing = speaking || state.phase == AssistantPhase.SPEAKING
+        if (state.continuousVoiceEnabled && (state.listening || state.voiceBusy || state.generating || playing)) {
+            DisposableEffect(view) {
+                val previous = view.keepScreenOn
+                view.keepScreenOn = true
+                onDispose { view.keepScreenOn = previous }
+            }
+        }
         val reply = remember(state.reply) { state.reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
         fun pick(mode: Mode) {
             tts.stop()
@@ -334,6 +342,13 @@ internal fun GeminiAssistantOverlay(
             OverlayActionItem(stringResource(state.voiceReplyLabel), HugeIcons.VolumeHigh, selected = state.ttsEnabled) {
                 tts.stop()
                 driver.setTtsEnabled(!state.ttsEnabled)
+            },
+            OverlayActionItem(stringResource(state.continuousVoiceLabel), HugeIcons.Voice, selected = state.continuousVoiceEnabled) {
+                val enable = !state.continuousVoiceEnabled
+                driver.setContinuousVoiceEnabled(enable)
+                if (enable && state.voicePhase == AssistantVoicePhase.IDLE && !state.generating && !playing && draft.isBlank()) {
+                    driver.listen()
+                }
             },
             if (playing || reply.isNotBlank()) OverlayActionItem(
                 stringResource(if (playing) R.string.assistant_overlay_stop_read else R.string.assistant_overlay_read),

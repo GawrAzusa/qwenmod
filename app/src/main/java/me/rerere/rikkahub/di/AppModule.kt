@@ -86,8 +86,9 @@ val appModule = module {
                 toolApproval = { key, approved -> chat.handleToolApproval(id, key, approved, fromVoiceOverlay = true) },
                 shouldAutoListenOnWake = {
                     shouldAutoListenOnWake(
-                        autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),
                         hasSelectedAsrProvider = get<SettingsStore>().awaitLoaded().getSelectedASRProvider() != null,
+                        autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),
+                        continuousVoicePref = FloatingWakePrefs.isContinuousVoiceEnabled(get()),
                     )
                 },
                 discardUserAttachments = get<FilesManager>()::discardAssistantFiles,

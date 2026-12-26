@@ -63,7 +63,7 @@ class AssistantAttachmentTransferTest {
         val driver = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, _ ->
             error("detached driver called: $method")
         } as GeminiAssistantSessionDriver
-        val stash = AssistantAttachmentBridge.Stash(Uuid.random(), "draft", emptyList(), null, false, null) {}
+        val stash = AssistantAttachmentBridge.Stash(Uuid.random(), "draft", emptyList(), null, false, false, null) {}
         val request = bridge.begin(stash, driver)
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)

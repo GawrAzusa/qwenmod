@@ -45,6 +45,7 @@ data class GeminiAssistantUiState(
     val reply: List<UIMessagePart> = emptyList(),
     val voicePhase: AssistantVoicePhase = AssistantVoicePhase.IDLE,
     val ttsEnabled: Boolean = false,
+    val continuousVoiceEnabled: Boolean = false,
     val microphoneRequired: Boolean = false,
     val attachedScreen: AttachedScreenSnapshot? = null,
     val awaitingScreenDecision: Boolean = false,
@@ -68,6 +69,7 @@ data class GeminiAssistantUiState(
 
     fun canSend(draft: String) = !sending && !voiceBusy && (draft.isNotBlank() || hasAttachments)
     val voiceReplyLabel get() = if (ttsEnabled) R.string.assistant_overlay_voice_on else R.string.assistant_overlay_voice_off
+    val continuousVoiceLabel get() = if (continuousVoiceEnabled) R.string.assistant_overlay_continuous_voice_on else R.string.assistant_overlay_continuous_voice_off
     val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
     val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
     val generating get() = phase == AssistantPhase.THINKING || phase == AssistantPhase.STREAMING

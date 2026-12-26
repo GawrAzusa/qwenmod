@@ -55,11 +55,14 @@ class FloatingWakeControllerTest {
     }
 
     @Test
-    fun autoListenRequiresBothThePreferenceAndAnAsrProvider() {
+    fun eitherVoicePreferenceCanStartListeningButOnlyWithAnAsrProvider() {
         assertTrue(shouldAutoListenOnWake(true, true))
         assertFalse(shouldAutoListenOnWake(true, false))
         assertFalse(shouldAutoListenOnWake(false, true))
         assertFalse(shouldAutoListenOnWake(false, false))
+        assertTrue(shouldAutoListenOnWake(false, true, continuousVoicePref = true))
+        assertFalse(shouldAutoListenOnWake(false, false, continuousVoicePref = true))
+        assertFalse(shouldAutoListenOnWake(true, false, continuousVoicePref = true))
     }
 
     @Test

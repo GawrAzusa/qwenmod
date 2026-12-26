@@ -18,6 +18,8 @@ class GeminiAssistantUiStateTest {
         val state = GeminiAssistantUiState()
         assertEquals(R.string.assistant_overlay_voice_off, state.voiceReplyLabel)
         assertEquals(R.string.assistant_overlay_voice_on, state.copy(ttsEnabled = true).voiceReplyLabel)
+        assertEquals(R.string.assistant_overlay_continuous_voice_off, state.continuousVoiceLabel)
+        assertEquals(R.string.assistant_overlay_continuous_voice_on, state.copy(continuousVoiceEnabled = true).continuousVoiceLabel)
     }
 
     @Test

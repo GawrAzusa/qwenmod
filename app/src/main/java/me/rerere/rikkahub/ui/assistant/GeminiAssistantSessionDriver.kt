@@ -49,7 +49,9 @@ interface GeminiAssistantSessionDriver {
     fun onHide(handoffToFullChat: Boolean = false)
     fun listen()
     fun setTtsEnabled(enabled: Boolean)
+    fun setContinuousVoiceEnabled(enabled: Boolean)
     fun cancelListening()
+    fun cancelListeningForTyping()
     fun captureScreen(retake: Boolean)
     fun sendExistingScreen()
     fun sendTextOnly()
@@ -224,8 +226,10 @@ internal class WakeSessionDriver(
         )
     }
 
-    override val state = combine(voiceState, userAttachments, attachmentError) { turn, parts, error ->
-        turn.copy(userAttachments = parts, error = error ?: turn.error)
+    override val state = combine(
+        voiceState, voice.continuousVoiceEnabled, userAttachments, attachmentError,
+    ) { turn, continuous, parts, error ->
+        turn.copy(continuousVoiceEnabled = continuous, userAttachments = parts, error = error ?: turn.error)
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
@@ -262,6 +266,13 @@ internal class WakeSessionDriver(
     }
 
     override fun setTtsEnabled(enabled: Boolean) = voice.setTtsEnabled(enabled)
+
+    override fun setContinuousVoiceEnabled(enabled: Boolean) = voice.setContinuousVoiceEnabled(enabled)
+
+    override fun cancelListeningForTyping() {
+        cancelInitialInput()
+        voice.cancelListeningForTyping()
+    }
 
     override fun cancelListening() {
         cancelInitialInput()
@@ -320,11 +331,11 @@ internal class WakeSessionDriver(
     }
 
     override fun stashAttachments(conversationId: Uuid, draft: String): String {
-        cancelListening()
+        cancelListeningForTyping()
         val preview = currentScreen.attachedScreen.value
         return AssistantAttachmentBridge.begin(
             AssistantAttachmentBridge.Stash(
-                conversationId, draft, userAttachments.value, preview, voice.ttsEnabled.value,
+                conversationId, draft, userAttachments.value, preview, voice.ttsEnabled.value, voice.continuousVoiceEnabled.value,
                 currentScreen.takeIf { preview != null || it.status.value.failed }, discardUserAttachments,
             ), this,
         )
@@ -336,6 +347,7 @@ internal class WakeSessionDriver(
         addUserAttachments(stash.userAttachments + stash.result)
         setAttachmentError(stash.error)
         voice.restoreTtsEnabled(stash.ttsEnabled)
+        voice.restoreContinuousVoiceEnabled(stash.continuousVoiceEnabled)
     }
 
     override fun setSharing(enabled: Boolean) {

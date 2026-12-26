@@ -2293,4 +2293,6 @@
   <string name="assistant_overlay_attachment_failed">Could not attach the selected file.</string>
   <string name="assistant_overlay_attachment_unsupported">Unsupported file type.</string>
   <string name="assistant_overlay_photo_attached">Photo</string>
+  <string name="assistant_overlay_continuous_voice_on">Continuous chat: on</string>
+  <string name="assistant_overlay_continuous_voice_off">Continuous chat: off</string>
 </resources>

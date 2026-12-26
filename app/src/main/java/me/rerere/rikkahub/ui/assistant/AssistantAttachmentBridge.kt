@@ -17,6 +17,7 @@ object AssistantAttachmentBridge {
         val userAttachments: List<UIMessagePart>,
         val attachedScreen: AttachedScreenSnapshot?,
         val ttsEnabled: Boolean,
+        val continuousVoiceEnabled: Boolean,
         // The manager owns the preview file and the consent state of a failed retake.
         internal val screenOwner: AssistantScreenContextManager?,
         internal val discardFiles: (List<UIMessagePart>) -> Unit,

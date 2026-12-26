@@ -298,7 +298,7 @@ internal fun UnifiedAssistantOverlayCard(
                                         draft, onDraftChange, driver != null, canSend, onSend, focusRequester,
                                         activity, state.partialTranscript, maxLines, state.hasConversation,
                                         modifier = Modifier.weight(1f), onFocusChange = { inputFocused = it },
-                                        onCancelListeningForTyping = { onMenuChange(false); driver?.cancelListening() },
+                                        onCancelListeningForTyping = { onMenuChange(false); driver?.cancelListeningForTyping() },
                                         placeholder = stringResource(if (state.hasConversation) R.string.assistant_overlay_reply_prompt else R.string.assistant_overlay_prompt),
                                     )
                                 }
