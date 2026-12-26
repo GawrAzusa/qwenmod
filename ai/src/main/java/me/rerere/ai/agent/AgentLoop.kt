@@ -122,6 +122,8 @@ internal class AgentLoop(
                 parts = emptyList(),
                 modelId = params.model.id,
             )
+            // MOD r18: prepareStep 可能挂起；若期间刚插入插话，不白跑一次模型请求，直接进入下一步消费。
+            if (hooks.hasPendingInput()) return true
             val (generated, interrupted) = if (request.stream) {
                 stream(step.messages, params, base)
             } else {
@@ -388,6 +390,10 @@ internal class AgentLoop(
     }
 
     private suspend fun finish(reason: AgentFinishReason) {
+        // MOD r18: 等待审批仍可插话；其它终态返回前原子关闭入口，避免界面已显示插话却无人消费。
+        if (reason !is AgentFinishReason.AwaitingApproval) {
+            hooks.sealPendingInput()
+        }
         events.emit(AgentEvent.Finished(checkNotNull(message), reason))
     }
 }

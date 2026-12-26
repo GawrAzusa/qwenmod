@@ -341,6 +341,22 @@ class ConversationSession(
     private val _activity = MutableStateFlow<SessionActivity?>(null)
     val activity: StateFlow<SessionActivity?> = _activity.asStateFlow()
 
+    // MOD r18: 插话接收入口。生成期间开启；压缩、终态收尾、取消后原子关闭，UI 与准入函数共读。
+    private val _steerGateOpen = MutableStateFlow(false)
+    val steerGateOpen: StateFlow<Boolean> = _steerGateOpen.asStateFlow()
+
+    @Synchronized
+    internal fun openSteerGate() {
+        _steerGateOpen.value = true
+    }
+
+    @Synchronized
+    internal fun closeSteerGate(): Boolean {
+        val wasOpen = _steerGateOpen.value
+        _steerGateOpen.value = false
+        return wasOpen
+    }
+
     /**
      * 能否自动开始下一轮（收件箱派发、自动压缩）：任务槽空着，且这一轮没有在等工具审批。
      * 压缩也占任务槽，所以压缩期间同样不会开始。
@@ -389,6 +405,8 @@ class ConversationSession(
         }
         // 先于任务槽更新，界面看到新任务时类型已经对了
         _activity.value = activity.takeIf { job != null }
+        // 只有真正生成回复的任务接纳插话；压缩与任务槽清除都不接纳。
+        _steerGateOpen.value = job != null && activity == SessionActivity.Generating
         val keepWaiting = activity == SessionActivity.Compressing && awaitingAssistantTurn != null
         if (!keepWaiting && assistantTurn !== owner) {
             cancelAssistantTurn()
@@ -444,10 +462,13 @@ class ConversationSession(
     internal fun enqueueVoiceTurn(
         parts: List<UIMessagePart>,
         assistantOwned: Boolean = true,
+        queueHint: QueueHint = QueueHint.NONE,
         onRemoved: (QueuedMessage) -> Unit,
     ): VoiceTurnHandle {
         val reply = CompletableDeferred<String?>()
-        val id = requireNotNull(inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned))
+        val id = requireNotNull(
+            inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned, queueHint = queueHint)
+        )
         return VoiceTurnHandle(id, reply) {
             // Dispatch moves an item from the inbox into the job slot under this same lock.
             val removed = synchronized(this) {
@@ -493,10 +514,12 @@ class ConversationSession(
         val slot = activeSlot ?: return
         slot.activity = activity
         _activity.value = activity
+        _steerGateOpen.value = activity == SessionActivity.Generating
     }
 
     @Synchronized
     fun cancelJobs(): List<Job> = activeJobs.keys.toList().also { jobs ->
+        _steerGateOpen.value = false
         cancelAssistantTurn()
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
@@ -529,6 +552,7 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
+        _steerGateOpen.value = false
         publishJob(null)
         cancelJobs()
         idleCheckJob?.cancel()

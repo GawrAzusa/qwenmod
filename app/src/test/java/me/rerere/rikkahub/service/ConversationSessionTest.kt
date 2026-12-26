@@ -992,4 +992,58 @@ class ConversationSessionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `steer gate follows generating activity and closes on compression cancel and cleanup`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val job = backgroundScope.launch { awaitCancellation() }
+        try {
+            session.setJob(job, activity = SessionActivity.Generating)
+            assertTrue(session.steerGateOpen.value)
+            session.setActivity(SessionActivity.Compressing)
+            assertFalse(session.steerGateOpen.value)
+            session.setActivity(SessionActivity.Generating)
+            assertTrue(session.steerGateOpen.value)
+            session.cancelJobs()
+            assertFalse(session.steerGateOpen.value)
+            assertTrue(job.isCancelled)
+        } finally {
+            session.cleanup()
+        }
+        job.cancel()
+        runCurrent()
+        assertFalse(session.steerGateOpen.value)
+
+        val otherJob = backgroundScope.launch { awaitCancellation() }
+        val thirdJob = backgroundScope.launch { awaitCancellation() }
+        try {
+            session.setJob(otherJob, activity = SessionActivity.Compressing)
+            assertFalse(session.steerGateOpen.value)
+            session.setJob(thirdJob, activity = SessionActivity.Generating)
+            assertTrue(session.steerGateOpen.value)
+            session.cleanup()
+            assertFalse(session.steerGateOpen.value)
+        } finally {
+            otherJob.cancel()
+            thirdJob.cancel()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun `voice turn keeps explicit queue hint for panel display`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val parts = listOf(UIMessagePart.Text("voice turn"))
+        val handle = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED) {}
+        try {
+            val queued = session.inbox.state.value.messages.single()
+            assertEquals(handle.turnId, queued.id)
+            assertEquals(QueueHint.VOICE_TURN_REQUIRED, queued.queueHint)
+        } finally {
+            handle.cancel()
+            session.cleanup()
+        }
+    }
 }

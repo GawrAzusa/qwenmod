@@ -91,6 +91,12 @@ interface AgentHooks {
      * MOD r14: 每执行一个工具前调用。返回 true 表示有新的用户插话，剩余旧计划工具应跳过并交还模型重新决策。
      */
     suspend fun hasPendingInput(): Boolean = false
+
+    /**
+     * MOD r18: 本次运行返回终态前调用（等待审批不是终态，不调用）。
+     * 上层在这里原子关闭插话接收入口，并把未被消费的插话确定地转成下一轮队首消息。
+     */
+    suspend fun sealPendingInput() {}
 }
 
 data class StepRequest(

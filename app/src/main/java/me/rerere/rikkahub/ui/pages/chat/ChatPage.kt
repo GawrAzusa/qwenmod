@@ -394,6 +394,7 @@ private fun ChatPageContent(
             },
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+                val inputPhase by vm.inputPhase.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
                 val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
                 var showBackgroundTasks by remember { mutableStateOf(false) }
@@ -411,7 +412,9 @@ private fun ChatPageContent(
                     state = inputState,
                     virtualScreenActive = virtualScreenActive,
                     messageQueue = messageQueue,
+                    inputPhase = inputPhase,
                     onRemoveQueuedMessage = vm::removeQueuedMessage,
+                    onSendQueuedMessageNow = vm::sendQueuedMessageNow,
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
                     onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                     onResumeMessageQueue = vm::resumeMessageQueue,

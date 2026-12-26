@@ -200,6 +200,7 @@ class ChatRequestFactory(
         // MOD r14: 运行中插话钩子
         awaitRedirect: suspend () -> Unit = { kotlinx.coroutines.awaitCancellation() },
         hasPendingInput: suspend () -> Boolean = { false },
+        sealPendingInput: suspend () -> Unit = {},
     ): Pair<AgentRequest, AgentHooks> {
         val request = AgentRequest(
             provider = usageRecorder.wrap(
@@ -312,6 +313,8 @@ class ChatRequestFactory(
             override suspend fun awaitRedirect() = awaitRedirect()
 
             override suspend fun hasPendingInput() = hasPendingInput()
+
+            override suspend fun sealPendingInput() = sealPendingInput()
 
             override suspend fun shouldPause(message: UIMessage) = pauseAfterTools(message)
         }

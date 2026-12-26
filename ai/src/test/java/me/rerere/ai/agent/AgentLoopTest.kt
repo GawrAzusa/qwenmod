@@ -612,6 +612,99 @@ class AgentLoopTest {
         assertEquals(0, noticeHooks.calls)
         assertTrue(message.parts.none { it is UIMessagePart.Notice })
     }
+
+    @Test
+    fun `seal pending input runs on completed terminal but not while awaiting approval`() = runTest {
+        var seals = 0
+        val sealHooks = object : AgentHooks by hooks {
+            override suspend fun sealPendingInput() {
+                seals++
+            }
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+        val completed = runToEnd(hooks = sealHooks).finished()
+        assertEquals(AgentFinishReason.Completed, completed.reason)
+        assertEquals(1, seals)
+
+        provider.stream {
+            toolCall("call-approval", "write")
+            finish()
+        }
+        val approval = runToEnd(
+            request(tools = listOf(tool("write", needsApproval = true) { ok() })),
+            sealHooks,
+        ).finished()
+        assertTrue(approval.reason is AgentFinishReason.AwaitingApproval)
+        assertEquals(1, seals)
+    }
+
+    @Test
+    fun `a steer arriving after a step is consumed next step instead of completing`() = runTest {
+        var pending: UIMessagePart? = null
+        val dynamicHooks = object : AgentHooks by hooks {
+            override suspend fun pendingParts(): List<UIMessagePart> {
+                val value = pending ?: return emptyList()
+                pending = null
+                return listOf(value)
+            }
+
+            override suspend fun hasPendingInput(): Boolean = pending != null
+        }
+        provider.stream {
+            text("first")
+            pending = notice("steer")
+            finish()
+        }
+        provider.stream {
+            text("second")
+            finish()
+        }
+
+        val finished = runToEnd(hooks = dynamicHooks).finished()
+
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(listOf("first", "second"), finished.message.texts())
+        assertTrue(finished.message.parts.any { it == notice("steer") })
+        assertEquals(2, provider.requests.size)
+        assertTrue(provider.requests[1].messages.last().parts.any { it == notice("steer") })
+        assertNull(pending)
+    }
+
+    @Test
+    fun `a steer arriving during prepareStep skips the model request and starts the next step`() = runTest {
+        var pending: UIMessagePart? = null
+        var prepared = 0
+        val dynamicHooks = object : AgentHooks by hooks {
+            override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
+                prepared++
+                if (prepared == 1) pending = notice("during-prepare")
+                return hooks.prepareStep(messages)
+            }
+
+            override suspend fun pendingParts(): List<UIMessagePart> {
+                val value = pending ?: return emptyList()
+                pending = null
+                return listOf(value)
+            }
+
+            override suspend fun hasPendingInput(): Boolean = pending != null
+        }
+        provider.stream {
+            text("answer")
+            finish()
+        }
+
+        val finished = runToEnd(hooks = dynamicHooks).finished()
+
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(2, prepared)
+        assertEquals(1, provider.requests.size)
+        assertEquals(listOf("answer"), finished.message.texts())
+        assertTrue(finished.message.parts.any { it == notice("during-prepare") })
+    }
 }
 
 /** 按调用顺序依次返回预设的响应，并记录每次请求 */

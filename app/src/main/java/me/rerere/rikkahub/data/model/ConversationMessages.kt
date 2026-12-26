@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.model
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -96,6 +98,38 @@ internal fun Conversation.withToolApproval(toolCallId: String, approvalState: To
 internal fun Conversation.cancelInterruptedTools(): Conversation? {
     val lastNode = messageNodes.lastOrNull() ?: return null
     val updatedMessage = lastNode.currentMessage.finishPendingTools(::cancelToolByUser)
+    if (updatedMessage === lastNode.currentMessage) return null
+    return upsertMessage(lastNode.id, updatedMessage)
+}
+
+/**
+ * MOD r18: 等待工具审批时用户插话。把这一批还没执行的工具（含待审批项）按“用户已改指令”作废，
+ * 写入非空 output 与 finishedAt 使其成为已执行结果；之后迟到的审批会因为不再 pending 而被忽略。
+ * 只在当前分支确实在等审批时生效，否则返回 null。
+ */
+internal fun Conversation.cancelPendingToolsForSteer(): Conversation? {
+    if (!isAwaitingToolApproval) return null
+    val lastNode = messageNodes.lastOrNull() ?: return null
+    val now = Clock.System.now()
+    val updatedMessage = lastNode.currentMessage.finishPendingTools { tool ->
+        tool.copy(
+            approvalState = if (tool.approvalState == ToolApprovalState.Pending) {
+                ToolApprovalState.Denied("用户插话，原待审批动作已作废")
+            } else {
+                tool.approvalState
+            },
+            output = listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "cancelled")
+                        put("reason", "user_steer")
+                        put("error", "用户插话，原待审批动作已作废，不会执行；请按用户最新指示重新规划，不要重试这个已被作废的调用。")
+                    }.toString()
+                )
+            ),
+            finishedAt = tool.finishedAt ?: now,
+        )
+    }
     if (updatedMessage === lastNode.currentMessage) return null
     return upsertMessage(lastNode.id, updatedMessage)
 }

@@ -116,6 +116,11 @@ class ConversationSessionManager(
             session?.activity ?: flowOf(null)
         }
 
+    fun getSteerGateFlow(conversationId: Uuid): Flow<Boolean> =
+        sessions.map { it[conversationId] }.distinctUntilChanged().flatMapLatest { session ->
+            session?.steerGateOpen ?: flowOf(false)
+        }
+
     fun getConversationJobs(): Flow<Map<Uuid, Job?>> = jobs(ConversationSession::generationJob)
 
     fun getFloatingTrackableJobs(): Flow<Map<Uuid, Job>> = jobs(ConversationSession::backgroundTrackableJob)

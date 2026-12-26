@@ -46,12 +46,16 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.NodeFavoriteTarget
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
+import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.InputPhase
 import me.rerere.rikkahub.service.SessionActivity
+import me.rerere.rikkahub.service.isToolExecuting
+import me.rerere.rikkahub.service.resolveInputPhase
 import me.rerere.rikkahub.IM_MODE_PREFERENCE
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
@@ -273,7 +277,28 @@ class ChatVM(
 
     val messageQueue = chatService.getInboxFlow(_conversationId)
 
+    // MOD r18: 与运行时同一套相位判定，供排队面板展示“立即发送 / 改为插话”是否可用。
+    val inputPhase: StateFlow<InputPhase> = combine(
+        conversation,
+        conversationJob,
+        sessionActivity,
+        messageQueue,
+        chatService.getSteerGateFlow(_conversationId),
+    ) { conv, job, activity, inbox, steerGate ->
+        resolveInputPhase(
+            awaitingApproval = conv.isAwaitingToolApproval,
+            jobPresent = job != null,
+            activity = activity,
+            steerGateOpen = steerGate,
+            submitting = false,
+            paused = inbox.paused,
+            toolExecuting = conv.isToolExecuting(),
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, InputPhase.Idle)
+
     fun removeQueuedMessage(id: Uuid) = chatService.removeInboxItem(_conversationId, id)
+
+    fun sendQueuedMessageNow(id: Uuid) = chatService.sendQueuedMessageNow(_conversationId, id)
 
     fun beginEditQueuedMessage(id: Uuid) = chatService.beginEditQueuedMessage(_conversationId, id)
 

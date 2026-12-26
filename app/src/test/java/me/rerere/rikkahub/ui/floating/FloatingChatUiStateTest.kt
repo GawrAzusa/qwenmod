@@ -24,6 +24,7 @@ import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
 import me.rerere.rikkahub.service.InboxTurn
 import me.rerere.rikkahub.service.SessionActivity
+import me.rerere.rikkahub.service.SteerTiming
 import me.rerere.rikkahub.service.enqueueFloatingMessage
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
@@ -228,7 +229,7 @@ class FloatingChatUiStateTest {
     }
 
     @Test
-    fun `text sent during a tool step queues the next turn and never resumes a paused inbox`() = runTest {
+    fun `text sent during generation steers unless the inbox is paused`() = runTest {
         for (paused in listOf(false, true)) {
             val conversation = Conversation.ofId(Uuid.random())
             val session = ConversationSession(conversation.id, conversation, backgroundScope, FakeConversationStore(), {})
@@ -238,16 +239,29 @@ class FloatingChatUiStateTest {
             val parts = listOf(UIMessagePart.Text("resume"))
             session.enqueueFloatingMessage(parts)
             val preview = buildFloatingChatUiState(conversation, null, true, null, session.inbox.state.value, null)
-            assertEquals(1, preview.queuedCount)
-            assertEquals(paused, preview.queuePaused)
-            assertFalse(session.inbox.hasSteers())
-            assertTrue(job.isActive)
-            assertFalse(session.canStartNextTurn)
+            if (paused) {
+                assertEquals(1, preview.queuedCount)
+                assertEquals(true, preview.queuePaused)
+                assertFalse(session.inbox.hasSteers())
+                assertTrue(job.isActive)
+                assertFalse(session.canStartNextTurn)
+            } else {
+                assertEquals(0, preview.queuedCount)
+                assertTrue(session.inbox.hasSteers())
+                assertEquals(
+                    listOf(SteerTiming.NEXT_STEP),
+                    session.inbox.state.value.steers.map { it.timing },
+                )
+                // 插话不进普通队列，等待当前 run 在安全边界消费。
+                assertNull(session.inbox.takeNext())
+            }
             job.cancel()
             runCurrent()
             if (paused) {
                 assertNull(session.inbox.takeNext())
                 session.inbox.resume()
+            } else {
+                session.inbox.promoteSteersToQueue()
             }
             val turn = (session.inbox.takeNext() as InboxTurn.Message).message
             assertEquals(parts, turn.parts)
