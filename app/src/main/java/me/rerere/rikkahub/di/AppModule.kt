@@ -11,9 +11,11 @@ import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.WakeSessionDriver
 import me.rerere.rikkahub.ui.assistant.assistantConversation
+import me.rerere.rikkahub.ui.assistant.discardAssistantFiles
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
@@ -86,6 +88,7 @@ val appModule = module {
                         hasSelectedAsrProvider = get<SettingsStore>().awaitLoaded().getSelectedASRProvider() != null,
                     )
                 },
+                discardUserAttachments = get<FilesManager>()::discardAssistantFiles,
                 createVoice = { supplier ->
                     AssistantVoiceCoordinator(
                         context = get(), scope = scope, conversationId = id, chatService = chat,
@@ -139,8 +142,6 @@ val appModule = module {
     // ChatService 只在后台才用到，延迟创建
     single {
         ChatFloatingTracker(
-            application = get(),
-            overlayCoordinator = get(),
             appScope = get(),
             lazyChatService = lazy { get() },
             settingsStore = get(),
@@ -153,7 +154,6 @@ val appModule = module {
             context = get(),
             appScope = get(),
             tracker = get(),
-            coordinator = get(),
             phoneUseManager = get(),
             lazyChatService = lazy { get() },
         )

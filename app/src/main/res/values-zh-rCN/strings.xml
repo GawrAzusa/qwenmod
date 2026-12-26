@@ -51,4 +51,14 @@
   <string name="setting_asr_android_download_desc">允许 ML Kit 下载缺少的语音模型，可能消耗移动数据。</string>
   <string name="setting_asr_android_offline">系统识别优先离线</string>
   <string name="setting_asr_android_offline_desc">优先使用设备端识别器。系统默认语音服务仍可能联网。</string>
+  <string name="assistant_overlay_camera">拍照</string>
+  <string name="assistant_overlay_gallery">相册选图</string>
+  <string name="assistant_overlay_file">上传文件</string>
+  <string name="assistant_overlay_new_chat">新开对话</string>
+  <string name="assistant_overlay_expand_reply">展开长文</string>
+  <string name="assistant_overlay_collapse_reply">收起紧凑</string>
+  <string name="assistant_overlay_camera_permission">请允许相机权限后再拍照</string>
+  <string name="assistant_overlay_attachment_failed">无法添加所选附件</string>
+  <string name="assistant_overlay_attachment_unsupported">不支持的文件类型</string>
+  <string name="assistant_overlay_photo_attached">照片</string>
 </resources>

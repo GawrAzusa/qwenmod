@@ -1,7 +1,8 @@
 package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -11,15 +12,14 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -41,7 +41,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.shadow.DropShadowPainter
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -55,7 +57,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
@@ -74,14 +75,17 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.File01
+import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.Mic01
+import me.rerere.hugeicons.stroke.Refresh
+import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Remove01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.assistant.AttachedScreenSnapshot
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.ui.components.ui.drawAppLogo
@@ -89,16 +93,12 @@ import me.rerere.rikkahub.ui.components.ui.logoMorphShape
 import me.rerere.rikkahub.ui.components.ui.rememberAppLogoLayers
 
 internal data class OverlayActionItem(
-    val id: String,
     val label: String,
     val icon: ImageVector,
     val selected: Boolean = false,
     val enabled: Boolean = true,
-    val badgeDot: Boolean = false,
     val onClick: () -> Unit,
 )
-
-internal data class OverlayQueueState(val count: Int, val paused: Boolean, val onResume: () -> Unit)
 
 internal data class OverlayActivity(
     val generating: Boolean = false,
@@ -109,210 +109,179 @@ internal data class OverlayActivity(
     val hasReply: Boolean = false,
 )
 
-internal fun showOverlaySend(generating: Boolean, supportsQueue: Boolean, draft: String, hasAttachment: Boolean = false) =
-    !generating || supportsQueue && (draft.isNotBlank() || hasAttachment)
-
-/** Budget the controls first. Message history and the queue use only the remaining height. */
-internal class OverlayViewport(height: Dp, capsule: Boolean, trayOpen: Boolean) {
-    val inlineControls = capsule || height < 240.dp || (trayOpen && height < 360.dp)
-    val singleActionRow = inlineControls || trayOpen
-    val maxLines = when {
-        capsule -> 1
-        inlineControls || trayOpen -> 2
-        else -> 4
-    }
-    val actionReserve = if (singleActionRow) 40.dp else 80.dp
-    private val trayReserve = if (trayOpen) 96.dp else 0.dp
-    private val remaining = (height - actionReserve - trayReserve).coerceAtLeast(0.dp)
-    val handleHeight = minOf(if (inlineControls) 14.dp else 20.dp, remaining)
-    val bottom = minOf(if (inlineControls) 6.dp else 10.dp, remaining - handleHeight)
-    val inputLimit = minOf(
-        when {
-            capsule -> 32.dp
-            inlineControls -> 56.dp
-            else -> 112.dp
-        },
-        (remaining - handleHeight - bottom - if (inlineControls) 0.dp else 48.dp).coerceAtLeast(0.dp),
-    )
-}
-
-/** Both window hosts own placement and the draft. A non-null queue opts into sending during generation. */
+/** The root includes the external handle, not the backdrop or the rest of the window. */
 @Composable
 internal fun UnifiedAssistantOverlayCard(
     title: String,
     activity: OverlayActivity,
+    state: GeminiAssistantUiState,
+    driver: GeminiAssistantSessionDriver?,
     draft: String,
     onDraftChange: (String) -> Unit,
-    canSend: Boolean,
     onSend: () -> Unit,
-    onStop: () -> Unit,
+    onMicClick: () -> Unit,
+    onOpenChat: () -> Unit,
     onMinimize: () -> Unit,
     onClose: () -> Unit,
+    compact: Boolean,
+    usableHeight: Dp,
+    replyText: String,
+    playing: Boolean,
+    plusMenuOpen: Boolean,
+    onMenuChange: (Boolean) -> Unit,
+    secondaryActions: List<OverlayActionItem>,
+    focusRequester: FocusRequester,
+    micLabel: String,
+    stopLabel: String,
     modifier: Modifier = Modifier,
-    subtitle: String? = null,
-    subtitleError: Boolean = false,
-    hasAttachment: Boolean = false,
-    compact: Boolean = false,
-    panelMaxHeight: Dp? = null,
-    keyboardOpen: Boolean = false,
-    hasConversation: Boolean = true,
-    inputEnabled: Boolean = true,
-    partialTranscript: String = "",
-    onCancelListeningForTyping: () -> Unit = {},
-    onMicClick: (() -> Unit)? = null,
-    micLabel: String = stringResource(R.string.assistant_overlay_mic),
-    stopLabel: String = stringResource(R.string.assistant_overlay_stop),
-    primaryAction: OverlayActionItem? = null,
-    secondaryActions: List<OverlayActionItem> = emptyList(),
-    queue: OverlayQueueState? = null,
-    focusRequester: FocusRequester = remember { FocusRequester() },
-    body: @Composable ColumnScope.() -> Unit = {},
+    body: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    var plusMenuOpen by rememberSaveable { mutableStateOf(false) }
-    val isCompactCapsule = compact && !keyboardOpen && !hasConversation && !plusMenuOpen && subtitle == null &&
-        !activity.error && !hasAttachment && !activity.pendingTools && (queue?.count ?: 0) == 0
-    val radius by animateDpAsState(
-        if (isCompactCapsule) 38.dp else 28.dp,
-        MaterialTheme.motionScheme.defaultSpatialSpec(), label = "card corners",
-    )
-    val alphas = rememberGlowAlphas(activity.listening, activity.generating, activity.audioLevel)
+    val motion = MaterialTheme.motionScheme
+    val radius by animateDpAsState(if (compact) 58.dp else 28.dp, motion.defaultSpatialSpec(), label = "corners")
+    val sidePadding by animateDpAsState(if (compact) 18.dp else 12.dp, motion.defaultSpatialSpec(), label = "sidePadding")
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
-    val showSend = showOverlaySend(activity.generating, queue != null, draft, hasAttachment)
-    val sendEnabled = inputEnabled && canSend && showSend
-    Surface(
-        modifier = modifier.geminiGlow(radius, activity.listening || activity.generating, alphas),
-        shape = RoundedCornerShape(radius),
-        color = colors.surfaceContainer.copy(alpha = 1f),
-        contentColor = colors.onSurface,
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.42f)),
-        shadowElevation = 8.dp,
-    ) {
-        BoxWithConstraints(Modifier.fillMaxWidth().geminiIllumination(alphas)) {
-            // A wrap-content window can remeasure at its previous height. Keep the line budget
-            // based on display insets, not the size of the draft that was just measured.
-            val viewport = OverlayViewport(panelMaxHeight ?: maxHeight, isCompactCapsule, plusMenuOpen)
-            val controls: @Composable () -> Unit = {
-                val size = if (viewport.inlineControls) 32.dp else 40.dp
-                IconButton(onClick = { focus.clearFocus(); keyboard?.hide(); onMinimize() }, Modifier.size(size)) {
-                    Icon(HugeIcons.Remove01, stringResource(R.string.assistant_overlay_minimize))
+    val canSend = driver != null && state.canSend(draft)
+    val phase = when {
+        playing -> AssistantPhase.SPEAKING
+        activity.listening -> AssistantPhase.LISTENING
+        else -> state.phase
+    }
+    fun dismissKeyboard() {
+        focus.clearFocus()
+        keyboard?.hide()
+    }
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(32.dp, 4.dp).background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape))
+        }
+        Surface(
+            shape = RoundedCornerShape(radius), color = colors.surfaceContainer, contentColor = colors.onSurface,
+            shadowElevation = 6.dp,
+        ) {
+            Column(Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel).padding(horizontal = sidePadding)) {
+                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (activity.generating) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(HugeIcons.Sparkles, null, Modifier.size(18.dp), tint = colors.primary)
+                    }
+                    Text(
+                        title, Modifier.weight(1f).padding(horizontal = 6.dp), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmallEmphasized,
+                    )
+                    IconButton(onClick = onOpenChat, enabled = driver != null, modifier = Modifier.size(36.dp)) {
+                        Icon(HugeIcons.Fullscreen, stringResource(R.string.assistant_overlay_open_full_chat), Modifier.size(19.dp))
+                    }
+                    IconButton(onClick = { dismissKeyboard(); onMinimize() }, modifier = Modifier.size(36.dp)) {
+                        Icon(HugeIcons.Remove01, stringResource(R.string.assistant_overlay_minimize), Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
+                        Icon(HugeIcons.Cancel01, stringResource(R.string.assistant_overlay_close), Modifier.size(19.dp))
+                    }
                 }
-                IconButton(onClick = onClose, Modifier.size(size)) {
-                    Icon(HugeIcons.Cancel01, stringResource(R.string.assistant_overlay_close))
-                }
-            }
-            // Do not feed spring-interpolated text field heights back into the floating WM root.
-            val sizeAnimation = if (panelMaxHeight != null && keyboardOpen) Modifier else {
-                Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec(), alignment = Alignment.BottomCenter)
-            }
-            Column(
-                Modifier.fillMaxWidth().then(sizeAnimation)
-                    .padding(horizontal = 14.dp).padding(bottom = viewport.bottom),
-            ) {
-                Box(Modifier.fillMaxWidth().height(viewport.handleHeight), contentAlignment = Alignment.TopCenter) {
-                    Box(Modifier.padding(top = 6.dp).size(36.dp, 3.dp)
-                        .background(colors.onSurfaceVariant.copy(alpha = 0.52f), CircleShape))
-                }
-                if (!viewport.inlineControls) {
-                    Row(Modifier.fillMaxWidth().heightIn(max = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (activity.generating) {
-                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(HugeIcons.Sparkles, null, Modifier.size(20.dp), tint = colors.primary)
+                // In landscape with the IME up, allow scrolling rather than clipping the input controls.
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val short = maxHeight < (if (state.hasAttachments) 248.dp else 196.dp)
+                    val outerScroll = if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                    val maxLines = if (compact) 1 else if (short || plusMenuOpen) 2 else 4
+                    val columns = if (maxWidth >= 400.dp) 4 else 3
+                    val trayHeight = (maxHeight - if (state.hasAttachments) 168.dp else 120.dp).coerceIn(88.dp, 258.dp)
+                    Column(outerScroll.padding(bottom = 8.dp)) {
+                        if (!compact) {
+                            val viewport = if (short) Modifier else Modifier.weight(1f, fill = false)
+                            ReplyViewport(state, replyText, usableHeight, viewport, body)
                         }
-                        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                            Text(
-                                title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleSmallEmphasized,
+                        if (state.hasAttachments && driver != null) AttachmentStrip(state, driver)
+                        OverlayInput(
+                            draft, onDraftChange, driver != null, canSend, onSend, focusRequester,
+                            activity, state.partialTranscript, maxLines,
+                            onCancelListeningForTyping = { onMenuChange(false); driver?.cancelListening() },
+                            placeholder = stringResource(if (state.hasConversation) R.string.assistant_overlay_reply_prompt else R.string.assistant_overlay_prompt),
+                        )
+                        Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.CenterVertically) {
+                            val rotation by animateFloatAsState(
+                                if (plusMenuOpen) 45f else 0f, motion.defaultSpatialSpec(), label = "more",
                             )
-                            if (subtitle != null) {
-                                Text(
-                                    subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (subtitleError) colors.error else colors.onSurfaceVariant,
+                            IconButton(
+                                onClick = { dismissKeyboard(); onMenuChange(!plusMenuOpen) },
+                                enabled = driver != null, modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    HugeIcons.Add01,
+                                    stringResource(if (plusMenuOpen) R.string.assistant_overlay_less else R.string.assistant_overlay_more),
+                                    Modifier.rotate(rotation),
                                 )
                             }
-                        }
-                        controls()
-                    }
-                }
-                if (!isCompactCapsule) {
-                    val bodyScroll = rememberScrollState()
-                    LaunchedEffect(activity.generating) {
-                        if (activity.generating) snapshotFlow { bodyScroll.maxValue }.collect { bodyScroll.scrollTo(it) }
-                    }
-                    Column(
-                        Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(bodyScroll),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        body()
-                        if (queue != null && queue.count > 0) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                val label = if (queue.paused) R.string.assistant_overlay_paused else R.string.assistant_overlay_queued
-                                Text(stringResource(label, queue.count), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                if (queue.paused) TextButton(onClick = queue.onResume) {
-                                    Text(stringResource(R.string.assistant_overlay_resume))
-                                }
+                            Box(Modifier.weight(1f)) {
+                                ActionPill(OverlayActionItem(
+                                    stringResource(R.string.assistant_overlay_screen), HugeIcons.SmartPhone01,
+                                    enabled = driver != null && !state.sending,
+                                ) { onMenuChange(false); driver?.captureScreen(false) })
                             }
-                        }
-                    }
-                }
-                Row(
-                    Modifier.fillMaxWidth().heightIn(max = viewport.inputLimit),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.weight(1f)) {
-                        OverlayInput(
-                            draft, onDraftChange, inputEnabled, sendEnabled, onSend, focusRequester,
-                            activity, partialTranscript, viewport, onCancelListeningForTyping,
-                            placeholder = stringResource(when {
-                                activity.generating && queue != null -> R.string.assistant_overlay_queue_prompt
-                                hasConversation -> R.string.assistant_overlay_reply_prompt
-                                else -> R.string.assistant_overlay_prompt
-                            }),
-                        )
-                    }
-                    if (viewport.inlineControls) controls()
-                }
-                OverlayActionBar(
-                    primaryAction, secondaryActions, plusMenuOpen, viewport.singleActionRow,
-                    onPlusMenuOpenChange = { open ->
-                        if (open) {
-                            focus.clearFocus()
-                            keyboard?.hide()
-                        }
-                        plusMenuOpen = open
-                    },
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (onMicClick != null) {
                             IconButton(
-                                onClick = { focus.clearFocus(); keyboard?.hide(); onMicClick() },
-                                modifier = Modifier.size(40.dp),
+                                onClick = { dismissKeyboard(); onMenuChange(false); onMicClick() },
+                                enabled = driver != null && !state.voiceBusy, modifier = Modifier.size(40.dp),
                                 colors = IconButtonDefaults.iconButtonColors(
                                     containerColor = if (activity.listening) colors.secondaryContainer else Color.Transparent,
                                     contentColor = if (activity.listening) colors.onSecondaryContainer else colors.onSurface,
                                 ),
                             ) { Icon(HugeIcons.Mic01, micLabel) }
-                        }
-                        if (activity.generating) {
-                            FilledTonalIconButton(onClick = onStop, modifier = Modifier.size(40.dp)) {
-                                Icon(HugeIcons.Stop, stopLabel)
+                            FilledIconButton(
+                                onClick = { if (activity.generating) driver?.stopGeneration() else onSend() },
+                                enabled = activity.generating || canSend, modifier = Modifier.size(40.dp), shape = CircleShape,
+                            ) {
+                                if (activity.generating) Icon(HugeIcons.Stop, stopLabel)
+                                else Icon(HugeIcons.ArrowUp02, stringResource(R.string.assistant_overlay_send))
                             }
                         }
-                        if (showSend) {
-                            FilledIconButton(
-                                onClick = onSend, enabled = sendEnabled, modifier = Modifier.size(40.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = colors.primary, contentColor = colors.onPrimary,
-                                    disabledContainerColor = colors.surfaceContainerHighest,
-                                    disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.48f),
-                                ),
-                            ) { Icon(HugeIcons.ArrowUp02, stringResource(R.string.assistant_overlay_send)) }
+                        AnimatedVisibility(
+                            visible = plusMenuOpen,
+                            enter = expandVertically(motion.defaultSpatialSpec(), expandFrom = Alignment.Top) + fadeIn(motion.defaultEffectsSpec()),
+                            exit = shrinkVertically(motion.defaultSpatialSpec(), shrinkTowards = Alignment.Top) + fadeOut(motion.fastEffectsSpec()),
+                        ) {
+                            Box(Modifier.heightIn(max = trayHeight)) {
+                                OverlayPlusTileTray(secondaryActions, columns) { onMenuChange(false) }
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyViewport(
+    state: GeminiAssistantUiState,
+    text: String,
+    usableHeight: Dp,
+    modifier: Modifier,
+    body: @Composable ColumnScope.() -> Unit,
+) {
+    val scroll = rememberScrollState()
+    val compactPx = with(LocalDensity.current) { replyHeightDp(usableHeight.value, false).dp.roundToPx() }
+    var contentHeight by remember { mutableIntStateOf(0) }
+    var expanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
+    val expandable = canExpandReply(text, contentHeight > compactPx)
+    val limit by animateDpAsState(
+        replyHeightDp(usableHeight.value, expandable && expanded).dp,
+        MaterialTheme.motionScheme.defaultSpatialSpec(), label = "reply viewport",
+    )
+    LaunchedEffect(state.generating, state.userMessageId) {
+        if (state.generating) snapshotFlow { scroll.maxValue }.collect { scroll.scrollTo(it) }
+    }
+    Column(modifier.fillMaxWidth().heightIn(max = limit + 34.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        // Measure inside the scroller; expansion must not hide the collapse button.
+        Column(
+            Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = limit)
+                .verticalScroll(scroll).onSizeChanged { contentHeight = it.height },
+            verticalArrangement = Arrangement.spacedBy(10.dp), content = body,
+        )
+        if (expandable) {
+            TextButton(onClick = { expanded = !expanded }, modifier = Modifier.height(34.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Text(stringResource(if (expanded) R.string.assistant_overlay_collapse_reply else R.string.assistant_overlay_expand_reply))
             }
         }
     }
@@ -331,28 +300,55 @@ internal fun OverlayCaptureStatus(status: ScreenCaptureStatus) {
 }
 
 @Composable
-internal fun OverlayScreenAttachment(
-    attachment: AttachedScreenSnapshot,
-    enabled: Boolean,
-    onRetake: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+private fun AttachmentStrip(state: GeminiAssistantUiState, driver: GeminiAssistantSessionDriver) {
+    val colors = MaterialTheme.colorScheme
+    val enabled = !state.sending
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (attachment.isTextFallback) {
-                Text(stringResource(R.string.assistant_wake_screen_text), Modifier.weight(1f))
-            } else {
-                AsyncImage(
-                    attachment.thumbnailUri, stringResource(R.string.assistant_overlay_attached),
-                    Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
-                )
+        state.attachedScreen?.let { screen ->
+            AttachmentChip(enabled, driver::removeScreenshot) {
+                if (screen.isTextFallback) {
+                    Text(stringResource(R.string.assistant_wake_screen_text), Modifier.widthIn(max = 112.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else {
+                    AsyncImage(
+                        screen.thumbnailUri, stringResource(R.string.assistant_overlay_attached),
+                        Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop,
+                    )
+                }
+                IconButton(onClick = { driver.captureScreen(true) }, enabled = enabled, modifier = Modifier.size(34.dp)) {
+                    Icon(HugeIcons.Refresh, stringResource(R.string.assistant_overlay_retake), Modifier.size(17.dp))
+                }
             }
-            TextButton(onClick = onRetake, enabled = enabled) { Text(stringResource(R.string.assistant_overlay_retake)) }
-            TextButton(onClick = onRemove, enabled = enabled) { Text(stringResource(R.string.assistant_overlay_remove)) }
+        }
+        state.userAttachments.forEachIndexed { index, part ->
+            AttachmentChip(enabled, { driver.removeUserAttachment(index) }) {
+                when (part) {
+                    is UIMessagePart.Image -> AsyncImage(
+                        part.url, stringResource(R.string.assistant_overlay_photo_attached),
+                        Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop,
+                    )
+                    is UIMessagePart.Document -> {
+                        Icon(HugeIcons.File01, null, Modifier.padding(horizontal = 6.dp).size(20.dp), tint = colors.primary)
+                        Text(part.fileName, Modifier.widthIn(max = 136.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentChip(enabled: Boolean, remove: () -> Unit, content: @Composable RowScope.() -> Unit) {
+    Row(
+        Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(16.dp)).padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        content()
+        IconButton(onClick = remove, enabled = enabled, modifier = Modifier.size(34.dp)) {
+            Icon(HugeIcons.Cancel01, stringResource(R.string.assistant_overlay_remove), Modifier.size(16.dp))
         }
     }
 }
@@ -424,7 +420,7 @@ private fun OverlayInput(
     focusRequester: FocusRequester,
     activity: OverlayActivity,
     partialTranscript: String,
-    viewport: OverlayViewport,
+    maxLines: Int,
     onCancelListeningForTyping: () -> Unit,
     placeholder: String,
 ) {
@@ -432,21 +428,21 @@ private fun OverlayInput(
     val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, color = colors.onSurface)
     val keyboard = LocalSoftwareKeyboardController.current
     val preview = activity.listening
-    val minHeight = if (viewport.inlineControls) 32.dp else 40.dp
-    val padding = if (viewport.inlineControls) 0.dp else 4.dp
+    val minHeight = if (maxLines == 1) 32.dp else 40.dp
+    val padding = if (maxLines == 1) 0.dp else 4.dp
     Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = padding)) {
         BasicTextField(
             value = draft, onValueChange = onDraftChange, enabled = enabled,
             modifier = Modifier.fillMaxWidth().alpha(if (preview) 0f else 1f).focusRequester(focusRequester).onFocusChanged {
                 if (it.isFocused) onCancelListeningForTyping()
             },
-            textStyle = style, cursorBrush = SolidColor(colors.primary), maxLines = viewport.maxLines,
+            textStyle = style, cursorBrush = SolidColor(colors.primary), maxLines = maxLines,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
             decorationBox = { field ->
                 Box(Modifier.heightIn(min = minHeight), contentAlignment = Alignment.CenterStart) {
                     if (draft.isEmpty() && !preview) {
-                        Text(placeholder, style = style, color = colors.onSurfaceVariant, maxLines = minOf(viewport.maxLines, 2), overflow = TextOverflow.Ellipsis)
+                        Text(placeholder, style = style, color = colors.onSurfaceVariant, maxLines = minOf(maxLines, 2), overflow = TextOverflow.Ellipsis)
                     }
                     field()
                 }
@@ -464,7 +460,7 @@ private fun OverlayInput(
             ) {
                 Text(
                     partialTranscript.ifBlank { stringResource(R.string.assistant_overlay_listening) },
-                    Modifier.weight(1f), style = style, maxLines = viewport.maxLines, overflow = TextOverflow.Ellipsis,
+                    Modifier.weight(1f), style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
                     color = if (partialTranscript.isBlank()) colors.onSurfaceVariant else colors.onSurface,
                 )
                 GeminiWaveform(activity.audioLevel, Modifier.size(42.dp, 22.dp))
@@ -473,125 +469,12 @@ private fun OverlayInput(
     }
 }
 
-/** Measure in pixels, keeping the original priority order even if a later action is shorter. */
-internal fun inlineActionCount(
-    available: Int,
-    primary: Int?,
-    secondary: List<Int>,
-    plus: Int,
-    spacing: Int,
-    trayOpen: Boolean = false,
-): Int {
-    if (secondary.isEmpty()) return 0
-    val initial = if (primary == null) 0 else primary + spacing
-    val all = initial + secondary.sum() + (secondary.size - 1) * spacing
-    if (!trayOpen && all <= available) return secondary.size
-    var remaining = available - plus - initial
-    for ((index, width) in secondary.withIndex()) {
-        remaining -= spacing + width
-        if (remaining < 0) return index
-    }
-    return if (trayOpen) secondary.lastIndex else secondary.size
-}
-
-internal fun overlayTrayColumns(itemCount: Int, wide: Boolean): Int =
-    if (!wide && itemCount == 4) 2 else itemCount.coerceIn(1, if (wide) 4 else 3)
-
-private enum class ActionSlot { RIGHT, PLUS, PRIMARY, DOT, TRAY }
-
-@Composable
-private fun OverlayActionBar(
-    primaryAction: OverlayActionItem?,
-    secondaryActions: List<OverlayActionItem>,
-    plusMenuOpen: Boolean,
-    singleRow: Boolean,
-    onPlusMenuOpenChange: (Boolean) -> Unit,
-    rightCluster: @Composable () -> Unit,
-) {
-    SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
-        val width = constraints.maxWidth
-        val loose = Constraints(maxWidth = width, maxHeight = constraints.maxHeight)
-        val right = subcompose(ActionSlot.RIGHT, rightCluster).single().measure(loose)
-        val plus = subcompose(ActionSlot.PLUS) {
-            val rotation by animateFloatAsState(
-                if (plusMenuOpen) 45f else 0f, MaterialTheme.motionScheme.defaultSpatialSpec(), label = "more",
-            )
-            IconButton(onClick = { onPlusMenuOpenChange(!plusMenuOpen) }, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    HugeIcons.Add01,
-                    stringResource(if (plusMenuOpen) R.string.assistant_overlay_less else R.string.assistant_overlay_more),
-                    Modifier.rotate(rotation),
-                )
-            }
-        }.single().measure(loose)
-        val spacing = 6.dp.roundToPx()
-        val available = width - right.width - 24.dp.roundToPx()
-        val primary = primaryAction?.let { action ->
-            val limit = ((if (singleRow) available else width) - plus.width - spacing).coerceAtLeast(0)
-            val iconOnly = singleRow && limit < 80.dp.roundToPx()
-            subcompose(ActionSlot.PRIMARY) {
-                if (iconOnly) {
-                    IconButton(onClick = action.onClick, enabled = action.enabled, modifier = Modifier.size(40.dp)) {
-                        Icon(action.icon, action.label)
-                    }
-                } else ActionPill(action)
-            }.single().measure(Constraints(maxWidth = limit))
-        }
-        val secondary = secondaryActions.map { action ->
-            subcompose(action.id) { ActionPill(action) }.single().measure(Constraints())
-        }
-        // Preserve the promoted prefix and a reachable + even if hiding the IME changes the width.
-        val count = inlineActionCount(available, primary?.width, secondary.map { it.width }, plus.width, spacing, plusMenuOpen)
-        val overflow = secondaryActions.drop(count)
-        val left = buildList {
-            if (overflow.isNotEmpty()) add(plus)
-            if (primary != null) add(primary)
-            addAll(secondary.take(count))
-        }
-        // At unusually large font scales move the cluster down instead of clipping priority zero.
-        val stacked = !singleRow && left.isNotEmpty() && left.sumOf { it.width } + spacing * (left.size - 1) > available
-        val rowHeight = maxOf(plus.height, right.height)
-        val barHeight = if (stacked) rowHeight * 2 else rowHeight
-        val dot = if (overflow.any { it.selected || it.badgeDot }) {
-            subcompose(ActionSlot.DOT) {
-                Box(Modifier.size(6.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
-            }.single().measure(loose)
-        } else null
-        val maxTray = 240.dp.roundToPx()
-        val trayMaxH = if (constraints.hasBoundedHeight) {
-            minOf(maxTray, (constraints.maxHeight - barHeight).coerceAtLeast(0))
-        } else maxTray
-        val columns = overlayTrayColumns(overflow.size, wide = width >= 360.dp.roundToPx())
-        val tray = subcompose(ActionSlot.TRAY) {
-            if (overflow.isEmpty()) LaunchedEffect(Unit) { onPlusMenuOpenChange(false) }
-            val motion = MaterialTheme.motionScheme
-            AnimatedVisibility(
-                visible = plusMenuOpen && overflow.isNotEmpty(),
-                enter = expandVertically(motion.defaultSpatialSpec(), expandFrom = Alignment.Top),
-                exit = shrinkVertically(motion.defaultSpatialSpec(), shrinkTowards = Alignment.Top),
-            ) {
-                OverlayPlusTileTray(overflow, columns) { onPlusMenuOpenChange(false) }
-            }
-        }.singleOrNull()?.measure(Constraints(maxWidth = width, maxHeight = trayMaxH))
-        layout(width, barHeight + (tray?.height ?: 0)) {
-            var x = 0
-            left.forEach { action ->
-                action.placeRelative(x, (rowHeight - action.height) / 2)
-                x += action.width + spacing
-            }
-            dot?.placeRelative(plus.width - dot.width - 3.dp.roundToPx(), 4.dp.roundToPx())
-            right.placeRelative(width - right.width, barHeight - rowHeight + (rowHeight - right.height) / 2)
-            tray?.placeRelative(0, barHeight)
-        }
-    }
-}
-
 private fun ColorScheme.actionContainer(action: OverlayActionItem) =
-    (if (action.selected) secondaryContainer else surfaceContainerHighest).copy(alpha = 1f)
+    if (action.selected) surfaceContainerHighest else surfaceContainerHigh
 
 private fun ColorScheme.actionTint(action: OverlayActionItem) = when {
     !action.enabled -> onSurface.copy(alpha = 0.48f)
-    action.selected -> onSecondaryContainer
+    action.selected -> primary
     else -> onSurface
 }
 
@@ -624,7 +507,7 @@ private fun OverlayPlusTileTray(actions: List<OverlayActionItem>, columns: Int, 
                 row.forEach { action ->
                     val tint = colors.actionTint(action)
                     Column(
-                        Modifier.weight(1f).height(84.dp).clip(RoundedCornerShape(24.dp))
+                        Modifier.weight(1f).height(76.dp).clip(RoundedCornerShape(24.dp))
                             .background(colors.actionContainer(action))
                             .semantics { selected = action.selected }
                             .clickable(enabled = action.enabled, role = Role.Button) { close(); action.onClick() }
@@ -635,7 +518,7 @@ private fun OverlayPlusTileTray(actions: List<OverlayActionItem>, columns: Int, 
                         Icon(action.icon, null, Modifier.size(24.dp), tint = tint)
                         Text(
                             action.label, style = MaterialTheme.typography.labelMedium, color = tint,
-                            textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -650,7 +533,7 @@ private val OrbShadow = Shadow(radius = 6.dp, offset = DpOffset(0.dp, 2.dp), alp
 /** The host controls the hit region (60dp on the wake window); never intercept its drag with Surface. */
 @Composable
 internal fun UnifiedFloatingMiniOrb(activity: OverlayActivity, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Box(modifier.systemGestureExclusion(), contentAlignment = Alignment.Center) {
+    Box(modifier, contentAlignment = Alignment.Center) {
         UnifiedAssistantMiniOrb(activity, onClick)
     }
 }
@@ -690,8 +573,8 @@ private fun UnifiedAssistantMiniOrb(activity: OverlayActivity, onClick: () -> Un
     }
     val description = stringResource(status ?: R.string.assistant_overlay_restore)
     val restoreLabel = stringResource(R.string.assistant_overlay_restore)
-    // Touch belongs to the host (Compose on Power, FxGesture on FloatingX). Keep accessibility.
-    Box(Modifier.padding(6.dp).semantics(mergeDescendants = true) {
+    // Physical taps are handled together with drag. Keep an accessibility click action.
+    Box(Modifier.padding(4.dp).semantics(mergeDescendants = true) {
         role = Role.Button
         contentDescription = description
         onClick(label = restoreLabel) { onClick(); true }

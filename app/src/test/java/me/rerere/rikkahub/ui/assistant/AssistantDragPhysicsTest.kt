@@ -5,8 +5,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
-import me.rerere.rikkahub.ui.floating.floatingPanelLayout
-import me.rerere.rikkahub.ui.floating.PanelDisplayInsets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,12 +18,13 @@ class AssistantDragPhysicsTest {
     private val card = IntSize(880, 480)
 
     @Test
-    fun wakePresetsUseMeasuredHeightAndKeepBothSurfacesOffTheBottom() {
+    fun cardStartsAboveNavigationAndOrbStartsOnTheRight() {
         val orb = IntSize(180, 180)
         for ((size, preset) in listOf(card to WakeCardAnchor, orb to MiniOrbAnchor)) {
             val p = space.resolveAnchor(preset, size, size == orb)
             assertEquals(p, space.clamp(p, size))
-            assertTrue(p.y in (space.bars.top + 1) until space.bottomCenter(size).y)
+            if (size == orb) assertTrue(p.y in (space.bars.top + 1) until space.bottomCenter(size).y)
+            else assertEquals(space.bottomCenter(size), p)
         }
         assertEquals(0.45f, MiniOrbAnchor.verticalBottomFraction, 0f)
         assertEquals(HorizontalSnap.END, MiniOrbAnchor.horizontal)
@@ -74,25 +73,6 @@ class AssistantDragPhysicsTest {
     }
 
     @Test
-    fun floatingPanelRetainsDraggedOffsetsThroughStreamingAndTemporaryImeClamps() {
-        val display = PanelDisplayInsets(IntSize(1344, 2992), IntRect(0, 60, 0, 72), 0)
-        val closed = display.layout(3f)
-        val typing = display.copy(imeBottom = 1105).layout(3f)
-        val dragged = IntOffset(84, 1090)
-        assertEquals(Offset(0f, 108f), closed.offsets(null, 474))
-        for (layout in listOf(closed, typing, closed)) {
-            for (height in listOf(474, 630, 990, 474)) {
-                val offsets = layout.offsets(dragged, height)
-                assertEquals(36f, offsets.x, 0f)
-                val top = display.size.height - height - offsets.y.toInt()
-                assertEquals(minOf(dragged.y, display.size.height - layout.bottomOffsetPx - height), top)
-            }
-        }
-        assertEquals(IntOffset(96, 60), closed.position(IntOffset(1200, -40), 474))
-        assertEquals(dragged, closed.position(dragged, 474))
-    }
-
-    @Test
     fun clampRespectsCutoutStatusNavigationAndKeyboard() {
         assertEquals(IntOffset(30, 72), space.clamp(IntOffset(-50, -80), card))
         assertEquals(IntOffset(180, 800), space.clamp(IntOffset(800, 1600), card))
@@ -116,45 +96,50 @@ class AssistantDragPhysicsTest {
                 assertTrue(right.y > left.y)
                 assertEquals((left.x + right.x) / 2, center.x)
                 assertEquals(right.y, center.y)
-                assertEquals(left, phone.release(left.copy(x = left.x + scale), size, pill))
-                assertEquals(right, phone.release(right.copy(x = right.x - scale), size, pill))
+                val nearLeft = left.copy(x = left.x + scale)
+                val nearRight = right.copy(x = right.x - scale)
+                assertEquals(if (pill) left else nearLeft, phone.release(nearLeft, size, pill))
+                assertEquals(if (pill) right else nearRight, phone.release(nearRight, size, pill))
                 val middle = center.copy(y = 250 * scale)
                 assertEquals(middle, phone.clamp(middle, size))
-                if (!pill) assertEquals(middle, phone.release(middle.copy(x = middle.x + scale), size, false))
+                if (!pill) {
+                    val offCenter = middle.copy(x = middle.x + scale)
+                    assertEquals(offCenter, phone.release(offCenter, size, false))
+                }
             }
         }
     }
 
     @Test
-    fun widthTiersUseSafeWidthBeforeApplyingOneSetOfMargins() {
-        assertEquals(OverlayWidthTier.COMPACT, OverlayWidthTier.from(599.99f))
-        assertEquals(OverlayWidthTier.MEDIUM, OverlayWidthTier.from(600f))
-        assertEquals(OverlayWidthTier.MEDIUM, OverlayWidthTier.from(839.99f))
-        assertEquals(OverlayWidthTier.EXPANDED, OverlayWidthTier.from(840f))
-        val examples = listOf(
-            Triple(360, 3, 1003), Triple(448, 3, 1248), Triple(599, 1, 563),
-            Triple(600, 1, 528), Triple(673, 1, 592), Triple(768, 1, 600),
-            Triple(839, 1, 600), Triple(840, 1, 600), Triple(1280, 1, 600),
-        )
-        for ((dp, density, expectedPx) in examples) {
-            val window = space.copy(window = IntSize(dp * density + 50, 2992))
-            for (mode in AssistantMode.entries) {
-                val actual = window.surfaceWidth(mode, density.toFloat())
-                assertEquals("$dp $mode", if (mode == AssistantMode.MINIMIZED_PILL) 60 * density else expectedPx, actual)
-            }
+    fun widthsFollowTheInteractionTierAndRespectCutoutsAndCaps() {
+        for ((safeWidth, capsule, reply) in listOf(
+            Triple(300, 260, 278), Triple(360, 295, 334), Triple(448, 367, 416),
+            Triple(600, 480, 557), Triple(840, 480, 580), Triple(1280, 480, 580),
+        )) {
+            val display = space.copy(window = IntSize(safeWidth + 50, 1920))
+            assertEquals(capsule, display.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 1f))
+            assertEquals(reply, display.surfaceWidth(AssistantMode.EXPANDED_CARD, 1f))
+            assertEquals(60, display.surfaceWidth(AssistantMode.MINIMIZED_PILL, 1f))
         }
+        val tiny = space.copy(window = IntSize(230, 600))
+        assertEquals(180, tiny.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 2f))
+        val tablet = space.copy(window = IntSize(2258, 1840))
+        assertEquals(1523, tablet.surfaceWidth(AssistantMode.EXPANDED_CARD, 2.625f))
     }
 
     @Test
-    fun insetsReserveOnlyOneBottomGapAboveTheHighestObstruction() {
+    fun gestureClearanceSurvivesEveryImeFrameAndFractionalDensity() {
         val size = IntSize(1344, 2992)
         val bars = IntRect(0, 60, 0, 72)
-        for ((ime, gap) in listOf(0 to 36, 72 to 36, 73 to 24, 1024 to 24)) {
-            val safe = AssistantDragPhysics.fromInsets(size, bars, ime, 3f)
-            val panel = IntSize(safe.surfaceWidth(AssistantMode.EXPANDED_CARD, 3f), 600)
-            val bottom = safe.bottomCenter(panel)
-            assertEquals(48, bottom.x)
-            assertEquals(size.height - maxOf(ime, bars.bottom) - gap, bottom.y + panel.height)
+        for (density in listOf(1f, 2.61f, 3f)) for (ime in listOf(0, 72, 73, 120, 1024)) {
+            val safe = AssistantDragPhysics.fromInsets(size, bars, ime, density)
+            for (mode in AssistantMode.entries) {
+                val surface = IntSize(safe.surfaceWidth(mode, density), 400)
+                val end = safe.release(IntOffset(1300, 2992), surface, mode == AssistantMode.MINIMIZED_PILL)
+                val clearance = size.height - end.y - surface.height
+                assertTrue(clearance >= bars.bottom + 24f * density)
+                assertTrue(clearance >= ime + 8f * density)
+            }
         }
     }
 
@@ -194,11 +179,14 @@ class AssistantDragPhysicsTest {
     }
 
     @Test
-    fun pillSnapsToEdgesAndLargerCardsAlsoSnapToCenter() {
+    fun onlyTheOrbSnapsWhileCardsHangAtArbitraryReleasePoints() {
         val pill = IntSize(120, 80)
         assertEquals(IntOffset(30, 180), space.release(IntOffset(430, 180), pill, true))
         assertEquals(IntOffset(940, 1200), space.release(IntOffset(520, 1900), pill, true))
-        assertEquals(IntOffset(485, 260), space.release(IntOffset(520, 260), pill, false))
+        for (x in 30..940 step 7) {
+            val point = IntOffset(x, 260)
+            assertEquals(point, space.release(point, pill, false))
+        }
     }
 
     @Test
@@ -207,87 +195,5 @@ class AssistantDragPhysicsTest {
         assertEquals(IntRect(10, 25, 321, 558), touchableBounds(rect, false))
         assertEquals(IntRect.Zero, touchableBounds(rect, true))
         assertEquals(IntRect.Zero, touchableBounds(Rect.Zero, false))
-    }
-
-    @Test
-    fun floatingPanelUsesTheSameSafeWidthAndBottomEdgeThroughRotationAndUnfold() {
-        for ((width, expected) in listOf(320 to 296, 360 to 334, 448 to 416, 600 to 528, 840 to 600, 1200 to 600)) {
-            val bars = IntRect(24, 32, 8, 24)
-            val size = IntSize(width + bars.left + bars.right, 800)
-            val closed = floatingPanelLayout(size, bars, 0, 1f)
-            assertEquals(expected, closed.width)
-            assertEquals(8f, closed.horizontalShiftPx, 0f)
-            assertTrue((width - closed.width) / 2 >= 12)
-            assertEquals(36, closed.bottomOffsetPx)
-            assertEquals(size.height, bars.top + closed.maxHeight + closed.bottomOffsetPx)
-            val typing = floatingPanelLayout(size, bars, 330, 1f)
-            assertEquals(closed.width, typing.width)
-            assertTrue(typing.keyboardOpen)
-            assertEquals(338, typing.bottomOffsetPx)
-            assertEquals(size.height, bars.top + typing.maxHeight + typing.bottomOffsetPx)
-        }
-    }
-
-    @Test
-    fun panelAndVoiceSharePixelBoundsAsTheDraftGrowsAndDisplayUnfolds() {
-        val phone = PanelDisplayInsets(IntSize(1344, 2992), IntRect(0, 60, 0, 72), 1105)
-        val panel = phone.layout(3f)
-        assertEquals(1248, panel.width)
-        assertEquals(1803, panel.maxHeight)
-        assertEquals(phone.copy(imeBottom = 0).layout(3f).width, panel.width)
-        val voice = AssistantDragPhysics.fromInsets(phone.size, phone.bars, phone.imeBottom, 3f)
-        assertEquals(panel.width, voice.surfaceWidth(AssistantMode.EXPANDED_CARD, 3f))
-        for (height in listOf(474, 690, panel.maxHeight, 474)) {
-            val position = voice.bottomCenter(IntSize(panel.width, height))
-            assertEquals(48, position.x)
-            assertEquals(1863, position.y + height)
-            assertEquals(phone.size.height - panel.bottomOffsetPx, position.y + height)
-        }
-        val unfolded = phone.copy(size = IntSize(3072, 2992)).layout(3f)
-        assertEquals(1800, unfolded.width)
-        assertEquals(panel.maxHeight, unfolded.maxHeight)
-    }
-
-    @Test
-    fun unfoldedCardsShareTheSixHundredDpCapAtFractionalDensity() {
-        val display = PanelDisplayInsets(IntSize(2208, 1840), IntRect(0, 60, 0, 84), 0)
-        val density = 2.625f
-        val panel = display.layout(density)
-        val voice = AssistantDragPhysics.fromInsets(display.size, display.bars, display.imeBottom, density)
-        assertEquals(1575, panel.width)
-        assertEquals(panel.width, voice.surfaceWidth(AssistantMode.EXPANDED_CARD, density))
-        assertEquals(316, voice.bottomCenter(IntSize(panel.width, 474)).x)
-    }
-
-    @Test
-    fun floatingPanelDoesNotDoubleSubtractTheKeyboardFromAResizedWindow() {
-        val full = floatingPanelLayout(IntSize(1344, 2992), IntRect(0, 60, 0, 72), 1024, 3f)
-        assertEquals(1248, full.width)
-        assertEquals(1048, full.bottomOffsetPx)
-        assertEquals(1884, full.maxHeight)
-        val resized = floatingPanelLayout(IntSize(1344, 2992 - 60 - 1024), IntRect.Zero, 1024, 3f, resized = true)
-        assertEquals(24, resized.bottomOffsetPx)
-        assertEquals(full.maxHeight, resized.maxHeight)
-        assertEquals(0, floatingPanelLayout(IntSize(600, 200), IntRect.Zero, 205, 1f).maxHeight)
-    }
-
-    @Test
-    fun windowIsOnlyTheCardAndDisplayImeNeverDependsOnLiftedWindowOverlap() {
-        val closed = PanelDisplayInsets(IntSize(1312, 360), IntRect(8, 24, 24, 24), 0)
-        val open = closed.copy(imeBottom = 220)
-        for (fraction in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
-            val frame = open.animatedFrom(0, fraction)
-            assertEquals(frame, closed.animatedFrom(220, 1f - fraction))
-            val layout = frame.layout(1f)
-            assertEquals(600, layout.width)
-            assertEquals(-8f, layout.horizontalShiftPx, 0f)
-            val left = (frame.size.width - layout.width) / 2 + layout.horizontalShiftPx.toInt()
-            assertEquals(340, left - frame.bars.left)
-            assertEquals(340, frame.size.width - frame.bars.right - left - layout.width)
-            val gap = if (fraction == 0f) 12 else 8
-            assertEquals(maxOf(24, frame.imeBottom) + gap, layout.bottomOffsetPx)
-            assertEquals(336 - layout.bottomOffsetPx, layout.maxHeight)
-            assertEquals(0, (frame.imeBottom - layout.bottomOffsetPx).coerceAtLeast(0))
-        }
     }
 }

@@ -12,7 +12,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -21,33 +20,26 @@ import androidx.compose.ui.unit.dp
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun rememberAssistantDrag(
-    availableHeight: Dp,
     position: (IntSize) -> IntOffset,
     onMove: (IntOffset, IntSize) -> Unit,
     onRelease: () -> Unit = {},
     onTap: (() -> Unit)? = null,
 ): Modifier {
-    val viewportHeight by rememberUpdatedState(availableHeight)
     val currentPosition by rememberUpdatedState(position)
     val move by rememberUpdatedState(onMove)
     val release by rememberUpdatedState(onRelease)
     val tap by rememberUpdatedState(onTap)
     return remember {
-        // The WM window itself moves on FloatingX. Observe the physical point before any
-        // child dispatch; neither the current nor the previous local origin is stable.
+        // Track physical displacement, not local coordinates on the moving card.
         var pointer = Offset.Zero
         Modifier.motionEventSpy { pointer = Offset(it.rawX, it.rawY) }.pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val start = pointer
-                // Prioritize the handle + header, or the compact input strip, after slop only.
-                // Elsewhere scrollable replies, the overflow tray and text selection go first.
-                val chrome = if (viewportHeight < 240.dp) 14.dp else 60.dp
-                val pass = if (tap != null || down.position.y < chrome.toPx()) {
-                    PointerEventPass.Initial
-                } else {
-                    PointerEventPass.Main
-                }
+                // Let the field and scrolling content own gestures outside the handle/header.
+                val chrome = 56.dp
+                if (tap == null && down.position.y >= chrome.toPx()) return@awaitEachGesture
+                val pass = PointerEventPass.Initial
                 val origin = AssistantDragOrigin(currentPosition(size), start)
                 var dragging = false
                 try {

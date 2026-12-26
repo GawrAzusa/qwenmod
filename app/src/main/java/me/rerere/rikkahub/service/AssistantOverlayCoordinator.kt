@@ -17,32 +17,24 @@ data class VoiceOverlaySessionState(
 
 data class VoiceCoordinatorState(
     val activeSession: VoiceOverlaySessionState? = null,
-    val claimEpochs: Map<Uuid, Long> = emptyMap(),
     val captureHideCount: Int = 0,
 ) {
     val capturingOverlayScreen: Boolean get() = captureHideCount > 0
-
-    // Preserve claims across hide: a StateFlow collector may never observe the bound session.
-    internal fun claim(session: VoiceOverlaySessionState): VoiceCoordinatorState {
-        val id = session.conversationId ?: return copy(activeSession = session)
-        val epoch = (claimEpochs[id] ?: 0L) + 1L
-        return copy(activeSession = session, claimEpochs = claimEpochs + (id to epoch))
-    }
 }
 
-/** Coordinates native voice overlay ownership with FloatingX. Use a fresh Any() token per session. */
+/** Only the current native wake may publish a conversation or a change of tier. */
 class AssistantOverlayCoordinator {
     private val _state = MutableStateFlow(VoiceCoordinatorState())
     val state: StateFlow<VoiceCoordinatorState> = _state.asStateFlow()
 
     fun onVoiceSessionShown(sessionToken: Any, conversationId: Uuid? = null, minimized: Boolean = false) {
-        _state.update { it.claim(VoiceOverlaySessionState(sessionToken, conversationId, minimized)) }
+        _state.update { it.copy(activeSession = VoiceOverlaySessionState(sessionToken, conversationId, minimized)) }
     }
 
     fun onVoiceSessionConversationBound(sessionToken: Any, conversationId: Uuid) {
         _state.update { state ->
             val session = state.activeSession
-            if (session?.sessionToken === sessionToken) state.claim(session.copy(conversationId = conversationId))
+            if (session?.sessionToken === sessionToken) state.copy(activeSession = session.copy(conversationId = conversationId))
             else state
         }
     }
@@ -61,11 +53,11 @@ class AssistantOverlayCoordinator {
         }
     }
 
-    internal fun screenHidden(acting: StateFlow<Boolean>) = combine(
-        state.map { it.capturingOverlayScreen }.distinctUntilChanged(), acting,
-    ) { _, _ ->
+    internal fun screenHidden(acting: StateFlow<Boolean>, picking: StateFlow<Boolean>) = combine(
+        state.map { it.capturingOverlayScreen }.distinctUntilChanged(), acting, picking,
+    ) { _, _, _ ->
         // The other owner may have acquired a lease before this collector drains a release.
-        state.value.capturingOverlayScreen || acting.value
+        state.value.capturingOverlayScreen || acting.value || picking.value
     }.distinctUntilChanged()
 
     internal suspend fun <T> withCaptureHidden(block: suspend () -> T): T {

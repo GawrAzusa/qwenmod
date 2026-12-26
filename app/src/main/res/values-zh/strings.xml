@@ -2277,4 +2277,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_wake_auto_listen">唤起后默认语音输入</string>
   <string name="assistant_wake_auto_listen_desc">长按电源键唤起助手时立即开始聆听，关闭后默认弹出键盘打字。</string>
   <string name="assistant_wake_auto_listen_no_asr">尚未配置语音识别服务，唤起助手时将默认弹出键盘打字。</string>
+  <string name="assistant_overlay_camera">拍照</string>
+  <string name="assistant_overlay_gallery">相册选图</string>
+  <string name="assistant_overlay_file">上传文件</string>
+  <string name="assistant_overlay_new_chat">新开对话</string>
+  <string name="assistant_overlay_expand_reply">展开长文</string>
+  <string name="assistant_overlay_collapse_reply">收起紧凑</string>
+  <string name="assistant_overlay_camera_permission">请允许相机权限后再拍照</string>
+  <string name="assistant_overlay_attachment_failed">无法添加所选附件</string>
+  <string name="assistant_overlay_attachment_unsupported">不支持的文件类型</string>
+  <string name="assistant_overlay_photo_attached">照片</string>
 </resources>

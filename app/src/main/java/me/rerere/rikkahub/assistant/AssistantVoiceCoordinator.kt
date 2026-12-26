@@ -71,6 +71,8 @@ class AssistantVoiceCoordinator internal constructor(
     private val initialTtsEnabled: () -> Boolean = autoPlay,
     private val loadInitialTtsEnabled: (suspend () -> Boolean?)? = null,
     private val onTtsEnabledChanged: (Boolean) -> Unit = {},
+    private var userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
+    private var onUserAttachmentsConsumed: () -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -82,6 +84,8 @@ class AssistantVoiceCoordinator internal constructor(
         ttsManager: TTSManager,
         screenContextSupplier: suspend () -> AssistantScreenPayload? = { null },
         noSpeechTimeoutMs: Long = 25_000L,
+        userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
+        onUserAttachmentsConsumed: () -> Unit = {},
     ) : this(
         scope = scope,
         strings = context::getString,
@@ -90,6 +94,8 @@ class AssistantVoiceCoordinator internal constructor(
         },
         createCapture = { createAssistantCapture(context, settingsStore, client) },
         screenContextSupplier = screenContextSupplier,
+        userAttachmentsSupplier = userAttachmentsSupplier,
+        onUserAttachmentsConsumed = onUserAttachmentsConsumed,
         autoPlay = { settingsStore.settingsFlow.value.displaySetting.autoPlayTTSAfterGeneration },
         initialTtsEnabled = {
             FloatingWakePrefs.voiceReplyEnabled(context.applicationContext)
@@ -127,6 +133,12 @@ class AssistantVoiceCoordinator internal constructor(
         noSpeechTimeoutMs = noSpeechTimeoutMs,
     )
 
+    // The wake factory creates the coordinator before it has a reference to its driver.
+    internal fun bindUserAttachments(supplier: () -> List<UIMessagePart>, consumed: () -> Unit) {
+        userAttachmentsSupplier = supplier
+        onUserAttachmentsConsumed = consumed
+    }
+
     private var speakerToggled = false
     private val speaker = MutableStateFlow(initialTtsEnabled())
     val ttsEnabled = speaker.asStateFlow()
@@ -140,9 +152,13 @@ class AssistantVoiceCoordinator internal constructor(
         }
     }
 
-    fun setTtsEnabled(enabled: Boolean) {
+    internal fun restoreTtsEnabled(enabled: Boolean) {
         speakerToggled = true
         speaker.value = enabled
+    }
+
+    fun setTtsEnabled(enabled: Boolean) {
+        restoreTtsEnabled(enabled)
         onTtsEnabledChanged(enabled)
         if (!enabled && phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
     }
@@ -182,7 +198,7 @@ class AssistantVoiceCoordinator internal constructor(
     }
 
     fun submitText(text: String, allowAttachmentOnly: Boolean = false, onSent: () -> Unit = {}) {
-        if (text.isBlank() && !allowAttachmentOnly) return
+        if (text.isBlank() && !allowAttachmentOnly && userAttachmentsSupplier().isEmpty()) return
         if (phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
         cancelListening()
         if (turn?.isActive == true) return
@@ -290,16 +306,21 @@ class AssistantVoiceCoordinator internal constructor(
     private suspend fun enqueue(text: String): VoiceTurnHandle? {
         checkAdmission()
         val screen = screenContextSupplier()
+        val attachments = userAttachmentsSupplier()
         val handle = try {
             currentCoroutineContext().ensureActive()
-            val parts = listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
-            if (parts.isEmpty()) return null
-            send(parts)
+            val parts = attachments + listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
+            if (parts.isEmpty()) null else send(parts)
         } catch (e: Exception) {
             screen?.rollback?.invoke()
             throw e
         }
-        screen?.commit?.invoke()
+        if (handle == null) {
+            screen?.rollback?.invoke()
+        } else {
+            screen?.commit?.invoke()
+            if (attachments.isNotEmpty()) onUserAttachmentsConsumed()
+        }
         return handle
     }
 

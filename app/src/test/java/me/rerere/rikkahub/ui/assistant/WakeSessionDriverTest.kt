@@ -85,6 +85,7 @@ class WakeSessionDriverTest {
         var consent: String? = null
         val sent = mutableListOf<List<UIMessagePart>>()
         val discarded = mutableListOf<String>()
+        val removedFiles = mutableListOf<UIMessagePart>()
         val chat = MutableStateFlow(GeminiAssistantUiState())
         val saved = mutableListOf<String>()
         val store = ScreenStore(
@@ -119,6 +120,7 @@ class WakeSessionDriverTest {
             conversation = conversation ?: chat,
             toolApproval = approval,
             shouldAutoListenOnWake = shouldAutoListenOnWake,
+            discardUserAttachments = { removedFiles.addAll(it) },
             createVoice = { supplier ->
                 AssistantVoiceCoordinator(
                     scope = scope,
@@ -158,6 +160,100 @@ class WakeSessionDriverTest {
 
         fun finish(text: String) {
             state.value = state.value.copy(voiceTurn = ASRVoiceTurn("turn", true, text))
+        }
+    }
+
+    @Test
+    fun imageAndDocumentPreviewRemovalAndAttachmentOnlyConsumptionAreDistinct() = runTest {
+        val rig = Rig(backgroundScope)
+        val photo = UIMessagePart.Image("file:///photo.jpg")
+        val file = UIMessagePart.Document("file:///note.txt", "note.txt")
+        val driver = rig.driver
+        driver.addUserAttachments(listOf(photo, file))
+        runCurrent()
+        assertEquals(listOf(photo, file), driver.state.value.userAttachments)
+        driver.removeUserAttachment(0)
+        runCurrent()
+        assertEquals(listOf(file), driver.state.value.userAttachments)
+        assertEquals(listOf(photo), rig.removedFiles)
+        var sent = false
+        driver.send("") { sent = true }
+        runCurrent()
+        assertTrue(sent)
+        assertEquals(listOf(file), rig.sent.single())
+        assertTrue(driver.state.value.userAttachments.isEmpty())
+        driver.addUserAttachments(listOf(photo))
+        driver.clearUserAttachments()
+        runCurrent()
+        assertEquals(listOf(photo, photo), rig.removedFiles)
+        assertTrue(driver.state.value.userAttachments.isEmpty())
+    }
+
+    @Test
+    fun hiddenPickerRestoresOriginalDraftFilesScreenAndTtsExactlyOnceWithoutMic() = runTest {
+        val first = Rig(backgroundScope)
+        val photo = UIMessagePart.Image("file:///photo.jpg")
+        val doc = UIMessagePart.Document("file:///guide.pdf", "guide.pdf", "application/pdf")
+        runCurrent()
+        first.screen.setSystemSource { byteArrayOf(1) }
+        first.driver.captureScreen(false)
+        first.driver.addUserAttachments(listOf(photo))
+        first.driver.setTtsEnabled(true)
+        runCurrent()
+        val preview = requireNotNull(first.driver.state.value.attachedScreen)
+        val request = first.driver.stashAttachments(first.id, "unfinished")
+        try {
+            first.driver.onHide()
+            assertTrue(first.discarded.isEmpty())
+            assertTrue(first.removedFiles.isEmpty())
+            var resumed: String? = null
+            assertTrue(AssistantAttachmentBridge.complete(request, listOf(doc), null) { resumed = it })
+            assertEquals(request, resumed)
+            assertFalse(AssistantAttachmentBridge.complete(request, listOf(doc), null) { error("duplicate") })
+            val stash = requireNotNull(AssistantAttachmentBridge.take(request))
+            assertNull(AssistantAttachmentBridge.take(request))
+            assertSame(preview, stash.attachedScreen)
+            assertEquals(first.id, stash.conversationId)
+            assertEquals("unfinished", stash.draft)
+            val next = Rig(backgroundScope)
+            next.driver.restoreAttachments(stash)
+            runCurrent()
+            assertEquals(0, next.recordings)
+            assertFalse(next.driver.requestInitialTypingFocus.value)
+            assertTrue(next.driver.state.value.ttsEnabled)
+            assertSame(preview, next.driver.state.value.attachedScreen)
+            assertEquals(listOf(photo, doc), next.driver.state.value.userAttachments)
+            next.driver.send(stash.draft) {}
+            runCurrent()
+            assertEquals(listOf(photo, doc, preview.payload.part, UIMessagePart.Text(stash.draft)), next.sent.single())
+            assertNull(next.driver.state.value.attachedScreen)
+            assertTrue(next.driver.state.value.userAttachments.isEmpty())
+            next.driver.onHide()
+            assertTrue(first.discarded.isEmpty())
+        } finally {
+            AssistantAttachmentBridge.discard()
+        }
+    }
+
+    @Test
+    fun visiblePickerAppendsDirectlyAndStaleOrFailedRequestsCannotReplaceFiles() = runTest {
+        val rig = Rig(backgroundScope)
+        val image = UIMessagePart.Image("file:///photo.jpg")
+        val driver = rig.driver
+        try {
+            val request = driver.stashAttachments(rig.id, "hello")
+            assertTrue(AssistantAttachmentBridge.complete(request, listOf(image), null) { error("already visible") })
+            val second = driver.stashAttachments(rig.id, "hello")
+            assertFalse(AssistantAttachmentBridge.complete(request, listOf(image), null) { error("stale") })
+            assertTrue(AssistantAttachmentBridge.complete(second, emptyList(), "unsupported") { error("already visible") })
+            runCurrent()
+            assertEquals(listOf(image), driver.state.value.userAttachments)
+            assertEquals("unsupported", driver.state.value.error)
+            assertNull(AssistantAttachmentBridge.readyId)
+            driver.onHide()
+            assertEquals(listOf(image), rig.removedFiles)
+        } finally {
+            AssistantAttachmentBridge.discard()
         }
     }
 
