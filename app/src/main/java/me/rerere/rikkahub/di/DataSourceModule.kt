@@ -140,7 +140,7 @@ val dataSourceModule = module {
     }
 
     single {
-        McpToolCatalog(File(get<Context>().filesDir, "mcp"))
+        McpToolCatalog(File(get<Context>().filesDir, McpToolCatalog.DIRECTORY))
     }
 
     single {
@@ -275,7 +275,15 @@ val dataSourceModule = module {
         ProviderManager(client = get(), context = get(), accountCredentials = get<ProviderAccountManager>())
     }
 
-    single { BackupManager(context = get(), database = get(), settingsStore = get(), json = get()) }
+    single {
+        BackupManager(
+            context = get(),
+            database = get(),
+            settingsStore = get(),
+            json = get(),
+            mcpToolCatalog = get(),
+        )
+    }
 
     single {
         WebDavSync(
