@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -187,6 +188,29 @@ class AssistantDragPhysicsTest {
             val point = IntOffset(x, 260)
             assertEquals(point, space.release(point, pill, false))
         }
+    }
+
+    @Test
+    fun onlyTheCenteredHandleIsTouchableAboveTheCardAndTheOrbHasNoHandle() {
+        val surface = Rect(10f, 116f, 344f, 400f)
+        val halfWidth = AssistantHandleSize.width.value / 2
+        val handle = Rect(
+            surface.center.x - halfWidth, surface.top - AssistantHandleSize.height.value,
+            surface.center.x + halfWidth, surface.top,
+        )
+        val region = touchableRects(surface, handle)
+        assertEquals(listOf(IntRect(10, 116, 344, 400), IntRect(153, 100, 201, 116)), region)
+        fun hit(x: Int, y: Int) = region.any { it.contains(IntOffset(x, y)) }
+        assertTrue(hit(177, 108))
+        assertTrue(hit(153, 100))
+        assertTrue(hit(50, 116))
+        assertTrue(hit(320, 350))
+        assertFalse(hit(50, 108))
+        assertFalse(hit(152, 115))
+        assertFalse(hit(201, 115))
+        assertFalse(hit(320, 108))
+        assertFalse(hit(177, 99))
+        assertEquals(listOf(IntRect(250, 120, 310, 180)), touchableRects(Rect(250f, 120f, 310f, 180f)))
     }
 
     @Test

@@ -34,11 +34,16 @@ sealed interface ScreenTurnResult {
     data object Stalled : ScreenTurnResult
 }
 
+/** Null means normal attachment handling. TextOnly is explicit consent for text and nothing else. */
+sealed interface AssistantTurnContext {
+    data object TextOnly : AssistantTurnContext
+}
+
 class AssistantScreenPayload(
     val part: UIMessagePart,
     internal val commit: () -> Unit = {},
     internal val rollback: () -> Unit = {},
-) : ScreenTurnResult {
+) : ScreenTurnResult, AssistantTurnContext {
     init {
         require(part is UIMessagePart.Image || part is UIMessagePart.Text)
     }

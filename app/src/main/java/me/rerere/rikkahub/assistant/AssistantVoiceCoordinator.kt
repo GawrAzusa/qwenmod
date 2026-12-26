@@ -60,7 +60,7 @@ class AssistantVoiceCoordinator internal constructor(
     private val hasPermission: () -> Boolean,
     private val strings: (Int) -> String,
     private val createCapture: suspend () -> AssistantCapture,
-    private val screenContextSupplier: suspend () -> AssistantScreenPayload?,
+    private val screenContextSupplier: suspend () -> AssistantTurnContext?,
     private val send: (List<UIMessagePart>) -> VoiceTurnHandle?,
     private val speak: (suspend (String) -> Unit)? = null,
     private val noSpeechTimeoutMs: Long,
@@ -82,7 +82,7 @@ class AssistantVoiceCoordinator internal constructor(
         settingsStore: SettingsStore,
         client: OkHttpClient,
         ttsManager: TTSManager,
-        screenContextSupplier: suspend () -> AssistantScreenPayload? = { null },
+        screenContextSupplier: suspend () -> AssistantTurnContext? = { null },
         noSpeechTimeoutMs: Long = 25_000L,
         userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
         onUserAttachmentsConsumed: () -> Unit = {},
@@ -305,7 +305,15 @@ class AssistantVoiceCoordinator internal constructor(
 
     private suspend fun enqueue(text: String): VoiceTurnHandle? {
         checkAdmission()
-        val screen = screenContextSupplier()
+        val screen = when (val context = screenContextSupplier()) {
+            AssistantTurnContext.TextOnly -> {
+                if (text.isBlank()) return null
+                currentCoroutineContext().ensureActive()
+                return send(listOf(UIMessagePart.Text(text)))
+            }
+            is AssistantScreenPayload -> context
+            null -> null
+        }
         val attachments = userAttachmentsSupplier()
         val handle = try {
             currentCoroutineContext().ensureActive()

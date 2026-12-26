@@ -36,12 +36,15 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.shadow.DropShadowPainter
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -133,6 +136,7 @@ internal fun UnifiedAssistantOverlayCard(
     focusRequester: FocusRequester,
     micLabel: String,
     stopLabel: String,
+    onBoundsChanged: (card: Rect, handle: Rect) -> Unit,
     modifier: Modifier = Modifier,
     body: @Composable ColumnScope.() -> Unit,
 ) {
@@ -152,11 +156,23 @@ internal fun UnifiedAssistantOverlayCard(
         focus.clearFocus()
         keyboard?.hide()
     }
+    var cardBounds by remember { mutableStateOf(Rect.Zero) }
+    var handleBounds by remember { mutableStateOf(Rect.Zero) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(AssistantHandleSize).onGloballyPositioned {
+                handleBounds = it.boundsInWindow()
+                onBoundsChanged(cardBounds, handleBounds)
+            },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(Modifier.size(32.dp, 4.dp).background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape))
         }
         Surface(
+            modifier = Modifier.onGloballyPositioned {
+                cardBounds = it.boundsInWindow()
+                onBoundsChanged(cardBounds, handleBounds)
+            },
             shape = RoundedCornerShape(radius), color = colors.surfaceContainer, contentColor = colors.onSurface,
             shadowElevation = 6.dp,
         ) {
@@ -322,8 +338,8 @@ private fun AttachmentStrip(state: GeminiAssistantUiState, driver: GeminiAssista
                 }
             }
         }
-        state.userAttachments.forEachIndexed { index, part ->
-            AttachmentChip(enabled, { driver.removeUserAttachment(index) }) {
+        state.userAttachments.forEach { part ->
+            AttachmentChip(enabled, { driver.removeUserAttachment(part) }) {
                 when (part) {
                     is UIMessagePart.Image -> AsyncImage(
                         part.url, stringResource(R.string.assistant_overlay_photo_attached),

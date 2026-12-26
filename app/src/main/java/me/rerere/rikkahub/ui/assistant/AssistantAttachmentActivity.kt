@@ -17,10 +17,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
@@ -29,6 +35,7 @@ import me.rerere.rikkahub.ui.assistant.AssistantAttachmentBridge.Mode
 import me.rerere.rikkahub.utils.isAllowedFileType
 import org.koin.android.ext.android.inject
 import java.io.File
+import java.io.InputStream
 import kotlin.uuid.Uuid
 
 /** Translucent, non-exported activity: the voice window has no ActivityResultRegistry. */
@@ -106,25 +113,48 @@ class AssistantAttachmentActivity : ComponentActivity() {
             deliver()
             return
         }
-        transfer.start(files, mode, uris)
+        // Retain only application-scoped dependencies across a configuration change.
+        val app = applicationContext
+        val manager = files
+        val selection = mode
+        transfer.start(requestId, app::getString, manager::discardAssistantFiles) {
+            val sources = uris.map { uri ->
+                val name = manager.getFileNameFromUri(uri) ?: uri.lastPathSegment.orEmpty()
+                val mime = manager.getFileMimeType(uri) ?: "application/octet-stream"
+                AttachmentSource(name, mime) { checkNotNull(app.contentResolver.openInputStream(uri)) }
+            }
+            importAssistantFiles(
+                app.cacheDir, selection, sources,
+                create = { staged -> manager.createChatFilesByContents(staged.map { it.toUri() }).map { it.toString() } },
+                delete = { urls -> manager.deleteChatFiles(urls.map { it.toUri() }) },
+            )
+        }
         awaitCopy()
     }
 
     private fun awaitCopy() {
+        // The waiter only closes this Activity. The retained transfer owns delivery and cleanup.
         lifecycleScope.launch {
-            val result = requireNotNull(transfer.copy).await()
-            deliver(result.parts, result.error)
+            requireNotNull(transfer.copy).join()
+            finish()
         }
     }
 
-    private fun deliver(parts: List<UIMessagePart> = emptyList(), error: Int? = null) {
-        finish()
-        if (!AssistantAttachmentBridge.complete(requestId, parts, error?.let { getString(it) }) {
-                FloatingWakeVoiceInteractionService.resumeAttachments(it)
-            }
-        ) {
-            files.discardAssistantFiles(parts)
+    private fun deliver(error: Int? = null) {
+        AssistantAttachmentBridge.complete(requestId, emptyList(), error?.let { getString(it) }) {
+            FloatingWakeVoiceInteractionService.resumeAttachments(it)
         }
+        finish()
+    }
+
+    override fun finish() {
+        if (AssistantAttachmentBridge.isPending(requestId)) transfer.cancel(requestId)
+        super.finish()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && AssistantAttachmentBridge.isPending(requestId)) transfer.cancel(requestId)
+        super.onDestroy()
     }
 }
 
@@ -140,44 +170,106 @@ internal fun FilesManager.discardAssistantFiles(parts: List<UIMessagePart>) {
 
 internal data class AttachmentResult(val parts: List<UIMessagePart> = emptyList(), val error: Int? = null)
 
+internal class AttachmentSource(val name: String, val mime: String, val open: () -> InputStream)
+
+/** FilesManager creates its destination before opening the stream. Never give it a provider URI. */
+internal suspend fun importAssistantFiles(
+    cacheDir: File,
+    mode: Mode,
+    sources: List<AttachmentSource>,
+    create: (List<File>) -> List<String>,
+    delete: (List<String>) -> Unit,
+): AttachmentResult {
+    if (mode == Mode.DOCUMENT && sources.any { !isAllowedFileType(it.name, it.mime) }) {
+        return AttachmentResult(error = R.string.assistant_overlay_attachment_unsupported)
+    }
+    val context = currentCoroutineContext()
+    val directory = File(cacheDir, "assistant_import_${Uuid.random()}")
+    check(directory.mkdir())
+    try {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        val staged = sources.mapIndexed { index, source ->
+            context.ensureActive()
+            // file:// has no DISPLAY_NAME. Preserve lastPathSegment, even for duplicate names.
+            val name = source.name.replace('/', '_').replace('\\', '_').replace('\u0000', '_')
+                .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
+            val parent = File(directory, index.toString())
+            check(parent.mkdir())
+            val file = File(parent, name)
+            source.open().use { input ->
+                file.outputStream().use { output ->
+                    while (true) {
+                        context.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            file
+        }
+        context.ensureActive()
+        val copied = create(staged)
+        // FilesManager skips failed entries. Never associate a file with another document's metadata.
+        if (copied.size != sources.size) {
+            delete(copied)
+            return AttachmentResult(error = R.string.assistant_overlay_attachment_failed)
+        }
+        return AttachmentResult(copied.mapIndexed { index, url ->
+            val source = sources[index]
+            if (mode == Mode.DOCUMENT) UIMessagePart.Document(url, source.name, source.mime)
+            else UIMessagePart.Image(url)
+        })
+    } finally {
+        directory.deleteRecursively()
+    }
+}
+
 /** Keep the camera destination and one in-progress copy across activity recreation. */
-internal class AssistantAttachmentTransfer : ViewModel() {
+internal class AssistantAttachmentTransfer(
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val resume: (String) -> Unit = { FloatingWakeVoiceInteractionService.resumeAttachments(it) },
+) : ViewModel() {
     var cameraFile: File? = null
     var cameraUri: Uri? = null
-    var copy: Deferred<AttachmentResult>? = null
+    var copy: Job? = null
         private set
 
-    fun start(files: FilesManager, mode: Mode, uris: List<Uri>) {
-        copy = viewModelScope.async(Dispatchers.IO) {
+    fun cancel(requestId: String) {
+        copy?.cancel()
+        // A blocked provider may not return promptly. Release the live or detached draft now.
+        AssistantAttachmentBridge.complete(requestId, emptyList(), null, resume)
+    }
+
+    fun start(
+        requestId: String,
+        strings: (Int) -> String,
+        discard: (List<UIMessagePart>) -> Unit,
+        load: suspend () -> AttachmentResult,
+    ) {
+        copy = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var result = AttachmentResult()
             try {
-                val metadata = if (mode == Mode.DOCUMENT) uris.map { uri ->
-                    val name = files.getFileNameFromUri(uri) ?: uri.lastPathSegment.orEmpty()
-                    val mime = files.getFileMimeType(uri) ?: "application/octet-stream"
-                    if (!isAllowedFileType(name, mime)) {
-                        return@async AttachmentResult(error = R.string.assistant_overlay_attachment_unsupported)
-                    }
-                    name to mime
-                } else emptyList()
-                val copied = files.createChatFilesByContents(uris)
-                // FilesManager skips failed entries. Never associate a file with another document's metadata.
-                if (copied.size != uris.size) {
-                    files.deleteChatFiles(copied)
-                    return@async AttachmentResult(error = R.string.assistant_overlay_attachment_failed)
-                }
-                AttachmentResult(copied.mapIndexed { index, uri ->
-                    if (mode == Mode.DOCUMENT) {
-                        val (name, mime) = metadata[index]
-                        UIMessagePart.Document(uri.toString(), name, mime)
-                    } else UIMessagePart.Image(uri.toString())
-                })
+                // Capture ownership inside IO: prompt cancellation can drop a withContext return value.
+                withContext(io) { result = load() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("AssistantAttachment", "Could not import selection", e)
-                AttachmentResult(error = R.string.assistant_overlay_attachment_failed)
+                result = AttachmentResult(error = R.string.assistant_overlay_attachment_failed)
             } finally {
-                cameraFile?.delete()
-                cameraFile = null
+                val cancelled = !isActive
+                withContext(NonCancellable) {
+                    val delivery = if (cancelled) AttachmentResult() else result
+                    val accepted = AssistantAttachmentBridge.complete(
+                        requestId, delivery.parts, delivery.error?.let(strings), resume,
+                    )
+                    cameraFile?.delete()
+                    cameraFile = null
+                    if ((!accepted || cancelled) && result.parts.isNotEmpty()) {
+                        withContext(io) { discard(result.parts) }
+                    }
+                }
             }
         }
     }

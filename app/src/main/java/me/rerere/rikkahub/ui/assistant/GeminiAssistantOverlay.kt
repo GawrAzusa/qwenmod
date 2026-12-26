@@ -2,7 +2,6 @@ package me.rerere.rikkahub.ui.assistant
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.Rect
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.core.animateDpAsState
@@ -79,7 +78,7 @@ internal fun GeminiAssistantOverlay(
     onOpenChat: () -> Unit,
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
-    onTouchableBoundsChanged: (Rect) -> Unit,
+    onTouchableBoundsChanged: (List<IntRect>) -> Unit,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
@@ -185,13 +184,13 @@ internal fun GeminiAssistantOverlay(
                 transformOrigin = TransformOrigin(0.5f, 0f)
                 translationY = minOf(10.dp.toPx(), size.height * 0.10f) * (1f - fraction)
             }
-            .onGloballyPositioned { coordinates ->
-                val r = touchableBounds(coordinates.boundsInWindow(), false)
-                bottom.intValue = r.bottom
-                onTouchableBoundsChanged(Rect(r.left, r.top, r.right, r.bottom))
-            }
         if (pill) {
-            UnifiedFloatingMiniOrb(activity, onClick = restore, modifier = surface.aspectRatio(1f).then(drag))
+            UnifiedFloatingMiniOrb(
+                activity, onClick = restore,
+                modifier = surface.aspectRatio(1f).then(drag).onGloballyPositioned {
+                    onTouchableBoundsChanged(touchableRects(it.boundsInWindow()))
+                },
+            )
             return@BoxWithConstraints
         }
         val compact = mode == AssistantMode.LISTENING_CAPSULE
@@ -259,6 +258,11 @@ internal fun GeminiAssistantOverlay(
             onOpenChat = onOpenChat,
             onMinimize = { menuOpen = false; minimized = true }, onClose = onClose,
             modifier = surface.then(drag), compact = compact, usableHeight = usableHeight,
+            onBoundsChanged = { card, handle ->
+                val bounds = touchableRects(card, handle)
+                bottom.intValue = bounds.firstOrNull()?.bottom ?: 0
+                onTouchableBoundsChanged(bounds)
+            },
             replyText = reply, playing = playing, plusMenuOpen = menuOpen, onMenuChange = { menuOpen = it },
             focusRequester = focusRequester,
             onMicClick = { tts.stop(); driver?.listen() },

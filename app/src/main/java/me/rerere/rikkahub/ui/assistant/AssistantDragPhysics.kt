@@ -2,9 +2,11 @@ package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -112,4 +114,12 @@ internal fun touchableBounds(rect: Rect, hidden: Boolean): IntRect {
         floor(rect.left).toInt(), floor(rect.top).toInt(),
         ceil(rect.right).toInt(), ceil(rect.bottom).toInt(),
     )
+}
+
+internal val AssistantHandleSize = DpSize(48.dp, 16.dp)
+
+/** Keep disjoint targets separate: a bounding box would also grab both transparent shoulders. */
+internal fun touchableRects(surface: Rect, handle: Rect = Rect.Zero): List<IntRect> = buildList {
+    if (!surface.isEmpty) add(touchableBounds(surface, false))
+    if (!handle.isEmpty) add(touchableBounds(handle, false))
 }

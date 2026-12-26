@@ -59,7 +59,7 @@ class AssistantVoiceCoordinatorTest {
         var attachments: List<UIMessagePart> = emptyList()
         var consumed = 0
         var reject = false
-        var payload: AssistantScreenPayload? = null
+        var payload: AssistantTurnContext? = null
         var requested = 0
         val voice = AssistantVoiceCoordinator(
             scope = scope,
@@ -347,6 +347,26 @@ class AssistantVoiceCoordinatorTest {
             r.reply.complete("ok")
             runCurrent()
             assertEquals(1, r.consumed)
+        }
+    }
+
+    @Test fun textOnlyDecisionNeverConsumesFilesEvenWhenTheDraftIsBlank() = runTest {
+        val photo = UIMessagePart.Image("file:///keep.jpg")
+        for (draft in listOf("   ", "  question  ")) {
+            val r = Rig(backgroundScope)
+            r.attachments = listOf(photo)
+            r.payload = AssistantTurnContext.TextOnly
+            r.voice.submitText(draft)
+            runCurrent()
+            assertEquals(1, r.requested)
+            if (draft.isBlank()) {
+                assertTrue(r.sent.isEmpty())
+                assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+            } else {
+                assertEquals(listOf(UIMessagePart.Text("question")), r.sent.single())
+            }
+            assertEquals(listOf(photo), r.attachments)
+            assertEquals(0, r.consumed)
         }
     }
 

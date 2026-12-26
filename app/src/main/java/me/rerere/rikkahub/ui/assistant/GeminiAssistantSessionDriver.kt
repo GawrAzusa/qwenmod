@@ -26,6 +26,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenPayload
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
+import me.rerere.rikkahub.assistant.AssistantTurnContext
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
@@ -54,6 +55,7 @@ interface GeminiAssistantSessionDriver {
     fun sendTextOnly()
     fun removeScreenshot()
     fun addUserAttachments(parts: List<UIMessagePart>)
+    fun removeUserAttachment(part: UIMessagePart)
     fun removeUserAttachment(index: Int)
     fun clearUserAttachments()
     fun setAttachmentError(error: String?)
@@ -87,7 +89,7 @@ internal class WakeSessionDriver(
     private val toolApproval: (String, Boolean) -> Unit,
     private val shouldAutoListenOnWake: suspend () -> Boolean,
     private val discardUserAttachments: (List<UIMessagePart>) -> Unit = {},
-    createVoice: (suspend () -> AssistantScreenPayload?) -> AssistantVoiceCoordinator,
+    createVoice: (suspend () -> AssistantTurnContext?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
     private val screens = MutableStateFlow(screenManager)
     private val currentScreen get() = screens.value
@@ -110,7 +112,7 @@ internal class WakeSessionDriver(
         }
     }
 
-    private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantScreenPayload? {
+    private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantTurnContext? {
         // A failed retake keeps the previous preview, but does not authorize sending it.
         while (currentScreen.status.first { it != ScreenCaptureStatus.CAPTURING }.failed) {
             when (awaitScreenChoice()) {
@@ -118,7 +120,7 @@ internal class WakeSessionDriver(
                 ScreenChoice.EXISTING -> currentScreen.confirmExistingAttachment()
                 ScreenChoice.TEXT_ONLY -> {
                     currentScreen.clear()
-                    return null
+                    return AssistantTurnContext.TextOnly
                 }
             }
         }
@@ -140,7 +142,7 @@ internal class WakeSessionDriver(
             }
             // Once a shared capture stalls, neither a stale Retry tap nor projection loss mid-Retry may send text alone.
             do {
-                if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return null
+                if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return AssistantTurnContext.TextOnly
             } while (!shareController.isSharing.value)
         }
     }
@@ -295,7 +297,12 @@ internal class WakeSessionDriver(
         userAttachments.value += parts
     }
 
+    override fun removeUserAttachment(part: UIMessagePart) {
+        removeUserAttachment(userAttachments.value.indexOfFirst { it === part })
+    }
+
     override fun removeUserAttachment(index: Int) {
+        if (index !in userAttachments.value.indices) return
         val parts = userAttachments.value.toMutableList()
         val removed = parts.removeAt(index)
         userAttachments.value = parts

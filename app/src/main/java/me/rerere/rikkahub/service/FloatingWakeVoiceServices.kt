@@ -8,7 +8,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
+import android.graphics.Region
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.IntRect
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
@@ -127,6 +128,34 @@ class FloatingWakeVoiceSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession = FloatingWakeVoiceSession(this)
 }
 
+/** Retain the requested operation until the driver is ready, including across a failed startup. */
+internal class WakeStartup(private val start: (request: String?, newChat: Boolean) -> Unit) {
+    private var resumeRequest: String? = null
+    private var pendingNewChat = false
+
+    fun begin(request: String? = null, newChat: Boolean = false) {
+        resumeRequest = request
+        pendingNewChat = newChat
+        retry()
+    }
+
+    fun retry() = start(resumeRequest, pendingNewChat)
+
+    fun clear() {
+        resumeRequest = null
+        pendingNewChat = false
+    }
+
+    fun end(incomingResume: String? = null) {
+        // A previous, already hidden session must not discard a replacement session's result.
+        val request = resumeRequest
+        if (request != null && request != incomingResume && AssistantAttachmentBridge.readyId == request) {
+            AssistantAttachmentBridge.discard()
+        }
+        clear()
+    }
+}
+
 private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSession(context),
     SavedStateRegistryOwner, ViewModelStoreOwner {
     override val lifecycle = LifecycleRegistry(this)
@@ -141,10 +170,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var sessionToken: Any? = null
     private var conversationId: Uuid? = null
     private var draft by mutableStateOf("")
-    private var resumeRequest: String? = null
+    private val startup = WakeStartup(::startWake)
     private var fromKeyguard = false
     private var screen = MutableStateFlow(AssistantScreenSnapshot())
-    private val touchable = Rect()
+    private var touchable = emptyList<IntRect>()
     private var hidden = false
 
     private var acceptingContext = true
@@ -206,9 +235,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         draft = draft,
                         onDraftChange = { draft = it },
                         nativeInvocation = FloatingWakeVoiceInteractionService.nativeInvocationEnabled,
-                        onRetry = { startWake(resumeFromStash = resumeRequest != null) },
+                        onRetry = startup::retry,
                         onPickAttachment = ::pickAttachment,
-                        onNewChat = { startWake(newChat = true) },
+                        onNewChat = { startup.begin(newChat = true) },
                         onClose = {
                             endWake()
                             finish()
@@ -225,7 +254,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         onTouchableBoundsChanged = { bounds ->
                             // Rotation may move a hidden orb. Only the published region is suppressed.
                             if (touchable != bounds) {
-                                touchable.set(bounds)
+                                touchable = bounds
                                 if (!hidden) window.window?.decorView?.requestApplyInsets()
                             }
                         },
@@ -257,7 +286,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
         enforceHostWindowFlags()
-        if (scope != null) endWake()
+        if (scope != null) {
+            val incoming = if (args?.getBoolean(RESUME_STASH) == true) args.getString(STASH_REQUEST) else null
+            endWake(incomingResume = incoming)
+        }
         acceptingContext = true
     }
 
@@ -268,8 +300,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         lifecycle.currentState = Lifecycle.State.RESUMED
         fromKeyguard = args?.getBoolean("from_keyguard") == true
         val resume = args?.getBoolean(RESUME_STASH) == true
-        resumeRequest = if (resume) args.getString(STASH_REQUEST) else null
-        startWake(resumeFromStash = resume)
+        val request = if (resume) args.getString(STASH_REQUEST) else null
+        if (resume && request == null) {
+            hide()
+            return
+        }
+        startup.begin(request)
         // A retained, already attached view was explicitly disposed on hide.
         compose?.takeIf { it.isAttachedToWindow }?.createComposition()
     }
@@ -289,17 +325,13 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         }
     }
 
-    private fun startWake(resumeFromStash: Boolean = false, newChat: Boolean = false) {
-        val request = resumeRequest.takeIf { resumeFromStash }
+    private fun startWake(request: String?, newChat: Boolean) {
         val stash = request?.let { AssistantAttachmentBridge.peek(it) }
-        if (resumeFromStash && stash == null) {
+        if (request != null && stash == null) {
             hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
             return
         }
-        if (!resumeFromStash) {
-            resumeRequest = null
-            AssistantAttachmentBridge.discard()
-        }
+        if (request == null) AssistantAttachmentBridge.discard()
         val koin = KoinJavaComponent.getKoin()
         val coordinator = koin.get<AssistantOverlayCoordinator>()
         val acting = koin.get<PhoneUseManager>().acting
@@ -310,7 +342,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         driver = null
         conversationId = null
         scope?.cancel()
-        touchable.setEmpty()
+        touchable = emptyList()
         draft = ""
         ui = GeminiAssistantUiState(ttsEnabled = stash?.ttsEnabled ?: FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) ?: false)
         val wake = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -349,12 +381,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                     driver = active
                     if (stash != null) {
                         check(AssistantAttachmentBridge.take(requireNotNull(request)) === stash)
-                        resumeRequest = null
                         draft = stash.draft
                         active.restoreAttachments(stash)
                     } else if (!newChat) {
                         active.onShow(fromKeyguard)
                     }
+                    startup.clear()
                     active.state.collect { ui = it }
                 } finally {
                     chat.removeConversationReference(id)
@@ -384,10 +416,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onComputeInsets(outInsets: Insets) {
         outInsets.contentInsets.setEmpty()
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-        if (hidden || scope == null) {
-            outInsets.touchableRegion.setEmpty()
-        } else {
-            outInsets.touchableRegion.set(touchable)
+        outInsets.touchableRegion.setEmpty()
+        if (hidden || scope == null) return
+        for (rect in touchable) {
+            outInsets.touchableRegion.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
         }
     }
 
@@ -405,7 +437,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (acceptingContext) screen.value = screen.value.copy(structure = structure)
     }
 
-    private fun endWake() {
+    private fun endWake(incomingResume: String? = null) {
         driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
@@ -416,10 +448,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         conversationId = null
         ui = GeminiAssistantUiState()
         draft = ""
-        resumeRequest = null
+        startup.end(incomingResume)
         screen.value = AssistantScreenSnapshot()
         screen = MutableStateFlow(AssistantScreenSnapshot())
-        touchable.setEmpty()
+        touchable = emptyList()
         setCaptureHidden(false)
         compose?.disposeComposition()
     }
