@@ -7,13 +7,12 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -26,10 +25,9 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -107,15 +105,12 @@ internal fun GeminiAssistantOverlay(
     draft: String,
     onDraftChange: (String) -> Unit,
     wakePulseId: Int,
-    wakeScreenshot: Bitmap?,
-    captureHidden: Boolean,
     onRetry: () -> Unit,
     onClose: () -> Unit,
     onOpenChat: () -> Unit,
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
-    awaitingWakeScreenshot: Boolean = false,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
@@ -159,7 +154,6 @@ internal fun GeminiAssistantOverlay(
         LaunchedEffect(view, ime) {
             withFrameNanos { view.rootView.requestApplyInsets() }
         }
-        WakeScreenZoomEffect(wakePulseId, wakeScreenshot, awaitingWakeScreenshot, captureHidden)
         val windowSize = IntSize(constraints.maxWidth, constraints.maxHeight)
         val insets = IntRect(
             bars.getLeft(density, direction), bars.getTop(density),
@@ -244,12 +238,15 @@ internal fun GeminiAssistantOverlay(
                 onClose()
             }
         }
+        // Keep the visual morph on cardRect, but don't republish insets for every animated width.
+        val settledCardSize = IntSize(targetWidth, cardSize.height)
+        val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
         val bounds = when {
             imploding -> emptyList()
             pill -> listOf(orbRect)
-            else -> with(density) { assistantCardTouchableRects(cardRect) }
+            else -> with(density) { assistantCardTouchableRects(settledCardRect) }
         }
-        SideEffect { onTouchableBoundsChanged(bounds) }
+        LaunchedEffect(bounds) { onTouchableBoundsChanged(bounds) }
 
         val t = morph.value.coerceIn(0f, 1f)
         val travel = lerpIntRect(orbRect, cardRect, t)
@@ -393,8 +390,15 @@ internal fun GeminiAssistantOverlay(
 
 private enum class WakeZoomPhase { Waiting, Squeeze, Rebound, Handoff, Done }
 
+internal const val WakeZoomSqueezeScale = 0.92f
+internal val WakeZoomRebound = spring(
+    dampingRatio = 0.52f,
+    stiffness = 260f,
+    visibilityThreshold = 0.0005f,
+)
+
 @Composable
-private fun WakeScreenZoomEffect(
+internal fun WakeScreenZoomEffect(
     wakePulseId: Int,
     wakeScreenshot: Bitmap?,
     awaitingWakeScreenshot: Boolean,
@@ -422,15 +426,14 @@ private fun WakeScreenZoomEffect(
             if (bitmap == null || bitmap.isRecycled) return@LaunchedEffect
             activeBitmap = bitmap
             phase = WakeZoomPhase.Squeeze
-            val squeeze = CubicBezierEasing(0.2f, 0f, 0f, 1f)
             coroutineScope {
-                launch { glow.animateTo(0.75f, tween(135, easing = squeeze)) }
-                zoom.animateTo(0.932f, tween(135, easing = squeeze))
+                launch { glow.animateTo(0.78f, tween(115, easing = FastOutSlowInEasing)) }
+                zoom.animateTo(WakeZoomSqueezeScale, tween(115, easing = FastOutSlowInEasing))
             }
             phase = WakeZoomPhase.Rebound
             coroutineScope {
-                launch { glow.animateTo(0f, tween(220)) }
-                zoom.animateTo(1f, tween(265, easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)))
+                launch { glow.animateTo(0f, tween(320, easing = FastOutSlowInEasing)) }
+                zoom.animateTo(1f, WakeZoomRebound)
             }
             // Keep the live window fully masked until the screenshot is back at 1:1.
             phase = WakeZoomPhase.Handoff
@@ -451,31 +454,33 @@ private fun WakeScreenZoomEffect(
     Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }.drawBehind {
         drawRect(Color.Black)
     }) {
-        Canvas(Modifier.fillMaxSize().graphicsLayer {
+        Box(Modifier.fillMaxSize().graphicsLayer {
             scaleX = zoom.value
             scaleY = zoom.value
             shape = RoundedCornerShape(32.dp)
             clip = true
         }) {
-            if (source.isRecycled) return@Canvas
-            drawImage(
-                image = source.asImageBitmap(),
-                srcSize = IntSize(source.width, source.height),
-                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                filterQuality = FilterQuality.Low,
-            )
-            val radius = CornerRadius(32.dp.toPx())
-            // The rounded clip keeps the outer half of each concentric stroke off-screen.
-            for (step in 6 downTo 1) {
-                drawRoundRect(aurora, cornerRadius = radius, alpha = glow.value * 0.065f,
-                    style = Stroke(2f * 18.dp.toPx() * step / 6f))
-            }
-            val stroke = 3.5.dp.toPx()
-            val inset = stroke / 2f
-            drawRoundRect(
-                aurora, topLeft = Offset(inset, inset), size = Size(size.width - stroke, size.height - stroke),
-                cornerRadius = CornerRadius(radius.x - inset), style = Stroke(stroke), alpha = glow.value,
-            )
+            Spacer(Modifier.fillMaxSize().drawWithCache {
+                val image = source.asImageBitmap()
+                val src = IntSize(source.width, source.height)
+                val dst = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                onDrawBehind {
+                    if (!source.isRecycled) {
+                        drawImage(image, srcSize = src, dstSize = dst, filterQuality = FilterQuality.Low)
+                    }
+                }
+            })
+            Spacer(Modifier.fillMaxSize().graphicsLayer { alpha = glow.value }.drawWithCache {
+                val radius = CornerRadius(32.dp.toPx())
+                onDrawBehind {
+                    for (step in 6 downTo 1) {
+                        drawRoundRect(
+                            aurora, cornerRadius = radius, alpha = 0.065f,
+                            style = Stroke(width = (step * 4).dp.toPx()),
+                        )
+                    }
+                }
+            })
         }
     }
 }

@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.assistant
 
 import android.service.voice.VoiceInteractionSession
+import androidx.compose.animation.core.TargetBasedAnimation
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntRect
@@ -17,6 +19,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PowerAssistantOverlayTest {
+    @Test
+    fun wakeZoomReboundsFromRestOvershootsAndSettlesBeforeHandoff() {
+        assertEquals(0.92f, WakeZoomSqueezeScale, 0f)
+        assertTrue(WakeZoomRebound.dampingRatio < 1f)
+        assertEquals(0.52f, WakeZoomRebound.dampingRatio, 0f)
+        assertEquals(260f, WakeZoomRebound.stiffness, 0f)
+        assertEquals(0.0005f, WakeZoomRebound.visibilityThreshold)
+        val rebound = TargetBasedAnimation(
+            animationSpec = WakeZoomRebound,
+            typeConverter = Float.VectorConverter,
+            initialValue = WakeZoomSqueezeScale,
+            targetValue = 1f,
+        )
+        assertEquals(0f, rebound.getVelocityVectorFromNanos(0L).value, 0.0001f)
+        val peak = (0L..rebound.durationNanos step 8_333_333L).maxOf { rebound.getValueFromNanos(it) }
+        assertTrue(peak > 1f && peak < 1.02f)
+        assertEquals(1f, rebound.getValueFromNanos(rebound.durationNanos), 0.0005f)
+    }
+
     @Test
     fun voiceServiceOptsIntoAndroid17AssistContext() {
         val service = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }

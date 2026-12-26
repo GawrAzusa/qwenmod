@@ -22,11 +22,15 @@ import android.view.Window
 import android.view.WindowManager.LayoutParams
 import android.widget.FrameLayout
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.IntRect
@@ -58,6 +62,7 @@ import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.WakeScreenZoomEffect
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import org.koin.java.KoinJavaComponent
 import java.lang.ref.WeakReference
@@ -313,6 +318,45 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         super.onBackPressed()
     }
 
+    // Read the changing conversation, audio level and draft in a separate restart scope.
+    @Composable
+    private fun WakeAssistantContent() {
+        GeminiAssistantOverlay(
+            state = ui,
+            driver = driver,
+            draft = draft,
+            onDraftChange = { draft = it },
+            wakePulseId = wakePulseId,
+            onRetry = startup::retry,
+            onPickAttachment = ::pickAttachment,
+            onNewChat = { startup.begin(newChat = true) },
+            onClose = {
+                endWake()
+                finish()
+            },
+            onOpenChat = {
+                conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
+            },
+            onMinimizedChanged = { minimized ->
+                if (sessionMinimized != minimized) {
+                    sessionMinimized = minimized
+                    enforceHostWindowFlags()
+                }
+                sessionToken?.let { token ->
+                    KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
+                        ?.onVoiceSessionMinimizedChanged(token, minimized)
+                }
+            },
+            onTouchableBoundsChanged = { bounds ->
+                // Rotation may move a hidden orb. Only the published region is suppressed.
+                if (touchable != bounds) {
+                    touchable = bounds
+                    if (!hidden) window.window?.decorView?.requestApplyInsets()
+                }
+            },
+        )
+    }
+
     override fun onCreateContentView(): View {
         val host = enforceHostWindowFlags()
         host.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -329,44 +373,16 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             val wake = scope ?: return@setContent
             RikkahubTheme {
                 key(wake) {
-                    val currentScreen by screen.collectAsState()
-                    GeminiAssistantOverlay(
-                        state = ui,
-                        driver = driver,
-                        draft = draft,
-                        onDraftChange = { draft = it },
-                        wakePulseId = wakePulseId,
-                        wakeScreenshot = currentScreen.screenshot,
-                        awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
-                        captureHidden = hidden,
-                        onRetry = startup::retry,
-                        onPickAttachment = ::pickAttachment,
-                        onNewChat = { startup.begin(newChat = true) },
-                        onClose = {
-                            endWake()
-                            finish()
-                        },
-                        onOpenChat = {
-                            conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
-                        },
-                        onMinimizedChanged = { minimized ->
-                            if (sessionMinimized != minimized) {
-                                sessionMinimized = minimized
-                                enforceHostWindowFlags()
-                            }
-                            sessionToken?.let { token ->
-                                KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
-                                    ?.onVoiceSessionMinimizedChanged(token, minimized)
-                            }
-                        },
-                        onTouchableBoundsChanged = { bounds ->
-                            // Rotation may move a hidden orb. Only the published region is suppressed.
-                            if (touchable != bounds) {
-                                touchable = bounds
-                                if (!hidden) window.window?.decorView?.requestApplyInsets()
-                            }
-                        },
-                    )
+                    Box(Modifier.fillMaxSize()) {
+                        val currentScreen by screen.collectAsState()
+                        WakeScreenZoomEffect(
+                            wakePulseId = wakePulseId,
+                            wakeScreenshot = currentScreen.screenshot,
+                            awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
+                            captureHidden = hidden,
+                        )
+                        WakeAssistantContent()
+                    }
                 }
             }
         }
