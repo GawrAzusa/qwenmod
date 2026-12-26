@@ -24,6 +24,8 @@ import kotlinx.serialization.json.put
 import me.rerere.rikkahub.phoneuse.PhoneBounds
 import me.rerere.rikkahub.phoneuse.PhoneCollectionInfo
 import me.rerere.rikkahub.phoneuse.PhonePaintNode
+import me.rerere.rikkahub.phoneuse.PhonePaintOrder
+import me.rerere.rikkahub.phoneuse.PhoneTreeNode
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
@@ -729,7 +731,7 @@ internal object ScreenInspect {
         val nodes = mutableListOf<JsonObject>()
         val paint = mutableListOf<PhonePaintNode>()
         val spans = mutableListOf<ScreenNodeSpan>()
-        val enterToExit = HashMap<Int, Int>()
+        val treeNodes = mutableListOf<PhoneTreeNode>()
         val seq = intArrayOf(0)
         var sawTouchOutside = false
         if (root != null) {
@@ -738,19 +740,17 @@ internal object ScreenInspect {
                 val referenceArea = (rootRect.width().toLong() * rootRect.height().toLong()).coerceAtLeast(1L)
                 collect(
                     root, nodes, budget, depth = 0, inSecret = false, referenceAreaPx = referenceArea,
-                    seq = seq, paint = paint, spans = spans, enterToExit = enterToExit,
-                    parentEnter = -1, onTouchOutside = { sawTouchOutside = true },
+                    seq = seq, paint = paint, spans = spans, treeNodes = treeNodes,
+                    parentEnter = -1, childIndex = 0, onTouchOutside = { sawTouchOutside = true },
                 )
             } finally {
                 recycle(root)
             }
         }
         // r37.2 A11Y-4: 同窗口视图级遮挡——B 站 9.2 结果是同一个 window id 内，
-        // 联想层 ViewGroup 在 DFS 中排在结果页之后且 bounds 覆盖底层按钮中心。
-        val resolvedPaint = paint.map { n ->
-            if (n.parentEnter >= 0) n.copy(parentExit = enterToExit[n.parentEnter] ?: -1) else n
-        }
-        val covered = ScreenOcclusionPolicy.coveredIndices(spans, resolvedPaint)
+        // 联想层 ViewGroup 画在结果页上面且 bounds 覆盖底层按钮中心。
+        val paintOrder = PhonePaintOrder(treeNodes)
+        val covered = ScreenOcclusionPolicy.coveredIndices(spans, paint, paintOrder)
         val reason = buildList {
             if (sawTouchOutside) add("touch_outside")
             if (covered.isNotEmpty()) add("view_overlap")
@@ -759,7 +759,7 @@ internal object ScreenInspect {
         val annotated = nodes.map { obj ->
             val i = obj["i"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
             val isCovered = i != null && i in covered
-            val z = if (overlay && i != null) spans.firstOrNull { it.index == i }?.enter else null
+            val z = if (overlay && i != null) spans.firstOrNull { it.index == i }?.let { paintOrder.rankOf(it.enter) } else null
             annotateNode(obj, isCovered, z)
         }
         val json = buildJsonObject {
@@ -782,7 +782,7 @@ internal object ScreenInspect {
 
     /**
      * r37.2 A11Y-4: 给节点补遮挡标注。被盖住的节点保留结构与文字便于理解页面，
-     * 但去掉 click（置 false）并加 covered=true；有遮挡的窗口给所有元素加 z=DFS 绘制序号。
+     * 但去掉 click（置 false）并加 covered=true；有遮挡的窗口给所有元素加 z=绘制序号，越大越靠上层。
      */
     private fun annotateNode(obj: JsonObject, covered: Boolean, z: Int?): JsonObject {
         if (!covered && z == null) return obj
@@ -849,8 +849,9 @@ internal object ScreenInspect {
         seq: IntArray,
         paint: MutableList<PhonePaintNode>,
         spans: MutableList<ScreenNodeSpan>,
-        enterToExit: MutableMap<Int, Int>,
+        treeNodes: MutableList<PhoneTreeNode>,
         parentEnter: Int,
+        childIndex: Int,
         onTouchOutside: () -> Unit,
     ): Boolean {
         if (budget.nodes >= MAX_NODES) {
@@ -871,6 +872,7 @@ internal object ScreenInspect {
         val desc = if (password) "" else clip(info.contentDescription?.toString())
         val resId = if (password) "" else info.viewIdResourceName.orEmpty()
         val cls = info.className?.toString().orEmpty()
+        treeNodes += PhoneTreeNode(enter, parentEnter, childIndex, info.drawingOrder, cls)
         val rect = Rect().also(info::getBoundsInScreen)
         val visible = info.isVisibleToUser && rect.right > rect.left && rect.bottom > rect.top
         val clickable = info.isClickable
@@ -943,7 +945,7 @@ internal object ScreenInspect {
             try {
                 if (collect(
                         child, out, budget, depth + 1, password, referenceAreaPx,
-                        seq, paint, spans, enterToExit, enter, onTouchOutside,
+                        seq, paint, spans, treeNodes, enter, idx, onTouchOutside,
                     )
                 ) {
                     childSemantic = true
@@ -952,13 +954,10 @@ internal object ScreenInspect {
                 recycle(child)
             }
         }
-        val exit = seq[0]++
-        enterToExit[enter] = exit
         if (emittedIndex >= 0) {
             spans += ScreenNodeSpan(
                 index = emittedIndex,
                 enter = enter,
-                exit = exit,
                 bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
             )
         }
@@ -967,12 +966,8 @@ internal object ScreenInspect {
             paint += PhonePaintNode(
                 windowIndex = 0,
                 enter = enter,
-                exit = exit,
                 bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
                 surface = true,
-                touchOutside = touch,
-                depth = depth,
-                parentEnter = parentEnter,
             )
         }
         if (!selfSemantic && !childSemantic && visible && !meaningful &&

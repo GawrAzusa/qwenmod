@@ -184,7 +184,7 @@ data class VirtualScreenNode(
     val password: Boolean,
     /** r37.2 A11Y-4: 被同窗口上层视图/遮罩盖住；click 已置 false，tap_node 会拒绝 */
     val covered: Boolean = false,
-    /** r37.2 A11Y-4: 有遮挡时的 DFS 绘制顺序（越大越靠上层） */
+    /** r37.2 A11Y-4: 有遮挡时的绘制序号（越大越靠上层） */
     val z: Int? = null,
 ) {
     val cx: Int get() = (left + right) / 2
@@ -193,6 +193,12 @@ data class VirtualScreenNode(
     fun signature(): String =
         "$index|$text|$desc|$resourceId|$className|$left,$top,$right,$bottom|$clickable|$editable|$scrollable|$checked|$focused|$enabled|$covered"
 }
+
+/** 遮挡是按系统给的绘制顺序推断的，可能出错，拒绝时要留下按坐标点按的出路 */
+internal fun coveredNodeRefusal(node: VirtualScreenNode): String =
+    "Node #${node.index} looks covered by an overlay in the same window (covered=true). " +
+        "Call inspect again and tap a visible node, or close the overlay first. This check can be wrong: " +
+        "if a screenshot shows the node on top, use action=tap with x=${node.cx}, y=${node.cy}."
 
 data class VirtualScreenTree(
     val raw: String,
@@ -817,12 +823,7 @@ class VirtualScreenManager(private val context: Context) {
                 "Node #$index not in the last inspect result. Call action=inspect first and use one of its i values." +
                     recreatedNote
                 )
-        if (node.covered) {
-            return@withLock false to (
-                "Node #$index is covered by an upper overlay/window (covered=true, not clickable). " +
-                    "Call inspect again and tap a visible node, or close the overlay first." + recreatedNote
-                )
-        }
+        if (node.covered) return@withLock false to (coveredNodeRefusal(node) + recreatedNote)
         val ok = tapLocked(access.session, node.cx, node.cy)
         val awakeNote = consumeAwakeNotice()?.let { " ($it)" }.orEmpty()
         if (ok) {

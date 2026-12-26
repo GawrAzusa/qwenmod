@@ -249,9 +249,12 @@ internal fun buildVirtualScreenTool(
                             "screen_size=${tree.width}x${tree.height} pixels. " +
                             "Tree bounds and tap/swipe share these ${tree.width}x${tree.height} logical pixels (origin top-left); " +
                             "a 1000x1000 visual-grid point converts via x=round(gx*${tree.width}/1000), y=round(gy*${tree.height}/1000). " +
-                            "Nodes with covered=true are behind an upper overlay/window (single-window view-level overlays included): " +
+                            "Nodes with covered=true are behind an overlay drawn later in the same window: " +
                             "their click is false and tap_node will refuse them; tap only uncovered nodes. " +
-                            "When overlay=true the tree also carries z=<DFS paint order> on nodes. " +
+                            "This check can be wrong: if a screenshot shows a covered node on top, tap(x,y) its bounds center. " +
+                            "Covering by another window, or where the paint order is unknown, is not marked. " +
+                            "Windows with overlay=true also carry z=<paint order, larger is on top, comparable only within " +
+                            "the same window> on nodes. " +
                             "Collection containers expose items=<visible items> cols=<columns>; grid cells expose row/col. " +
                             "Nodes with opaque_container=true have no accessibility semantics (likely WebView/Flutter/custom view; no i) " +
                             "and recommend=screenshot: use the vision channel for that region. " +

@@ -301,7 +301,8 @@ class ScreenPeekReceiver : BroadcastReceiver() {
         if (screen == null) return ""
         return buildString {
             if (!screen.appLabel.isNullOrBlank()) append("当前应用：${screen.appLabel}（${screen.packageName.orEmpty()}）\n")
-            screen.elements.take(90).forEach { element ->
+            // 条数有上限，弹层背后的文字排到后面，免得挤掉弹层自己的文字
+            screen.elements.sortedBy { it.covered }.take(90).forEach { element ->
                 val label = if (element.password) "[密码框]" else element.label
                 if (label.isBlank() && element.resourceId.isNullOrBlank()) return@forEach
                 append("· [${element.className}] ")

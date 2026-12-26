@@ -27,6 +27,11 @@ class PhoneLayerPolicyTest {
         touchOutside = touchOutside,
     )
 
+    private fun treeNode(id: Int, parentId: Int, childIndex: Int, drawingOrder: Int) =
+        PhoneTreeNode(id, parentId, childIndex, drawingOrder, className = "android.widget.FrameLayout")
+
+    private fun paintOrder(vararg nodes: PhoneTreeNode) = PhonePaintOrder(nodes.toList())
+
     @Test
     fun `touch_outside marker matches class and view id`() {
         assertTrue(PhoneLayerPolicy.isTouchOutside("android.view.View", "tv.danmaku.bili:id/touch_outside"))
@@ -135,95 +140,109 @@ class PhoneLayerPolicyTest {
     @Test
     fun `same window overlay covers elements painted below it`() {
         val main = PhonePaintNode(
-            windowIndex = 0, enter = 1, exit = 90,
+            windowIndex = 0, enter = 1,
             bounds = PhoneBounds(0, 0, 1080, 2400), surface = true,
         )
         val mainButton = PhonePaintNode(
-            windowIndex = 0, enter = 10, exit = 11,
+            windowIndex = 0, enter = 10,
             bounds = PhoneBounds(100, 500, 600, 620), surface = true,
         )
         val dropdown = PhonePaintNode(
-            windowIndex = 0, enter = 100, exit = 140,
+            windowIndex = 0, enter = 100,
             bounds = PhoneBounds(0, 300, 1080, 1200), surface = true,
         )
         val dropdownItem = PhonePaintNode(
-            windowIndex = 0, enter = 101, exit = 102,
+            windowIndex = 0, enter = 101,
             bounds = PhoneBounds(0, 320, 1080, 420), surface = true,
         )
         val nodes = listOf(main, mainButton, dropdown, dropdownItem)
+        val order = paintOrder(
+            treeNode(0, parentId = -1, childIndex = 0, drawingOrder = 0),
+            treeNode(1, parentId = 0, childIndex = 0, drawingOrder = 1),
+            treeNode(10, parentId = 1, childIndex = 0, drawingOrder = 1),
+            treeNode(20, parentId = 1, childIndex = 1, drawingOrder = 2),
+            treeNode(100, parentId = 0, childIndex = 1, drawingOrder = 2),
+            treeNode(101, parentId = 100, childIndex = 0, drawingOrder = 1),
+        )
         // 底层"立即观看"按钮被后绘制的下拉列表盖住
         assertTrue(
             PhoneLayerPolicy.sameWindowCovered(
-                0, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+                0, PhoneBounds(100, 500, 600, 620), enter = 10, paintNodes = nodes, paintOrder = order,
             )
         )
         // 下拉自己的元素不被自身祖先/自身覆盖
         assertFalse(
             PhoneLayerPolicy.sameWindowCovered(
-                0, PhoneBounds(0, 320, 1080, 420), enter = 101, exit = 102, paintNodes = nodes,
+                0, PhoneBounds(0, 320, 1080, 420), enter = 101, paintNodes = nodes, paintOrder = order,
             )
         )
         // 没被下拉盖住的底部元素仍保留
         assertFalse(
             PhoneLayerPolicy.sameWindowCovered(
-                0, PhoneBounds(100, 1600, 600, 1700), enter = 20, exit = 21, paintNodes = nodes,
+                0, PhoneBounds(100, 1600, 600, 1700), enter = 20, paintNodes = nodes, paintOrder = order,
             )
         )
         // 另一个窗口的节点不能拿来遮挡本窗口
         assertFalse(
             PhoneLayerPolicy.sameWindowCovered(
-                1, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+                1, PhoneBounds(100, 500, 600, 620), enter = 10, paintNodes = nodes, paintOrder = order,
             )
         )
     }
 
     @Test
-    fun `same window touch_outside mask hides main content but not overlay content after it`() {
-        val mainButton = PhoneBounds(100, 500, 600, 620)
-        val dropdownItem = PhoneBounds(100, 340, 900, 420)
-        val mask = PhonePaintNode(
-            windowIndex = 0, enter = 100, exit = 101,
-            bounds = PhoneBounds(0, 0, 1080, 2400), surface = true, touchOutside = true,
-        )
-        val dropdownContainer = PhonePaintNode(
-            windowIndex = 0, enter = 102, exit = 150,
-            bounds = PhoneBounds(0, 300, 1080, 1200), surface = true,
-        )
-        val nodes = listOf(mask, dropdownContainer)
-        assertTrue(
-            PhoneLayerPolicy.sameWindowCovered(
-                0, mainButton, enter = 10, exit = 11, paintNodes = nodes,
-            )
-        )
-        // 下拉元素在遮罩之后绘制，enter(102) <= exit(151)? 这里元素 enter 110、exit 111，
-        // mask.enter=100 <= 111 所以 mask 不盖住它；容器 enter=102 <= 111 也不算盖住
-        assertFalse(
-            PhoneLayerPolicy.sameWindowCovered(
-                0, dropdownItem, enter = 110, exit = 111, paintNodes = nodes,
-            )
-        )
+    fun `touch_outside mask in the page root covers the list behind it but not the sheet above it`() {
+        val tree = FakeViewTree.pageWithSheet()
+        assertTrue(tree.isCovered("row"))
+        assertTrue(tree.isCovered("list"))
+        assertFalse(tree.isCovered("mask"))
+        assertFalse(tree.isCovered("panelButton"))
+    }
+
+    // 遮罩比下拉列表靠上时先被遍历，靠下时后被遍历，绘制上始终垫在下拉列表下面
+    @Test
+    fun `touch_outside mask in an overlay container covers the page but not the dropdown`() {
+        for (maskTop in listOf(0, 361)) {
+            val tree = FakeViewTree.pageWithDropdown(maskTop)
+            assertEquals("maskTop=$maskTop", maskTop == 0, tree.enters.getValue("mask") < tree.enters.getValue("dropdown"))
+            assertTrue("maskTop=$maskTop", tree.isCovered("row"))
+            assertFalse("maskTop=$maskTop", tree.isCovered("dropdownItem"))
+        }
     }
 
     @Test
-    fun `touch_outside inside overlay container does not hide overlay content painted before it`() {
-        val mask = PhonePaintNode(
-            windowIndex = 0, enter = 100, exit = 101,
-            bounds = PhoneBounds(0, 0, 1080, 2400), surface = true, touchOutside = true,
-            depth = 2, parentEnter = 50, parentExit = 200,
-        )
-        val nodes = listOf(mask)
-        // 主页面元素在浮层容器区间之外，被遮罩盖住
-        assertTrue(
-            PhoneLayerPolicy.sameWindowCovered(
-                0, PhoneBounds(100, 500, 600, 620), enter = 10, exit = 11, paintNodes = nodes,
+    fun `texts under a transparent click layer stay listed as covered`() {
+        val tree = FakeViewTree.cardWithClickLayer()
+        assertEquals(PhoneListing.COVERED_TEXT, tree.listingOf("title"))
+        assertEquals(PhoneListing.COVERED_TEXT, tree.listingOf("price"))
+        assertEquals(PhoneListing.HIDDEN_BY_VIEW, tree.listingOf("buy"))
+        assertEquals(PhoneListing.VISIBLE, tree.listingOf("clickLayer"))
+    }
+
+    @Test
+    fun `behind a sheet texts stay listed as covered while controls are hidden`() {
+        val tree = FakeViewTree.pageWithSheet()
+        assertEquals(PhoneListing.COVERED_TEXT, tree.listingOf("caption"))
+        assertEquals(PhoneListing.HIDDEN_BY_VIEW, tree.listingOf("row"))
+        assertEquals(PhoneListing.VISIBLE, tree.listingOf("panelTitle"))
+        assertEquals(PhoneListing.VISIBLE, tree.listingOf("panelButton"))
+    }
+
+    @Test
+    fun `a higher window hides texts and controls alike`() {
+        val layers = PhoneLayerPolicy.computeLayers(
+            listOf(
+                window(id = 1, layer = 1, bounds = PhoneBounds(0, 0, 1080, 2400)),
+                window(id = 2, layer = 2, bounds = PhoneBounds(0, 1500, 1080, 2400)),
             )
         )
-        // 浮层容器内部的元素（enter=60 在 parent 50..200 内）不被自身遮罩误杀
-        assertFalse(
-            PhoneLayerPolicy.sameWindowCovered(
-                0, PhoneBounds(100, 400, 900, 500), enter = 60, exit = 61, paintNodes = nodes,
-            )
-        )
+        fun listing(top: Int, surface: Boolean): PhoneListing {
+            val element = PhonePaintNode(windowIndex = 1, enter = 5, bounds = PhoneBounds(0, top, 1080, top + 100), surface)
+            return PhoneLayerPolicy.listingOf(element, layers, listOf(element), PhonePaintOrder(emptyList()))
+        }
+        assertEquals(PhoneListing.HIDDEN_BY_WINDOW, listing(top = 1800, surface = false))
+        assertEquals(PhoneListing.HIDDEN_BY_WINDOW, listing(top = 1800, surface = true))
+        assertEquals(PhoneListing.VISIBLE, listing(top = 300, surface = false))
     }
 
     @Test

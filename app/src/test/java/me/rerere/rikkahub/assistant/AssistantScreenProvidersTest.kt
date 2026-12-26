@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.phoneuse.PhoneElement
+import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import org.junit.Assert.*
 import org.junit.Test
@@ -22,6 +24,22 @@ class AssistantScreenProvidersTest {
     private val hide: HideAssistantOverlay = { capture ->
         hidden = true
         try { capture() } finally { hidden = false }
+    }
+
+    // 弹层背后的文字先被遍历到，条数又有上限，不能把弹层自己的文字挤掉
+    @Test fun textFallbackReadsCoveredTextsAfterVisibleOnes() {
+        fun text(index: Int, label: String, covered: Boolean) = PhoneElement(
+            index = index, className = "TextView", label = label, resourceId = null,
+            left = 0, top = 0, right = 100, bottom = 100,
+            clickable = false, editable = false, scrollable = false, checked = null, focused = false, covered = covered,
+        )
+        val screen = PhoneScreen(
+            packageName = "com.demo", appLabel = "Demo", packages = setOf("com.demo"), width = 1080, height = 2400,
+            keyboardVisible = false, truncated = false,
+            elements = List(100) { text(it, "背后$it", covered = true) } + text(100, "弹层标题", covered = false),
+        )
+        val lines = screen.assistantText().lines()
+        assertEquals(listOf("Demo", "弹层标题", "背后0"), lines.take(3))
     }
 
     @Test fun systemFirstThenRetakeHidesOverlayAndClearDiscardsUnsentOnly() = runTest {
