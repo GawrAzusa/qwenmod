@@ -27,6 +27,8 @@ import me.rerere.workspace.SafeDelete
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+internal data class StagedChatFile(val file: File, val displayName: String, val mimeType: String?)
+
 class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
@@ -34,6 +36,44 @@ class FilesManager(
 ) {
     companion object {
         private const val TAG = "FilesManager"
+
+        // Registration launches independent IO jobs. Only start them once every move succeeds.
+        internal fun promoteStagedFiles(
+            dir: File,
+            items: List<StagedChatFile>,
+            fileName: (String, String?) -> String,
+            copy: (File, File) -> Unit = { from, to -> from.copyTo(to, overwrite = true) },
+            register: (File, String, String) -> Unit,
+        ): List<File> {
+            val promoted = mutableListOf<Triple<File, String, String>>()
+            val remainingStaged = items.map { it.file }.toMutableList()
+            try {
+                dir.mkdirs()
+                for (item in items) {
+                    val dest = dir.resolve(fileName(item.displayName, item.mimeType))
+                    require(dest.parentFile == dir)
+                    check(!dest.exists())
+                    try {
+                        if (!item.file.renameTo(dest)) {
+                            copy(item.file, dest)
+                            item.file.delete()
+                        }
+                        val mime = item.mimeType ?: FileUtils.guessMimeType(dest, item.displayName)
+                        promoted += Triple(dest, item.displayName, mime)
+                    } catch (t: Throwable) {
+                        // This destination isn't in promoted yet (e.g. a partial fallback write).
+                        dest.delete()
+                        throw t
+                    }
+                }
+            } catch (t: Throwable) {
+                promoted.forEach { it.first.delete() }
+                remainingStaged.forEach { it.delete() }
+                throw t
+            }
+            promoted.forEach { (dest, name, mime) -> register(dest, name, mime) }
+            return promoted.map { it.first }
+        }
 
         /**
          * MOD r25 (F-RDATA-20)：聊天附件只可能落在这几个托管目录里，
@@ -115,6 +155,13 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
+    internal fun promoteStagedChatFiles(items: List<StagedChatFile>): List<Uri> {
+        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
+        return promoteStagedFiles(dir, items, ::buildUuidFileName) { dest, displayName, mime ->
+            trackManagedFile(FileFolders.UPLOAD, dest, displayName, mime)
+        }.map { it.toUri() }
+    }
+
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
         val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
@@ -122,13 +169,14 @@ class FilesManager(
             dir.mkdirs()
         }
         uris.forEach { uri ->
+            var created: File? = null
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
+                if (!file.exists() && file.createNewFile()) {
+                    created = file
                 }
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
@@ -146,6 +194,7 @@ class FilesManager(
                 )
                 newUris.add(file.toUri())
             }.onFailure {
+                created?.delete()
                 it.printStackTrace()
                 Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
                 Logging.log(
@@ -569,6 +618,8 @@ class FilesManager(
                         updatedAt = now,
                     )
                 )
+                // A cancelled delivery may have deleted this UUID and its row during insert.
+                if (!file.exists()) repository.deleteByPath(relativePath)
             }.onFailure {
                 Log.e(TAG, "trackManagedFile: Failed to track file ${file.absolutePath}", it)
                 Logging.log(

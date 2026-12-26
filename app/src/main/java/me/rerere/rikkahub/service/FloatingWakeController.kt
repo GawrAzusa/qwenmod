@@ -68,6 +68,7 @@ internal object FloatingWakePrefs {
     private const val KEY_USE_SYSTEM_ASSISTANT = "use_system_assistant"
     private const val KEY_CUSTOM_CONVERSATION = "custom_conversation_id"
     private const val KEY_AUTO_CONVERSATION_PREFIX = "auto_conversation_"
+    private const val KEY_POWER_CONVERSATION_PREFIX = "power_conversation_"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -100,6 +101,7 @@ internal object FloatingWakePrefs {
 
     fun setSystemAssistantEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_USE_SYSTEM_ASSISTANT, enabled).apply()
+        FloatingWakeVoiceInteractionService.syncInvocationEffect()
     }
 
     /** 用户在设置里指定的任意已有对话；null 表示使用按助手固定的默认「小窗模式」对话 */
@@ -108,9 +110,19 @@ internal object FloatingWakePrefs {
             ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
 
     fun setCustomConversationId(context: Context, id: Uuid?) {
-        prefs(context).edit().apply {
+        val prefs = prefs(context)
+        prefs.edit().apply {
             if (id == null) remove(KEY_CUSTOM_CONVERSATION) else putString(KEY_CUSTOM_CONVERSATION, id.toString())
+            // An explicit change in Settings supersedes any previous power-button rotation.
+            prefs.all.keys.filter { it.startsWith(KEY_POWER_CONVERSATION_PREFIX) }.forEach { remove(it) }
         }.apply()
+    }
+
+    fun powerConversationId(context: Context, assistantId: Uuid): Uuid? =
+        prefs(context).getString(KEY_POWER_CONVERSATION_PREFIX + assistantId, null)?.let { Uuid.parse(it) }
+
+    fun setPowerConversationId(context: Context, assistantId: Uuid, id: Uuid) {
+        prefs(context).edit().putString(KEY_POWER_CONVERSATION_PREFIX + assistantId, id.toString()).apply()
     }
 
     /** 每个助手固定一个默认小窗对话，首次用到时生成，后续复用 */
@@ -329,14 +341,28 @@ class FloatingWakeController(
     }
 
     /** Native assistant windows need neither FloatingX nor the volume chord or overlay permission. */
-    suspend fun triggerFromAssistant(): Uuid {
+    suspend fun triggerFromAssistant(resumeConversationId: Uuid? = null): Uuid {
         val settings = awaitWakeSettings(
             entryEnabled = FloatingWakePrefs.isSystemAssistantEnabled(context),
             awaitLoaded = settingsStore::awaitLoaded,
         )
+        if (resumeConversationId != null) return resumeConversationId
+        FloatingWakePrefs.powerConversationId(context, settings.getCurrentAssistant().id)?.let { return it }
         return FloatingWakePrefs.customConversationId(context) ?: defaultConversationId(settings).also {
             chatService.ensureFloatingWakeConversation(it, context.getString(R.string.assistant_wake_floating_title))
         }
+    }
+
+    /** Keep the volume shortcut's conversation and any pinned chat intact. */
+    suspend fun startNewAssistantConversation(): Uuid {
+        val assistantId = awaitWakeSettings(
+            entryEnabled = FloatingWakePrefs.isSystemAssistantEnabled(context),
+            awaitLoaded = settingsStore::awaitLoaded,
+        ).getCurrentAssistant().id
+        return rotateAssistantConversation(
+            initialize = { chatService.ensureFloatingWakeConversation(it, context.getString(R.string.assistant_wake_floating_title)) },
+            select = { FloatingWakePrefs.setPowerConversationId(context, assistantId, it) },
+        )
     }
 
     private fun defaultConversationId(settings: AppSettings) =
@@ -367,6 +393,16 @@ class FloatingWakeController(
             }
         }
     }
+}
+
+internal suspend fun rotateAssistantConversation(
+    initialize: suspend (Uuid) -> Unit,
+    select: (Uuid) -> Unit,
+): Uuid {
+    val id = Uuid.random()
+    initialize(id)
+    select(id)
+    return id
 }
 
 internal suspend fun wakeLegacyConversation(

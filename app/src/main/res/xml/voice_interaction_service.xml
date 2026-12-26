@@ -3,5 +3,8 @@
     android:sessionService="me.rerere.rikkahub.service.FloatingWakeVoiceSessionService"
     android:recognitionService="me.rerere.rikkahub.service.FloatingWakeRecognitionService"
     android:supportsAssist="true"
+    android:usesAssistData="true"
+    android:usesAssistScreenshots="true"
+    android:usesAssistStructureScreenContent="true"
     android:supportsLaunchVoiceAssistFromKeyguard="true"
     android:supportsLocalInteraction="true" />

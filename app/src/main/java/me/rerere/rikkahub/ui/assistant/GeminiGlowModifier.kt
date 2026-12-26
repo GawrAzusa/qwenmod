@@ -1,110 +1,127 @@
 package me.rerere.rikkahub.ui.assistant
 
-import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
-import android.graphics.Canvas
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.Shader
+import android.graphics.RuntimeShader
+import android.os.Build
+import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
-import kotlin.math.ceil
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal fun glowStrength(listening: Boolean, generating: Boolean, audioLevel: Float): Float = when {
-    listening -> 0.55f + 0.30f * audioLevel.coerceIn(0f, 1f)
-    generating -> 0.65f
-    else -> 0f
+internal data class AuroraUniforms(val angle: Float, val amplitude: Float, val intensity: Float)
+
+/** One periodic cycle drives both renderers. Never pass non-finite audio samples to the GPU. */
+internal fun auroraUniforms(phase: AssistantPhase, audioLevel: Float, progress: Float): AuroraUniforms {
+    val level = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
+    val angle = (progress * 2.0 * PI).toFloat()
+    val breath = 0.88f + 0.12f * sin(angle * 2f)
+    val strength = when (phase) {
+        AssistantPhase.IDLE -> 0f
+        AssistantPhase.LISTENING -> 0.50f + 0.46f * level
+        AssistantPhase.THINKING -> 0.56f
+        AssistantPhase.STREAMING -> 0.68f
+        AssistantPhase.SPEAKING -> 0.70f + 0.18f * level
+    }
+    return AuroraUniforms(angle, level, strength * breath)
 }
 
-/** Outer halo and inner wash (8-bit opacity). At rest only the 6% wash remains. */
-internal fun computeGlowAlphas(strength: Float, phase: Float): Pair<Int, Int> {
-    if (strength <= 0f) return 0 to (0.06f * 255).roundToInt()
-    val breath = 0.82f + 0.18f * sin(phase * 4.0 * PI).toFloat()
-    val modulated = strength.coerceAtMost(1f) * breath
-    return (modulated * 0.32f * 255).roundToInt() to ((0.08f + 0.16f * modulated) * 255).roundToInt()
-}
+private const val AURORA = """
+    uniform float2 resolution;
+    uniform float band;
+    uniform float angle;
+    uniform float amplitude;
+    uniform float intensity;
 
-@Composable
-internal fun rememberGlowAlphas(listening: Boolean, generating: Boolean, audioLevel: Float): () -> Pair<Int, Int> {
-    if (!listening && !generating) return { computeGlowAlphas(0f, 0f) }
-    val phase by rememberInfiniteTransition(label = "breath").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(5400, easing = LinearEasing)), label = "illumination",
-    )
-    val strength by animateFloatAsState(
-        glowStrength(listening, generating, audioLevel), spring(stiffness = 360f), label = "voice glow",
-    )
-    return remember { { computeGlowAlphas(strength, phase) } }
-}
+    half4 main(float2 p) {
+        float x = p.x / resolution.x;
+        float edge = abs(2.0 * x - 1.0);
+        float corners = smoothstep(0.68, 1.0, edge);
+        float wave = 0.50 + 0.26 * sin(x * 14.0 + 2.0 * angle)
+                          + 0.24 * sin(x * 21.0 - 3.0 * angle);
+        float rise = 0.18 + 0.45 * corners + wave * (0.22 + 0.35 * amplitude);
+        float y = (resolution.y - p.y) / band;
+        float light = 1.0 - smoothstep(0.0, rise, y);
+        float rim = 1.0 - smoothstep(0.0, 0.10 + corners * 0.3, y);
+        float hue = 0.5 + 0.5 * sin(x * 6.283185 + angle);
+        float3 rgb = mix(float3(0.12, 0.74, 1.0), float3(0.46, 0.32, 1.0), hue);
+        rgb = mix(rgb, float3(1.0, 0.34, 0.68), wave * hue);
+        float a = intensity * (0.39 * light * light + 0.36 * rim);
+        return half4(rgb * a, a);
+    }
+"""
 
-/** Blend the wash over the opaque card, behind its content. Never fade the Surface layer. */
-@Composable
-internal fun Modifier.geminiIllumination(alphas: () -> Pair<Int, Int>): Modifier {
-    val colors = MaterialTheme.colorScheme
-    return drawWithCache {
-        val wash = Brush.verticalGradient(
-            listOf(colors.surfaceContainer, colors.primaryContainer, colors.tertiaryContainer, colors.primary),
-            startY = size.height * 0.62f, endY = size.height.coerceAtLeast(1f),
-        )
-        onDrawBehind { drawRect(wash, alpha = alphas().second / 255f) }
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class AuroraShader {
+    private val shader = RuntimeShader(AURORA)
+    private val brush = ShaderBrush(shader)
+
+    fun draw(scope: DrawScope, uniforms: AuroraUniforms, band: Float) = with(scope) {
+        shader.setFloatUniform("resolution", size.width, size.height)
+        shader.setFloatUniform("band", band)
+        shader.setFloatUniform("angle", uniforms.angle)
+        shader.setFloatUniform("intensity", uniforms.intensity)
+        shader.setFloatUniform("amplitude", uniforms.amplitude)
+        drawRect(brush)
     }
 }
 
-/** Outside the Surface clip. Do not cache a new bitmap on every audio or animation frame. */
+private val auroraColors = listOf(Color(0xFF21BCFF), Color(0xFF7452FF), Color(0xFFFF57AF))
+
+private fun DrawScope.brushGlow(u: AuroraUniforms, band: Float) {
+    val wash = Brush.verticalGradient(
+        listOf(Color.Transparent, auroraColors[1]), startY = size.height - band * 0.5f, endY = size.height,
+    )
+    drawRect(wash, alpha = 0.24f * u.intensity)
+    auroraColors.forEachIndexed { index, color ->
+        val drift = sin(u.angle + 2f * index)
+        val center = Offset(size.width * (0.08f + 0.42f * index + 0.09f * drift), size.height + band * 0.2f)
+        val radius = band * (0.84f + 0.22f * u.amplitude + 0.12f * drift)
+        drawRect(Brush.radialGradient(listOf(color, Color.Transparent), center, radius), alpha = 0.62f * u.intensity)
+    }
+}
+
+/** Attach inside the opaque Surface: its shape clips all light, including the two lower corners. */
 @Composable
-internal fun Modifier.geminiGlow(radius: Dp, active: Boolean, alphas: () -> Pair<Int, Int>): Modifier {
-    if (!active) return this
-    val colors = MaterialTheme.colorScheme
-    val glow = remember(radius, colors, alphas) {
-        Modifier.drawWithCache {
-            val corner = radius.toPx().coerceAtMost(size.minDimension / 2)
-            val halo = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                shader = LinearGradient(
-                    0f, 0f, size.width.coerceAtLeast(1f), 0f,
-                    intArrayOf(colors.primary.toArgb(), colors.tertiary.toArgb(), colors.secondary.toArgb()),
-                    null, Shader.TileMode.CLAMP,
-                )
-            }
-            // Hardware canvases can ignore mask filters; keep one low-resolution software mask.
-            val blurPx = 10.dp.toPx()
-            val pad = 2 * blurPx
-            val bounds = RectF(-pad, -pad, size.width + pad, size.height + pad)
-            val width = ceil(bounds.width() / density).toInt()
-            val height = ceil(bounds.height() / density).toInt()
-            val mask = Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.OUTER)
-            }
-            Canvas(mask).apply {
-                scale(width / bounds.width(), height / bounds.height())
-                translate(pad, pad)
-                drawRoundRect(0f, 0f, size.width, size.height, corner, corner, paint)
-            }
-            onDrawBehind {
-                halo.alpha = alphas().first
-                drawIntoCanvas { it.nativeCanvas.drawBitmap(mask, null, bounds, halo) }
-            }
+internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float): Modifier {
+    if (phase == AssistantPhase.IDLE) return this
+    val progress by rememberInfiniteTransition(label = "aurora").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "aurora phase",
+    )
+    val level by animateFloatAsState(
+        if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f,
+        MaterialTheme.motionScheme.fastEffectsSpec(), label = "aurora audio",
+    )
+    val renderer = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { AuroraShader() }.onFailure { Log.w("AssistantGlow", "AGSL unavailable", it) }.getOrNull()
+        } else null
+    }
+    return drawBehind {
+        if (size.isEmpty()) return@drawBehind
+        val u = auroraUniforms(phase, level, progress)
+        val band = minOf(94.dp.toPx(), size.height * 0.68f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && renderer != null && drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+            renderer.draw(this, u, band)
+        } else {
+            brushGlow(u, band)
         }
     }
-    return then(glow)
 }

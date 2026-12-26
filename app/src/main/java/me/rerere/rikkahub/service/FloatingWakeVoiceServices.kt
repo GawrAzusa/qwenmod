@@ -8,8 +8,9 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
+import android.graphics.Region
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
@@ -21,14 +22,18 @@ import android.view.Window
 import android.view.WindowManager.LayoutParams
 import android.widget.FrameLayout
 import androidx.annotation.RequiresApi
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.SideEffect
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.IntRect
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
@@ -47,18 +52,116 @@ import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import me.rerere.rikkahub.ui.assistant.AssistantAttachmentActivity
+import me.rerere.rikkahub.ui.assistant.AssistantAttachmentBridge
 import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.WakeScreenZoomEffect
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import org.koin.java.KoinJavaComponent
+import java.lang.ref.WeakReference
 import kotlin.uuid.Uuid
 
+private const val RESUME_STASH = "resume_attachment_stash"
+private const val STASH_REQUEST = "attachment_request"
+
+internal fun shouldDismissWakeOnSystemClose(minimized: Boolean, pickingAttachment: Boolean): Boolean =
+    !minimized && !pickingAttachment
+
+internal fun shouldAwaitWakeScreenshot(
+    resume: Boolean,
+    fromKeyguard: Boolean,
+    showFlags: Int,
+    disabledContext: Int,
+    userDisabledContext: Int,
+    alreadyDelivered: Boolean,
+): Boolean = !resume && !fromKeyguard && !alreadyDelivered &&
+    (showFlags and VoiceInteractionSession.SHOW_WITH_SCREENSHOT) != 0 &&
+    ((disabledContext or userDisabledContext) and VoiceInteractionSession.SHOW_WITH_SCREENSHOT) == 0
+
+internal fun isLightLuminanceSample(argbPixels: IntArray): Boolean {
+    if (argbPixels.isEmpty()) return false
+    val luminance = argbPixels.sumOf { pixel ->
+        0.2126 * (pixel shr 16 and 255) + 0.7152 * (pixel shr 8 and 255) + 0.0722 * (pixel and 255)
+    }
+    return luminance / argbPixels.size / 255.0 > 0.55
+}
+
+internal fun sampleBarLuminance(width: Int, height: Int, pixelAt: (Int, Int) -> Int): Pair<Boolean, Boolean> {
+    // Sample the centers of the first and last rows of a virtual 8 x 8 grid.
+    fun lightAt(y: Int) = isLightLuminanceSample(IntArray(8) { i -> pixelAt((2 * i + 1) * width / 16, y) })
+    return lightAt(height / 16) to lightAt(15 * height / 16)
+}
+
+private fun Bitmap.lightBarSamples(): Pair<Boolean, Boolean>? = runCatching {
+    if (isRecycled) return null
+    val sample = if (config == Bitmap.Config.HARDWARE) copy(Bitmap.Config.ARGB_8888, false) ?: return null else this
+    try {
+        sampleBarLuminance(sample.width, sample.height, sample::getPixel)
+    } finally {
+        if (sample !== this) sample.recycle()
+    }
+}.getOrNull()
+
 class FloatingWakeVoiceInteractionService : VoiceInteractionService() {
+    companion object {
+        private var current: WeakReference<FloatingWakeVoiceInteractionService>? = null
+        internal var nativeInvocationEnabled = false
+            private set
+
+        fun syncInvocationEffect() {
+            current?.get()?.applyInvocationEffect()
+        }
+
+        internal fun resumeAttachments(id: String) {
+            val service = current?.get() ?: return // A replacement service retries this in onReady.
+            if (!FloatingWakePrefs.isSystemAssistantEnabled(service)) {
+                AssistantAttachmentBridge.discard()
+                return
+            }
+            runCatching {
+                service.showSession(Bundle().apply {
+                    putBoolean(RESUME_STASH, true)
+                    putString(STASH_REQUEST, id)
+                }, 0)
+            }.onFailure { Log.w("FloatingWakeVoice", "Could not resume attachment picker", it) }
+        }
+    }
+
+    override fun onReady() {
+        super.onReady()
+        current = WeakReference(this)
+        syncInvocationEffect()
+        AssistantAttachmentBridge.readyId?.let { resumeAttachments(it) }
+    }
+
+    private fun applyInvocationEffect() {
+        val enabled = FloatingWakePrefs.isSystemAssistantEnabled(this)
+        nativeInvocationEnabled = runCatching {
+            VoiceInteractionService::class.java
+                .getMethod("setInvocationEffectEnabled", Boolean::class.javaPrimitiveType)
+                .invoke(this, enabled)
+            enabled
+        }.getOrElse {
+            if (it !is NoSuchMethodException) Log.w("FloatingWakeVoice", "Using local entrance motion", it)
+            false
+        }
+    }
+
+    override fun onDestroy() {
+        if (current?.get() === this) {
+            current = null
+            nativeInvocationEnabled = false
+        }
+        super.onDestroy()
+    }
+
     override fun onLaunchVoiceAssistFromKeyguard() {
         showSession(
             Bundle().apply { putBoolean("from_keyguard", true) },
@@ -69,6 +172,34 @@ class FloatingWakeVoiceInteractionService : VoiceInteractionService() {
 
 class FloatingWakeVoiceSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession = FloatingWakeVoiceSession(this)
+}
+
+/** Retain the requested operation until the driver is ready, including across a failed startup. */
+internal class WakeStartup(private val start: (request: String?, newChat: Boolean) -> Unit) {
+    private var resumeRequest: String? = null
+    private var pendingNewChat = false
+
+    fun begin(request: String? = null, newChat: Boolean = false) {
+        resumeRequest = request
+        pendingNewChat = newChat
+        retry()
+    }
+
+    fun retry() = start(resumeRequest, pendingNewChat)
+
+    fun clear() {
+        resumeRequest = null
+        pendingNewChat = false
+    }
+
+    fun end(incomingResume: String? = null) {
+        // A previous, already hidden session must not discard a replacement session's result.
+        val request = resumeRequest
+        if (request != null && request != incomingResume && AssistantAttachmentBridge.readyId == request) {
+            AssistantAttachmentBridge.discard()
+        }
+        clear()
+    }
 }
 
 private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSession(context),
@@ -84,12 +215,20 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var ui by mutableStateOf(GeminiAssistantUiState())
     private var sessionToken: Any? = null
     private var conversationId: Uuid? = null
+    private var draft by mutableStateOf("")
+    private val startup = WakeStartup(::startWake)
     private var fromKeyguard = false
     private var screen = MutableStateFlow(AssistantScreenSnapshot())
-    private val touchable = Rect()
-    private var hidden = false
+    private var lightBars: Pair<Boolean, Boolean>? = null
+    private var sampledScreenshot: Bitmap? = null
+    private var touchable = emptyList<IntRect>()
+    private var hidden by mutableStateOf(false)
+    private var sessionMinimized = false
+    private var wakePulseId by mutableStateOf(0)
 
     private var acceptingContext = true
+    private var wakeScreenshotDelivered by mutableStateOf(false)
+    private var expectingWakeScreenshot by mutableStateOf(false)
 
     init {
         setTheme(android.R.style.Theme_Translucent_NoTitleBar)
@@ -102,28 +241,120 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         lifecycle.currentState = Lifecycle.State.CREATED
     }
 
+    private fun defaultLightBars(): Pair<Boolean, Boolean> {
+        val light = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
+            Configuration.UI_MODE_NIGHT_YES
+        return light to light
+    }
+
+    private fun applySystemBarAppearance(host: Window) {
+        val (lightTop, lightBottom) = lightBars ?: defaultLightBars()
+        WindowCompat.getInsetsController(host, host.decorView).apply {
+            isAppearanceLightStatusBars = lightTop
+            isAppearanceLightNavigationBars = lightBottom
+        }
+    }
+
     // Reassert after show/attachment: only Compose should move the card for the IME.
+    @Suppress("DEPRECATION")
     private fun enforceHostWindowFlags(): Window {
         val host = requireNotNull(window.window)
+        val decor = host.decorView
+        val previousFlags = host.attributes.flags
+        val previousMode = host.attributes.softInputMode
+        val previousCutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            host.attributes.layoutInDisplayCutoutMode
+        } else 0
+        // Assist screenshots include the entire display, including the camera cutout strip.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            host.attributes.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            host.attributes.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        host.clearFlags(
-            LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_ALT_FOCUSABLE_IM
-        )
-        host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        if (sessionMinimized) {
+            host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_NOT_FOCUSABLE)
+        } else {
+            host.clearFlags(LayoutParams.FLAG_NOT_FOCUSABLE)
+            host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        }
+        host.addFlags(LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        host.clearFlags(LayoutParams.FLAG_TRANSLUCENT_STATUS or LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
+        host.statusBarColor = Color.TRANSPARENT
+        host.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) host.navigationBarDividerColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            host.isStatusBarContrastEnforced = false
+            host.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.setDecorFitsSystemWindows(host, false)
+        applySystemBarAppearance(host)
         val mode = LayoutParams.SOFT_INPUT_STATE_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         host.setSoftInputMode(mode)
         if (host.attributes.softInputMode != mode) {
             host.attributes = host.attributes.apply { softInputMode = mode }
         }
-        // The attached decor can retain a separate copy of the session's initial pan mode.
-        val decor = host.decorView
+        // The attached decor can retain a separate copy of the initial flags and pan mode.
         val attached = decor.layoutParams as? LayoutParams
-        if (decor.isAttachedToWindow && attached != null && attached.softInputMode != mode) {
-            attached.softInputMode = mode
-            host.windowManager.updateViewLayout(decor, attached)
+        val flags = host.attributes.flags
+        val cutoutChanged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            (previousCutout != host.attributes.layoutInDisplayCutoutMode ||
+                attached?.layoutInDisplayCutoutMode != host.attributes.layoutInDisplayCutoutMode)
+        if (decor.isAttachedToWindow && (previousFlags != flags || previousMode != mode ||
+                attached?.flags != flags || attached.softInputMode != mode || cutoutChanged)) {
+            host.windowManager.updateViewLayout(decor, host.attributes)
         }
-        WindowCompat.setDecorFitsSystemWindows(host, false)
         return host
+    }
+
+    override fun onCloseSystemDialogs() {
+        if (!shouldDismissWakeOnSystemClose(sessionMinimized, AssistantAttachmentBridge.isPicking.value)) return
+        super.onCloseSystemDialogs()
+    }
+
+    override fun onBackPressed() {
+        if (sessionMinimized) return
+        super.onBackPressed()
+    }
+
+    // Read the changing conversation, audio level and draft in a separate restart scope.
+    @Composable
+    private fun WakeAssistantContent() {
+        GeminiAssistantOverlay(
+            state = ui,
+            driver = driver,
+            draft = draft,
+            onDraftChange = { draft = it },
+            wakePulseId = wakePulseId,
+            onRetry = startup::retry,
+            onPickAttachment = ::pickAttachment,
+            onNewChat = { startup.begin(newChat = true) },
+            onClose = {
+                endWake()
+                finish()
+            },
+            onOpenChat = {
+                conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
+            },
+            onMinimizedChanged = { minimized ->
+                if (sessionMinimized != minimized) {
+                    sessionMinimized = minimized
+                    enforceHostWindowFlags()
+                }
+                sessionToken?.let { token ->
+                    KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
+                        ?.onVoiceSessionMinimizedChanged(token, minimized)
+                }
+            },
+            onTouchableBoundsChanged = { bounds ->
+                // Rotation may move a hidden orb. Only the published region is suppressed.
+                if (touchable != bounds) {
+                    touchable = bounds
+                    if (!hidden) window.window?.decorView?.requestApplyInsets()
+                }
+            },
+        )
     }
 
     override fun onCreateContentView(): View {
@@ -139,40 +370,20 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         }
         content.setContent {
-            if (scope == null) return@setContent
+            val wake = scope ?: return@setContent
             RikkahubTheme {
-                val isDark = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
-                SideEffect {
-                    WindowCompat.getInsetsController(host, host.decorView).apply {
-                        isAppearanceLightStatusBars = !isDark
-                        isAppearanceLightNavigationBars = !isDark
+                key(wake) {
+                    Box(Modifier.fillMaxSize()) {
+                        val currentScreen by screen.collectAsState()
+                        WakeScreenZoomEffect(
+                            wakePulseId = wakePulseId,
+                            wakeScreenshot = currentScreen.screenshot,
+                            awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
+                            captureHidden = hidden,
+                        )
+                        WakeAssistantContent()
                     }
                 }
-                GeminiAssistantOverlay(
-                    state = ui,
-                    driver = driver,
-                    onRetry = ::startWake,
-                    onClose = {
-                        endWake()
-                        finish()
-                    },
-                    onOpenChat = {
-                        conversationId?.let { startAssistantActivity(conversationIntent(context, it.toString())) }
-                    },
-                    onMinimizedChanged = { minimized ->
-                        sessionToken?.let { token ->
-                            KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
-                                ?.onVoiceSessionMinimizedChanged(token, minimized)
-                        }
-                    },
-                    onTouchableBoundsChanged = { bounds ->
-                        // Rotation may move a hidden orb. Only the published region is suppressed.
-                        if (touchable != bounds) {
-                            touchable.set(bounds)
-                            if (!hidden) window.window?.decorView?.requestApplyInsets()
-                        }
-                    },
-                )
             }
         }
         compose = content
@@ -199,7 +410,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
         enforceHostWindowFlags()
-        if (scope != null) endWake()
+        if (scope != null) {
+            val incoming = if (args?.getBoolean(RESUME_STASH) == true) args.getString(STASH_REQUEST) else null
+            endWake(incomingResume = incoming)
+        }
+        // A screenshot (including a null result) may already have arrived before the first show.
+        expectingWakeScreenshot = false
         acceptingContext = true
     }
 
@@ -209,35 +425,83 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         host.decorView.post { enforceHostWindowFlags() }
         lifecycle.currentState = Lifecycle.State.RESUMED
         fromKeyguard = args?.getBoolean("from_keyguard") == true
-        startWake()
+        val resume = args?.getBoolean(RESUME_STASH) == true
+        val request = if (resume) args.getString(STASH_REQUEST) else null
+        if (resume && request == null) {
+            hide()
+            return
+        }
+        expectingWakeScreenshot = shouldAwaitWakeScreenshot(
+            resume, fromKeyguard, showFlags, disabledShowContext, userDisabledShowContext, wakeScreenshotDelivered,
+        )
+        if (!resume && !fromKeyguard) wakePulseId++
+        startup.begin(request)
         // A retained, already attached view was explicitly disposed on hide.
         compose?.takeIf { it.isAttachedToWindow }?.createComposition()
     }
 
-    private fun startWake() {
+    private fun pickAttachment(mode: AssistantAttachmentBridge.Mode) {
+        val active = driver ?: return
+        val id = conversationId ?: return
+        if (AssistantAttachmentBridge.isPicking.value || active.state.value.sending) return
+        val request = active.stashAttachments(id, draft)
+        try {
+            startAssistantActivity(AssistantAttachmentActivity.intent(context, request, mode))
+        } catch (e: RuntimeException) {
+            Log.w("FloatingWakeVoice", "Could not open attachment picker", e)
+            AssistantAttachmentBridge.complete(
+                request, emptyList(), context.getString(R.string.assistant_overlay_attachment_failed),
+            ) { FloatingWakeVoiceInteractionService.resumeAttachments(it) }
+        }
+    }
+
+    private fun startWake(request: String?, newChat: Boolean) {
+        val stash = request?.let { AssistantAttachmentBridge.peek(it) }
+        if (request != null && stash == null) {
+            hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
+            return
+        }
+        if (stash == null) {
+            sessionMinimized = false
+            AssistantAttachmentBridge.discard()
+        }
+        if (scope == null) {
+            lightBars = null
+            sampledScreenshot = null
+        } else {
+            // key(wake) remounts the overlay on retry and new chat. Do not replay the show pulse.
+            wakePulseId = 0
+        }
         val koin = KoinJavaComponent.getKoin()
         val coordinator = koin.get<AssistantOverlayCoordinator>()
         val acting = koin.get<PhoneUseManager>().acting
         val token = Any()
         sessionToken = token
-        coordinator.onVoiceSessionShown(token, FloatingWakePrefs.customConversationId(context))
+        coordinator.onVoiceSessionShown(token, stash?.conversationId)
         driver?.onHide()
         driver = null
         conversationId = null
         scope?.cancel()
-        ui = GeminiAssistantUiState(ttsEnabled = FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) ?: false)
+        touchable = emptyList()
+        draft = ""
+        ui = GeminiAssistantUiState(ttsEnabled = stash?.ttsEnabled ?: FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) ?: false)
         val wake = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = wake
-        setCaptureHidden(coordinator.state.value.capturingOverlayScreen || acting.value)
+        // Context may arrive before onShow, or sampling may have been cancelled by a retry.
+        screen.value.screenshot?.let(::sampleLightBars)
+        val picking = AssistantAttachmentBridge.isPicking
+        setCaptureHidden(coordinator.state.value.capturingOverlayScreen || acting.value || picking.value)
         wake.launch {
-            coordinator.screenHidden(acting).collect { if (scope === wake) setCaptureHidden(it) }
+            coordinator.screenHidden(acting, picking).collect { if (scope === wake) setCaptureHidden(it) }
         }
         wake.launch {
             try {
                 if (context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true) {
                     throw WakeFailure(R.string.assistant_wake_unlock_required)
                 }
-                val id = koin.get<FloatingWakeController>().triggerFromAssistant()
+                val controller = koin.get<FloatingWakeController>()
+                val id = if (newChat) controller.startNewAssistantConversation()
+                else controller.triggerFromAssistant(stash?.conversationId)
                 coordinator.onVoiceSessionConversationBound(token, id)
                 val chat = koin.get<ChatService>()
                 chat.addConversationReference(id)
@@ -257,7 +521,14 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         }
                     }
                     driver = active
-                    active.onShow(fromKeyguard)
+                    if (stash != null) {
+                        check(AssistantAttachmentBridge.take(requireNotNull(request)) === stash)
+                        draft = stash.draft
+                        active.restoreAttachments(stash)
+                    } else if (!newChat) {
+                        active.onShow(fromKeyguard)
+                    }
+                    startup.clear()
                     active.state.collect { ui = it }
                 } finally {
                     chat.removeConversationReference(id)
@@ -287,15 +558,38 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     override fun onComputeInsets(outInsets: Insets) {
         outInsets.contentInsets.setEmpty()
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-        if (hidden || scope == null) {
-            outInsets.touchableRegion.setEmpty()
-        } else {
-            outInsets.touchableRegion.set(touchable)
+        outInsets.touchableRegion.setEmpty()
+        if (hidden || scope == null) return
+        for (rect in touchable) {
+            outInsets.touchableRegion.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
         }
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (acceptingContext) screen.value = screen.value.copy(screenshot = screenshot)
+        if (!acceptingContext) return
+        wakeScreenshotDelivered = true
+        expectingWakeScreenshot = false
+        if (screen.value.screenshot === screenshot) return
+        screen.value = screen.value.copy(screenshot = screenshot)
+        if (screenshot != null) {
+            sampleLightBars(screenshot)
+        } else {
+            sampledScreenshot = null
+            lightBars = null
+            window.window?.let(::applySystemBarAppearance)
+        }
+    }
+
+    private fun sampleLightBars(screenshot: Bitmap) {
+        if (screenshot === sampledScreenshot) return
+        scope?.launch {
+            val sampled = withContext(Dispatchers.Default) { screenshot.lightBarSamples() }
+            if (acceptingContext && screen.value.screenshot === screenshot) {
+                sampledScreenshot = screenshot
+                lightBars = sampled
+                window.window?.let(::applySystemBarAppearance)
+            }
+        }
     }
 
     @RequiresApi(29)
@@ -308,19 +602,27 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (acceptingContext) screen.value = screen.value.copy(structure = structure)
     }
 
-    private fun endWake() {
+    private fun endWake(incomingResume: String? = null) {
         driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
+        sessionMinimized = false
         acceptingContext = false
+        wakeScreenshotDelivered = false
+        expectingWakeScreenshot = false
+        wakePulseId = 0
+        sampledScreenshot = null
+        lightBars = null
         scope?.cancel()
         scope = null
         driver = null
         conversationId = null
         ui = GeminiAssistantUiState()
+        draft = ""
+        startup.end(incomingResume)
         screen.value = AssistantScreenSnapshot()
         screen = MutableStateFlow(AssistantScreenSnapshot())
-        touchable.setEmpty()
+        touchable = emptyList()
         setCaptureHidden(false)
         compose?.disposeComposition()
     }

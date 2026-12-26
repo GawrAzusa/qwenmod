@@ -1,5 +1,10 @@
 package me.rerere.rikkahub.service
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -122,6 +127,38 @@ class QueuedAttachmentCleanupTest {
             setOf(video.url),
             unreferencedQueuedAttachmentUrls(previous, listOf(conversation), emptyList()),
         )
+    }
+
+    @Test
+    fun `cancelling a dispatched wake only releases uploads before the user node exists`() = runTest {
+        for (appended in listOf(false, true)) {
+            val initial = Conversation.ofId(Uuid.random())
+            val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+            val document = UIMessagePart.Document("file:///upload/doc.pdf", "doc.pdf")
+            val handle = session.enqueueVoiceTurn(listOf(image, document)) { error("already dispatched") }
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            session.submittingMessage = queued
+            val job = backgroundScope.launch(start = CoroutineStart.LAZY) {
+                session.initialize(load = { initial })
+                val user = UIMessage.user("").copy(id = queued.id, parts = queued.parts)
+                session.update { it.updateCurrentMessages(listOf(user)) }
+                awaitCancellation() // flush has not returned
+            }
+            val released = mutableListOf<String>()
+            session.watchSubmission(job, queued) { previous ->
+                released += unreferencedQueuedAttachmentUrls(
+                    previous, listOf(session.state.value), listOfNotNull(session.submittingMessage),
+                )
+            }
+            session.setJob(job, message = queued)
+            if (appended) runCurrent()
+            handle.cancel()
+            runCurrent()
+            assertTrue(job.isCancelled)
+            assertNull(session.submittingMessage)
+            assertEquals(appended, session.state.value.getMessageNodeByMessageId(queued.id) != null)
+            assertEquals(if (appended) emptyList<String>() else listOf(image.url, document.url), released)
+        }
     }
 
     @Test

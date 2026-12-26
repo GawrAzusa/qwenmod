@@ -17,6 +17,44 @@ import kotlin.uuid.Uuid
 
 class FloatingWakeControllerTest {
     @Test
+    fun startNewAssistantConversationSelectsOnlyAFreshInitializedIdAndRebindsTheWake() = runTest {
+        val coordinator = AssistantOverlayCoordinator()
+        val old = Uuid.random()
+        val oldToken = Any()
+        coordinator.onVoiceSessionShown(oldToken, old, minimized = true)
+        val initialized = mutableListOf<Uuid>()
+        var selected = old
+        val onNewChat: suspend () -> Uuid = {
+            rotateAssistantConversation(
+                initialize = { initialized.add(it) },
+                select = { assertEquals(initialized.last(), it); selected = it },
+            )
+        }
+        val newToken = Any()
+        coordinator.onVoiceSessionShown(newToken)
+        val next = onNewChat()
+        coordinator.onVoiceSessionConversationBound(newToken, next)
+        coordinator.onVoiceSessionHidden(oldToken)
+        coordinator.onVoiceSessionConversationBound(oldToken, old)
+        assertTrue(old != next)
+        assertEquals(next, selected)
+        assertEquals(VoiceOverlaySessionState(newToken, next), coordinator.state.value.activeSession)
+        assertTrue(next != onNewChat())
+        assertEquals(2, initialized.distinct().size)
+    }
+
+    @Test
+    fun failedNewConversationNeverReplacesTheCurrentSelection() = runTest {
+        val old = Uuid.random()
+        var selected = old
+        val result = runCatching {
+            rotateAssistantConversation(initialize = { error("write failed") }, select = { selected = it })
+        }
+        assertEquals("write failed", result.exceptionOrNull()?.message)
+        assertEquals(old, selected)
+    }
+
+    @Test
     fun autoListenRequiresBothThePreferenceAndAnAsrProvider() {
         assertTrue(shouldAutoListenOnWake(true, true))
         assertFalse(shouldAutoListenOnWake(true, false))

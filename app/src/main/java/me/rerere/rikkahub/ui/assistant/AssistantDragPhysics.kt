@@ -2,27 +2,17 @@ package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
-internal enum class OverlayWidthTier {
-    COMPACT, MEDIUM, EXPANDED;
-
-    companion object {
-        // Same breakpoints as WindowWidthSizeClass, but usable in a service without an Activity.
-        fun from(safeWidthDp: Float) = when {
-            safeWidthDp < 600f -> COMPACT
-            safeWidthDp < 840f -> MEDIUM
-            else -> EXPANDED
-        }
-    }
-}
+internal enum class AssistantMode { LISTENING_CAPSULE, EXPANDED_CARD, MINIMIZED_PILL }
 
 internal enum class HorizontalSnap { START, CENTER, END }
 
@@ -32,9 +22,11 @@ internal data class AssistantAnchor(
     // Presets use the fraction. A drag pins the top until rotation changes the display height.
     val releasedTop: Int = 0,
     val displayHeight: Int = 0,
+    // Cards keep the exact drop point; normalized travel survives changes in width.
+    val xFraction: Float? = null,
 )
 
-internal val WakeCardAnchor = AssistantAnchor(verticalBottomFraction = 0.35f)
+internal val WakeCardAnchor = AssistantAnchor()
 internal val MiniOrbAnchor = AssistantAnchor(HorizontalSnap.END, verticalBottomFraction = 0.45f)
 
 /** Measure from DOWN, never from a previous local point on the moving surface. */
@@ -49,20 +41,26 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
 
     companion object {
         fun fromInsets(window: IntSize, bars: IntRect, imeBottom: Int, density: Float): AssistantDragPhysics {
-            val gap = ((if (imeBottom > bars.bottom) 8 else 12) * density).roundToInt()
+            // Even a partially animated keyboard must never eat into the gesture clearance.
+            val bottom = maxOf(bars.bottom + ceil(24f * density).toInt(), imeBottom + ceil(8f * density).toInt())
             // Only reserve vertical clearance here. The width policy owns the entire side margin.
             return AssistantDragPhysics(
-                window, bars.copy(bottom = maxOf(bars.bottom, imeBottom) + gap), imeBottom,
+                window, bars.copy(bottom = bottom), imeBottom,
             )
         }
     }
 
+    fun orbDismissTargetCenter(density: Float): Offset = Offset(
+        bars.left + width / 2f,
+        (bars.top + height - 36f * density).coerceAtLeast(bars.top + 36f * density),
+    )
+
     fun surfaceWidth(mode: AssistantMode, density: Float): Int {
         val safeWidthDp = width / density
-        val dp = if (mode == AssistantMode.MINIMIZED_PILL) 60f else when (OverlayWidthTier.from(safeWidthDp)) {
-            OverlayWidthTier.COMPACT -> safeWidthDp - 2 * (safeWidthDp * 0.0357f).coerceIn(12f, 18f)
-            OverlayWidthTier.MEDIUM -> minOf(600f, safeWidthDp * 0.88f)
-            OverlayWidthTier.EXPANDED -> minOf(600f, safeWidthDp * 0.78f)
+        val dp = when (mode) {
+            AssistantMode.LISTENING_CAPSULE -> (safeWidthDp * 0.82f).coerceIn(260f, 480f)
+            AssistantMode.EXPANDED_CARD -> (safeWidthDp * 0.928f).coerceAtMost(580f)
+            AssistantMode.MINIMIZED_PILL -> 60f
         }
         return (dp * density).roundToInt().coerceIn(0, width)
     }
@@ -82,20 +80,23 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
         val end = bars.left + travelX(size)
         val center = bottomCenter(size)
         val snap = when {
-            !minimized && abs(p.x - center.x) <= minOf(p.x - bars.left, end - p.x) -> HorizontalSnap.CENTER
+            !minimized && p.x == center.x -> HorizontalSnap.CENTER
             p.x - bars.left < end - p.x -> HorizontalSnap.START
             else -> HorizontalSnap.END
         }
         return AssistantAnchor(
             snap, (center.y - p.y).toFloat() / travelY(size).coerceAtLeast(1),
             releasedTop = p.y, displayHeight = window.height,
+            xFraction = if (minimized || snap == HorizontalSnap.CENTER) null else (p.x - bars.left).toFloat() / travelX(size).coerceAtLeast(1),
         )
     }
 
     fun resolveAnchor(anchor: AssistantAnchor, size: IntSize, minimized: Boolean): IntOffset {
         val bottom = bottomCenter(size)
         if (anchor == AssistantAnchor()) return bottom
-        val x = when (anchor.horizontal) {
+        val x = if (!minimized && anchor.xFraction != null) {
+            bars.left + (travelX(size) * anchor.xFraction).roundToInt()
+        } else when (anchor.horizontal) {
             HorizontalSnap.START -> bars.left
             HorizontalSnap.END -> bars.left + travelX(size)
             HorizontalSnap.CENTER -> if (minimized) bars.left + travelX(size) else bottom.x
@@ -112,10 +113,29 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
         resolveAnchor(captureAnchor(position, size, minimized), size, minimized)
 }
 
+internal fun isWithinOrbDismissZone(orbCenter: Offset, targetCenter: Offset, captureRadiusPx: Float): Boolean =
+    (orbCenter - targetCenter).getDistance() <= captureRadiusPx
+
+internal fun lerpIntRect(start: IntRect, end: IntRect, fraction: Float): IntRect {
+    fun interpolate(a: Int, b: Int) = (a + (b - a) * fraction).roundToInt()
+    return IntRect(
+        interpolate(start.left, end.left), interpolate(start.top, end.top),
+        interpolate(start.right, end.right), interpolate(start.bottom, end.bottom),
+    )
+}
+
 internal fun touchableBounds(rect: Rect, hidden: Boolean): IntRect {
     if (hidden || rect.isEmpty) return IntRect.Zero
     return IntRect(
         floor(rect.left).toInt(), floor(rect.top).toInt(),
         ceil(rect.right).toInt(), ceil(rect.bottom).toInt(),
     )
+}
+
+internal val AssistantHandleSize = DpSize(32.dp, 4.dp)
+
+/** Keep disjoint targets separate: a bounding box would also grab both transparent shoulders. */
+internal fun touchableRects(surface: Rect, handle: Rect = Rect.Zero): List<IntRect> = buildList {
+    if (!surface.isEmpty) add(touchableBounds(surface, false))
+    if (!handle.isEmpty) add(touchableBounds(handle, false))
 }

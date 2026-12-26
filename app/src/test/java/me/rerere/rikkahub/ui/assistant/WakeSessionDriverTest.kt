@@ -3,6 +3,8 @@ package me.rerere.rikkahub.ui.assistant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -14,8 +16,11 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -46,6 +51,7 @@ import me.rerere.rikkahub.service.InboxTurn
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.VoiceTurnHandle
+import me.rerere.rikkahub.service.WakeStartup
 import me.rerere.rikkahub.service.checkVoiceAdmission
 import me.rerere.rikkahub.service.completeVoiceReply
 import me.rerere.rikkahub.service.deliverTurnResult
@@ -85,6 +91,7 @@ class WakeSessionDriverTest {
         var consent: String? = null
         val sent = mutableListOf<List<UIMessagePart>>()
         val discarded = mutableListOf<String>()
+        val removedFiles = mutableListOf<UIMessagePart>()
         val chat = MutableStateFlow(GeminiAssistantUiState())
         val saved = mutableListOf<String>()
         val store = ScreenStore(
@@ -119,6 +126,7 @@ class WakeSessionDriverTest {
             conversation = conversation ?: chat,
             toolApproval = approval,
             shouldAutoListenOnWake = shouldAutoListenOnWake,
+            discardUserAttachments = { removedFiles.addAll(it) },
             createVoice = { supplier ->
                 AssistantVoiceCoordinator(
                     scope = scope,
@@ -158,6 +166,327 @@ class WakeSessionDriverTest {
 
         fun finish(text: String) {
             state.value = state.value.copy(voiceTurn = ASRVoiceTurn("turn", true, text))
+        }
+    }
+
+    @Test
+    fun rapidAndDuplicateChipRemovalsOnlyDeleteTheTappedFiles() = runTest {
+        val rig = Rig(backgroundScope)
+        val first = UIMessagePart.Image("file:///first.jpg")
+        val second = UIMessagePart.Image("file:///second.jpg")
+        val third = UIMessagePart.Image("file:///third.jpg")
+        rig.driver.addUserAttachments(listOf(first, second, third))
+        runCurrent()
+        val chips = rig.driver.state.value.userAttachments
+        rig.driver.removeUserAttachment(chips[0])
+        rig.driver.removeUserAttachment(chips[1])
+        rig.driver.removeUserAttachment(chips[0])
+        runCurrent()
+        assertEquals(listOf(third), rig.driver.state.value.userAttachments)
+        assertEquals(listOf(first, second), rig.removedFiles)
+    }
+
+    @Test
+    fun invalidChipIndexesAfterRemovalAreIgnored() = runTest {
+        val rig = Rig(backgroundScope)
+        val first = UIMessagePart.Image("file:///first.jpg")
+        val second = UIMessagePart.Image("file:///second.jpg")
+        rig.driver.addUserAttachments(listOf(first, second))
+        rig.driver.removeUserAttachment(0)
+        rig.driver.removeUserAttachment(1)
+        rig.driver.removeUserAttachment(-1)
+        runCurrent()
+        assertEquals(listOf(second), rig.driver.state.value.userAttachments)
+        assertEquals(listOf(first), rig.removedFiles)
+    }
+
+    @Test
+    fun textOnlyAfterFailedRetakeDoesNotSendOrConsumeUserFiles() = runTest {
+        val rig = Rig(backgroundScope)
+        val parts = listOf(UIMessagePart.Image("file:///private.jpg"), UIMessagePart.Document("file:///x.pdf", "x.pdf"))
+        val driver = rig.driver
+        runCurrent()
+        rig.screen.setSystemSource { byteArrayOf(1) }
+        driver.captureScreen(false)
+        driver.addUserAttachments(parts)
+        runCurrent()
+        rig.screenshotError = IllegalStateException("unavailable")
+        driver.captureScreen(true)
+        var sent = false
+        driver.send("  hello  ") { sent = true }
+        advanceTimeBy(61)
+        runCurrent()
+        assertTrue(driver.state.value.awaitingScreenDecision)
+        driver.sendTextOnly()
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("hello")), rig.sent.single())
+        assertTrue(sent)
+        assertEquals(parts, driver.state.value.userAttachments)
+        assertTrue(rig.removedFiles.isEmpty())
+        assertEquals(listOf("file:///1.jpg"), rig.discarded)
+        driver.send("") {}
+        runCurrent()
+        assertEquals(parts, rig.sent.last())
+        assertTrue(driver.state.value.userAttachments.isEmpty())
+    }
+
+    @Test
+    fun textOnlyWithBlankDraftWhileSharingDoesNotSendFilesOrClearDraft() = runTest {
+        val rig = Rig(backgroundScope)
+        val parts = listOf(UIMessagePart.Document("file:///keep.pdf", "keep.pdf"))
+        rig.driver.addUserAttachments(parts)
+        rig.share.beginSession(readFrame = { null }) {}.publish(byteArrayOf(5))
+        var sent = false
+        rig.driver.send("   ") { sent = true }
+        advanceTimeBy(280)
+        runCurrent()
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        rig.driver.sendTextOnly()
+        runCurrent()
+        assertEquals(emptyList<List<UIMessagePart>>(), rig.sent)
+        assertFalse(sent)
+        assertFalse(rig.driver.state.value.awaitingScreenDecision)
+        assertEquals(parts, rig.driver.state.value.userAttachments)
+        assertTrue(rig.removedFiles.isEmpty())
+        rig.driver.onHide()
+    }
+
+    @Test
+    fun imageAndDocumentPreviewRemovalAndAttachmentOnlyConsumptionAreDistinct() = runTest {
+        val rig = Rig(backgroundScope)
+        val photo = UIMessagePart.Image("file:///photo.jpg")
+        val file = UIMessagePart.Document("file:///note.txt", "note.txt")
+        val driver = rig.driver
+        driver.addUserAttachments(listOf(photo, file))
+        runCurrent()
+        assertEquals(listOf(photo, file), driver.state.value.userAttachments)
+        driver.removeUserAttachment(0)
+        runCurrent()
+        assertEquals(listOf(file), driver.state.value.userAttachments)
+        assertEquals(listOf(photo), rig.removedFiles)
+        var sent = false
+        driver.send("") { sent = true }
+        runCurrent()
+        assertTrue(sent)
+        assertEquals(listOf(file), rig.sent.single())
+        assertTrue(driver.state.value.userAttachments.isEmpty())
+        driver.addUserAttachments(listOf(photo))
+        driver.clearUserAttachments()
+        runCurrent()
+        assertEquals(listOf(photo, photo), rig.removedFiles)
+        assertTrue(driver.state.value.userAttachments.isEmpty())
+    }
+
+    @Test
+    fun backDuringSlowImportResumesDetachedDraftImmediatelyAndDiscardsLateUploads() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val resumed = mutableListOf<String>()
+        val rig = Rig(backgroundScope)
+        val before = UIMessagePart.Image("file:///before.jpg")
+        val late = UIMessagePart.Document("file:///late.pdf", "late.pdf")
+        val transfer = AssistantAttachmentTransfer(dispatcher) { resumed += it }
+        val release = CompletableDeferred<Unit>()
+        try {
+            rig.driver.addUserAttachments(listOf(before))
+            val request = rig.driver.stashAttachments(rig.id, "keep this")
+            rig.driver.onHide()
+            val started = CompletableDeferred<Unit>()
+            transfer.start(request, { "error:$it" }, { rig.removedFiles += it }) {
+                // FilesManager is a blocking call and can still return uploads after cancellation.
+                withContext(NonCancellable) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                AttachmentResult(listOf(late))
+            }
+            runCurrent()
+            assertTrue(started.isCompleted)
+            transfer.cancel(request)
+            assertFalse(AssistantAttachmentBridge.isPicking.value)
+            assertEquals(listOf(request), resumed)
+            val stash = requireNotNull(AssistantAttachmentBridge.take(request))
+            assertEquals("keep this", stash.draft)
+            assertEquals(listOf(before), stash.userAttachments)
+            assertTrue(stash.result.isEmpty())
+            assertNull(stash.error)
+            release.complete(Unit)
+            runCurrent()
+            assertTrue(requireNotNull(transfer.copy).isCancelled)
+            assertEquals(listOf(late), rig.removedFiles)
+            assertEquals(listOf(request), resumed)
+            val next = Rig(backgroundScope)
+            next.driver.restoreAttachments(stash)
+            runCurrent()
+            assertEquals(listOf(before), next.driver.state.value.userAttachments)
+            assertEquals(0, next.recordings)
+        } finally {
+            release.complete(Unit)
+            runCurrent()
+            AssistantAttachmentBridge.discard()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun transferSettlesWithoutActivityWaiterAndRejectsLateResultsAfterReplacement() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val rig = Rig(backgroundScope)
+        val image = UIMessagePart.Image("file:///first.jpg")
+        val late = UIMessagePart.Image("file:///late.jpg")
+        try {
+            fun begin(part: UIMessagePart): AssistantAttachmentTransfer {
+                val request = rig.driver.stashAttachments(rig.id, "live")
+                return AssistantAttachmentTransfer(dispatcher) { error("already visible") }.apply {
+                    start(request, { "error:$it" }, { rig.removedFiles += it }) { AttachmentResult(listOf(part)) }
+                }
+            }
+            begin(image)
+            runCurrent()
+            assertFalse(AssistantAttachmentBridge.isPicking.value)
+            assertEquals(listOf(image), rig.driver.state.value.userAttachments)
+            val cancelled = begin(late)
+            requireNotNull(cancelled.copy).cancel() // ViewModel scope cancelled before IO starts
+            runCurrent()
+            assertFalse(AssistantAttachmentBridge.isPicking.value)
+            assertTrue(rig.removedFiles.isEmpty())
+            begin(late)
+            AssistantAttachmentBridge.discard()
+            val newer = rig.driver.stashAttachments(rig.id, "newer")
+            runCurrent()
+            assertTrue(AssistantAttachmentBridge.isPending(newer))
+            assertEquals(listOf(image), rig.driver.state.value.userAttachments)
+            assertEquals(listOf(late), rig.removedFiles)
+        } finally {
+            AssistantAttachmentBridge.discard()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun failedResumeStaysPeekableForRetryButCloseReleasesBothOldAndNewFiles() = runTest {
+        val rig = Rig(backgroundScope)
+        val photo = UIMessagePart.Image("file:///before.jpg")
+        val added = UIMessagePart.Document("file:///added.pdf", "added.pdf")
+        runCurrent()
+        rig.screen.setSystemSource { byteArrayOf(1) }
+        rig.driver.captureScreen(false)
+        rig.driver.addUserAttachments(listOf(photo))
+        runCurrent()
+        val request = rig.driver.stashAttachments(rig.id, "hidden draft")
+        try {
+            rig.driver.onHide()
+            val attempts = mutableListOf<String>()
+            val startup = WakeStartup { id, newChat ->
+                assertFalse(newChat)
+                attempts += requireNotNull(AssistantAttachmentBridge.peek(requireNotNull(id))).draft
+            }
+            startup.end() // framework hide while the picker is still active
+            assertTrue(AssistantAttachmentBridge.isPicking.value)
+            assertTrue(AssistantAttachmentBridge.complete(request, listOf(added), null) { startup.begin(it) })
+            startup.retry() // startup failed before take()
+            assertEquals(listOf("hidden draft", "hidden draft"), attempts)
+            assertEquals(request, AssistantAttachmentBridge.readyId)
+            startup.end(incomingResume = request) // onPrepareShow must leave the request for onShow
+            assertEquals(request, AssistantAttachmentBridge.readyId)
+            val replacement = WakeStartup { id, _ -> assertEquals(request, id) }
+            replacement.begin(request)
+            startup.end() // late destruction of the old session
+            assertEquals(request, AssistantAttachmentBridge.readyId)
+            replacement.end()
+            replacement.end()
+            assertNull(AssistantAttachmentBridge.readyId)
+            assertNull(AssistantAttachmentBridge.peek(request))
+            assertEquals(listOf(photo, added), rig.removedFiles)
+            assertEquals(listOf("file:///1.jpg"), rig.discarded)
+        } finally {
+            AssistantAttachmentBridge.discard()
+        }
+    }
+
+    @Test
+    fun retryPreservesNewChatUntilSuccessOrDismissal() {
+        val attempts = mutableListOf<Boolean>()
+        val startup = WakeStartup { id, newChat ->
+            assertNull(id)
+            attempts += newChat
+        }
+        startup.begin(newChat = true)
+        startup.retry()
+        startup.clear()
+        startup.retry()
+        startup.begin(newChat = true)
+        startup.end()
+        startup.retry()
+        assertEquals(listOf(true, true, false, true, false), attempts)
+    }
+
+    @Test
+    fun hiddenPickerRestoresOriginalDraftFilesScreenAndTtsExactlyOnceWithoutMic() = runTest {
+        val first = Rig(backgroundScope)
+        val photo = UIMessagePart.Image("file:///photo.jpg")
+        val doc = UIMessagePart.Document("file:///guide.pdf", "guide.pdf", "application/pdf")
+        runCurrent()
+        first.screen.setSystemSource { byteArrayOf(1) }
+        first.driver.captureScreen(false)
+        first.driver.addUserAttachments(listOf(photo))
+        first.driver.setTtsEnabled(true)
+        runCurrent()
+        val preview = requireNotNull(first.driver.state.value.attachedScreen)
+        val request = first.driver.stashAttachments(first.id, "unfinished")
+        try {
+            first.driver.onHide()
+            assertTrue(first.discarded.isEmpty())
+            assertTrue(first.removedFiles.isEmpty())
+            var resumed: String? = null
+            assertTrue(AssistantAttachmentBridge.complete(request, listOf(doc), null) { resumed = it })
+            assertEquals(request, resumed)
+            assertFalse(AssistantAttachmentBridge.complete(request, listOf(doc), null) { error("duplicate") })
+            val stash = requireNotNull(AssistantAttachmentBridge.take(request))
+            assertNull(AssistantAttachmentBridge.take(request))
+            assertSame(preview, stash.attachedScreen)
+            assertEquals(first.id, stash.conversationId)
+            assertEquals("unfinished", stash.draft)
+            val next = Rig(backgroundScope)
+            next.driver.restoreAttachments(stash)
+            runCurrent()
+            assertEquals(0, next.recordings)
+            assertFalse(next.driver.requestInitialTypingFocus.value)
+            assertTrue(next.driver.state.value.ttsEnabled)
+            assertSame(preview, next.driver.state.value.attachedScreen)
+            assertEquals(listOf(photo, doc), next.driver.state.value.userAttachments)
+            next.driver.send(stash.draft) {}
+            runCurrent()
+            assertEquals(listOf(photo, doc, preview.payload.part, UIMessagePart.Text(stash.draft)), next.sent.single())
+            assertNull(next.driver.state.value.attachedScreen)
+            assertTrue(next.driver.state.value.userAttachments.isEmpty())
+            next.driver.onHide()
+            assertTrue(first.discarded.isEmpty())
+        } finally {
+            AssistantAttachmentBridge.discard()
+        }
+    }
+
+    @Test
+    fun visiblePickerAppendsDirectlyAndStaleOrFailedRequestsCannotReplaceFiles() = runTest {
+        val rig = Rig(backgroundScope)
+        val image = UIMessagePart.Image("file:///photo.jpg")
+        val driver = rig.driver
+        try {
+            val request = driver.stashAttachments(rig.id, "hello")
+            assertTrue(AssistantAttachmentBridge.complete(request, listOf(image), null) { error("already visible") })
+            val second = driver.stashAttachments(rig.id, "hello")
+            assertFalse(AssistantAttachmentBridge.complete(request, listOf(image), null) { error("stale") })
+            assertTrue(AssistantAttachmentBridge.complete(second, emptyList(), "unsupported") { error("already visible") })
+            runCurrent()
+            assertEquals(listOf(image), driver.state.value.userAttachments)
+            assertEquals("unsupported", driver.state.value.error)
+            assertNull(AssistantAttachmentBridge.readyId)
+            driver.onHide()
+            assertEquals(listOf(image), rig.removedFiles)
+        } finally {
+            AssistantAttachmentBridge.discard()
         }
     }
 

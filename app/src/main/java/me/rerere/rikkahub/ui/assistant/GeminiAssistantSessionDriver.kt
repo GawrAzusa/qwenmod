@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -25,6 +26,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenPayload
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
+import me.rerere.rikkahub.assistant.AssistantTurnContext
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
@@ -52,6 +54,13 @@ interface GeminiAssistantSessionDriver {
     fun sendExistingScreen()
     fun sendTextOnly()
     fun removeScreenshot()
+    fun addUserAttachments(parts: List<UIMessagePart>)
+    fun removeUserAttachment(part: UIMessagePart)
+    fun removeUserAttachment(index: Int)
+    fun clearUserAttachments()
+    fun setAttachmentError(error: String?)
+    fun stashAttachments(conversationId: Uuid, draft: String): String
+    fun restoreAttachments(stash: AssistantAttachmentBridge.Stash)
     fun setSharing(enabled: Boolean)
     fun send(text: String, onSent: () -> Unit)
     fun stopGeneration()
@@ -74,17 +83,24 @@ internal class WakeSessionDriver(
     private val hideOverlay: HideAssistantOverlay,
     frameTimeoutMessage: String,
     private val strings: (Int) -> String,
-    private val screenManager: AssistantScreenContextManager,
+    screenManager: AssistantScreenContextManager,
     private val shareController: AssistantScreenShareController,
     conversation: Flow<GeminiAssistantUiState>,
     private val toolApproval: (String, Boolean) -> Unit,
     private val shouldAutoListenOnWake: suspend () -> Boolean,
-    createVoice: (suspend () -> AssistantScreenPayload?) -> AssistantVoiceCoordinator,
+    private val discardUserAttachments: (List<UIMessagePart>) -> Unit = {},
+    createVoice: (suspend () -> AssistantTurnContext?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
+    private val screens = MutableStateFlow(screenManager)
+    private val currentScreen get() = screens.value
+    private val userAttachments = MutableStateFlow<List<UIMessagePart>>(emptyList())
+    private val attachmentError = MutableStateFlow<String?>(null)
     private val microphoneRequired = MutableStateFlow(false)
     private enum class ScreenChoice { RETRY, EXISTING, TEXT_ONLY }
     private val pendingScreenChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
-    private val voice = createVoice { screenForTurn(frameTimeoutMessage) }
+    private val voice = createVoice { screenForTurn(frameTimeoutMessage) }.apply {
+        bindUserAttachments({ userAttachments.value }) { userAttachments.value = emptyList() }
+    }
 
     private suspend fun awaitScreenChoice(): ScreenChoice {
         val choice = CompletableDeferred<ScreenChoice>()
@@ -96,21 +112,21 @@ internal class WakeSessionDriver(
         }
     }
 
-    private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantScreenPayload? {
+    private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantTurnContext? {
         // A failed retake keeps the previous preview, but does not authorize sending it.
-        while (screenManager.status.first { it != ScreenCaptureStatus.CAPTURING }.failed) {
+        while (currentScreen.status.first { it != ScreenCaptureStatus.CAPTURING }.failed) {
             when (awaitScreenChoice()) {
-                ScreenChoice.RETRY -> screenManager.retake(hideOverlay)
-                ScreenChoice.EXISTING -> screenManager.confirmExistingAttachment()
+                ScreenChoice.RETRY -> currentScreen.retake(hideOverlay)
+                ScreenChoice.EXISTING -> currentScreen.confirmExistingAttachment()
                 ScreenChoice.TEXT_ONLY -> {
-                    screenManager.clear()
-                    return null
+                    currentScreen.clear()
+                    return AssistantTurnContext.TextOnly
                 }
             }
         }
         var stalled = false
         while (true) {
-            if (screenManager.attachedScreen.value == null && shareController.isSharing.value) {
+            if (currentScreen.attachedScreen.value == null && shareController.isSharing.value) {
                 // Consent (or a restarted share after a stall) can finish before the worker publishes its first frame.
                 val ready = withTimeoutOrNull(5_000) {
                     combine(shareController.latestFrame, shareController.isSharing) { frame, active ->
@@ -119,21 +135,21 @@ internal class WakeSessionDriver(
                 }
                 check(ready == true) { frameTimeoutMessage }
             }
-            when (val result = screenManager.providePayloadForTurn(shareController, hideOverlay)) {
+            when (val result = currentScreen.providePayloadForTurn(shareController, hideOverlay)) {
                 is AssistantScreenPayload -> return result
                 null -> if (!stalled) return null
                 ScreenTurnResult.Stalled -> stalled = true
             }
             // Once a shared capture stalls, neither a stale Retry tap nor projection loss mid-Retry may send text alone.
             do {
-                if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return null
+                if (awaitScreenChoice() == ScreenChoice.TEXT_ONLY) return AssistantTurnContext.TextOnly
             } while (!shareController.isSharing.value)
         }
     }
 
     init {
         scope.launch {
-            screen.map { it.screenshot }.distinctUntilChanged().collect(screenManager::setSystemAssistScreenshot)
+            screen.map { it.screenshot }.distinctUntilChanged().collect { currentScreen.setSystemAssistScreenshot(it) }
         }
     }
 
@@ -153,11 +169,13 @@ internal class WakeSessionDriver(
             if (turnId == null || chat.userMessageId == turnId) chat
             else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), pendingTools = emptyList(), error = null)
         },
-        screenManager.attachedScreen,
-        screenManager.status,
+        screens.flatMapLatest { manager ->
+            combine(manager.attachedScreen, manager.status) { preview, status -> preview to status }
+        },
         shareController.isSharing,
         shareController.errorResource,
-    ) { chat, attachment, status, sharing, shareError ->
+    ) { chat, screenState, sharing, shareError ->
+        val (attachment, status) = screenState
         chat.copy(
             attachedScreen = attachment,
             captureStatus = status,
@@ -194,7 +212,7 @@ internal class WakeSessionDriver(
         )
     }
 
-    override val state = combine(
+    private val voiceState = combine(
         turnState, voice.audioLevel, voice.partialTranscript, voice.ttsEnabled, pendingScreenChoice,
     ) { turn, level, partial, speaker, pending ->
         turn.copy(
@@ -204,6 +222,10 @@ internal class WakeSessionDriver(
             awaitingScreenDecision = pending != null,
             reply = if (pending != null) emptyList() else turn.reply,
         )
+    }
+
+    override val state = combine(voiceState, userAttachments, attachmentError) { turn, parts, error ->
+        turn.copy(userAttachments = parts, error = error ?: turn.error)
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     override fun onShow(fromKeyguard: Boolean) {
@@ -247,19 +269,19 @@ internal class WakeSessionDriver(
     }
 
     override fun captureScreen(retake: Boolean) {
-        if (screenManager.status.value == ScreenCaptureStatus.CAPTURING) return
+        if (currentScreen.status.value == ScreenCaptureStatus.CAPTURING) return
         pendingScreenChoice.value?.let {
             it.complete(ScreenChoice.RETRY)
             return
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            screenManager.captureSingleScreen(hideOverlay, forceFresh = retake)
+            currentScreen.captureSingleScreen(hideOverlay, forceFresh = retake)
         }
     }
 
     override fun sendExistingScreen() {
         pendingScreenChoice.value?.complete(
-            if (screenManager.attachedScreen.value != null) ScreenChoice.EXISTING else ScreenChoice.RETRY,
+            if (currentScreen.attachedScreen.value != null) ScreenChoice.EXISTING else ScreenChoice.RETRY,
         )
     }
 
@@ -267,7 +289,54 @@ internal class WakeSessionDriver(
         pendingScreenChoice.value?.complete(ScreenChoice.TEXT_ONLY)
     }
 
-    override fun removeScreenshot() = screenManager.clear()
+    override fun removeScreenshot() = currentScreen.clear()
+
+    override fun addUserAttachments(parts: List<UIMessagePart>) {
+        require(parts.all { it is UIMessagePart.Image || it is UIMessagePart.Document })
+        attachmentError.value = null
+        userAttachments.value += parts
+    }
+
+    override fun removeUserAttachment(part: UIMessagePart) {
+        removeUserAttachment(userAttachments.value.indexOfFirst { it === part })
+    }
+
+    override fun removeUserAttachment(index: Int) {
+        if (index !in userAttachments.value.indices) return
+        val parts = userAttachments.value.toMutableList()
+        val removed = parts.removeAt(index)
+        userAttachments.value = parts
+        discardUserAttachments(listOf(removed))
+    }
+
+    override fun clearUserAttachments() {
+        val previous = userAttachments.value
+        userAttachments.value = emptyList()
+        if (previous.isNotEmpty()) discardUserAttachments(previous)
+    }
+
+    override fun setAttachmentError(error: String?) {
+        attachmentError.value = error
+    }
+
+    override fun stashAttachments(conversationId: Uuid, draft: String): String {
+        cancelListening()
+        val preview = currentScreen.attachedScreen.value
+        return AssistantAttachmentBridge.begin(
+            AssistantAttachmentBridge.Stash(
+                conversationId, draft, userAttachments.value, preview, voice.ttsEnabled.value,
+                currentScreen.takeIf { preview != null || it.status.value.failed }, discardUserAttachments,
+            ), this,
+        )
+    }
+
+    override fun restoreAttachments(stash: AssistantAttachmentBridge.Stash) {
+        cancelInitialInput()
+        stash.screenOwner?.let { screens.value = it }
+        addUserAttachments(stash.userAttachments + stash.result)
+        setAttachmentError(stash.error)
+        voice.restoreTtsEnabled(stash.ttsEnabled)
+    }
 
     override fun setSharing(enabled: Boolean) {
         if (enabled) shareController.startSharing() else shareController.stopSharing()
@@ -275,7 +344,8 @@ internal class WakeSessionDriver(
 
     override fun send(text: String, onSent: () -> Unit) {
         cancelInitialInput()
-        voice.submitText(text, allowAttachmentOnly = screenManager.attachedScreen.value != null, onSent = onSent)
+        attachmentError.value = null
+        voice.submitText(text, allowAttachmentOnly = currentScreen.attachedScreen.value != null, onSent = onSent)
     }
 
     override fun stopGeneration() = voice.interruptResponse()
@@ -286,7 +356,13 @@ internal class WakeSessionDriver(
         cancelInitialInput()
         voice.close()
         shareController.stopSharing()
-        screenManager.clear()
+        if (AssistantAttachmentBridge.detach(this)) {
+            currentScreen.setSystemAssistScreenshot(null)
+            userAttachments.value = emptyList()
+        } else {
+            clearUserAttachments()
+            currentScreen.clear()
+        }
     }
 }
 

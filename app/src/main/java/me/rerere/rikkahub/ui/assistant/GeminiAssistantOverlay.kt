@@ -2,12 +2,18 @@ package me.rerere.rikkahub.ui.assistant
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.Rect
+import android.graphics.Bitmap
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.widget.Toast
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateIntOffsetAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,11 +24,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.lerp
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -31,48 +48,73 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.toOffset
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.roundToInt
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Fullscreen
+import me.rerere.hugeicons.stroke.Camera01
+import me.rerere.hugeicons.stroke.FileAdd
+import me.rerere.hugeicons.stroke.ImageAdd01
+import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.Share03
-import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
+import me.rerere.rikkahub.ui.assistant.AssistantAttachmentBridge.Mode
 import me.rerere.rikkahub.ui.components.richtext.MaterialMarkdown
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
 
 private val AnchorSaver = listSaver<AssistantAnchor, Any>(
-    save = { listOf(it.horizontal.name, it.verticalBottomFraction, it.releasedTop, it.displayHeight) },
-    restore = { AssistantAnchor(HorizontalSnap.valueOf(it[0] as String), it[1] as Float, it[2] as Int, it[3] as Int) },
+    save = { listOf(it.horizontal.name, it.verticalBottomFraction, it.releasedTop, it.displayHeight, it.xFraction ?: -1f) },
+    restore = {
+        AssistantAnchor(
+            HorizontalSnap.valueOf(it[0] as String), it[1] as Float, it[2] as Int, it[3] as Int,
+            (it[4] as Float).takeIf { fraction -> fraction >= 0f },
+        )
+    },
 )
 
-private val PanelSaver = listSaver<AssistantPanel, String>(
-    save = { listOf(it.mode.name, it.previous.name) },
-    restore = { AssistantPanel(AssistantMode.valueOf(it[0]), AssistantMode.valueOf(it[1])) },
-)
+private fun Modifier.blockPointerInputWhen(blocked: Boolean): Modifier =
+    if (!blocked) this else pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+            }
+        }
+    }
 
 @Composable
 internal fun GeminiAssistantOverlay(
     state: GeminiAssistantUiState,
     driver: GeminiAssistantSessionDriver?,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    wakePulseId: Int,
     onRetry: () -> Unit,
     onClose: () -> Unit,
     onOpenChat: () -> Unit,
-    onTouchableBoundsChanged: (Rect) -> Unit,
+    onNewChat: () -> Unit,
+    onPickAttachment: (Mode) -> Unit,
+    onTouchableBoundsChanged: (List<IntRect>) -> Unit,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
-    var panel by rememberSaveable(stateSaver = PanelSaver) { mutableStateOf(AssistantPanel()) }
-    var draft by rememberSaveable { mutableStateOf("") }
+    var minimized by rememberSaveable { mutableStateOf(false) }
+    var menuOpen by rememberSaveable { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val tts = rememberCustomTtsState()
@@ -84,12 +126,24 @@ internal fun GeminiAssistantOverlay(
         hasReply = state.reply.isNotEmpty(),
     )
     LaunchedEffect(state.awaitingScreenDecision) {
-        if (state.awaitingScreenDecision) panel = panel.expand()
+        if (state.awaitingScreenDecision) {
+            minimized = false
+            menuOpen = false
+        }
     }
-    val pill = panel.mode == AssistantMode.MINIMIZED_PILL
-    LaunchedEffect(pill) { onMinimizedChanged(pill) }
-    val entrance = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { entrance.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 380f)) }
+    val cardMode = state.mode(draft, menuOpen || ttsError != null, false)
+    val pill = state.mode(draft, menuOpen || ttsError != null, minimized) == AssistantMode.MINIMIZED_PILL
+    val motion = MaterialTheme.motionScheme
+    val entrance = remember(wakePulseId) { Animatable(0f) }
+    LaunchedEffect(wakePulseId) {
+        entrance.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 380f))
+    }
+    val morph = remember { Animatable(if (pill) 0f else 1f) }
+    LaunchedEffect(pill) {
+        onMinimizedChanged(pill)
+        if (pill) morph.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 430f))
+        else morph.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 380f))
+    }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = AbsoluteAlignment.TopLeft) {
         val density = LocalDensity.current
         val direction = LocalLayoutDirection.current
@@ -100,149 +154,333 @@ internal fun GeminiAssistantOverlay(
         LaunchedEffect(view, ime) {
             withFrameNanos { view.rootView.requestApplyInsets() }
         }
-        val keyboardOpen = ime > bars.getBottom(density)
-        // Keep the orb center clear of the system Back strip, even if exclusion is limited.
-        val edgeGap = if (pill) with(density) { 8.dp.roundToPx() } else 0
-        val space = AssistantDragPhysics.fromInsets(
-            IntSize(constraints.maxWidth, constraints.maxHeight),
-            IntRect(
-                bars.getLeft(density, direction) + edgeGap, bars.getTop(density),
-                bars.getRight(density, direction) + edgeGap, bars.getBottom(density),
-            ),
-            ime, density.density,
+        val windowSize = IntSize(constraints.maxWidth, constraints.maxHeight)
+        val insets = IntRect(
+            bars.getLeft(density, direction), bars.getTop(density),
+            bars.getRight(density, direction), bars.getBottom(density),
         )
-        val width = space.surfaceWidth(panel.mode, density.density)
-        // Keep settled positions independent. Restoring an orb must not pin a centered card to its edge.
+        val edgeGap = with(density) { 8.dp.roundToPx() }
+        val cardSpace = AssistantDragPhysics.fromInsets(windowSize, insets, ime, density.density)
+        val orbSpace = AssistantDragPhysics.fromInsets(
+            windowSize, insets.copy(left = insets.left + edgeGap, right = insets.right + edgeGap), ime, density.density,
+        )
+        val usableHeight = with(density) { cardSpace.height.toDp() }
+        val targetWidth = cardSpace.surfaceWidth(cardMode, density.density)
+        val width by animateDpAsState(with(density) { targetWidth.toDp() }, motion.defaultSpatialSpec(), label = "assistant width")
         var cardAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(WakeCardAnchor) }
         var orbAnchor by rememberSaveable(stateSaver = AnchorSaver) { mutableStateOf(MiniOrbAnchor) }
-        var dragging by remember(pill) { mutableStateOf<IntOffset?>(null) }
-        // Use a capturing lambda, not a local ::function reference: equality of the latter
-        // ignores its captured mode/insets, leaving rememberUpdatedState on the old card.
-        val position: (IntSize) -> IntOffset = { size ->
-            dragging?.let { space.clamp(it, size) }
-                ?: space.resolveAnchor(if (pill) orbAnchor else cardAnchor, size, pill)
+        var lastCardSize by remember { mutableStateOf(IntSize.Zero) }
+        val cardSize = if (lastCardSize != IntSize.Zero) lastCardSize else {
+            IntSize(targetWidth, with(density) { 156.dp.roundToPx() })
         }
-
-        val restore = { panel = panel.restore() }
-        val drag = rememberAssistantDrag(
-            availableHeight = with(density) { space.height.toDp() },
-            position = position,
+        val diameter = with(density) { 60.dp.roundToPx() }
+        val orbSize = IntSize(diameter, diameter)
+        var cardDrag by remember { mutableStateOf<IntOffset?>(null) }
+        val cardPosition: (IntSize) -> IntOffset = { size ->
+            cardDrag?.let { cardSpace.clamp(it, size) } ?: cardSpace.resolveAnchor(cardAnchor, size, false)
+        }
+        val cardRect = IntRect(cardPosition(cardSize), cardSize)
+        val dragCard = rememberAssistantDrag(
+            position = cardPosition,
             onMove = { point, size ->
-                dragging = point
-                val anchor = space.captureAnchor(point, size, pill)
-                if (pill) orbAnchor = anchor else cardAnchor = anchor
+                cardDrag = point
+                cardAnchor = cardSpace.captureAnchor(point, size, false)
             },
-            onRelease = { dragging = null },
-            onTap = if (pill) restore else null,
+            onRelease = { cardDrag = null },
         )
-        // Place against this pass's measured size, including the first frame and every resize.
+
+        var orbDrag by remember { mutableStateOf<IntOffset?>(null) }
+        var orbDismissVisible by remember { mutableStateOf(false) }
+        var inDismissZone by remember { mutableStateOf(false) }
+        var imploding by remember { mutableStateOf(false) }
+        val implode = remember { Animatable(1f) }
+        val targetCenter = orbSpace.orbDismissTargetCenter(density.density)
+        val captureRadius = with(density) { 74.dp.toPx() }
+        val orbDestination = orbDrag?.let { orbSpace.clamp(it, orbSize) }
+            ?: orbSpace.resolveAnchor(orbAnchor, orbSize, true)
+        val settled by animateIntOffsetAsState(
+            orbDestination, if (orbDrag != null) snap() else spring(dampingRatio = 0.78f, stiffness = 430f),
+            label = "orb edge snap",
+        )
+        val orbPoint = if (orbDrag != null) orbDestination else orbSpace.clamp(settled, orbSize)
+        val orbRect = IntRect(orbPoint, orbSize)
+        fun setCaptured(captured: Boolean) {
+            if (inDismissZone == captured) return
+            inDismissZone = captured
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        val restore = { minimized = false }
+        val dragOrb = rememberAssistantDrag(
+            position = { orbPoint },
+            onTap = restore,
+            onHold = { orbDismissVisible = true },
+            onMove = { point, size ->
+                orbDismissVisible = true
+                orbDrag = point
+                val center = IntRect(orbSpace.clamp(point, size), size).center.toOffset()
+                setCaptured(isWithinOrbDismissZone(center, targetCenter, captureRadius))
+            },
+            onDrop = { point, size, cancelled ->
+                if (!cancelled && inDismissZone) {
+                    imploding = true
+                    onTouchableBoundsChanged(emptyList())
+                } else {
+                    if (!cancelled && orbDrag != null) orbAnchor = orbSpace.captureAnchor(point, size, true)
+                    orbDrag = null
+                    orbDismissVisible = false
+                    setCaptured(false)
+                }
+            },
+        )
+        LaunchedEffect(imploding) {
+            if (imploding) {
+                implode.animateTo(0f, tween(100))
+                onClose()
+            }
+        }
+        // Keep the visual morph on cardRect, but don't republish insets for every animated width.
+        val settledCardSize = IntSize(targetWidth, cardSize.height)
+        val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
+        val bounds = when {
+            imploding -> emptyList()
+            pill -> listOf(orbRect)
+            else -> with(density) { assistantCardTouchableRects(settledCardRect) }
+        }
+        LaunchedEffect(bounds) { onTouchableBoundsChanged(bounds) }
+
+        val t = morph.value.coerceIn(0f, 1f)
+        val travel = lerpIntRect(orbRect, cardRect, t)
+        val compact = cardMode == AssistantMode.LISTENING_CAPSULE
         val surface = Modifier.layout { measurable, constraints ->
             val child = measurable.measure(constraints)
-            layout(child.width, child.height) {
-                child.place(position(IntSize(child.width, child.height)))
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                child.place(cardPosition(IntSize(child.width, child.height)))
             }
-        }.width(with(density) { width.toDp() })
-            .heightIn(max = with(density) { space.height.toDp() })
+        }.width(width.coerceAtMost(with(density) { cardSpace.width.toDp() }))
+            .heightIn(max = usableHeight)
+            .onSizeChanged { if (it.width > 0 && it.height > 0) lastCardSize = it }
+            .then(if (!pill) dragCard else Modifier.clearAndSetSemantics { })
+            .blockPointerInputWhen(pill)
             .graphicsLayer {
-                alpha = entrance.value.coerceIn(0f, 1f)
-                scaleX = 0.88f + 0.12f * alpha
+                val f = entrance.value
+                transformOrigin = TransformOrigin(0.5f, 1f)
+                scaleX = 0.86f + 0.14f * f
                 scaleY = scaleX
+                translationY = 24.dp.toPx() * (1f - f)
+                alpha = f.coerceIn(0f, 1f)
+            }.graphicsLayer {
+                if (t < 0.996f) {
+                    val delta = travel.center - cardRect.center
+                    translationX = delta.x.toFloat()
+                    translationY = delta.y.toFloat()
+                    scaleX = minOf(travel.width / size.width, travel.height / size.height)
+                    scaleY = scaleX
+                    shape = RoundedCornerShape(lerp(30.dp, if (compact) 58.dp else 28.dp, t))
+                    clip = true
+                    alpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                }
             }
-            .onGloballyPositioned { coordinates ->
-                val r = touchableBounds(coordinates.boundsInWindow(), false)
-                onTouchableBoundsChanged(Rect(r.left, r.top, r.right, r.bottom))
-            }
-        if (pill) {
-            UnifiedFloatingMiniOrb(activity, onClick = restore, modifier = surface.aspectRatio(1f).then(drag))
-            return@BoxWithConstraints
-        }
-        val expanded = panel.mode == AssistantMode.EXPANDED_CARD || state.needsCard || keyboardOpen || draft.isNotEmpty()
         val playing = speaking || state.phase == AssistantPhase.SPEAKING
         val reply = remember(state.reply) { state.reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
-        val primary = driver?.let {
-            OverlayActionItem(
-                "screen", stringResource(R.string.assistant_overlay_screen), HugeIcons.SmartPhone01, enabled = !state.sending,
-            ) {
-                panel = panel.expand()
-                driver.captureScreen(false)
-            }
+        fun pick(mode: Mode) {
+            tts.stop()
+            onPickAttachment(mode)
         }
-        val secondary = if (driver == null) emptyList() else listOf(
+        val secondary = if (driver == null) emptyList() else listOfNotNull(
+            OverlayActionItem(stringResource(R.string.assistant_overlay_camera), HugeIcons.Camera01, enabled = !state.sending) { pick(Mode.CAMERA) },
+            OverlayActionItem(stringResource(R.string.assistant_overlay_gallery), HugeIcons.ImageAdd01, enabled = !state.sending) { pick(Mode.GALLERY) },
+            OverlayActionItem(stringResource(R.string.assistant_overlay_file), HugeIcons.FileAdd, enabled = !state.sending) { pick(Mode.DOCUMENT) },
             OverlayActionItem(
-                "share", stringResource(if (state.isSharing) R.string.assistant_overlay_stop_share else R.string.assistant_overlay_share),
+                stringResource(if (state.isSharing) R.string.assistant_overlay_stop_share else R.string.assistant_overlay_share),
                 HugeIcons.Share03, selected = state.isSharing,
-            ) {
-                panel = panel.expand()
-                driver.setSharing(!state.isSharing)
-            },
-            OverlayActionItem("voice", stringResource(state.voiceReplyLabel), HugeIcons.VolumeHigh, selected = state.ttsEnabled) {
+            ) { driver.setSharing(!state.isSharing) },
+            OverlayActionItem(stringResource(state.voiceReplyLabel), HugeIcons.VolumeHigh, selected = state.ttsEnabled) {
                 tts.stop()
                 driver.setTtsEnabled(!state.ttsEnabled)
             },
-            OverlayActionItem(
-                "read", stringResource(if (playing) R.string.assistant_overlay_stop_read else R.string.assistant_overlay_read),
+            if (playing || reply.isNotBlank()) OverlayActionItem(
+                stringResource(if (playing) R.string.assistant_overlay_stop_read else R.string.assistant_overlay_read),
                 if (playing) HugeIcons.StopCircle else HugeIcons.VolumeHigh, selected = playing,
-                enabled = playing || (!state.generating && state.error == null && reply.isNotBlank()),
+                enabled = playing || (!state.generating && state.error == null),
             ) {
                 when {
                     speaking -> tts.stop()
                     playing -> driver.stopGeneration()
                     else -> { driver.cancelListening(); tts.speak(reply) }
                 }
+            } else null,
+            OverlayActionItem(stringResource(R.string.assistant_overlay_new_chat), HugeIcons.MessageAdd01) {
+                tts.stop()
+                onNewChat()
             },
-            OverlayActionItem("chat", stringResource(R.string.assistant_overlay_open), HugeIcons.Fullscreen, onClick = onOpenChat),
         )
         val focusRequester = remember { FocusRequester() }
         val window = LocalWindowInfo.current
+        val currentlyMinimized by rememberUpdatedState(pill)
         LaunchedEffect(driver) {
             if (driver == null) return@LaunchedEffect
             driver.requestInitialTypingFocus.first { it }
             // A retained session can compose before its window regains focus.
-            snapshotFlow { window.isWindowFocused }.first { it }
+            snapshotFlow { window.isWindowFocused && !currentlyMinimized && morph.value >= 0.98f }.first { it }
             withFrameNanos { }
-            if (!driver.requestInitialTypingFocus.value || driver.state.value.generating) return@LaunchedEffect
+            if (currentlyMinimized || !driver.requestInitialTypingFocus.value || driver.state.value.generating) return@LaunchedEffect
             // The field's focus callback consumes the request via cancelListening().
             if (focusRequester.requestFocus()) {
                 withFrameNanos { }
                 keyboard?.show()
             }
         }
-        UnifiedAssistantOverlayCard(
-            title = state.status(driver != null), activity = activity,
-            draft = draft, onDraftChange = { draft = it },
-            canSend = !state.sending && !state.voiceBusy && (draft.isNotBlank() || state.attachedScreen != null),
-            onSend = {
-                tts.stop()
-                driver?.send(draft) {
-                    draft = ""
-                    focus.clearFocus()
-                    keyboard?.hide()
+        if (!pill || t > 0.004f) {
+            UnifiedAssistantOverlayCard(
+                title = state.status(driver != null), activity = activity, state = state, driver = driver,
+                draft = draft, onDraftChange = onDraftChange,
+                onSend = {
+                    tts.stop()
+                    menuOpen = false
+                    driver?.send(draft) {
+                        onDraftChange("")
+                        focus.clearFocus()
+                        keyboard?.hide()
+                    }
+                },
+                onOpenChat = onOpenChat,
+                onMinimize = { menuOpen = false; minimized = true }, onClose = onClose,
+                modifier = surface, compact = compact, usableHeight = usableHeight,
+                replyText = reply, playing = playing, plusMenuOpen = menuOpen, onMenuChange = { menuOpen = it },
+                focusRequester = focusRequester,
+                onMicClick = { tts.stop(); driver?.listen() },
+                micLabel = stringResource(when (state.voicePhase) {
+                    AssistantVoicePhase.LISTENING -> R.string.assistant_overlay_finish_speech
+                    AssistantVoicePhase.ERROR -> R.string.assistant_overlay_ask_again
+                    else -> R.string.assistant_overlay_mic
+                }),
+                stopLabel = stringResource(if (state.awaitingToolApproval) R.string.assistant_overlay_cancel_turn else R.string.assistant_overlay_stop),
+                secondaryActions = secondary,
+            ) {
+                (state.error ?: ttsError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (driver == null) {
+                    if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
+                } else {
+                    if (state.microphoneRequired) MicrophonePermission(onClose)
+                    Conversation(state, driver, onOpenChat)
                 }
-            },
-            onStop = { driver?.stopGeneration() },
-            onMinimize = { panel = panel.minimize() }, onClose = onClose,
-            modifier = surface.then(drag), compact = !expanded && driver != null && ttsError == null,
-            keyboardOpen = keyboardOpen, hasConversation = state.hasConversation,
-            inputEnabled = driver != null,
-            focusRequester = focusRequester,
-            partialTranscript = state.partialTranscript,
-            onCancelListeningForTyping = { driver?.cancelListening() },
-            onMicClick = driver?.let { { tts.stop(); it.listen() } },
-            micLabel = stringResource(when (state.voicePhase) {
-                AssistantVoicePhase.LISTENING -> R.string.assistant_overlay_finish_speech
-                AssistantVoicePhase.ERROR -> R.string.assistant_overlay_ask_again
-                else -> R.string.assistant_overlay_mic
-            }),
-            stopLabel = stringResource(if (state.awaitingToolApproval) R.string.assistant_overlay_cancel_turn else R.string.assistant_overlay_stop),
-            primaryAction = primary, secondaryActions = secondary,
-        ) {
-            (state.error ?: ttsError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (driver == null) {
-                if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
-            } else {
-                if (state.microphoneRequired) MicrophonePermission(onClose)
-                if (expanded) Conversation(state, driver, onOpenChat)
             }
+        }
+        if (pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
+        if (pill || t < 0.996f) {
+            UnifiedFloatingMiniOrb(
+                activity, onClick = restore,
+                modifier = Modifier.absoluteOffset { orbRect.topLeft }.size(60.dp)
+                    .then(if (pill && !imploding) dragOrb else Modifier.clearAndSetSemantics { })
+                    .blockPointerInputWhen(!pill || imploding)
+                    .graphicsLayer {
+                        val center = travel.center.toOffset()
+                        val position = if (inDismissZone) lerp(center, targetCenter, 1f - 0.35f * implode.value) else center
+                        val delta = position - orbRect.center.toOffset()
+                        translationX = delta.x
+                        translationY = delta.y
+                        alpha = (1f - t * 1.85f).coerceIn(0f, 1f)
+                        scaleX = if (inDismissZone) 0.86f * implode.value else 1f + 0.22f * t
+                        scaleY = scaleX
+                    },
+            )
+        }
+    }
+}
+
+private enum class WakeZoomPhase { Waiting, Squeeze, Rebound, Handoff, Done }
+
+internal const val WakeZoomSqueezeScale = 0.92f
+internal val WakeZoomRebound = spring(
+    dampingRatio = 0.52f,
+    stiffness = 260f,
+    visibilityThreshold = 0.0005f,
+)
+
+@Composable
+internal fun WakeScreenZoomEffect(
+    wakePulseId: Int,
+    wakeScreenshot: Bitmap?,
+    awaitingWakeScreenshot: Boolean,
+    captureHidden: Boolean,
+) {
+    if (wakePulseId <= 0) return
+    val latestScreenshot = rememberUpdatedState(wakeScreenshot)
+    val latestAwaiting = rememberUpdatedState(awaitingWakeScreenshot)
+    var phase by remember(wakePulseId) { mutableStateOf(WakeZoomPhase.Waiting) }
+    var activeBitmap by remember(wakePulseId) { mutableStateOf<Bitmap?>(null) }
+    val zoom = remember(wakePulseId) { Animatable(1f) }
+    val glow = remember(wakePulseId) { Animatable(0f) }
+    val opacity = remember(wakePulseId) { Animatable(1f) }
+    LaunchedEffect(wakePulseId, captureHidden) {
+        if (phase != WakeZoomPhase.Waiting) return@LaunchedEffect
+        try {
+            if (captureHidden) return@LaunchedEffect
+            val bitmap = latestScreenshot.value?.takeIf { !it.isRecycled } ?: if (latestAwaiting.value) {
+                withTimeoutOrNull(360) {
+                    snapshotFlow { latestScreenshot.value to latestAwaiting.value }
+                        .first { (bmp, awaiting) -> (bmp != null && !bmp.isRecycled) || !awaiting }
+                        .first?.takeIf { !it.isRecycled }
+                }
+            } else null
+            if (bitmap == null || bitmap.isRecycled) return@LaunchedEffect
+            activeBitmap = bitmap
+            phase = WakeZoomPhase.Squeeze
+            coroutineScope {
+                launch { glow.animateTo(0.78f, tween(115, easing = FastOutSlowInEasing)) }
+                zoom.animateTo(WakeZoomSqueezeScale, tween(115, easing = FastOutSlowInEasing))
+            }
+            phase = WakeZoomPhase.Rebound
+            coroutineScope {
+                launch { glow.animateTo(0f, tween(320, easing = FastOutSlowInEasing)) }
+                zoom.animateTo(1f, WakeZoomRebound)
+            }
+            // Keep the live window fully masked until the screenshot is back at 1:1.
+            phase = WakeZoomPhase.Handoff
+            opacity.animateTo(0f, tween(48))
+        } finally {
+            phase = WakeZoomPhase.Done
+            activeBitmap = null
+        }
+    }
+    if (captureHidden || phase == WakeZoomPhase.Waiting || phase == WakeZoomPhase.Done) return
+
+    // A draw-only layer: never contributes to the window's input region.
+    val source = activeBitmap?.takeIf { !it.isRecycled } ?: return
+    val aurora = remember {
+        val blue = Color(0xFF21BCFF)
+        Brush.sweepGradient(listOf(blue, Color(0xFF7452FF), Color(0xFFFF57AF), blue))
+    }
+    Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }.drawBehind {
+        drawRect(Color.Black)
+    }) {
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            scaleX = zoom.value
+            scaleY = zoom.value
+            shape = RoundedCornerShape(32.dp)
+            clip = true
+        }) {
+            Spacer(Modifier.fillMaxSize().drawWithCache {
+                val image = source.asImageBitmap()
+                val src = IntSize(source.width, source.height)
+                val dst = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                onDrawBehind {
+                    if (!source.isRecycled) {
+                        drawImage(image, srcSize = src, dstSize = dst, filterQuality = FilterQuality.Low)
+                    }
+                }
+            })
+            Spacer(Modifier.fillMaxSize().graphicsLayer { alpha = glow.value }.drawWithCache {
+                val radius = CornerRadius(32.dp.toPx())
+                onDrawBehind {
+                    for (step in 6 downTo 1) {
+                        drawRoundRect(
+                            aurora, cornerRadius = radius, alpha = 0.065f,
+                            style = Stroke(width = (step * 4).dp.toPx()),
+                        )
+                    }
+                }
+            })
         }
     }
 }
@@ -312,25 +550,31 @@ private fun ColumnScope.Conversation(state: GeminiAssistantUiState, driver: Gemi
             TextButton(onClick = driver::sendTextOnly) { Text(stringResource(R.string.assistant_overlay_text_only)) }
         }
     }
-    AnimatedContent(targetState = state.attachedScreen, label = "screenshot") { attachment ->
-        if (attachment != null) {
-            OverlayScreenAttachment(
-                attachment = attachment, enabled = !state.sending,
-                onRetake = { driver.captureScreen(true) }, onRemove = driver::removeScreenshot,
-            )
-        } else if (!state.awaitingScreenDecision && state.captureStatus == ScreenCaptureStatus.CAPTURE_FAILED) {
-            TextButton(onClick = { driver.captureScreen(true) }) { Text(stringResource(R.string.assistant_overlay_accessibility_retake)) }
-        }
+    if (state.attachedScreen == null && !state.awaitingScreenDecision && state.captureStatus == ScreenCaptureStatus.CAPTURE_FAILED) {
+        TextButton(onClick = { driver.captureScreen(true) }) { Text(stringResource(R.string.assistant_overlay_accessibility_retake)) }
     }
     if (!state.hasConversation) return
     if (state.transcript.isNotBlank()) {
+        var promptExpanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
+        var promptOverflows by remember(state.userMessageId, state.transcript) { mutableStateOf(false) }
+        val toggle = if (promptExpanded || promptOverflows || '\n' in state.transcript) {
+            Modifier.clickable { promptExpanded = !promptExpanded }
+        } else Modifier
         Surface(
             modifier = Modifier.align(Alignment.End),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
         ) {
-            Text(state.transcript, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+            Text(
+                state.transcript, toggle.padding(horizontal = 10.dp, vertical = 5.dp),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = if (promptExpanded) Int.MAX_VALUE else 1,
+                overflow = if (promptExpanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                onTextLayout = { result ->
+                    if (!promptExpanded) promptOverflows = result.hasVisualOverflow
+                },
+            )
         }
     }
     state.reply.forEach { part ->

@@ -232,6 +232,24 @@ internal fun ConversationSession.checkVoiceAdmission(message: (Int) -> String) {
     check(!state.value.isAwaitingToolApproval) { message(R.string.chat_page_voice_tools_before_resume) }
 }
 
+/** The inbox no longer owns dispatched uploads, but history only owns them after the user node is appended. */
+internal fun ConversationSession.watchSubmission(
+    job: Job,
+    queued: QueuedMessage,
+    cleanup: (QueuedMessage) -> Unit,
+) {
+    job.invokeOnCompletion { cause ->
+        if (cause != null) queued.reply?.completeExceptionally(cause)
+        val abandoned = synchronized(this) {
+            if (submittingMessage?.id != queued.id) return@synchronized false
+            submittingMessage = null
+            // Cancellation during flush is not abandonment: the node already owns its files.
+            queued.assistantOwned && state.value.getMessageNodeByMessageId(queued.id) == null
+        }
+        if (abandoned) cleanup(queued)
+    }
+}
+
 class ChatService(
     private val context: Application,
     private val appScope: AppScope,
@@ -949,12 +967,7 @@ class ChatService(
                 reportFailure(session, e, R.string.error_title_send_message)
             }
         }
-        job.invokeOnCompletion { cause ->
-            if (cause != null) queued.reply?.completeExceptionally(cause)
-            synchronized(session) {
-                if (session.submittingMessage?.id == queued.id) session.submittingMessage = null
-            }
-        }
+        session.watchSubmission(job, queued, ::cleanupQueuedAttachments)
         session.setJob(job, message = queued)
         return job
     }
