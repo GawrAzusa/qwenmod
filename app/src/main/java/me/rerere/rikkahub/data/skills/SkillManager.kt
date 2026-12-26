@@ -255,10 +255,16 @@ class SkillManager(
             ?: throw InvalidSkillException(InvalidSkillReason.MissingName)
         val description = frontmatter["description"]?.takeIf { it.isNotBlank() }
             ?: throw InvalidSkillException(InvalidSkillReason.MissingDescription)
-        SkillMetadata(
+        val allowedTools = (frontmatter["allowed-tools"] ?: frontmatter["tools"])
+                ?.split(',', ' ', '\n', '\t')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            SkillMetadata(
             name = name,
             description = description,
             compatibility = frontmatter["compatibility"],
+            allowedTools = allowedTools,
             skillDir = skillDir,
             builtin = builtin,
         )
@@ -284,6 +290,8 @@ data class SkillMetadata(
     val name: String,
     val description: String,
     val compatibility: String? = null,
+    /** R38：技能 frontmatter 声明的工具依赖（allowed-tools / tools），无声明为空。 */
+    val allowedTools: List<String> = emptyList(),
     val skillDir: File,
     /** 内置技能，来自 assets 解压，只读 */
     val builtin: Boolean = false,

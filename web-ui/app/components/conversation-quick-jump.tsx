@@ -17,6 +17,8 @@ export interface ConversationQuickJumpItem {
 
 interface ConversationQuickJumpProps {
   items: ConversationQuickJumpItem[];
+  /** 长会话按窗口渲染时，由父组件负责先展开目标消息再滚动。 */
+  onJump?: (messageId: string) => void;
 }
 
 function getRoleLineClass(role: string): string {
@@ -55,7 +57,7 @@ function getRoleLabel(
   return t("quick_jump.role_message");
 }
 
-export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
+export function ConversationQuickJump({ items, onJump }: ConversationQuickJumpProps) {
   const { t } = useTranslation();
   const { scrollRef } = useStickToBottomContext();
   const [activeMessageId, setActiveMessageId] = React.useState<string | null>(null);
@@ -126,12 +128,17 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
   }, [canQuickJump, resolveActiveMessageId, scrollRef]);
 
   const handleQuickJump = React.useCallback((messageId: string) => {
+    if (onJump) {
+      setActiveMessageId(messageId);
+      onJump(messageId);
+      return;
+    }
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (!anchor) return;
 
     setActiveMessageId(messageId);
     anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+  }, [onJump]);
 
   if (!canQuickJump) {
     return null;

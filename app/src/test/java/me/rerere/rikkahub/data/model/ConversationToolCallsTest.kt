@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
+import org.junit.Assert.assertNull
 
 class ConversationToolCallsTest {
     @Test
@@ -77,6 +78,53 @@ class ConversationToolCallsTest {
             selectingPending.copy(messageNodes = listOf(selectingPending.messageNodes.single().copy(selectIndex = 0)))
                 .isAwaitingToolApproval
         )
+    }
+
+    @Test
+    fun `steer while awaiting approval cancels unexecuted tools and rejects late approval`() {
+        val pendingId = Uuid.random().toString()
+        val pending = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Tool(
+                    toolCallId = pendingId,
+                    toolName = "workspace_shell",
+                    input = "{}",
+                    approvalState = ToolApprovalState.Pending,
+                ),
+                UIMessagePart.Tool(
+                    toolCallId = "already-executed",
+                    toolName = "read_file",
+                    input = "{}",
+                    output = listOf(UIMessagePart.Text("ok")),
+                    approvalState = ToolApprovalState.Approved,
+                ),
+            ),
+        )
+        val conversation = Conversation.ofId(Uuid.random()).copy(
+            messageNodes = listOf(UIMessage.user("run it").toMessageNode(), pending.toMessageNode())
+        )
+
+        val updated = conversation.cancelPendingToolsForSteer()!!
+        assertFalse(updated.isAwaitingToolApproval)
+        val tools = updated.currentMessages.last().getTools()
+        val cancelled = tools.first { it.toolCallId == pendingId }
+        assertTrue(cancelled.isExecuted)
+        assertEquals(ToolApprovalState.Denied("用户插话，原待审批动作已作废"), cancelled.approvalState)
+        assertTrue((cancelled.output.single() as UIMessagePart.Text).text.contains("\"status\":\"cancelled\""))
+        assertFalse(cancelled.isPending)
+        // 已经执行过的工具结果原样保留。
+        assertEquals(tools[1], pending.parts[1])
+        // 迟到的审批不能再把已作废动作复活。
+        assertNull(updated.withToolApproval(pendingId, ToolApprovalState.Approved))
+    }
+
+    @Test
+    fun `cancel pending tools for steer is a no-op when not awaiting approval`() {
+        val conversation = Conversation.ofId(Uuid.random()).copy(
+            messageNodes = listOf(UIMessage.assistant("done").toMessageNode())
+        )
+        assertNull(conversation.cancelPendingToolsForSteer())
     }
 
     private fun toolReply(approvalState: ToolApprovalState) = UIMessage(

@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.Tool
 import me.rerere.ai.core.sum
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunkHandler
@@ -45,6 +46,11 @@ internal class AgentLoop(
     private var forceFinalAnswer = false
     private var lastToolFingerprint: String? = null
     private var sameToolStreak = 0
+
+    // MOD r38: 路由自愈后整次运行改用全量工具（声明、审批、执行统一走这一份）
+    private var toolsOverride: List<Tool>? = null
+
+    private fun activeTools(): List<Tool> = toolsOverride ?: request.tools
 
     init {
         val last = request.messages.lastOrNull()
@@ -102,33 +108,53 @@ internal class AgentLoop(
 
     /** 返回 true 表示本次模型请求被用户插话打断，需要带着插话立刻重新请求 */
     private suspend fun generateStep(): Boolean {
-        appendPendingParts(force = steerInterrupted)
-        val current = message
-        val step = hooks.prepareStep(if (current == null) history else history + current)
-        val params = step.params.copy(tools = if (forceFinalAnswer) emptyList() else request.tools)
-        // 只带着追加内容创建的消息还没有模型 id
-        val base = current?.let { it.copy(modelId = it.modelId ?: params.model.id) } ?: UIMessage(
-            role = MessageRole.ASSISTANT,
-            parts = emptyList(),
-            modelId = params.model.id,
-        )
-        val (generated, interrupted) = if (request.stream) {
-            stream(step.messages, params, base)
-        } else {
-            generate(step.messages, params, base)
-        }
-        if (interrupted) {
-            // 保留被打断前已经流出的半截内容，丢弃这批没跑完的工具调用（否则下一轮会去执行它们）；
-            // 下轮把插话拼进来重新请求。已执行完的历史工具调用保留。
-            val cleaned = generated.copy(
-                parts = generated.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
-                finishedAt = null,
+        var recoveryAttempts = 0
+        while (true) {
+            appendPendingParts(force = steerInterrupted)
+            val current = message
+            val historyForStep = if (current == null || current.parts.isEmpty()) history else history + current
+            val step = hooks.prepareStep(historyForStep)
+            val stepTools = if (forceFinalAnswer) emptyList() else activeTools()
+            val params = step.params.copy(tools = stepTools)
+            // 只带着追加内容创建的消息还没有模型 id
+            val base = current?.let { it.copy(modelId = it.modelId ?: params.model.id) } ?: UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                modelId = params.model.id,
             )
-            update(cleaned)
-            return true
+            // MOD r18: prepareStep 可能挂起；若期间刚插入插话，不白跑一次模型请求，直接进入下一步消费。
+            if (hooks.hasPendingInput()) return true
+            val (generated, interrupted) = if (request.stream) {
+                stream(step.messages, params, base)
+            } else {
+                generate(step.messages, params, base)
+            }
+            if (interrupted) {
+                // 保留被打断前已经流出的半截内容，丢弃这批没跑完的工具调用（否则下一轮会去执行它们）；
+                // 下轮把插话拼进来重新请求。已执行完的历史工具调用保留。
+                val cleaned = generated.copy(
+                    parts = generated.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
+                    finishedAt = null,
+                )
+                update(cleaned)
+                return true
+            }
+            val finished = hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now())
+            val recovery = if (recoveryAttempts == 0 && !forceFinalAnswer) {
+                hooks.recoverStep(finished, base, stepTools)
+            } else {
+                null
+            }
+            if (recovery != null && recoveryAttempts == 0) {
+                // MOD r38: 撤回刚流出的文本/工具卡片，保留之前步骤，换全量工具重试这一次生成。
+                toolsOverride = recovery.tools
+                recoveryAttempts++
+                update(base.copy(finishedAt = null))
+                continue
+            }
+            update(finished)
+            return false
         }
-        update(hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now()))
-        return false
     }
 
     // 续写普通回复时最后一个 part 不是执行完的工具或通知，这时追加会把续写变成新的一轮
@@ -335,7 +361,12 @@ internal class AgentLoop(
         }
 
     private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> = try {
-        val definition = findTool(tool.toolName) ?: error("Tool ${tool.toolName} not found")
+        val definition = findTool(tool.toolName)
+        if (definition == null) {
+            // MOD r40: 缺失工具不再静默变成一般错误，先交给上层落路由事件便于追踪模型尝试调用的名字
+            hooks.onToolCallDropped(tool.toolName)
+            error("Tool ${tool.toolName} not found")
+        }
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
         definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
@@ -346,7 +377,7 @@ internal class AgentLoop(
         errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
     }
 
-    private fun findTool(name: String) = request.tools.find { it.name == name }
+    private fun findTool(name: String) = activeTools().find { it.name == name }
 
     private suspend fun update(updated: UIMessage) {
         message = updated
@@ -359,6 +390,10 @@ internal class AgentLoop(
     }
 
     private suspend fun finish(reason: AgentFinishReason) {
+        // MOD r18: 等待审批仍可插话；其它终态返回前原子关闭入口，避免界面已显示插话却无人消费。
+        if (reason !is AgentFinishReason.AwaitingApproval) {
+            hooks.sealPendingInput()
+        }
         events.emit(AgentEvent.Finished(checkNotNull(message), reason))
     }
 }

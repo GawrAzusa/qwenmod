@@ -52,6 +52,19 @@ interface AgentHooks {
     suspend fun finishStep(message: UIMessage, newPartsFrom: Int): UIMessage = message
 
     /**
+     * MOD r38: 工具路由自愈。返回非空时撤回刚生成的这一步（保留更早步骤），换用 [StepRecovery.tools] 重试一次。
+     * 默认不介入；只在非最终回答步骤调用，调用方需自行保证每轮最多一次。
+     */
+    suspend fun recoverStep(
+        message: UIMessage,
+        base: UIMessage,
+        activeTools: List<Tool>,
+    ): StepRecovery? = null
+
+    /** MOD r40: 模型调用了当前步骤未注入/不存在的工具，执行前留一条可观测记录。 */
+    suspend fun onToolCallDropped(toolName: String) {}
+
+    /**
      * 请求模型之前、[prepareStep] 之前调用，返回要追加到本轮助手消息末尾的 part，通常是 [UIMessagePart.Notice]。
      *
      * 只在轮到模型回复时调用：新的一轮开始时，一批工具执行完之后，或消息以通知结尾时；续写已有的回复时不调用，
@@ -78,11 +91,22 @@ interface AgentHooks {
      * MOD r14: 每执行一个工具前调用。返回 true 表示有新的用户插话，剩余旧计划工具应跳过并交还模型重新决策。
      */
     suspend fun hasPendingInput(): Boolean = false
+
+    /**
+     * MOD r18: 本次运行返回终态前调用（等待审批不是终态，不调用）。
+     * 上层在这里原子关闭插话接收入口，并把未被消费的插话确定地转成下一轮队首消息。
+     */
+    suspend fun sealPendingInput() {}
 }
 
 data class StepRequest(
     val messages: List<UIMessage>,
     val params: TextGenerationParams,
+)
+
+data class StepRecovery(
+    val tools: List<Tool>,
+    val reason: String,
 )
 
 sealed interface AgentEvent {

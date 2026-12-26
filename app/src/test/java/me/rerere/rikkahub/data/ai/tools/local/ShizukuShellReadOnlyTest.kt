@@ -155,7 +155,6 @@ class ShizukuShellReadOnlyTest {
             "uniq file",
             "diff file1 file2",
             "readlink /system/bin/ls",
-            "sed -n -e 'p' file",
             "cat ~/notes.txt",
             "ls ~/Download",
             "am get-current-user",
@@ -208,7 +207,53 @@ class ShizukuShellReadOnlyTest {
             "service check activity",
             "cmd package install app.apk",
             "cmd activity start",
+            "sed -n -e 'p' file",
+            "sed -n '1,20p' /proc/version",
+            "awk '{print \$1}' file",
+            "awk -F: '{print \$1}' file",
         )
+    }
+
+    @Test
+    fun `r40 awk and sed always require approval`() {
+        assertNeedsApproval(
+            "awk '{print \$1}' file",
+            "awk -F: '{print \$1}' file",
+            "awk -F : '{print \$1}' file",
+            "awk -v n=1 '\$1 == n {print \$2}' file",
+            "awk '\$1 == \"x\" {print \$2}' file",
+            "awk '\$1 == \"system\" {print \$2}' file",
+            "awk '\$1 == \"print > out\" {print \$2}' file",
+            "awk '\$1 == \"systemd\" {print \$2}' file",
+            "awk '{system(\"id\")}'",
+            "awk 'BEGIN{print \"x\" > \"/sdcard/a\"}'",
+            "awk 'BEGIN{\"id\" | getline x; print x}'",
+            "awk -f script.awk file",
+            "awk -i inplace '{print}' file",
+            "awk 'BEGIN{close(\"x\")}'",
+            "awk '\$1 > 5 {print}' file",
+            "sed -n '1,20p' /proc/version",
+            "sed -n '/foo/p' file",
+            "sed -n '/www/p' file",
+            "sed -n '/a/,/b/p' file",
+            "sed -n '2,5!d' file",
+            "sed -n 's/foo/bar/gp' file",
+            "sed -n 'y/abc/xyz/' file",
+            "sed -n '2p;4p' file",
+            "sed -E -n 's/(a|b)/x/p' file",
+            "sed -i 's/a/b/' file",
+            "sed -n 'w /sdcard/out' file",
+            "sed -n '1p;w /sdcard/out' file",
+            "sed -n 's/a/b/e' file",
+            "sed -n 's/a/b/w out' file",
+            "sed -n 'r /etc/passwd' file",
+            "sed -n '/foo/e id' file",
+            "sed -n '1,2W out' file",
+            "sed -n 'q1' file; sed -n 'e id' file",
+            "sed -f script.sed file",
+        )
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, assessShizukuShellCommand("awk '{print \$1}' file").reason)
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, assessShizukuShellCommand("sed -n '1,20p' /proc/version").reason)
     }
 
     @Test
@@ -239,53 +284,15 @@ class ShizukuShellReadOnlyTest {
     }
 
     @Test
-    fun `r34 awk only accepts the safe isolated subset`() {
-        assertReadOnly(
+    fun `r40 sed and awk no longer have an auto-approved subset`() {
+        assertNeedsApproval(
+            "sed -n '1,20p' /proc/version",
+            "sed -n 's/foo/bar/gp' file",
             "awk '{print \$1}' file",
             "awk -F: '{print \$1}' file",
-            "awk -F : '{print \$1}' file",
-            "awk -v n=1 '\$1 == n {print \$2}' file",
-            "awk '\$1 == \"x\" {print \$2}' file",
-            "awk '\$1 == \"system\" {print \$2}' file",
-            "awk '\$1 == \"print > out\" {print \$2}' file",
-            "awk '\$1 == \"systemd\" {print \$2}' file",
         )
-        assertNeedsApproval(
-            "awk '{system(\"id\")}'",
-            "awk 'BEGIN{print \"x\" > \"/sdcard/a\"}'",
-            "awk 'BEGIN{\"id\" | getline x; print x}'",
-            "awk -f script.awk file",
-            "awk -i inplace '{print}' file",
-            "awk 'BEGIN{close(\"x\")}'",
-            "awk '\$1 > 5 {print}' file",
-        )
-    }
-
-    @Test
-    fun `r34 sed only accepts simple read-only scripts`() {
-        assertReadOnly(
-            "sed -n '1,20p' /proc/version",
-            "sed -n '/foo/p' file",
-            "sed -n '/www/p' file",
-            "sed -n '/a/,/b/p' file",
-            "sed -n '2,5!d' file",
-            "sed -n 's/foo/bar/gp' file",
-            "sed -n 'y/abc/xyz/' file",
-            "sed -n '2p;4p' file",
-            "sed -E -n 's/(a|b)/x/p' file",
-        )
-        assertNeedsApproval(
-            "sed -i 's/a/b/' file",
-            "sed -n 'w /sdcard/out' file",
-            "sed -n '1p;w /sdcard/out' file",
-            "sed -n 's/a/b/e' file",
-            "sed -n 's/a/b/w out' file",
-            "sed -n 'r /etc/passwd' file",
-            "sed -n '/foo/e id' file",
-            "sed -n '1,2W out' file",
-            "sed -n 'q1' file; sed -n 'e id' file",
-            "sed -f script.sed file",
-        )
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, assessShizukuShellCommand("sed -n '1,20p' /proc/version").reason)
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, assessShizukuShellCommand("awk '{print \$1}' file").reason)
     }
 
     @Test
@@ -313,7 +320,7 @@ class ShizukuShellReadOnlyTest {
     @Test
     fun `r34 batch approval is all-or-nothing and never bypasses the wipe guard`() {
         val allReadOnly = parseShizukuShellRequest(
-            Json.parseToJsonElement("""{"commands":["ps -A | grep foo","dumpsys package x | grep version","sed -n '1p' /proc/version"]}""")
+            Json.parseToJsonElement("""{"commands":["ps -A | grep foo","dumpsys package x | grep version","cat /proc/version"]}""")
         )
         assertFalse(needsShizukuShellApproval(allReadOnly))
 
@@ -388,7 +395,7 @@ class ShizukuShellReadOnlyTest {
         assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, reasonOf("rm /sdcard/a"))
         assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("sort -o out file"))
         assertEquals(ShizukuPolicyReason.WRITE_FLAG_ON_READONLY_TOOL, reasonOf("uniq a b"))
-        assertEquals(ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY, reasonOf("sed -i 's/a/b/' file"))
+        assertEquals(ShizukuPolicyReason.UNKNOWN_COMMAND, reasonOf("sed -i 's/a/b/' file"))
         assertEquals(ShizukuPolicyReason.WRITE_OPERATION, reasonOf("pm clear com.example"))
         assertEquals(ShizukuPolicyReason.WRITE_OPERATION, reasonOf("settings put global adb_enabled 0"))
         assertEquals(ShizukuPolicyReason.COMMAND_NOT_PROVEN_READONLY, reasonOf("service check activity"))

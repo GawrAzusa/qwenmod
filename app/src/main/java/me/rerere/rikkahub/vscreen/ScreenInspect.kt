@@ -636,7 +636,10 @@ internal object ScreenInspect {
             put("editable", node.isEditable)
             put("password", password)
             put("input_type", inputType)
-            put("multiline", (inputType and TextInputPolicy.TYPE_TEXT_FLAG_MULTI_LINE) != 0)
+            // r41 #10: inputType=0 且节点也不认多行时按未知处理（省掉字段），不再误报单行把换行压空格
+            val flagMultiline = inputType != 0 && (inputType and TextInputPolicy.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+            val nodeMultiline = runCatching { node.isMultiLine }.getOrDefault(false)
+            if (inputType != 0 || nodeMultiline) put("multiline", flagMultiline || nodeMultiline)
             put("class", shortClass(node.className?.toString().orEmpty()))
             put("id", node.viewIdResourceName.orEmpty())
             put("text", text)
@@ -959,8 +962,8 @@ internal object ScreenInspect {
                 bounds = PhoneBounds(rect.left, rect.top, rect.right, rect.bottom),
             )
         }
-        // r37.2 A11Y-4: 所有可见且有表面语义的节点都参与同窗口遮挡判定（包括没有文字的容器）
-        if (visible && (info.childCount > 0 || clickable || longClickable || scrollable || checkable || editable || touch)) {
+        // r41 #11: 只有可交互控件/遮罩算遮挡表面；普通 childCount>0 的布局容器不算，避免整屏容器误伤下方节点
+        if (visible && (clickable || longClickable || scrollable || checkable || editable || touch)) {
             paint += PhonePaintNode(
                 windowIndex = 0,
                 enter = enter,

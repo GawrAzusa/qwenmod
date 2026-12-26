@@ -182,7 +182,7 @@ internal fun buildVirtualScreenTool(
                     val session = manager.session
                     text(
                         buildJsonObject {
-                            put("build", "r37.3")
+                            put("build", "3.5.6")
                             put("last_finish_summary", manager.lastFinishSummary ?: "")
                             put("auto_destroy", manager.autoDestroyEnabled)
                             put("handoff_cleanup", manager.handoffCleanupEnabled)
@@ -227,6 +227,7 @@ internal fun buildVirtualScreenTool(
                         append("x = round(gx * ${shot.width} / 1000), y = round(gy * ${shot.height} / 1000); ")
                         append("never pass 0..1000 grid values directly to tap/swipe. ")
                         append("Tree bounds use the same ${shot.width}x${shot.height} pixel space; tap_node(index) needs no conversion.")
+                        shot.displayNote?.let { append(" Display status: $it.") }
                         shot.actionSummary?.let {
                             append(" Last action overlay: $it (magenta mark drawn only on this returned screenshot; verify it matches the target and not the real screen).")
                         }
@@ -272,7 +273,8 @@ internal fun buildVirtualScreenTool(
                     val y = int("y") ?: return@Tool err("y is required for tap")
                     val result = manager.tap(x, y)
                     val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
-                    if (result.ok) text("Tapped ($x, $y)$note") else err("tap injection failed$note")
+                    val stateNote = result.note?.let { " [$it]" }.orEmpty()
+                    if (result.ok) text("Tapped ($x, $y)$stateNote$note") else err("tap injection failed$stateNote$note")
                 }
 
                 "swipe" -> {
@@ -283,10 +285,11 @@ internal fun buildVirtualScreenTool(
                     val ms = (int("duration_ms") ?: 300).toLong()
                     val result = manager.swipe(x1, y1, x2, y2, ms)
                     val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    val stateNote = result.note?.let { " [$it]" }.orEmpty()
                     if (result.ok) {
-                        text("Swiped ($x1,$y1)->($x2,$y2) in ${ms}ms$note")
+                        text("Swiped ($x1,$y1)->($x2,$y2) in ${ms}ms$stateNote$note")
                     } else {
-                        err("swipe injection failed$note")
+                        err("swipe injection failed$stateNote$note")
                     }
                 }
 
@@ -294,14 +297,16 @@ internal fun buildVirtualScreenTool(
                     val code = int("key_code") ?: return@Tool err("key_code is required for key")
                     val result = manager.key(code)
                     val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
-                    if (result.ok) text("Key $code sent (4=BACK, 3=HOME, 66=ENTER)$note")
-                    else err("key injection failed$note")
+                    val detail = result.note?.let { " ($it)" }.orEmpty()
+                    if (result.ok) text("Key $code sent (4=BACK, 3=HOME, 66=ENTER)$detail$note")
+                    else err("key injection failed$detail$note")
                 }
 
                 "text" -> {
                     val t = json["text"]?.jsonPrimitive?.contentOrNull ?: return@Tool err("text is required")
                     val result = manager.text(t)
                     val note = virtualScreenRecreatedNote(result.recreatedDisplayId)
+                    val stateNote = result.note?.let { " [$it]" }.orEmpty()
                     val detail = virtualScreenTextReportDetail(result.textReport)
                     if (result.ok) {
                         val flattenNote = if ((result.textReport?.newlinesFlattened ?: 0) > 0 ||
@@ -321,10 +326,14 @@ internal fun buildVirtualScreenTool(
                                 "Text sent to password field (readback suppressed)."
                             else -> "Text injection attempted; readback unavailable."
                         }
-                        text("$lead$detail$flattenNote$note")
+                        text("$lead$detail$flattenNote$stateNote$note")
                     } else {
-                        val why = when (result.textReport?.verify) {
-                            "mismatch" -> when (result.textReport.note) {
+                        val report = result.textReport
+                        val why = if (report == null) {
+                            if (result.note != null) "Text NOT sent: virtual display was not ready."
+                            else "text input failed; tap a text field first"
+                        } else when (report.verify) {
+                            "mismatch" -> when (report.note) {
                                 "field_reports_focused_but_paste_not_landed" ->
                                     "Text NOT applied: the accessibility tree reports focused=true, but the paste did not land (stale input focus, often after switching apps). Tap the field to refocus and retry."
                                 "focus_probe_cleanup_failed" ->
@@ -336,7 +345,7 @@ internal fun buildVirtualScreenTool(
                                 else ->
                                     "Text NOT applied correctly (readback mismatch); the field may have swallowed newlines or rejected input."
                             }
-                            "unavailable" -> when (result.textReport.note) {
+                            "unavailable" -> when (report.note) {
                                 "focus_not_found", "focus_lost_after_injection" ->
                                     "Text NOT applied: no focused editable field detected."
                                 else -> "Text NOT applied; readback unavailable."
@@ -344,7 +353,7 @@ internal fun buildVirtualScreenTool(
                             "not_sent" -> "Text NOT applied: injection failed."
                             else -> "text input failed; tap a text field first"
                         }
-                        err("$why$detail$note")
+                        err("$why$detail$stateNote$note")
                     }
                 }
 

@@ -20,8 +20,10 @@ import android.os.IBinder
 import android.os.Message
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -51,7 +54,10 @@ private const val FRAME_INTERVAL_MS = 100L
 // 不再每 100ms 拷贝整帧/查询旋转；预览显示、输入后 1.5s 内、截图时自动回到 100ms。
 private const val IDLE_FRAME_INTERVAL_MS = 1000L
 private const val PREVIEW_SHORT_SIDE = 360
+/** r41 #12: 帧线程保活间隔（虚拟屏约 1 分钟无事件会睡眠，在会话存活期间重置 idle 计时） */
+private const val KEEP_AWAKE_INTERVAL_MS = 15_000L
 private const val MSG_FRAME = 1
+private const val MSG_KEEP_AWAKE = 2
 private const val PREVIEW_BUFFER_COUNT = 3
 // MOD r18.5: 上一次输入动作的截图回显有效期（毫秒）；本次截图后清除，避免旧标记误导模型
 private const val ACTION_MARK_TTL_MS = 15_000L
@@ -89,6 +95,8 @@ data class VirtualScreenShot(
     val actionSummary: String? = null,
     /** r31 VR-1: 本次操作静默重建虚拟屏时的 displayId；null 表示复用原会话 */
     val recreatedDisplayId: Int? = null,
+    /** r41 #12: 虚拟屏电源状态说明（ON / 从睡眠唤醒 / 仍在睡眠） */
+    val displayNote: String? = null,
 )
 
 /** r31 VR-1: 输入类操作结果，附带静默重建虚拟屏的 displayId 供工具层提示模型 */
@@ -97,6 +105,8 @@ data class VirtualScreenInputResult(
     val recreatedDisplayId: Int? = null,
     /** r33 VF-1: 仅 text 动作携带，说明注入方式与回读校验结果 */
     val textReport: VirtualScreenTextReport? = null,
+    /** r41 #12: 睡眠唤醒/电源状态提示 */
+    val note: String? = null,
 )
 
 /** r33 VF-1: 文本注入 + 控件树回读校验的诊断，直接进工具返回值。 */
@@ -126,7 +136,7 @@ data class VirtualScreenTextReport(
 private data class FocusSnapshot(
     val focused: Boolean,
     val password: Boolean,
-    val multiline: Boolean,
+    val multiline: Boolean?,
     val text: String,
     val textLength: Int,
     val truncated: Boolean,
@@ -230,6 +240,10 @@ class VirtualScreenManager(private val context: Context) {
     /** Downscaled live frames for the floating preview window. */
     val preview: StateFlow<VirtualScreenFrame?> = _preview.asStateFlow()
 
+    // r41 #12: 虚拟屏会话是否活跃；主界面据此让出 FLAG_KEEP_SCREEN_ON，避免虚拟屏任务把主屏也钉亮
+    private val _sessionActive = MutableStateFlow(false)
+    val sessionActive: StateFlow<Boolean> = _sessionActive.asStateFlow()
+
     private val opMutex = Mutex()
 
     @Volatile
@@ -271,6 +285,8 @@ class VirtualScreenManager(private val context: Context) {
     private var currentRotation = 0
     @Volatile
     private var lastInspect: VirtualScreenTree? = null
+    /** r41 #12: 仅 opMutex 内读写，最近一次 ensureDisplayAwake 的说明 */
+    private var awakeNotice: String? = null
     // MOD r18.5: 最近一次输入动作，下一次截图时画在返回给模型的副本上供其自查位置
     @Volatile
     private var lastActionMark: ScreenActionMark? = null
@@ -285,6 +301,7 @@ class VirtualScreenManager(private val context: Context) {
         override fun onServiceDisconnected(name: ComponentName?) {
             binder = null
             session = null
+            _sessionActive.value = false
             refresh()
         }
     }
@@ -294,7 +311,7 @@ class VirtualScreenManager(private val context: Context) {
             .daemon(false)
             .processNameSuffix("vscreen")
             // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
-            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 11)
+            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 15)
     }
 
     init {
@@ -303,6 +320,7 @@ class VirtualScreenManager(private val context: Context) {
             Shizuku.addBinderDeadListener {
                 binder = null
                 session = null
+                _sessionActive.value = false
                 refresh()
             }
             Shizuku.addRequestPermissionResultListener { requestCode, _ ->
@@ -403,6 +421,7 @@ class VirtualScreenManager(private val context: Context) {
         }
         val s = VirtualScreenSession(id, reader, w, h)
         session = s
+        _sessionActive.value = true
         sessionToken++
         lastFrameAt = 0L
         lastProcessAt = 0L
@@ -411,16 +430,28 @@ class VirtualScreenManager(private val context: Context) {
         val thread = HandlerThread("vscreen-frames").apply { start() }
         frameThread = thread
         val handler = Handler(thread.looper, Handler.Callback { msg: Message ->
-            if (msg.what == MSG_FRAME) {
-                processFrame()
-                true
-            } else {
-                false
+            when (msg.what) {
+                MSG_FRAME -> {
+                    processFrame()
+                    true
+                }
+                MSG_KEEP_AWAKE -> {
+                    // r41 #12: 会话期间每 15s 重置一次虚拟屏 idle 计时，避免长回合中间自己睡过去
+                    val current = session
+                    if (current != null) {
+                        runCatching { binder?.pokeDisplay(current.displayId) }
+                            .onFailure { Log.w(TAG, "keepAwake pokeDisplay(${current.displayId}) failed", it) }
+                        frameHandler?.sendEmptyMessageDelayed(MSG_KEEP_AWAKE, KEEP_AWAKE_INTERVAL_MS)
+                    }
+                    true
+                }
+                else -> false
             }
         })
         frameHandler = handler
         reader.setOnImageAvailableListener({ scheduleFrame() }, handler)
         handler.post { scheduleFrame() }
+        handler.sendEmptyMessageDelayed(MSG_KEEP_AWAKE, KEEP_AWAKE_INTERVAL_MS)
         Log.i(TAG, "virtual display created: id=$id ${w}x$h dpi=$d")
         return s
     }
@@ -595,17 +626,26 @@ class VirtualScreenManager(private val context: Context) {
     private suspend fun destroyLocked() {
         val s = session
         session = null
+        _sessionActive.value = false
         sessionToken++
         if (s != null) {
             // r32: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
             // plain release remains the fallback if the shell side cannot inspect/move tasks.
-            lastFinishSummary = runCatching { binder?.finishDisplay(s.displayId, handoffFlags()) }
-                .getOrElse {
-                    runCatching { binder?.releaseDisplay(s.displayId) }
-                    null
-                }
+            // r41 #8: finishDisplay 可能读取主屏节点树并 sleep，统一放到 IO 线程，避免主线程回收死锁
+            // r41 #12: 失败出口不再静默吞异常：finish 失败 / release 兜底失败都写日志
+            lastFinishSummary = withContext(Dispatchers.IO) {
+                runCatching { binder?.finishDisplay(s.displayId, handoffFlags()) }
+                    .onFailure { Log.w(TAG, "finishDisplay(${s.displayId}) failed; fallback releaseDisplay", it) }
+                    .getOrElse {
+                        runCatching { binder?.releaseDisplay(s.displayId) }
+                            .onFailure { e -> Log.w(TAG, "releaseDisplay fallback(${s.displayId}) failed", e) }
+                        null
+                    }
+            }
             runCatching { s.reader.setOnImageAvailableListener(null, null) }
+                .onFailure { Log.w(TAG, "clear frame listener(${s.displayId}) failed", it) }
             runCatching { s.reader.close() }
+                .onFailure { Log.w(TAG, "close ImageReader(${s.displayId}) failed", it) }
         }
         frameHandler?.removeCallbacksAndMessages(null)
         frameThread?.quitSafely()
@@ -632,7 +672,16 @@ class VirtualScreenManager(private val context: Context) {
     suspend fun screenshot(): VirtualScreenShot = opMutex.withLock {
         val access = sessionAccessLocked()
         val s = access.session
-        runCatching { binder?.pokeDisplay(s.displayId) }
+        val service = requireBinder()
+        val awake = ensureDisplayAwake(service, s.displayId)
+        val displayNote = consumeAwakeNotice()
+        if (!awake) {
+            error(
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}Virtual display is not awake" +
+                    (displayNote?.let { " ($it)" } ?: "") +
+                    "; wake attempt failed. Call status / retry create, or tap once.",
+            )
+        }
         val requestAt = SystemClock.uptimeMillis()
         retryUntil = maxOf(retryUntil, requestAt + 1500L)
         scheduleFrame()
@@ -734,6 +783,7 @@ class VirtualScreenManager(private val context: Context) {
                     height = size.second,
                     actionSummary = drawnSummary,
                     recreatedDisplayId = access.recreatedDisplayId,
+                    displayNote = displayNote ?: "display_state=ON",
                 )
             } finally {
                 if (upright !== b) upright.recycle()
@@ -774,6 +824,7 @@ class VirtualScreenManager(private val context: Context) {
                 )
         }
         val ok = tapLocked(access.session, node.cx, node.cy)
+        val awakeNote = consumeAwakeNotice()?.let { " ($it)" }.orEmpty()
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "node",
@@ -789,7 +840,7 @@ class VirtualScreenManager(private val context: Context) {
         }
         val result = if (ok) "Tapped node #$index「${node.label()}」at (${node.cx}, ${node.cy})"
         else "tap injection failed for node #$index"
-        ok to (result + recreatedNote)
+        ok to (result + awakeNote + recreatedNote)
     }
 
     /** r18.5: 在截图副本上画出最近动作的十字/圆圈、滑动箭头/节点框和文字标签 */
@@ -967,9 +1018,11 @@ class VirtualScreenManager(private val context: Context) {
             it.jsonPrimitive.contentOrNull
         } ?: emptyList()
         val count = obj["node_count"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: nodes.size
+        // r41 #11: 横屏时物理缓冲仍是竖屏宽高，树/坐标必须用旋转后的逻辑宽高
+        val (logicalW, logicalH) = logicalSize(s, rotation)
         return VirtualScreenTree(
             raw, s.displayId, rotation, topPackage, count, truncatedBy, nodes, titles,
-            width = s.width, height = s.height,
+            width = logicalW, height = logicalH,
         )
     }
 
@@ -1040,8 +1093,47 @@ class VirtualScreenManager(private val context: Context) {
         }
     }
 
+    private fun displayStateLabel(state: Int): String = when (state) {
+        Display.STATE_ON -> "ON"
+        Display.STATE_OFF -> "OFF"
+        Display.STATE_DOZE, Display.STATE_DOZE_SUSPEND -> "DOZE"
+        else -> "UNKNOWN($state)"
+    }
+
+    /**
+     * r41 #12: 输入/截图前检查电源状态并尽最大努力唤醒。
+     * 返回 true 表示可继续注入：STATE_ON 正常；STATE_UNKNOWN 是部分 ROM 虚拟屏不报电源状态
+     * （画面照常渲染），按可用处理并照常 poke；只有明确 OFF/DOZE 且唤醒后仍不是 ON 才返回 false。
+     */
+    private fun ensureDisplayAwake(service: IVirtualScreen, displayId: Int): Boolean {
+        awakeNotice = null
+        val before = runCatching { service.getDisplayState(displayId) }.getOrDefault(Display.STATE_UNKNOWN)
+        if (before == Display.STATE_ON) return true
+        if (before == Display.STATE_UNKNOWN) {
+            // 状态 API 不可用：不硬拦截，照常重置 idle 计时后放行
+            runCatching { service.pokeDisplay(displayId) }
+            return true
+        }
+        val after = runCatching { service.wakeDisplay(displayId) }.getOrDefault(before)
+        if (after == Display.STATE_ON || after == Display.STATE_UNKNOWN) {
+            runCatching { service.pokeDisplay(displayId) }
+            awakeNotice = if (after == Display.STATE_ON) {
+                "display_state=ON (woke from ${displayStateLabel(before)})"
+            } else {
+                "display_state=UNKNOWN (wake sent after ${displayStateLabel(before)}; assumed active)"
+            }
+            return true
+        }
+        awakeNotice = "display_state=${displayStateLabel(after)} (still asleep after wake attempt; input/screenshot may be blank)"
+        return false
+    }
+
+    private fun consumeAwakeNotice(): String? = awakeNotice.also { awakeNotice = null }
+
     private suspend fun tapLocked(s: VirtualScreenSession, x: Int, y: Int): Boolean {
-        val ok = requireBinder().injectTap(s.displayId, x, y)
+        val service = requireBinder()
+        if (!ensureDisplayAwake(service, s.displayId)) return false
+        val ok = service.injectTap(s.displayId, x, y)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "tap",
@@ -1061,7 +1153,8 @@ class VirtualScreenManager(private val context: Context) {
     suspend fun tap(x: Int, y: Int): VirtualScreenInputResult = opMutex.withLock {
         val access = sessionAccessLocked()
         val ok = tapLocked(access.session, x, y)
-        VirtualScreenInputResult(ok, access.recreatedDisplayId)
+        val note = consumeAwakeNotice()
+        VirtualScreenInputResult(ok, access.recreatedDisplayId, note = note)
     }
 
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): VirtualScreenInputResult = opMutex.withLock {
@@ -1071,7 +1164,10 @@ class VirtualScreenManager(private val context: Context) {
         val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
         val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
         val times = LongArray(steps + 1) { ms * it / steps }
-        val ok = requireBinder().injectStroke(access.session.displayId, xs, ys, times)
+        val service = requireBinder()
+        val awake = ensureDisplayAwake(service, access.session.displayId)
+        val note = consumeAwakeNotice()
+        val ok = awake && service.injectStroke(access.session.displayId, xs, ys, times)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "swipe",
@@ -1085,15 +1181,31 @@ class VirtualScreenManager(private val context: Context) {
             )
             markInput()
         }
-        VirtualScreenInputResult(ok, access.recreatedDisplayId)
+        VirtualScreenInputResult(ok, access.recreatedDisplayId, note = note)
     }
 
     suspend fun key(keyCode: Int): VirtualScreenInputResult = opMutex.withLock {
         val access = sessionAccessLocked()
         val s = access.session
-        val ok = requireBinder().injectKey(s.displayId, keyCode, s.launchedPackage)
+        if (keyCode == KeyEvent.KEYCODE_POWER) {
+            return@withLock VirtualScreenInputResult(
+                ok = false,
+                recreatedDisplayId = access.recreatedDisplayId,
+                note = "KEYCODE_POWER is blocked on the virtual display (it would sleep the screen); use other navigation keys",
+            )
+        }
+        val service = requireBinder()
+        val awake = ensureDisplayAwake(service, s.displayId)
+        val note = consumeAwakeNotice()
+        val ok = if (!awake) {
+            false
+        } else if (keyCode == KeyEvent.KEYCODE_WAKEUP) {
+            true
+        } else {
+            service.injectKey(s.displayId, keyCode, s.launchedPackage)
+        }
         if (ok) markInput()
-        VirtualScreenInputResult(ok, access.recreatedDisplayId)
+        VirtualScreenInputResult(ok, access.recreatedDisplayId, note = note)
     }
 
     private fun readFocus(service: IVirtualScreen, displayId: Int): FocusSnapshot? {
@@ -1119,7 +1231,7 @@ class VirtualScreenManager(private val context: Context) {
         return FocusSnapshot(
             focused = bool("focused"),
             password = bool("password"),
-            multiline = bool("multiline"),
+            multiline = obj["multiline"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull(),
             text = text,
             textLength = str("text_length").toIntOrNull() ?: text.length,
             truncated = bool("truncated"),
@@ -1178,6 +1290,11 @@ class VirtualScreenManager(private val context: Context) {
         val access = sessionAccessLocked()
         val s = access.session
         val service = requireBinder()
+        val awake = ensureDisplayAwake(service, s.displayId)
+        val awakeNote = consumeAwakeNotice()
+        if (!awake) {
+            return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, note = awakeNote)
+        }
         // r33 VF-1: 注入前先读焦点输入框的 multiline flag，注入后回读原文校验换行/制表符是否落地
         val before = readFocus(service, s.displayId)
         // r34.2 VF-8: 窗口从失焦/失活状态恢复是硬事件，置脏等待写撤探针（不靠时间窗口猜）
@@ -1335,7 +1452,7 @@ class VirtualScreenManager(private val context: Context) {
             }
             if (ok) s.focusProbeDue = false
             val report = buildTextReport(plan, before, after, verdict, noteOverride, focusProbe)
-            VirtualScreenInputResult(ok, access.recreatedDisplayId, report)
+            VirtualScreenInputResult(ok, access.recreatedDisplayId, report, note = awakeNote)
         } finally {
             if (clipBorrowed && oldClip != null) {
                 runCatching { clipboard.setPrimaryClip(oldClip) }

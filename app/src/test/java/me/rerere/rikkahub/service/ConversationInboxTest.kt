@@ -268,4 +268,59 @@ class ConversationInboxTest {
         assertNull(inbox.takeNext())
         assertTrue(inbox.state.value.messages.isNotEmpty())
     }
+
+    @Test
+    fun `awaitSteer sees steers enqueued before subscription and does not consume them`() = runBlocking {
+        val inbox = ConversationInbox()
+        inbox.enqueueSteer("先停一下", SteerTiming.CANCEL_PENDING_TOOL)
+        // StateFlow 当前状态判断：订阅前已经入队的插话不会丢。
+        inbox.awaitSteer()
+        assertEquals(1, inbox.state.value.steers.size)
+        assertTrue(inbox.hasSteers())
+
+        val notice = inbox.takeSteers().single()
+        assertEquals("用户插话 · 最高优先级", notice.title)
+        assertTrue(notice.text.contains("原待审批动作已经作废"))
+        assertTrue(notice.text.contains("先停一下"))
+        val metadata = notice.metadata.toString()
+        assertTrue(metadata.contains("steer_id"))
+        assertTrue(metadata.contains("CANCEL_PENDING_TOOL"))
+        assertTrue(inbox.takeSteers().isEmpty())
+        assertFalse(inbox.hasSteers())
+    }
+
+    @Test
+    fun `unconsumed steers are promoted to the queue head and marked fallback`() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("later"))
+        inbox.enqueueSteer("urgent")
+        assertEquals(1, inbox.promoteSteersToQueue())
+
+        val messages = inbox.state.value.messages
+        assertEquals(2, messages.size)
+        assertEquals(text("urgent"), messages[0].parts)
+        assertEquals(QueueHint.STEER_FALLBACK, messages[0].queueHint)
+        assertEquals(text("later"), messages[1].parts)
+        assertTrue(inbox.state.value.steers.isEmpty())
+        assertEquals("urgent", (inbox.nextMessage()!!.parts.single() as UIMessagePart.Text).text)
+    }
+
+    @Test
+    fun `moving a queued message to head and updating hint keeps one item`() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("first"))
+        inbox.enqueue(text("second"))
+        val second = inbox.state.value.messages.last()
+        assertTrue(inbox.moveMessageToHead(second.id))
+        assertTrue(inbox.setQueueHint(second.id, QueueHint.COMPRESSING))
+
+        val messages = inbox.state.value.messages
+        assertEquals(2, messages.size)
+        assertEquals(second.id, messages[0].id)
+        assertEquals(QueueHint.COMPRESSING, messages[0].queueHint)
+        assertEquals(text("first"), messages[1].parts)
+        val dispatched = inbox.nextMessage()!!
+        assertEquals(second.id, dispatched.id)
+        assertEquals(QueueHint.COMPRESSING, dispatched.queueHint)
+    }
 }

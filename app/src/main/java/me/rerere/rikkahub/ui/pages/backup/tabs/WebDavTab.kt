@@ -49,7 +49,7 @@ fun WebDavTab(
     var isBackingUp by remember { mutableStateOf(false) }
 
     fun updateWebDavConfig(newConfig: WebDavConfig) {
-        vm.updateSettings { it.copy(webDavConfig = newConfig) }
+        vm.updateWebDavConfig(newConfig)
     }
 
     RemoteBackupLayout(
@@ -57,7 +57,8 @@ fun WebDavTab(
         onTestConnection = {
             scope.launch {
                 try {
-                    vm.testWebDav()
+                    vm.testWebDav(webDavConfig)
+                    vm.loadBackupFileItems(webDavConfig)
                     toaster.show(
                         context.getString(R.string.backup_page_connection_success),
                         type = ToastType.Success
@@ -99,7 +100,7 @@ fun WebDavTab(
             lastBackupTime = settings.backupReminderConfig.lastBackupTime,
             filesState = backupItemsState,
             onShowFiles = {
-                vm.loadBackupFileItems()
+                vm.loadBackupFileItems(webDavConfig)
                 showBackupFiles = true
             },
         )

@@ -7,7 +7,10 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -360,6 +363,8 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                 val startedAt = SystemClock.elapsedRealtime()
                 val service = try {
                     holder.acquire()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
                     Log.w(TAG, "bind shell service failed", t)
                     return@withContext err(
@@ -371,8 +376,11 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                 }
                 if (request.isBatch) {
                     val perCommandMaxChars = (SHELL_MAX_OUTPUT_CHARS / request.commands.size).coerceAtLeast(1_000)
+                    val batchCoroutineContext = currentCoroutineContext()
                     val results = buildJsonArray {
                         request.commands.forEachIndexed { index, command ->
+                            // 批次被取消后立刻停下，不能再把剩余命令跑完并吞掉取消异常
+                            batchCoroutineContext.ensureActive()
                             val policy = assessShizukuShellCommand(command)
                             val readOnly = policy.readOnly
                             val elapsedBefore = SystemClock.elapsedRealtime() - startedAt
@@ -401,6 +409,8 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                                     withTimeoutOrNull(effectiveTimeoutMs + SHELL_CALL_GRACE_MS) {
                                         service.execShell(command, effectiveTimeoutMs.toInt(), perCommandMaxChars)
                                     }
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (t: Throwable) {
                                     holder.invalidate(service)
                                     failure = "Shizuku shell service call failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}"
@@ -478,6 +488,8 @@ internal fun buildShizukuShellTool(context: Context): Tool {
                         withTimeoutOrNull(timeoutMs + SHELL_CALL_GRACE_MS) {
                             service.execShell(command, timeoutMs.toInt(), SHELL_MAX_OUTPUT_CHARS)
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (t: Throwable) {
                         holder.invalidate(service)
                         Log.w(TAG, "execShell binder call failed", t)

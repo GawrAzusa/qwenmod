@@ -171,7 +171,10 @@ internal object HandoffPolicy {
         flags: Int,
     ): TaskExit {
         if (!standard) return TaskExit.CLOSE
-        if (!handoff) return TaskExit.DISCARD_RETIRE
+        if (!handoff) {
+            // r41 #7: 用户在用的既有任务不能因为没触发移交就一起关掉，退回主屏后台保留现场
+            return if (wasOnMainBeforeLaunch) TaskExit.KEEP_BEHIND else TaskExit.DISCARD_RETIRE
+        }
         return when (recentsFate(wasOnMainBeforeLaunch, flags)) {
             RecentsFate.KEEP -> TaskExit.KEEP_BEHIND
             RecentsFate.FINISH -> TaskExit.RETIRE_FINISH

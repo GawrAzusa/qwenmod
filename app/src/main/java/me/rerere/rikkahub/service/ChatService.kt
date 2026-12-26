@@ -57,6 +57,10 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
+import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
+import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -69,6 +73,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.cancelInterruptedTools
+import me.rerere.rikkahub.data.model.cancelPendingToolsForSteer
 import me.rerere.rikkahub.data.model.deleteMessage
 import me.rerere.rikkahub.data.model.editMessage
 import me.rerere.rikkahub.data.model.fillModelSnapshots
@@ -209,9 +214,16 @@ internal fun ConversationSession.launchToolApproval(
     setJob(job, cancelPrevious = false, message = owner, hideFromFloatingOverlay = hideFromFloatingOverlay)
 }
 
-/** Overlay follow-ups always belong to a new turn. In particular, even "resume" is content. */
+/**
+ * Overlay follow-ups always belong to a new turn. In particular, even "resume" is content.
+ * MOD r18: 仍走统一准入：生成中纯文本转为插话，其余明确排队并记录原因。
+ */
 internal fun ConversationSession.enqueueFloatingMessage(content: List<UIMessagePart>) {
-    inbox.enqueue(content, answer = true)
+    when (val admission = decideInputAdmission(content, answer = true, phase = inputPhase())) {
+        is InputAdmissionDecision.Steer -> inbox.enqueueSteer(admission.text, admission.timing)
+        is InputAdmissionDecision.Queue -> inbox.enqueue(content, answer = true, queueHint = admission.hint)
+        is InputAdmissionDecision.Reject -> Unit
+    }
 }
 
 internal fun ConversationSession.checkVoiceAdmission(message: (Int) -> String) {
@@ -255,6 +267,7 @@ class ChatService(
     private val draftStore: ChatDraftStore,
     private val ttsManager: TTSManager,
     private val providerManager: ProviderManager,
+    private val toolSelectionState: ToolSelectionSessionState,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -359,19 +372,78 @@ class ChatService(
     private fun onSessionGenerationFinished(session: ConversationSession, cause: Throwable?) {
         // 取消只来自停止（已自行暂停）或删除，这里再暂停会盖掉停止后用户发送时恢复的队列
         if (cause != null && cause !is CancellationException) session.inbox.pause()
-        if (session.state.value.isAwaitingToolApproval) {
+        val awaitingApproval = session.state.value.isAwaitingToolApproval
+        if (awaitingApproval) {
             session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
         }
-        // MOD r14: 本轮结束前用户发来的插话如果没被模型取走，转成下一轮的普通消息，不能丢。
-        // 等工具审批时任务还没结束，插话留在插话队列里，审批后下一轮模型请求会直接取走。
-        if (!session.state.value.isAwaitingToolApproval) {
-            session.inbox.promoteSteersToQueue()
+        var resumedForSteer = false
+        synchronized(session) {
+            if (cause == null && awaitingApproval) {
+                // MOD r18: 等待审批仍可插话。若插话在上一段 run 的终态缝隙里到达，这里补一次
+                // 作废 pending tool 并立刻续跑，不能再让它留在 steers 里无人消费。
+                if (session.inbox.hasSteers()) {
+                    if (session.tryUpdate { it.cancelPendingToolsForSteer() } != null) {
+                        launchContinuationAfterApprovalSteerLocked(session)
+                        resumedForSteer = true
+                    } else {
+                        // 状态不再能作废工具时退回显式排队，避免插话悬空。
+                        session.closeSteerGate()
+                        session.inbox.promoteSteersToQueue()
+                    }
+                }
+            } else {
+                // MOD r18: 失败/取消/停止时显式关闭入口并把未消费插话转到队首（暂停队列里可见可恢复）。
+                session.closeSteerGate()
+                session.inbox.promoteSteersToQueue()
+            }
         }
+        if (resumedForSteer) return
         appScope.launch {
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
             if (cause == null && launchAutoCompressIfNeeded(session) != null) return@launch
             dispatchInbox(session.id)
         }
+    }
+
+    /**
+     * MOD r18: 把等待审批时收到的插话作为当前回复的重新规划输入。
+     * 必须在 synchronized(session) 内调用；先原子作废 pending tool，再续跑当前回复。
+     */
+    private fun acceptApprovalSteerLocked(
+        session: ConversationSession,
+        admission: InputAdmissionDecision.Steer,
+    ) {
+        val cancelled = session.tryUpdate { it.cancelPendingToolsForSteer() }
+        if (cancelled == null) {
+            // 状态已被并发解除审批（理论上同锁内不会发生）；保留插话，交给下一轮确定消费。
+            session.inbox.enqueueSteer(admission.text, admission.timing)
+            dispatchInbox(session.id)
+            return
+        }
+        session.inbox.enqueueSteer(admission.text, admission.timing)
+        launchContinuationAfterApprovalSteerLocked(session)
+    }
+
+    /** 必须在 synchronized(session) 内调用：绑定到当前任务槽，等待上一任务收尾后带着插话重新进入模型循环。 */
+    private fun launchContinuationAfterApprovalSteerLocked(session: ConversationSession) {
+        val conversationId = session.id
+        val previous = session.getJob()
+        val job = launchGenerationJob(conversationId = conversationId) {
+            try {
+                afterPreviousGeneration(previous) {
+                    ensureInitialized(session)
+                    session.flush()
+                    currentCoroutineContext().ensureActive()
+                    val result = runTurn(session)
+                    session.deliverTurnResult(null, result, _generationDoneFlow)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportFailure(session, e, R.string.error_title_tool_approval)
+            }
+        }
+        session.setJob(job, cancelPrevious = false)
     }
 
     // 保留 UI/Web 的入口，生命周期和状态查询统一交给 SessionManager。
@@ -410,6 +482,10 @@ class ChatService(
     /** 任务槽里的任务在做什么，槽空着时是 null */
     fun getActivityFlow(conversationId: Uuid): Flow<SessionActivity?> =
         sessionManager.getActivityFlow(conversationId)
+
+    /** MOD r18: 当前是否接纳插话（生成期间为 true，压缩/收尾/暂停为 false） */
+    fun getSteerGateFlow(conversationId: Uuid): Flow<Boolean> =
+        sessionManager.getSteerGateFlow(conversationId)
 
     private fun launchGenerationJob(
         conversationId: Uuid,
@@ -588,8 +664,21 @@ class ChatService(
         if (content.isEmptyInputMessage()) return
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
-            session.enqueueFloatingMessage(content)
-            dispatchInbox(conversationId)
+            val phase = session.inputPhase()
+            when (val admission = decideInputAdmission(content, answer = true, phase)) {
+                is InputAdmissionDecision.Reject -> return
+                is InputAdmissionDecision.Steer -> {
+                    if (phase == InputPhase.AwaitingApproval) {
+                        acceptApprovalSteerLocked(session, admission)
+                    } else {
+                        session.inbox.enqueueSteer(admission.text, admission.timing)
+                    }
+                }
+                is InputAdmissionDecision.Queue -> {
+                    session.inbox.enqueue(content, answer = true, queueHint = admission.hint)
+                    dispatchInbox(conversationId)
+                }
+            }
         }
     }
 
@@ -597,24 +686,75 @@ class ChatService(
         if (content.isEmptyInputMessage()) return
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
-            // MOD r14: 正在执行任务时发来的纯文字直接作为“插话”注入当前任务，不再等这一轮结束
-            val steerText = content.singleOrNull()?.let { it as? UIMessagePart.Text }?.text
-            if (answer && steerText != null && session.isGenerating &&
-                session.activity.value == SessionActivity.Generating
-            ) {
-                session.inbox.enqueueSteer(steerText)
-                return
+            // MOD r18: 所有文本/附件/长按发送共用统一准入，不再只看 isGenerating + Generating。
+            val phase = session.inputPhase()
+            when (val admission = decideInputAdmission(content, answer, phase)) {
+                is InputAdmissionDecision.Reject -> return
+                is InputAdmissionDecision.Steer -> {
+                    if (phase == InputPhase.AwaitingApproval) {
+                        acceptApprovalSteerLocked(session, admission)
+                    } else {
+                        session.inbox.enqueueSteer(admission.text, admission.timing)
+                    }
+                    return
+                }
+                is InputAdmissionDecision.Queue -> {
+                    // 没有排队的用户输入时，新消息就是用户要继续的意思；等待中的通知跟着这一轮发出
+                    // MOD r14: 停止后用户直接说“继续/接着做”时，即使队列里还有别的待发消息也恢复队列
+                    val resumeText = content.filterIsInstance<UIMessagePart.Text>().joinToString(" ").trim()
+                    val queueEmpty = session.inbox.state.value.messages.isEmpty()
+                    val shouldResume = queueEmpty ||
+                        (resumeText.isNotEmpty() && ResumeCommandRegex.containsMatchIn(resumeText))
+                    var hint = admission.hint
+                    if (shouldResume) {
+                        session.inbox.resume()
+                        if (hint == QueueHint.PAUSED) hint = QueueHint.NONE
+                    }
+                    session.inbox.enqueue(content, answer, queueHint = hint)
+                    dispatchInbox(conversationId)
+                }
             }
-            // 没有排队的用户输入时，新消息就是用户要继续的意思；等待中的通知跟着这一轮发出
-            // MOD r14: 停止后用户直接说“继续/接着做”时，即使队列里还有别的待发消息也恢复队列
-            val resumeText = content.filterIsInstance<UIMessagePart.Text>().joinToString(" ").trim()
-            if (session.inbox.state.value.messages.isEmpty() ||
-                (resumeText.isNotEmpty() && ResumeCommandRegex.containsMatchIn(resumeText))
-            ) {
-                session.inbox.resume()
+        }
+    }
+
+    /**
+     * MOD r18: 排队消息的「立即发送 / 改为插话」。
+     * 当前可接纳且是纯文本时转为 steer 尽快生效；压缩/收尾/附件等原因不可接纳时移到队首并写明原因；
+     * 空闲或暂停（用户主动点击视为恢复）时直接移到队首立即派发。
+     */
+    fun sendQueuedMessageNow(conversationId: Uuid, messageId: Uuid) {
+        val session = sessionManager.get(conversationId) ?: return
+        synchronized(session) {
+            val message = session.inbox.state.value.messages.find { it.id == messageId } ?: return
+            if (message.isEditing) return
+            val phase = session.inputPhase()
+            when (val admission = decideInputAdmission(message.parts, message.answer, phase)) {
+                is InputAdmissionDecision.Reject -> return
+                is InputAdmissionDecision.Steer -> {
+                    if (message.assistantOwned || message.reply != null) {
+                        session.inbox.moveMessageToHead(message.id)
+                        session.inbox.setQueueHint(message.id, QueueHint.VOICE_TURN_REQUIRED)
+                        return
+                    }
+                    val removed = session.inbox.remove(message.id) as? QueuedMessage ?: return
+                    if (phase == InputPhase.AwaitingApproval) {
+                        acceptApprovalSteerLocked(session, admission)
+                    } else {
+                        session.inbox.enqueueSteer(admission.text, admission.timing)
+                    }
+                    cleanupQueuedAttachments(removed)
+                }
+                is InputAdmissionDecision.Queue -> {
+                    session.inbox.moveMessageToHead(message.id)
+                    if (phase == InputPhase.Idle || phase == InputPhase.Paused) {
+                        if (session.inbox.state.value.paused) session.inbox.resume()
+                        session.inbox.setQueueHint(message.id, QueueHint.NONE)
+                        dispatchInbox(conversationId)
+                    } else {
+                        session.inbox.setQueueHint(message.id, admission.hint)
+                    }
+                }
             }
-            session.inbox.enqueue(content, answer)
-            dispatchInbox(conversationId)
         }
     }
 
@@ -636,8 +776,20 @@ class ChatService(
             check(!parts.isEmptyInputMessage()) { context.getString(R.string.chat_page_voice_empty) }
             // Check again under the dispatch lock: preparing a shared frame may have suspended.
             session.checkVoiceAdmission(context::getString)
+            val phase = session.inputPhase()
+            val admission = decideInputAdmission(parts, answer = true, phase)
+            check(admission !is InputAdmissionDecision.Reject) { context.getString(R.string.chat_page_voice_empty) }
+            // MOD r18: 语音需要独立回复节点，不能直接转成当前 run 的 Notice；仍明确走统一相位，
+            // 并在排队项上展示原因，避免静默降级。
+            val hint = when (phase) {
+                InputPhase.Compressing -> QueueHint.COMPRESSING
+                InputPhase.TerminalCommitting -> QueueHint.TERMINAL_COMMITTING
+                InputPhase.Streaming, InputPhase.ToolExecuting -> QueueHint.VOICE_TURN_REQUIRED
+                InputPhase.Paused, InputPhase.Idle -> QueueHint.NONE
+                InputPhase.AwaitingApproval -> QueueHint.VOICE_TURN_REQUIRED
+            }
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            val handle = session.enqueueVoiceTurn(parts, assistantOwned) { removed ->
+            val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint) { removed ->
                 cleanupQueuedAttachments(removed)
                 dispatchInbox(conversationId)
             }
@@ -725,7 +877,50 @@ class ChatService(
                 finishInterruptedPendingTools(session)
 
                 val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
-                val processedContent = queued.parts.replaceUserRegexes(assistant)
+                var processedContent = queued.parts.replaceUserRegexes(assistant)
+
+                // MOD r38: `/tools all` / `/tools <server>` 在请求构造前本地拦截，命令本身不发给模型、不写持久设置。
+                val commandText = processedContent
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                val parsedToolCommand = ToolCommandParser.parse(commandText)
+                if (parsedToolCommand != null) {
+                    val command = parsedToolCommand.command
+                    processedContent = buildList {
+                        if (parsedToolCommand.remainder.isNotBlank()) {
+                            add(UIMessagePart.Text(parsedToolCommand.remainder))
+                        }
+                        addAll(processedContent.filterNot { it is UIMessagePart.Text })
+                    }
+                    val hasContent = processedContent.any { part ->
+                        part !is UIMessagePart.Text || part.text.isNotBlank()
+                    }
+                    if (!hasContent) {
+                        toolSelectionState.registerNextTurnOverride(conversationId.toString(), command)
+                        val targetLabel = when (command) {
+                            ExplicitToolCommand.All -> "全量工具"
+                            is ExplicitToolCommand.Server -> "MCP server ${command.name} 的全部工具"
+                        }
+                        val ack = UIMessage(
+                            role = MessageRole.ASSISTANT,
+                            parts = listOf(UIMessagePart.Text("已为下一轮启用${targetLabel}，仅下一轮生效。")),
+                        )
+                        session.update { it.copy(messageNodes = it.messageNodes + ack.toMessageNode()) }
+                        session.flush()
+                        session.submittingMessage = null
+                        session.deliverTurnResult(
+                            queued,
+                            TurnResult.Finished(AgentFinishReason.Completed),
+                            _generationDoneFlow,
+                        )
+                        return@launchGenerationJob
+                    }
+                    toolSelectionState.registerTurnOverride(
+                        conversationId = conversationId.toString(),
+                        userMessageId = queued.id.toString(),
+                        command = command,
+                    )
+                }
 
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
@@ -996,8 +1191,16 @@ class ChatService(
                         messages = target.history,
                         processingStatus = session.processingStatus,
                         takePendingParts = { session.inbox.takeSteers() + session.inbox.takeNotices() },
-                        awaitRedirect = { session.inbox.redirects.first() },
+                        // MOD r18: StateFlow 状态等待，订阅前到达的插话也不会丢
+                        awaitRedirect = { session.inbox.awaitSteer() },
                         hasPendingInput = { session.inbox.hasSteers() },
+                        // MOD r18: AgentLoop 返回终态前原子关闭接收入口，未消费插话转队首下一轮
+                        sealPendingInput = {
+                            synchronized(session) {
+                                session.closeSteerGate()
+                                session.inbox.promoteSteersToQueue()
+                            }
+                        },
                         pauseAfterTools = pause@{ message ->
                             if (!canCompress || compressionUseless) return@pause false
                             // 同一条回复只试一次，压缩失败后接着它写时不再重试
@@ -1149,9 +1352,12 @@ class ChatService(
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()
                     // MOD r6: 一轮结束（含取消）自动销毁后台虚拟屏，不跨任务保留
-                    runCatching {
-                        org.koin.java.KoinJavaComponent.getKoin()
-                            .get<me.rerere.rikkahub.vscreen.VirtualScreenManager>().autoDestroy()
+                    // r41 #8: 销毁会做 binder/节点读取，挪到 IO 线程避免阻塞主线程并在主线程等自身窗口死锁
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            org.koin.java.KoinJavaComponent.getKoin()
+                                .get<me.rerere.rikkahub.vscreen.VirtualScreenManager>().autoDestroy()
+                        }
                     }
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
                     appEventBus.emit(
@@ -1168,6 +1374,7 @@ class ChatService(
             val reason = checkNotNull(finishReason)
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {
+                recordToolTurnOutcome(turn, session.state.value)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
                 if (turn.assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(session.state.value)
@@ -1219,6 +1426,36 @@ class ChatService(
         } catch (e: Exception) {
             Log.w(TAG, "Failed to save turn checkpoint for ${session.id}", e)
         }
+    }
+
+    /** R38：一轮结束时把最终助手消息里的未知工具/参数错误/缺工具文本并入本轮 miss，再更新连续计数。 */
+    private fun recordToolTurnOutcome(turn: ChatTurnContext, conversation: Conversation) {
+        val conversationKey = turn.conversationId.toString()
+        val userMessageId = turn.routingSnapshot.userMessageId
+        val assistant = conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+        if (assistant != null) {
+            val text = assistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+            val calls = assistant.parts.filterIsInstance<UIMessagePart.Tool>().map { tool ->
+                val output = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                tool.toolName to output.ifBlank { null }
+            }
+            val classification = ToolRouterMissClassifier.classify(
+                assistantText = text,
+                toolCalls = calls,
+                selectedNames = turn.tools.map { it.name }.toSet(),
+                availableNames = turn.allTools.map { it.name }.toSet(),
+                unavailableNames = turn.unavailableToolNames,
+            )
+            toolSelectionState.markTurnMiss(conversationKey, userMessageId, classification.kinds)
+        }
+        toolSelectionState.recordTurnOutcome(
+            conversationId = conversationKey,
+            userMessageId = userMessageId,
+            mode = turn.toolSelection.mode,
+            missCounted = toolSelectionState.hasCountedMiss(conversationKey, userMessageId),
+            hadMiss = toolSelectionState.hasAnyMiss(conversationKey, userMessageId),
+            truncatedDomainCount = turn.toolSelection.truncatedDomains.size,
+        )
     }
 
     // 模型不支持工具调用时，搜索和 MCP 工具都不会生效，提醒一下
@@ -1902,6 +2139,9 @@ class ChatService(
         val session = sessionManager.get(conversationId) ?: return
         val jobs = synchronized(session) {
             session.inbox.pause()
+            // MOD r18: 停止是 cancel 信号，不是插话；立即关闭入口并把未消费插话放进暂停队列。
+            session.closeSteerGate()
+            session.inbox.promoteSteersToQueue()
             session.cancelJobs()
         }
         if (jobs.isEmpty()) return

@@ -53,6 +53,10 @@ import Logo from "~/components/logo";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+
+// 长会话首屏只挂载最近一部分消息，避免一次性解析/布局几 MB 的 Markdown 与工具块
+const INITIAL_VISIBLE_MESSAGES = 30;
+const LOAD_MORE_STEP = 30;
 import { v4 as uuidv4 } from "uuid";
 import i18n from "~/i18n";
 
@@ -584,6 +588,39 @@ const ConversationTimeline = React.memo(
     const { t } = useTranslation("page");
     const canQuickJump =
       Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 1;
+    const [visibleCount, setVisibleCount] = React.useState(INITIAL_VISIBLE_MESSAGES);
+    const [pendingJumpId, setPendingJumpId] = React.useState<string | null>(null);
+
+    React.useEffect(() => {
+      setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+      setPendingJumpId(null);
+    }, [activeId]);
+
+    const hiddenMessageCount = Math.max(0, selectedNodeMessages.length - visibleCount);
+    const visibleStartIndex = hiddenMessageCount;
+    const visibleNodeMessages = selectedNodeMessages.slice(visibleStartIndex);
+
+    React.useEffect(() => {
+      if (!pendingJumpId) return;
+      const anchor = document.getElementById(getConversationMessageAnchorId(pendingJumpId));
+      if (!anchor) return;
+      anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+      setPendingJumpId(null);
+    }, [pendingJumpId, visibleCount, selectedNodeMessages]);
+
+    const handleQuickJump = React.useCallback(
+      (messageId: string) => {
+        const index = selectedNodeMessages.findIndex((item) => item.message.id === messageId);
+        if (index < 0) return;
+        // 先展开到目标消息附近，等这一帧渲染出锚点后再滚动
+        setVisibleCount((count) =>
+          Math.max(count, selectedNodeMessages.length - index + 4, INITIAL_VISIBLE_MESSAGES),
+        );
+        setPendingJumpId(messageId);
+      },
+      [selectedNodeMessages],
+    );
+
     const assistant = React.useMemo(() => {
       if (!settings || !conversationAssistantId) return null;
       return settings.assistants.find((item) => item.id === conversationAssistantId) ?? null;
@@ -634,17 +671,36 @@ const ConversationTimeline = React.memo(
               description={t("conversations.empty_state.no_message_description")}
             />
           )}
+          {!detailLoading && !detailError && activeId && hiddenMessageCount > 0 && (
+            <div className="flex justify-center">
+              <Button
+                onClick={() =>
+                  setVisibleCount((count) =>
+                    Math.min(selectedNodeMessages.length, count + LOAD_MORE_STEP),
+                  )
+                }
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {t("conversations.load_earlier", {
+                  count: Math.min(hiddenMessageCount, LOAD_MORE_STEP),
+                })}
+              </Button>
+            </div>
+          )}
           {!detailLoading &&
             !detailError &&
             activeId &&
-            selectedNodeMessages.map(({ node, message }, index) => {
+            visibleNodeMessages.map(({ node, message }, visibleIndex) => {
+              const index = visibleStartIndex + visibleIndex;
               const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
 
               return (
                 <div
                   key={message.id}
                   id={getConversationMessageAnchorId(message.id)}
-                  className="scroll-mt-24"
+                  className="min-w-0 scroll-mt-24 [contain-intrinsic-size:auto_240px] [content-visibility:auto]"
                 >
                   <ChatMessage
                     node={node}
@@ -679,6 +735,7 @@ const ConversationTimeline = React.memo(
                 role: message.role,
                 preview: getQuickJumpPreview(message, t),
               }))}
+            onJump={handleQuickJump}
           />
         ) : null}
 

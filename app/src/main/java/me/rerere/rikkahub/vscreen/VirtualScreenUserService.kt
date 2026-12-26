@@ -10,7 +10,9 @@ import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
@@ -42,6 +44,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     // shell-uid process: report com.android.shell so system services accept our calls (Mika/scrcpy pattern)
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
+    // r41 #12: 只有带 FLAG_OWN_DISPLAY_GROUP 的虚拟屏才独立受控，避免误操作主屏显示组
+    private val ownDisplayGroup = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
     // r32 VR-4: 建屏时主屏前台包名；finish 时对比，未变化则静默销毁、不移交
     private val mainForegroundAtCreate = java.util.concurrent.ConcurrentHashMap<Int, String>()
     // r32 VR-3: startApp 之前主屏 recents 里已存在的包名（用户在用的 App，保留现场）
@@ -108,6 +112,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         )
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
+        ownDisplayGroup[id] = trusted
         mainForegroundAtCreate[id] = mainForegroundPackage()
         setFullscreenWindowingMode(id)
         ensureOrientationWatch()
@@ -117,6 +122,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     }
 
     override fun releaseDisplay(displayId: Int) {
+        ownDisplayGroup.remove(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
         mainForegroundAtCreate.remove(displayId)
         preExistingPackages.remove(displayId)
@@ -215,15 +221,98 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         }.onFailure { Log.w(TAG, "orientation sync failed on display $id", it) }
     }
 
-    /** Keep the virtual display awake (Mika DisplayAwake equivalent): userActivity on its display id. */
-    override fun pokeDisplay(displayId: Int) {
-        runCatching {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-            pm.javaClass.getMethod(
-                "userActivity", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
-            ).invoke(pm, displayId, SystemClock.uptimeMillis(), 0, 0)
+    /** r41 #12: 绑定到虚拟屏 displayId 的 PowerManager（公开 userActivity 会按 context 的 displayId 上报）。 */
+    private fun powerManagerForDisplay(displayId: Int): PowerManager? {
+        val display = synchronized(displays) { displays[displayId] }
+            ?.let { runCatching { it.display }.getOrNull() }
+        if (display == null) {
+            Log.w(TAG, "display power manager($displayId) unavailable: virtual display missing")
+            return null
         }
+        return runCatching {
+            val displayContext = context.createDisplayContext(display)
+            displayContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.onFailure { Log.w(TAG, "display power manager($displayId) unavailable", it) }.getOrNull()
+            ?: run {
+                Log.w(TAG, "display power manager($displayId) unavailable: service lookup returned null")
+                null
+            }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun newWakeLockForDisplay(
+        pm: PowerManager, flags: Int, tag: String, displayId: Int,
+    ): PowerManager.WakeLock {
+        val method = pm.javaClass.getMethod(
+            "newWakeLock",
+            Int::class.javaPrimitiveType,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        return method.invoke(pm, flags, tag, displayId) as PowerManager.WakeLock
+    }
+
+    /** Keep the virtual display awake: userActivity on a PowerManager bound to its displayId. */
+    override fun pokeDisplay(displayId: Int) {
+        // 非独立显示组（trusted 降级）与主屏共享电源组，不能替主屏重置 idle 计时
+        if (ownDisplayGroup[displayId] != true) return
+        runCatching {
+            val pm = powerManagerForDisplay(displayId) ?: return
+            // 3 参公开版 userActivity(long when, int event, int flags)：按 PM 绑定 context 的 displayId 上报
+            pm.javaClass.getMethod(
+                "userActivity",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).invoke(pm, SystemClock.uptimeMillis(), 1 /* USER_ACTIVITY_EVENT_TOUCH */, 0)
+        }.onFailure { Log.w(TAG, "pokeDisplay($displayId) failed", it) }
+    }
+
+    override fun getDisplayState(displayId: Int): Int {
+        val vd = synchronized(displays) { displays[displayId] } ?: return Display.STATE_UNKNOWN
+        // r41 #12: 直接读自己的 VirtualDisplay；DisplayManager.getDisplay 对虚拟屏可能拿不到而恒返回 UNKNOWN
+        return runCatching { vd.display?.state ?: Display.STATE_UNKNOWN }
+            .getOrDefault(Display.STATE_UNKNOWN)
+    }
+
+    /** r41 #12: 输入/截图前唤醒虚拟屏；返回唤醒尝试后的 display state。 */
+    override fun wakeDisplay(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
+        var state = getDisplayState(displayId)
+        if (state == Display.STATE_ON) return state
+        // 先 poke：仅 AWAKE 状态会重置 idle 计时
+        repeat(2) {
+            pokeDisplay(displayId)
+            SystemClock.sleep(80)
+            state = getDisplayState(displayId)
+            if (state == Display.STATE_ON) return state
+        }
+        // 已进入 DOZE/ASLEEP 时 userActivity 不会唤醒；用带 ACQUIRE_CAUSES_WAKEUP 的显示组 wake lock 唤醒
+        if (ownDisplayGroup[displayId] == true) {
+            runCatching {
+                val pm = powerManagerForDisplay(displayId) ?: run {
+                    Log.w(TAG, "wake lock($displayId) skipped: no display PowerManager")
+                    return@runCatching
+                }
+                @Suppress("DEPRECATION")
+                val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
+                val lock = newWakeLockForDisplay(pm, flags, "qianwen:vscreen-wake:$displayId", displayId)
+                lock.setReferenceCounted(false)
+                try {
+                    lock.acquire(500)
+                    SystemClock.sleep(120)
+                    state = getDisplayState(displayId)
+                } finally {
+                    runCatching { lock.release() }
+                        .onFailure { Log.w(TAG, "release wake lock($displayId) failed", it) }
+                }
+                Log.i(TAG, "display $displayId wake lock requested -> state=$state")
+            }.onFailure { Log.w(TAG, "wake lock($displayId) failed", it) }
+        }
+        if (state == Display.STATE_ON) return state
+        pokeDisplay(displayId)
+        SystemClock.sleep(80)
+        return getDisplayState(displayId)
     }
 
     private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
@@ -607,40 +696,63 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         val targetPackages = runCatching {
             tasksOn(displayId).flatMap { packagesOf(it) }.toSet()
         }.getOrDefault(emptySet())
-        val mainState = if (guardOn) {
+        // r41 #8: 先用空 MainState 做纯逻辑预判；只有可能移交时才去读主屏节点树，
+        // 避免主线程被卡死，也避免主屏没被切走时还要读 RikkaHub 自己的窗口。
+        val predecision = HandoffPolicy.decideHandoff(
+            mainForegroundAtCreate = mainFgBefore,
+            foregroundSamples = mainFgSamples,
+            handoffPackages = targetPackages,
+            mainState = HandoffPolicy.MainState(),
+            flags = flags,
+        )
+        val mainState = if (guardOn && predecision.allow) {
             val visibleTasks = runCatching { mainVisibleTaskCount() }.getOrDefault(0)
             ScreenInspect.mainScreenState().copy(splitAmbiguous = visibleTasks != 1)
         } else {
             HandoffPolicy.MainState()
         }
-        val decision = HandoffPolicy.decideHandoff(
-            mainForegroundAtCreate = mainFgBefore,
-            foregroundSamples = mainFgSamples,
-            handoffPackages = targetPackages,
-            mainState = mainState,
-            flags = flags,
-        )
+        val decision = if (guardOn && predecision.allow) {
+            HandoffPolicy.decideHandoff(
+                mainForegroundAtCreate = mainFgBefore,
+                foregroundSamples = mainFgSamples,
+                handoffPackages = targetPackages,
+                mainState = mainState,
+                flags = flags,
+            )
+        } else {
+            predecision
+        }
         val fates = mutableListOf<String>()
         if (!decision.allow) {
             // VR-4 / VR-9: 静默销毁；VR-8: app 任务同样走 retire 出口，不能只在 recents 里留个 discarded
+            val preExisting = preExistingPackages[displayId]?.toSet().orEmpty()
+            val movedIds = mutableListOf<Int>()
             try {
                 val idField = taskInfo.getField("taskId")
                 val typeField = runCatching { taskInfo.getField("topActivityType") }.getOrNull()
                 for (row in tasksOn(displayId)) {
                     val id = idField.getInt(row)
-                    val pkgs = packagesOf(row).joinToString("/").ifEmpty { "task$id" }
+                    val packages = packagesOf(row)
+                    val pkgs = packages.joinToString("/").ifEmpty { "task$id" }
                     val type = runCatching { typeField?.getInt(row) }.getOrNull()
                     val standard = type == null || type == 0 || type == 1
+                    // r41 #7: 主屏原本在用、只是被 AI 借来在副屏打开的应用，跳过移交也要还给主屏后台
+                    val wasOnMainBeforeLaunch = packages.any { it in preExisting }
                     val exit = HandoffPolicy.taskExit(
                         handoff = false, standard = standard,
-                        wasOnMainBeforeLaunch = false, flags = flags,
+                        wasOnMainBeforeLaunch = wasOnMainBeforeLaunch, flags = flags,
                     )
                     val op = when (exit) {
+                        HandoffPolicy.TaskExit.KEEP_BEHIND -> keepBehind(row)
+                        HandoffPolicy.TaskExit.RETIRE_FINISH,
                         HandoffPolicy.TaskExit.DISCARD_RETIRE -> retireTask(row, displayId)
-                        else -> ""
+                        HandoffPolicy.TaskExit.CLOSE -> ""
                     }
-                    fates += "$pkgs#$id:${HandoffPolicy.taskFateLabel(exit, op)}"
+                    val fate = HandoffPolicy.taskFateLabel(exit, op)
+                    fates += "$pkgs#$id:$fate"
+                    if (exit == HandoffPolicy.TaskExit.KEEP_BEHIND && fate != "closed") movedIds += id
                 }
+                settleBehind(movedIds)
             } catch (t: Throwable) {
                 fates += "inspect_failed:${t.javaClass.simpleName}"
             }

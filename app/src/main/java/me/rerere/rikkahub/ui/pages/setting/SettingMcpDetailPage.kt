@@ -110,6 +110,7 @@ private enum class McpDetailTab(
 @Composable
 fun SettingMcpDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val mcpManager = koinInject<McpManager>()
     val navController = LocalNavController.current
     val config = settings.mcpServers.find { it.id == id } ?: return
     val pager = rememberPagerState { McpDetailTab.entries.size }
@@ -149,27 +150,8 @@ fun SettingMcpDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
         navController.popBackStack()
     }
     val onToolChange = { tool: McpTool ->
-        vm.updateSettings { latest ->
-            latest.copy(
-                mcpServers = latest.mcpServers.map { server ->
-                    if (server.id == id) {
-                        server.clone(
-                            commonOptions = server.commonOptions.copy(
-                                tools = server.commonOptions.tools.map {
-                                    if (it.name == tool.name) {
-                                        it.copy(enable = tool.enable, needsApproval = tool.needsApproval)
-                                    } else {
-                                        it
-                                    }
-                                }
-                            )
-                        )
-                    } else {
-                        server
-                    }
-                }
-            )
-        }
+        // R38.2 #5：工具开关/审批偏好写到独立目录层，不再写回主配置。
+        mcpManager.updateToolPreference(id, tool)
     }
 
     Scaffold(
@@ -647,6 +629,8 @@ private fun McpToolsConfigure(
     onToolChange: (McpTool) -> Unit,
 ) {
     val mcpManager = koinInject<McpManager>()
+    val activeTools by mcpManager.activeTools.collectAsStateWithLifecycle()
+    val tools = activeTools[config.id].orEmpty()
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -658,7 +642,7 @@ private fun McpToolsConfigure(
                 Text(stringResource(R.string.setting_mcp_page_tools_unavailable_message))
             }
         }
-        items(config.commonOptions.tools) { tool ->
+        items(tools) { tool ->
             McpToolCard(
                 tool = tool,
                 onEnableChange = { onToolChange(tool.copy(enable = it)) },

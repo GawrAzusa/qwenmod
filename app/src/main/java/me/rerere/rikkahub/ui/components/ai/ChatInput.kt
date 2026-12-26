@@ -101,6 +101,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.service.InboxState
+import me.rerere.rikkahub.service.InputPhase
 import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionContext
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionItem
@@ -138,7 +139,10 @@ fun ChatInput(
     onSendClick: () -> Unit,
     onLongSendClick: () -> Unit,
     messageQueue: InboxState = InboxState(),
+    inputPhase: InputPhase = InputPhase.Idle,
+    virtualScreenActive: Boolean = false,
     onRemoveQueuedMessage: (Uuid) -> Unit = {},
+    onSendQueuedMessageNow: (Uuid) -> Unit = {},
     onBeginEditQueuedMessage: (Uuid) -> QueuedMessage? = { null },
     onFinishEditQueuedMessage: (Uuid, List<UIMessagePart>?) -> Unit = { _, _ -> },
     onResumeMessageQueue: () -> Unit = {},
@@ -234,7 +238,9 @@ fun ChatInput(
         ) {
             MessageQueuePanel(
                 state = messageQueue,
+                phase = inputPhase,
                 onRemove = onRemoveQueuedMessage,
+                onSendNow = onSendQueuedMessageNow,
                 onBeginEdit = onBeginEditQueuedMessage,
                 onFinishEdit = onFinishEditQueuedMessage,
                 onResume = onResumeMessageQueue,
@@ -358,8 +364,8 @@ fun ChatInput(
                             )
                         }
 
-                        // 录音中熄屏会截断语音输入；两种情况共用一个，各放一个的话先结束的那个会清掉亮屏标记
-                        if (loading || asrState.isRecording) {
+                        // 录音中熄屏会截断语音输入；虚拟屏在后台操作时不替主屏保亮，避免主屏跟着虚拟屏任务一直不睡
+                        if (asrState.isRecording || (loading && !virtualScreenActive)) {
                             KeepScreenOn()
                         }
 

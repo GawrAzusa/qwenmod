@@ -264,6 +264,7 @@ fun McpPicker(
     onUpdateAssistant: (Assistant) -> Unit
 ) {
     val mcpManager = koinInject<McpManager>()
+    val activeTools by mcpManager.activeTools.collectAsStateWithLifecycle()
     val enabledServers = servers.fastFilter { it.commonOptions.enable }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -334,7 +335,7 @@ fun McpPicker(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     if (status == McpStatus.Connected) {
-                        val tools = server.commonOptions.tools
+                        val tools = activeTools[server.id].orEmpty()
                         val enabledTools = tools.fastFilter { it.enable }
                         Tag(
                             type = TagType.INFO

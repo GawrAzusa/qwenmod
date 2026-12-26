@@ -31,8 +31,7 @@ internal fun buildCalendarQueryTool(context: Context): Tool = Tool(
         Query calendar events on the user's device within a time range.
         Specify a custom interval with 'begin'/'end', or use the 'range' preset (today/week/month).
         Returns a list of events with title, description, location, start/end times, and calendar info.
-        The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
-        times without an explicit offset are interpreted in this timezone.
+        Times without an explicit offset use the device's local timezone and current UTC offset from the system prompt.
         Requires the 'Calendar' permission; if it is not granted, an error is returned and the
         permission request is triggered automatically.
     """.trimIndent().replace("\n", " "),
@@ -225,8 +224,7 @@ internal fun buildCalendarCreateTool(context: Context, conversationId: kotlin.uu
     description = """
         Create a new calendar event on the user's device.
         Requires title and start time at minimum. End time defaults to 1 hour after start.
-        The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
-        times without an explicit offset are interpreted in this timezone.
+        Times without an explicit offset use the device's local timezone and current UTC offset from the system prompt.
         Requirements for description: always write it as a note to your future self — when the event's start time arrives,
         the assistant will be woken up in this conversation, reads this description back and reminds the user in persona.
         So put what to remind the user about, the context/background and any deadline or details worth mentioning in description.
@@ -586,8 +584,7 @@ internal fun buildCalendarUpdateTool(context: Context): Tool = Tool(
         Only fields provided are changed; omitted fields keep their current values. If start changes and end is omitted,
         the original duration is preserved (all-day events stay all-day unless all_day=false is given).
         Recurring events: only title/description/location can be updated; changing time or all_day is rejected to avoid corrupting the series.
-        The device timezone is '${ZoneId.systemDefault()}' (UTC offset ${OffsetDateTime.now().offset});
-        times without an explicit offset are interpreted in this timezone.
+        Times without an explicit offset use the device's local timezone and current UTC offset from the system prompt.
         If the event has a companion in-app AI reminder, it is rescheduled to the new start time automatically.
         Requires the 'Calendar' permission.
     """.trimIndent().replace("\n", " "),

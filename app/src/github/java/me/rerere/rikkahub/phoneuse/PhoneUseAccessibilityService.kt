@@ -373,8 +373,8 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                 candidates[candidateIndex] = candidates[candidateIndex].copy(exit = exit)
             }
             if (nodeBounds != null && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
-                // 容器 / 可交互控件 / 遮罩才算有表面语义；纯文字叶节点不当作遮挡物
-                val surface = node.childCount > 0 || node.isClickable || node.isScrollable ||
+                // r41 #11: 只有可交互控件/遮罩才算表面；普通布局容器（childCount>0）不再当作遮罩，避免误判下方节点被盖
+                val surface = node.isClickable || node.isScrollable ||
                     node.isLongClickable || node.isCheckable || node.isEditable || touch
                 paintNodes += PhonePaintNode(
                     windowIndex = windowIndex,

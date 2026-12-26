@@ -1,11 +1,9 @@
 package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
@@ -29,6 +27,8 @@ data class QueuedMessage(
     val reply: CompletableDeferred<String?>? = null,
     // Only a wake session owns a cancellable handle across tool approvals.
     val assistantOwned: Boolean = false,
+    /** MOD r18: 排队原因，面板显式展示；不会再静默降级成普通队列。 */
+    val queueHint: QueueHint = QueueHint.NONE,
 ) : InboxItem
 
 /**
@@ -61,6 +61,7 @@ data class QueuedSteer(
     override val id: Uuid = Uuid.random(),
     val text: String,
     val createdAt: Long = System.currentTimeMillis(),
+    val timing: SteerTiming = SteerTiming.NEXT_STEP,
 ) : InboxItem
 
 /** 收件箱决定的下一轮 */
@@ -95,19 +96,21 @@ class ConversationInbox {
     private val mutableState = MutableStateFlow(InboxState())
     val state = mutableState.asStateFlow()
 
-    // MOD r14: 插话到达信号，AgentLoop 在等模型回复时订阅它并取消当前请求，立刻带着插话重来
-    private val _redirects = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val redirects: SharedFlow<Unit> = _redirects.asSharedFlow()
+    /**
+     * MOD r18: 基于 StateFlow 状态等待插话，替代会丢失的 SharedFlow.tryEmit。
+     * 订阅前已经入队的插话会立即被看到；只有 [takeSteers] 真正取走才算消费。
+     */
+    suspend fun awaitSteer() {
+        state.first { it.steers.isNotEmpty() }
+    }
 
-    /** 放入一条运行中插话，并唤醒正在等待的模型请求 */
+    /** 放入一条运行中插话，StateFlow 状态变化会唤醒正在等待的模型请求，不会丢信号 */
     @Synchronized
-    fun enqueueSteer(text: String): Uuid? {
+    fun enqueueSteer(text: String, timing: SteerTiming = SteerTiming.NEXT_STEP): Uuid? {
         val clean = text.trim()
         if (clean.isEmpty()) return null
-        val steer = QueuedSteer(text = clean)
+        val steer = QueuedSteer(text = clean, timing = timing)
         mutableState.value = state.value.copy(steers = state.value.steers + steer)
-        // 没订阅者（模型没在请求中）时不会留下陈旧信号；下一次模型请求开始后会自己取走插话
-        _redirects.tryEmit(Unit)
         return steer.id
     }
 
@@ -121,13 +124,23 @@ class ConversationInbox {
         if (steers.isEmpty()) return emptyList()
         mutableState.value = state.value.copy(steers = emptyList())
         return steers.map { steer ->
+            val instruction = when (steer.timing) {
+                SteerTiming.CANCEL_PENDING_TOOL ->
+                    "用户在你等待工具审批时插话；原待审批动作已经作废、不会执行。请直接按用户这句话重新规划，不要重试已被作废的动作。"
+
+                SteerTiming.AFTER_CURRENT_TOOL ->
+                    "用户在你执行工具时补充了下面这句话。当前正在执行的工具会先结束，请按最新指示决定下一步，不要重走已经完成的步骤。"
+
+                SteerTiming.NEXT_STEP ->
+                    "用户在你执行任务途中补充了下面这句话，请立刻按它调整当前任务，不要从头重走已经完成的步骤；如果用户叫停，就直接收尾并向用户交代进度。"
+            }
             UIMessagePart.Notice(
                 title = "用户插话 · 最高优先级",
-                text = "用户在你执行任务途中补充了下面这句话，请立刻按它调整当前任务，" +
-                    "不要从头重走已经完成的步骤；如果用户叫停，就直接收尾并向用户交代进度。\n\n${steer.text}",
+                text = "$instruction\n\n${steer.text}",
                 metadata = buildJsonObject {
                     put("steer", "true")
                     put("steer_id", steer.id.toString())
+                    put("steer_timing", steer.timing.name)
                 },
             )
         }
@@ -149,13 +162,38 @@ class ConversationInbox {
         val current = state.value
         if (current.steers.isEmpty()) return 0
         val promoted = current.steers.map { steer ->
-            QueuedMessage(parts = listOf(UIMessagePart.Text(steer.text)))
+            QueuedMessage(
+                parts = listOf(UIMessagePart.Text(steer.text)),
+                queueHint = QueueHint.STEER_FALLBACK,
+            )
         }
         mutableState.value = current.copy(
             steers = emptyList(),
-            items = current.items + promoted,
+            // Eta 规则：插话未能被当前 run 消费时留在队首优先发出，不能埋到既有队列后面。
+            items = promoted + current.items,
         )
         return promoted.size
+    }
+
+    @Synchronized
+    fun moveMessageToHead(id: Uuid): Boolean {
+        val current = state.value
+        val message = current.messages.find { it.id == id } ?: return false
+        if (message.isEditing) return false
+        mutableState.value = current.copy(items = listOf(message) + current.items.filterNot { it.id == id })
+        return true
+    }
+
+    @Synchronized
+    fun setQueueHint(id: Uuid, hint: QueueHint): Boolean {
+        val current = state.value
+        if (current.messages.none { it.id == id }) return false
+        mutableState.value = current.copy(
+            items = current.items.map { item ->
+                if (item is QueuedMessage && item.id == id) item.copy(queueHint = hint) else item
+            }
+        )
+        return true
     }
 
     @Synchronized
@@ -164,13 +202,18 @@ class ConversationInbox {
         answer: Boolean = true,
         reply: CompletableDeferred<String?>? = null,
         assistantOwned: Boolean = false,
+        queueHint: QueueHint = QueueHint.NONE,
     ): Uuid? {
         if (parts.isEmptyInputMessage()) {
             reply?.complete(null)
             return null
         }
         val message = QueuedMessage(
-            parts = parts.toList(), answer = answer, reply = reply, assistantOwned = assistantOwned,
+            parts = parts.toList(),
+            answer = answer,
+            reply = reply,
+            assistantOwned = assistantOwned,
+            queueHint = queueHint,
         )
         mutableState.value = state.value.copy(items = state.value.items + message)
         return message.id
