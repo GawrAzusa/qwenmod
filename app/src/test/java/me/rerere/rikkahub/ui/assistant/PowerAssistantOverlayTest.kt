@@ -1,11 +1,15 @@
 package me.rerere.rikkahub.ui.assistant
 
+import android.service.voice.VoiceInteractionSession
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
+import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +17,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PowerAssistantOverlayTest {
+    @Test
+    fun voiceServiceOptsIntoAndroid17AssistContext() {
+        val service = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/res/xml/voice_interaction_service.xml")).documentElement
+        for (attribute in listOf("usesAssistScreenshots", "usesAssistData", "usesAssistStructureScreenContent")) {
+            assertEquals(attribute, "true", service.getAttributeNS("http://schemas.android.com/apk/res/android", attribute))
+        }
+    }
+
+    @Test
+    fun powerWakeWaitsOnlyForRequestedAndEnabledScreenshots() {
+        val screenshot = VoiceInteractionSession.SHOW_WITH_SCREENSHOT
+        val assist = VoiceInteractionSession.SHOW_WITH_ASSIST
+        assertTrue(shouldAwaitWakeScreenshot(false, false, screenshot, 0, 0, false))
+        assertTrue(shouldAwaitWakeScreenshot(false, false, screenshot or assist, assist, 0, false))
+        assertFalse(shouldAwaitWakeScreenshot(false, false, assist, 0, 0, false))
+        assertFalse(shouldAwaitWakeScreenshot(false, false, screenshot, screenshot, 0, false))
+        assertFalse(shouldAwaitWakeScreenshot(false, false, screenshot, 0, screenshot, false))
+    }
+
+    @Test
+    fun earlyDeliveryAttachmentResumeAndKeyguardNeverWaitForScreenshots() {
+        val screenshot = VoiceInteractionSession.SHOW_WITH_SCREENSHOT
+        assertFalse(shouldAwaitWakeScreenshot(false, false, screenshot, 0, 0, alreadyDelivered = true))
+        assertFalse(shouldAwaitWakeScreenshot(true, false, screenshot, 0, 0, false))
+        assertFalse(shouldAwaitWakeScreenshot(false, true, screenshot, 0, 0, false))
+    }
+
     @Test
     fun systemCloseOnlyDismissesAnExpandedSessionOutsidePicker() {
         assertTrue(shouldDismissWakeOnSystemClose(minimized = false, pickingAttachment = false))

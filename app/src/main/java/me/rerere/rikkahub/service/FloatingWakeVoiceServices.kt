@@ -69,6 +69,17 @@ private const val STASH_REQUEST = "attachment_request"
 internal fun shouldDismissWakeOnSystemClose(minimized: Boolean, pickingAttachment: Boolean): Boolean =
     !minimized && !pickingAttachment
 
+internal fun shouldAwaitWakeScreenshot(
+    resume: Boolean,
+    fromKeyguard: Boolean,
+    showFlags: Int,
+    disabledContext: Int,
+    userDisabledContext: Int,
+    alreadyDelivered: Boolean,
+): Boolean = !resume && !fromKeyguard && !alreadyDelivered &&
+    (showFlags and VoiceInteractionSession.SHOW_WITH_SCREENSHOT) != 0 &&
+    ((disabledContext or userDisabledContext) and VoiceInteractionSession.SHOW_WITH_SCREENSHOT) == 0
+
 internal fun isLightLuminanceSample(argbPixels: IntArray): Boolean {
     if (argbPixels.isEmpty()) return false
     val luminance = argbPixels.sumOf { pixel ->
@@ -211,6 +222,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var wakePulseId by mutableStateOf(0)
 
     private var acceptingContext = true
+    private var wakeScreenshotDelivered by mutableStateOf(false)
+    private var expectingWakeScreenshot by mutableStateOf(false)
 
     init {
         setTheme(android.R.style.Theme_Translucent_NoTitleBar)
@@ -244,6 +257,15 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         val decor = host.decorView
         val previousFlags = host.attributes.flags
         val previousMode = host.attributes.softInputMode
+        val previousCutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            host.attributes.layoutInDisplayCutoutMode
+        } else 0
+        // Assist screenshots include the entire display, including the camera cutout strip.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            host.attributes.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            host.attributes.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         if (sessionMinimized) {
@@ -271,8 +293,11 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         // The attached decor can retain a separate copy of the initial flags and pan mode.
         val attached = decor.layoutParams as? LayoutParams
         val flags = host.attributes.flags
+        val cutoutChanged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            (previousCutout != host.attributes.layoutInDisplayCutoutMode ||
+                attached?.layoutInDisplayCutoutMode != host.attributes.layoutInDisplayCutoutMode)
         if (decor.isAttachedToWindow && (previousFlags != flags || previousMode != mode ||
-                attached?.flags != flags || attached.softInputMode != mode)) {
+                attached?.flags != flags || attached.softInputMode != mode || cutoutChanged)) {
             host.windowManager.updateViewLayout(decor, host.attributes)
         }
         return host
@@ -312,6 +337,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         onDraftChange = { draft = it },
                         wakePulseId = wakePulseId,
                         wakeScreenshot = currentScreen.screenshot,
+                        awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
                         captureHidden = hidden,
                         onRetry = startup::retry,
                         onPickAttachment = ::pickAttachment,
@@ -372,6 +398,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             val incoming = if (args?.getBoolean(RESUME_STASH) == true) args.getString(STASH_REQUEST) else null
             endWake(incomingResume = incoming)
         }
+        // A screenshot (including a null result) may already have arrived before the first show.
+        expectingWakeScreenshot = false
         acceptingContext = true
     }
 
@@ -387,6 +415,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             hide()
             return
         }
+        expectingWakeScreenshot = shouldAwaitWakeScreenshot(
+            resume, fromKeyguard, showFlags, disabledShowContext, userDisabledShowContext, wakeScreenshotDelivered,
+        )
         if (!resume && !fromKeyguard) wakePulseId++
         startup.begin(request)
         // A retained, already attached view was explicitly disposed on hide.
@@ -519,7 +550,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (!acceptingContext || screen.value.screenshot === screenshot) return
+        if (!acceptingContext) return
+        wakeScreenshotDelivered = true
+        expectingWakeScreenshot = false
+        if (screen.value.screenshot === screenshot) return
         screen.value = screen.value.copy(screenshot = screenshot)
         if (screenshot != null) {
             sampleLightBars(screenshot)
@@ -558,6 +592,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         sessionToken = null
         sessionMinimized = false
         acceptingContext = false
+        wakeScreenshotDelivered = false
+        expectingWakeScreenshot = false
         wakePulseId = 0
         sampledScreenshot = null
         lightBars = null
