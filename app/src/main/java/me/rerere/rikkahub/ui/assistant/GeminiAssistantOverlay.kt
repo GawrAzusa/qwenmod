@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +34,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -355,13 +357,21 @@ private fun ColumnScope.Conversation(state: GeminiAssistantUiState, driver: Gemi
     }
     if (!state.hasConversation) return
     if (state.transcript.isNotBlank()) {
+        var promptExpanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
+        val toggle = if (state.transcript.length > 24 || '\n' in state.transcript) {
+            Modifier.clickable { promptExpanded = !promptExpanded }
+        } else Modifier
         Surface(
             modifier = Modifier.align(Alignment.End),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
         ) {
-            Text(state.transcript, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+            Text(
+                state.transcript, toggle.padding(horizontal = 10.dp, vertical = 5.dp),
+                style = MaterialTheme.typography.bodySmall, maxLines = if (promptExpanded) 6 else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
     state.reply.forEach { part ->

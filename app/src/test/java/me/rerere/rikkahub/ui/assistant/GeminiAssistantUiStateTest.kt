@@ -59,16 +59,49 @@ class GeminiAssistantUiStateTest {
 
     @Test
     fun compactAndExpandedReplyCapsUseUsableHeightAndDetectOverflow() {
-        assertEquals(180f, replyHeightDp(300f, false), 0f)
-        assertEquals(198f, replyHeightDp(600f, false), 0.001f)
-        assertEquals(220f, replyHeightDp(1280f, false), 0f)
-        assertEquals(320f, replyHeightDp(300f, true), 0f)
-        assertEquals(544f, replyHeightDp(800f, true), 0.001f)
-        assertFalse(canExpandReply("x".repeat(180), false))
-        assertTrue(canExpandReply("x".repeat(181), false))
-        assertFalse(canExpandReply("a\nb\nc\nd\ne", false))
-        assertTrue(canExpandReply("a\nb\nc\nd\ne\nf", false))
+        assertEquals(108f, replyHeightDp(300f, false), 0f)
+        assertEquals(122f, replyHeightDp(800f, false), 0.001f)
+        assertEquals(135f, replyHeightDp(850f, false), 0.001f)
+        assertEquals(136f, replyHeightDp(920f, false), 0f)
+        assertEquals(196f, replyHeightDp(300f, true), 0f)
+        assertEquals(296.5f, replyHeightDp(850f, true), 0.001f)
+        assertEquals(320f, replyHeightDp(920f, true), 0f)
+        assertFalse(canExpandReply("x".repeat(110), false))
+        assertTrue(canExpandReply("x".repeat(111), false))
+        assertFalse(canExpandReply("a\nb\nc", false))
+        assertTrue(canExpandReply("a\nb\nc\nd", false))
         assertTrue(canExpandReply("", true))
+    }
+
+    @Test
+    fun composerExpandsOnlyForLongOrMultilineDrafts() {
+        assertFalse(shouldUseMultilineComposer(""))
+        assertFalse(shouldUseMultilineComposer("文".repeat(24)))
+        assertTrue(shouldUseMultilineComposer("文".repeat(25)))
+        assertTrue(shouldUseMultilineComposer("a\n"))
+    }
+
+    @Test
+    fun readingBarRequiresScrollAndNeverHidesActiveControls() {
+        fun slim(
+            scroll: Int = 25,
+            activity: OverlayActivity = OverlayActivity(),
+            focused: Boolean = false,
+            menu: Boolean = false,
+            draft: String = "",
+            attachments: Boolean = false,
+            dismissed: Boolean = false,
+        ) = shouldUseReadingSlimBar(scroll, activity, focused, menu, draft, attachments, dismissed)
+
+        assertFalse(slim(scroll = 24))
+        assertTrue(slim(scroll = 25))
+        assertFalse(slim(activity = OverlayActivity(generating = true)))
+        assertFalse(slim(activity = OverlayActivity(listening = true)))
+        assertFalse(slim(focused = true))
+        assertFalse(slim(menu = true))
+        assertFalse(slim(draft = " "))
+        assertFalse(slim(attachments = true))
+        assertFalse(slim(dismissed = true))
     }
 
     @Test

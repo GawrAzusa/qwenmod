@@ -7,12 +7,29 @@ import me.rerere.rikkahub.assistant.AttachedScreenSnapshot
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import kotlin.uuid.Uuid
 
+// Reserve the overlay chrome before capping the scrollable part of the card.
+private const val CardChromeDp = 86f
+
 internal fun replyHeightDp(usableHeightDp: Float, expanded: Boolean): Float =
-    if (expanded) (usableHeightDp * 0.68f).coerceAtLeast(320f)
-    else (usableHeightDp * 0.33f).coerceIn(180f, 220f)
+    if (expanded) (usableHeightDp * 0.45f - CardChromeDp).coerceIn(196f, 320f)
+    else (usableHeightDp * 0.26f - CardChromeDp).coerceIn(108f, 136f)
 
 internal fun canExpandReply(text: String, overflows: Boolean): Boolean =
-    overflows || text.length > 180 || text.count { it == '\n' } >= 5
+    overflows || text.length > 110 || text.count { it == '\n' } >= 3
+
+internal fun shouldUseMultilineComposer(draft: String): Boolean =
+    draft.length > 24 || '\n' in draft
+
+internal fun shouldUseReadingSlimBar(
+    replyScrollValue: Int,
+    activity: OverlayActivity,
+    inputFocused: Boolean,
+    plusMenuOpen: Boolean,
+    draft: String,
+    hasAttachments: Boolean,
+    readingSlimDismissed: Boolean,
+): Boolean = replyScrollValue > 24 && !activity.generating && !activity.listening &&
+    !inputFocused && !plusMenuOpen && draft.isEmpty() && !hasAttachments && !readingSlimDismissed
 
 enum class AssistantPhase { IDLE, LISTENING, THINKING, STREAMING, SPEAKING }
 

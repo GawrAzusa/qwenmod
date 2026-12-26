@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.Animatable
@@ -37,6 +38,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.shadow.DropShadowPainter
@@ -156,10 +158,19 @@ internal fun UnifiedAssistantOverlayCard(
         focus.clearFocus()
         keyboard?.hide()
     }
+    var inputFocused by remember { mutableStateOf(false) }
+    var replyScrollValue by remember(state.userMessageId) { mutableIntStateOf(0) }
+    var readingSlimDismissed by remember(state.userMessageId) { mutableStateOf(false) }
+    // A retained session may request typing focus as soon as its window regains focus.
+    val initialFocusRequested = driver?.requestInitialTypingFocus?.collectAsState()?.value == true
+    val readingSlim = !compact && !initialFocusRequested && shouldUseReadingSlimBar(
+        replyScrollValue, activity, inputFocused, plusMenuOpen, draft, state.hasAttachments, readingSlimDismissed,
+    )
+    val multiline = shouldUseMultilineComposer(draft)
     var cardBounds by remember { mutableStateOf(Rect.Zero) }
     var handleBounds by remember { mutableStateOf(Rect.Zero) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.height(16.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.height(14.dp), contentAlignment = Alignment.Center) {
             Box(
                 Modifier.size(AssistantHandleSize)
                     .onGloballyPositioned {
@@ -178,7 +189,7 @@ internal fun UnifiedAssistantOverlayCard(
             shadowElevation = 6.dp,
         ) {
             Column(Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel).padding(horizontal = sidePadding)) {
-                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(36.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (activity.generating) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
@@ -188,13 +199,13 @@ internal fun UnifiedAssistantOverlayCard(
                         title, Modifier.weight(1f).padding(horizontal = 6.dp), maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmallEmphasized,
                     )
-                    IconButton(onClick = onOpenChat, enabled = driver != null, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onOpenChat, enabled = driver != null, modifier = Modifier.size(34.dp)) {
                         Icon(HugeIcons.Fullscreen, stringResource(R.string.assistant_overlay_open_full_chat), Modifier.size(19.dp))
                     }
-                    IconButton(onClick = { dismissKeyboard(); onMinimize() }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { dismissKeyboard(); onMinimize() }, modifier = Modifier.size(34.dp)) {
                         Icon(HugeIcons.Remove01, stringResource(R.string.assistant_overlay_minimize), Modifier.size(20.dp))
                     }
-                    IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(34.dp)) {
                         Icon(HugeIcons.Cancel01, stringResource(R.string.assistant_overlay_close), Modifier.size(19.dp))
                     }
                 }
@@ -202,57 +213,91 @@ internal fun UnifiedAssistantOverlayCard(
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val short = maxHeight < (if (state.hasAttachments) 248.dp else 196.dp)
                     val outerScroll = if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier
-                    val maxLines = if (compact) 1 else if (short || plusMenuOpen) 2 else 4
+                    val maxLines = if (!multiline) 1 else if (short || plusMenuOpen) 2 else 3
                     val columns = if (maxWidth >= 400.dp) 4 else 3
                     val trayHeight = (maxHeight - if (state.hasAttachments) 168.dp else 120.dp).coerceIn(88.dp, 258.dp)
-                    Column(outerScroll.padding(bottom = 8.dp)) {
+                    Column(outerScroll.padding(bottom = 6.dp)) {
                         if (!compact) {
                             val viewport = if (short) Modifier else Modifier.weight(1f, fill = false)
-                            ReplyViewport(state, replyText, usableHeight, viewport, body)
+                            ReplyViewport(state, replyText, usableHeight, viewport, onScrollChanged = { value ->
+                                replyScrollValue = value
+                                if (value <= 8) readingSlimDismissed = false
+                            }, body = body)
                         }
                         if (state.hasAttachments && driver != null) AttachmentStrip(state, driver)
-                        OverlayInput(
-                            draft, onDraftChange, driver != null, canSend, onSend, focusRequester,
-                            activity, state.partialTranscript, maxLines,
-                            onCancelListeningForTyping = { onMenuChange(false); driver?.cancelListening() },
-                            placeholder = stringResource(if (state.hasConversation) R.string.assistant_overlay_reply_prompt else R.string.assistant_overlay_prompt),
-                        )
-                        Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.CenterVertically) {
-                            val rotation by animateFloatAsState(
-                                if (plusMenuOpen) 45f else 0f, motion.defaultSpatialSpec(), label = "more",
-                            )
-                            IconButton(
-                                onClick = { dismissKeyboard(); onMenuChange(!plusMenuOpen) },
-                                enabled = driver != null, modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(
-                                    HugeIcons.Add01,
-                                    stringResource(if (plusMenuOpen) R.string.assistant_overlay_less else R.string.assistant_overlay_more),
-                                    Modifier.rotate(rotation),
+                        val buttonSize = if (readingSlim) 32.dp else 36.dp
+                        ComposerLayout(
+                            multiline = multiline, readingSlim = readingSlim,
+                            leading = {
+                                val rotation by animateFloatAsState(
+                                    if (plusMenuOpen) 45f else 0f, motion.defaultSpatialSpec(), label = "more",
                                 )
-                            }
-                            Box(Modifier.weight(1f)) {
-                                ActionPill(OverlayActionItem(
-                                    stringResource(R.string.assistant_overlay_screen), HugeIcons.SmartPhone01,
-                                    enabled = driver != null && !state.sending,
-                                ) { onMenuChange(false); driver?.captureScreen(false) })
-                            }
-                            IconButton(
-                                onClick = { dismissKeyboard(); onMenuChange(false); onMicClick() },
-                                enabled = driver != null && !state.voiceBusy, modifier = Modifier.size(40.dp),
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (activity.listening) colors.secondaryContainer else Color.Transparent,
-                                    contentColor = if (activity.listening) colors.onSecondaryContainer else colors.onSurface,
-                                ),
-                            ) { Icon(HugeIcons.Mic01, micLabel) }
-                            FilledIconButton(
-                                onClick = { if (activity.generating) driver?.stopGeneration() else onSend() },
-                                enabled = activity.generating || canSend, modifier = Modifier.size(40.dp), shape = CircleShape,
-                            ) {
-                                if (activity.generating) Icon(HugeIcons.Stop, stopLabel)
-                                else Icon(HugeIcons.ArrowUp02, stringResource(R.string.assistant_overlay_send))
-                            }
-                        }
+                                IconButton(
+                                    onClick = { dismissKeyboard(); onMenuChange(!plusMenuOpen) },
+                                    enabled = driver != null, modifier = Modifier.size(buttonSize),
+                                ) {
+                                    Icon(
+                                        HugeIcons.Add01,
+                                        stringResource(if (plusMenuOpen) R.string.assistant_overlay_less else R.string.assistant_overlay_more),
+                                        Modifier.rotate(rotation),
+                                    )
+                                }
+                                if (!readingSlim) {
+                                    ScreenAction(
+                                        iconOnly = state.hasConversation || draft.isNotEmpty(),
+                                        enabled = driver != null && !state.sending,
+                                    ) { onMenuChange(false); driver?.captureScreen(false) }
+                                }
+                            },
+                            input = {
+                                if (readingSlim) {
+                                    Surface(
+                                        onClick = { readingSlimDismissed = true }, enabled = driver != null,
+                                        modifier = Modifier.weight(1f).height(28.dp),
+                                        shape = CircleShape, color = colors.surfaceContainerHighest,
+                                    ) {
+                                        Box(Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
+                                            Text(
+                                                stringResource(R.string.assistant_overlay_reply_prompt),
+                                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    // Request focus only after this subcomposition has mounted the field.
+                                    LaunchedEffect(readingSlimDismissed) {
+                                        if (readingSlimDismissed && focusRequester.requestFocus()) keyboard?.show()
+                                    }
+                                    OverlayInput(
+                                        draft, onDraftChange, driver != null, canSend, onSend, focusRequester,
+                                        activity, state.partialTranscript, maxLines, state.hasConversation,
+                                        modifier = Modifier.weight(1f), onFocusChange = { inputFocused = it },
+                                        onCancelListeningForTyping = { onMenuChange(false); driver?.cancelListening() },
+                                        placeholder = stringResource(if (state.hasConversation) R.string.assistant_overlay_reply_prompt else R.string.assistant_overlay_prompt),
+                                    )
+                                }
+                            },
+                            trailing = {
+                                IconButton(
+                                    onClick = { dismissKeyboard(); onMenuChange(false); onMicClick() },
+                                    enabled = driver != null && !state.voiceBusy, modifier = Modifier.size(buttonSize),
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (activity.listening) colors.secondaryContainer else Color.Transparent,
+                                        contentColor = if (activity.listening) colors.onSecondaryContainer else colors.onSurface,
+                                    ),
+                                ) { Icon(HugeIcons.Mic01, micLabel) }
+                                if (!readingSlim) {
+                                    FilledIconButton(
+                                        onClick = { if (activity.generating) driver?.stopGeneration() else onSend() },
+                                        enabled = activity.generating || canSend, modifier = Modifier.size(36.dp), shape = CircleShape,
+                                    ) {
+                                        if (activity.generating) Icon(HugeIcons.Stop, stopLabel)
+                                        else Icon(HugeIcons.ArrowUp02, stringResource(R.string.assistant_overlay_send))
+                                    }
+                                }
+                            },
+                        )
                         AnimatedVisibility(
                             visible = plusMenuOpen,
                             enter = expandVertically(motion.defaultSpatialSpec(), expandFrom = Alignment.Top) + fadeIn(motion.defaultEffectsSpec()),
@@ -270,14 +315,46 @@ internal fun UnifiedAssistantOverlayCard(
 }
 
 @Composable
+private fun ComposerLayout(
+    multiline: Boolean,
+    readingSlim: Boolean,
+    leading: @Composable () -> Unit,
+    input: @Composable RowScope.() -> Unit,
+    trailing: @Composable () -> Unit,
+) {
+    // Move only the actions: keep the editor, selection and IME in the same composition slot.
+    val row = Modifier.fillMaxWidth().height(if (readingSlim) 32.dp else 40.dp)
+    Column(Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())) {
+        Row(if (multiline) Modifier.fillMaxWidth() else row, verticalAlignment = Alignment.CenterVertically) {
+            if (!multiline) leading()
+            input()
+            if (!multiline) trailing()
+        }
+        if (multiline) {
+            Row(row, verticalAlignment = Alignment.CenterVertically) {
+                leading()
+                Spacer(Modifier.weight(1f))
+                trailing()
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReplyViewport(
     state: GeminiAssistantUiState,
     text: String,
     usableHeight: Dp,
     modifier: Modifier,
+    onScrollChanged: (Int) -> Unit,
     body: @Composable ColumnScope.() -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val scroll = rememberScrollState()
+    val reportScroll by rememberUpdatedState(onScrollChanged)
+    LaunchedEffect(scroll, state.userMessageId) {
+        snapshotFlow { scroll.value }.collect { reportScroll(it) }
+    }
     val compactPx = with(LocalDensity.current) { replyHeightDp(usableHeight.value, false).dp.roundToPx() }
     var contentHeight by remember { mutableIntStateOf(0) }
     var expanded by rememberSaveable(state.userMessageId) { mutableStateOf(false) }
@@ -289,16 +366,33 @@ private fun ReplyViewport(
     LaunchedEffect(state.generating, state.userMessageId) {
         if (state.generating) snapshotFlow { scroll.maxValue }.collect { scroll.scrollTo(it) }
     }
-    Column(modifier.fillMaxWidth().heightIn(max = limit + 34.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        // Measure inside the scroller; expansion must not hide the collapse button.
+    Box(modifier.fillMaxWidth().heightIn(max = limit)) {
+        // Measure only the body: the capsule clearance must not itself cause overflow.
         Column(
-            Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = limit)
-                .verticalScroll(scroll).onSizeChanged { contentHeight = it.height },
-            verticalArrangement = Arrangement.spacedBy(10.dp), content = body,
+            Modifier.fillMaxWidth().verticalScroll(scroll)
+                .padding(bottom = if (expandable) 26.dp else 0.dp)
+                .onSizeChanged { contentHeight = it.height },
+            verticalArrangement = Arrangement.spacedBy(6.dp), content = body,
         )
+        if (expandable && scroll.canScrollForward) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, colors.surfaceContainer)))
+            )
+        }
         if (expandable) {
-            TextButton(onClick = { expanded = !expanded }, modifier = Modifier.height(34.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                Text(stringResource(if (expanded) R.string.assistant_overlay_collapse_reply else R.string.assistant_overlay_expand_reply))
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+                Surface(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 2.dp),
+                    shape = CircleShape, color = colors.surfaceContainerHighest.copy(alpha = 0.94f),
+                ) {
+                    Text(
+                        stringResource(if (expanded) R.string.assistant_overlay_collapse_reply else R.string.assistant_overlay_expand_reply),
+                        style = MaterialTheme.typography.labelSmall, color = colors.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -438,22 +532,28 @@ private fun OverlayInput(
     activity: OverlayActivity,
     partialTranscript: String,
     maxLines: Int,
+    hasConversation: Boolean,
+    modifier: Modifier,
+    onFocusChange: (Boolean) -> Unit,
     onCancelListeningForTyping: () -> Unit,
     placeholder: String,
 ) {
     val colors = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, color = colors.onSurface)
+    val style = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = if (hasConversation) 15.sp else 18.sp, color = colors.onSurface,
+    )
     val keyboard = LocalSoftwareKeyboardController.current
     val preview = activity.listening
     val minHeight = if (maxLines == 1) 32.dp else 40.dp
     val padding = if (maxLines == 1) 0.dp else 4.dp
-    Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = padding)) {
+    Box(modifier.padding(horizontal = 6.dp, vertical = padding)) {
         BasicTextField(
             value = draft, onValueChange = onDraftChange, enabled = enabled,
             modifier = Modifier.fillMaxWidth().alpha(if (preview) 0f else 1f).focusRequester(focusRequester).onFocusChanged {
+                onFocusChange(it.isFocused)
                 if (it.isFocused) onCancelListeningForTyping()
             },
-            textStyle = style, cursorBrush = SolidColor(colors.primary), maxLines = maxLines,
+            textStyle = style, cursorBrush = SolidColor(colors.primary), singleLine = maxLines == 1, maxLines = maxLines,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
             decorationBox = { field ->
@@ -496,19 +596,24 @@ private fun ColorScheme.actionTint(action: OverlayActionItem) = when {
 }
 
 @Composable
-private fun ActionPill(action: OverlayActionItem) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.height(36.dp).clip(CircleShape)
-            .background(colors.actionContainer(action))
-            .semantics { selected = action.selected }
-            .clickable(enabled = action.enabled, role = Role.Button, onClick = action.onClick)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val tint = colors.actionTint(action)
-        Icon(action.icon, null, Modifier.size(18.dp), tint = tint)
-        Text(action.label, color = tint, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun ScreenAction(iconOnly: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val label = stringResource(R.string.assistant_overlay_screen)
+    if (iconOnly) {
+        FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(34.dp), shape = CircleShape) {
+            Icon(HugeIcons.SmartPhone01, contentDescription = label, modifier = Modifier.size(18.dp))
+        }
+    } else {
+        val colors = MaterialTheme.colorScheme
+        val tint = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.48f)
+        Row(
+            Modifier.height(32.dp).clip(CircleShape).background(colors.surfaceContainerHigh)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(HugeIcons.SmartPhone01, null, Modifier.size(16.dp), tint = tint)
+            Text(label, color = tint, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
