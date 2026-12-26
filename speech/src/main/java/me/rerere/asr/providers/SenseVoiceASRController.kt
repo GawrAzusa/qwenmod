@@ -132,6 +132,9 @@ class SenseVoiceASRController internal constructor(
             }
         }
 
+        // 噪声也会触发 VAD，识别不出文字时撤销这句话，否则使用方会一直以为用户还在说
+        fun withdrawTurn() = mutableState.update { it.copy(voiceTurn = ASRVoiceTurn()) }
+
         suspend fun drain(flushing: Boolean, split: Boolean = false): Boolean {
             var finished = false
             while (true) {
@@ -144,6 +147,7 @@ class SenseVoiceASRController internal constructor(
                 if (text.isNotBlank() || state.value.transcript != committed || finished) {
                     publish(committed, finished)
                 }
+                if (!split && committed.isBlank() && !engine.speaking()) withdrawTurn()
                 used = 0
                 nextPreview = SAMPLE_RATE * 35 / 100
                 prefix.clear()
@@ -178,6 +182,8 @@ class SenseVoiceASRController internal constructor(
                             if (committed.isNotBlank()) {
                                 publish(committed, true)
                                 if (singleTurn) return@coroutineScope
+                            } else {
+                                withdrawTurn()
                             }
                         }
                     }

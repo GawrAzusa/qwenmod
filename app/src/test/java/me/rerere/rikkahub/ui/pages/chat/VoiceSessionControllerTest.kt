@@ -210,6 +210,24 @@ class VoiceSessionControllerTest {
         } finally { rig.close() }
     }
 
+    @Test fun `reply waiting for speech is spoken once the speech turns out to be noise`() = runBlocking<Unit> {
+        val rig = Rig()
+        try {
+            rig.start()
+            val first = rig.recorder()
+            first.end("first")
+            val second = rig.recorder(first)
+            second.begin()
+            rig.replies.single().complete("answer")
+            awaitCondition { rig.voice.state.value.pendingReplies == 0 }
+            assertTrue(rig.spoken.isEmpty())
+            second.state.value = second.state.value.copy(voiceTurn = ASRVoiceTurn())
+            awaitCondition { rig.spoken == listOf("answer") }
+            assertTrue(second.disposed)
+            assertEquals(1, rig.replies.size)
+        } finally { rig.close() }
+    }
+
     @Test fun `replies are spoken in order and capture resumes only after playback`() = runBlocking<Unit> {
         val rig = Rig()
         try {

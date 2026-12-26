@@ -254,6 +254,24 @@ class AssistantVoiceCoordinatorTest {
         }
     }
 
+    @Test fun noiseMistakenForSpeechRestartsTheIdleTimeout() = runTest {
+        val r = Rig(this)
+        r.voice.startListening()
+        runCurrent()
+        val state = r.recorder.state
+        state.value = state.value.copy(voiceTurn = ASRVoiceTurn("noise"))
+        advanceTimeBy(5_000)
+        assertFalse(r.recorder.disposed)
+        state.value = state.value.copy(voiceTurn = ASRVoiceTurn())
+        advanceTimeBy(999)
+        assertFalse(r.recorder.disposed)
+        advanceTimeBy(2)
+        assertTrue(r.recorder.disposed)
+        assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        assertNull(r.voice.errorMessage.value)
+        assertTrue(r.sent.isEmpty())
+    }
+
     @Test fun httpSilenceRestartsOnSpeechAndWaitsForFlush() = runTest {
         val r = Rig(this, realtime = false)
         r.voice.startListening()

@@ -188,6 +188,17 @@ class SenseVoiceASRControllerTest {
         }
     }
 
+    // 录音循环靠虚拟时间推进，断言失败时也要停掉，否则 runTest 收尾会一直转
+    private fun TestScope.recording(singleTurn: Boolean, block: (Fixture) -> Unit) {
+        val f = Fixture(this, singleTurn)
+        try {
+            block(f)
+        } finally {
+            f.controller.dispose()
+            runCurrent()
+        }
+    }
+
     @Test fun preSpeechSilenceThenPartialAndFinalBeforeSingleTurnIdle() = runTest {
         val f = Fixture(this, true)
         f.frames(false, 800)
@@ -224,6 +235,47 @@ class SenseVoiceASRControllerTest {
         advanceTimeBy(3)
         assertEquals(ASRStatus.Idle, f.state.status)
         assertEquals("hello", f.state.voiceTurn.finalText)
+    }
+
+    @Test fun noiseEndpointReleasesTheVoiceTurn() = runTest {
+        for (singleTurn in listOf(true, false)) recording(singleTurn) { f ->
+            f.engine.answers.addFirst("<|Noise|>")
+            f.frames(true, 11)
+            assertTrue(f.state.voiceTurn.itemId != null)
+            f.frames(false, 3)
+            assertEquals("", f.state.transcript)
+            assertNull(f.state.voiceTurn.itemId)
+            assertEquals(ASRStatus.Listening, f.state.status)
+            f.frames(true, 12)
+            f.frames(false, 3)
+            assertEquals("hello", f.state.voiceTurn.finalText)
+        }
+    }
+
+    @Test fun noiseLongerThanTheSegmentLimitReleasesTheVoiceTurnAfterThePause() = runTest {
+        recording(singleTurn = true) { f ->
+            f.engine.answers.addFirst("<|Noise|>")
+            f.frames(true, 782)
+            assertTrue(f.state.voiceTurn.itemId != null)
+            f.frames(false, 37)
+            assertTrue(f.state.voiceTurn.itemId != null)
+            f.frames(false, 1)
+            assertNull(f.state.voiceTurn.itemId)
+            assertEquals(ASRStatus.Listening, f.state.status)
+        }
+    }
+
+    @Test fun blankTailOfASplitSentenceKeepsWhatWasRecognized() = runTest {
+        recording(singleTurn = true) { f ->
+            f.engine.answers.clear()
+            f.engine.answers.addAll(listOf("hello", "<|Noise|>"))
+            f.frames(true, 782)
+            assertEquals("hello", f.state.transcript)
+            f.frames(true, 12)
+            f.frames(false, 3)
+            assertEquals("hello", f.state.voiceTurn.finalText)
+            assertEquals(ASRStatus.Idle, f.state.status)
+        }
     }
 
     @Test fun multiTurnAccumulatesAndFlushesOnStop() = runTest {

@@ -388,10 +388,11 @@ class AssistantVoiceCoordinator internal constructor(
         serverVad: Boolean,
         endpoint: MutableStateFlow<Endpoint?>,
     ): Endpoint = coroutineScope {
-        val idle = launch {
+        fun armIdle() = launch {
             delay(noSpeechTimeoutMs)
             endpoint.compareAndSet(null, Endpoint.EMPTY)
         }
+        var idle: Job? = armIdle()
         var silence: Job? = null
         var heard = false
         try {
@@ -404,7 +405,11 @@ class AssistantVoiceCoordinator internal constructor(
                 level.value = rms
                 if (state.voiceTurn.itemId != null || state.transcript.isNotBlank() || (!serverVad && rms > 0.32f)) {
                     heard = true
-                    idle.cancel()
+                    idle?.cancel()
+                    idle = null
+                } else if (serverVad && idle == null) {
+                    // 识别器发现刚才的“说话”是噪声并撤销了，重新等用户开口
+                    idle = armIdle()
                 }
                 if (!serverVad && heard) {
                     if (rms > 0.32f) {
@@ -420,7 +425,7 @@ class AssistantVoiceCoordinator internal constructor(
                 if (serverVad && state.voiceTurn.speechEnded) Endpoint.SERVER else request
             }.first { it != null }!!
         } finally {
-            idle.cancel()
+            idle?.cancel()
             silence?.cancel()
         }
     }
