@@ -49,6 +49,7 @@ class ToolRouterLogger(
             put("named_servers", JSONArray(result.namedServers.toList()))
             put("available_count", availableCount)
             put("injected", JSONArray(result.selectedNames))
+            put("tools_changed", result.toolListChanged ?: JSONObject.NULL)
             put("matched_keywords", mapToJson(result.matchedKeywords.mapValues { it.value }))
             put("scores", mapToJson(result.scores))
             put("truncated_by_domain", JSONArray(result.truncatedByDomain))
@@ -110,6 +111,7 @@ class ToolRouterLogger(
         snapshot: ConversationRoutingSnapshot?,
         result: ToolSelectionResult,
         classification: ToolSelectionSessionState.MissClassification,
+        activeToolNames: List<String>,
         selfHealAttempted: Boolean,
         attemptedTools: List<String> = emptyList(),
     ) {
@@ -117,7 +119,7 @@ class ToolRouterLogger(
         val json = baseEvent("router_miss", conversationId, snapshot).apply {
             put("mode", result.mode.name.lowercase())
             put("full_escape_reason", result.fullEscapeReason?.wireName ?: JSONObject.NULL)
-            put("injected", JSONArray(result.selectedNames))
+            put("injected", JSONArray(activeToolNames))
             put("matched_keywords", mapToJson(result.matchedKeywords))
             put("candidate_scores", mapToJson(result.scores))
             put("truncated_by_domain", JSONArray(result.truncatedByDomain))
@@ -180,7 +182,7 @@ class ToolRouterLogger(
         append(json)
     }
 
-    /** MOD r40: 模型调用了一个本轮未注入或根本不存在的工具，最终落地为工具错误时记录。 */
+    /** MOD r40: 模型调用了未注入、不存在或已被停用的工具，最终落地为工具错误时记录 */
     fun logToolCallDropped(
         conversationId: String,
         snapshot: ConversationRoutingSnapshot?,

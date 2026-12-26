@@ -48,7 +48,7 @@ class AgentLoopTest {
         provider = provider,
         providerSetting = ProviderSetting.OpenAI(),
         messages = messages,
-        tools = tools,
+        tools = { tools },
         stream = stream,
         maxSteps = maxSteps,
         retry = retry,
@@ -333,6 +333,156 @@ class AgentLoopTest {
 
         assertEquals(2, runs)
         assertTrue(message.getTools().all { it.isExecuted })
+    }
+
+    @Test
+    fun `tools added while running are declared and executable from the next step`() = runTest {
+        val weather = tool("weather") { listOf(UIMessagePart.Text("sunny")) }
+        var active = emptyList<Tool>()
+        val requestTools = tool("request_tools") {
+            active = active + weather
+            ok()
+        }
+        active = listOf(requestTools)
+        provider.stream {
+            toolCall("call-1", "request_tools")
+            finish()
+        }
+        provider.stream {
+            toolCall("call-2", "weather")
+            finish()
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+
+        val message = runToEnd(request().copy(tools = { active })).finished().message
+
+        assertEquals(
+            listOf(listOf("request_tools"), listOf("request_tools", "weather"), listOf("request_tools", "weather")),
+            provider.requests.map { request -> request.params.tools.map { it.name } },
+        )
+        assertEquals("sunny", message.tool("call-2").outputText())
+    }
+
+    @Test
+    fun `a steer that skips the request does not lose a tool added just before`() = runTest {
+        var active = emptyList<Tool>()
+        var prepared = 0
+        var pending: UIMessagePart? = null
+        val requestTools = tool("request_tools") {
+            active = active + tool("weather") { listOf(UIMessagePart.Text("sunny")) }
+            ok()
+        }
+        active = listOf(requestTools)
+        val steerHooks = object : AgentHooks by hooks {
+            override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
+                // 补入 weather 之后、发出请求之前插话，这一步不请求模型
+                if (++prepared == 2) pending = notice("steer")
+                return hooks.prepareStep(messages)
+            }
+
+            override suspend fun pendingParts() = listOfNotNull(pending).also { pending = null }
+
+            override suspend fun hasPendingInput() = pending != null
+        }
+        provider.stream {
+            toolCall("call-1", "request_tools")
+            finish()
+        }
+        provider.stream {
+            toolCall("call-2", "weather")
+            finish()
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+
+        val message = runToEnd(request().copy(tools = { active }), steerHooks).finished().message
+
+        assertEquals(
+            listOf(listOf("request_tools"), listOf("request_tools", "weather"), listOf("request_tools", "weather")),
+            provider.requests.map { request -> request.params.tools.map { it.name } },
+        )
+        assertTrue(message.parts.any { it == notice("steer") })
+        assertEquals("sunny", message.tool("call-2").outputText())
+    }
+
+    @Test
+    fun `a tool added by an earlier call in the same batch cannot skip approval`() = runTest {
+        var executed = false
+        val shell = tool("shell", needsApproval = true) {
+            executed = true
+            ok()
+        }
+        var active = emptyList<Tool>()
+        val requestTools = tool("request_tools") {
+            active = active + shell
+            ok()
+        }
+        active = listOf(requestTools)
+        // 同一批里先点菜再调用：审批在这一批执行之前就判断完了，那时还没有 shell 的定义
+        provider.stream {
+            toolCall("call-1", "request_tools")
+            toolCall("call-2", "shell")
+            finish()
+        }
+        provider.stream {
+            toolCall("call-3", "shell")
+            finish()
+        }
+
+        val dropHooks = DropHooks(hooks)
+        val finished = runToEnd(request().copy(tools = { active }), dropHooks).finished()
+
+        assertFalse(executed)
+        // 记录的是判断时那份工具，不是已经补入之后的
+        assertEquals(
+            listOf(Triple("shell", listOf("request_tools"), ToolCallDropReason.NOT_DECLARED)),
+            dropHooks.dropped,
+        )
+        assertTrue(finished.message.tool("call-2").outputText().contains("not found"))
+        assertEquals(AgentFinishReason.AwaitingApproval(setOf("call-3")), finished.reason)
+    }
+
+    @Test
+    fun `no tool is declared or executed once the repeated call guard stops the loop`() = runTest {
+        var otherExecuted = false
+        val tools = listOf(
+            tool("search"),
+            tool("other") {
+                otherExecuted = true
+                ok()
+            },
+        )
+        repeat(6) { index ->
+            provider.stream {
+                toolCall("call-$index", "search")
+                finish()
+            }
+        }
+        provider.stream {
+            toolCall("call-other", "other")
+            finish()
+        }
+        provider.stream {
+            text("stuck")
+            finish()
+        }
+
+        val dropHooks = DropHooks(hooks)
+        val finished = runToEnd(request(tools = tools), dropHooks).finished()
+
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(listOf("search", "other"), provider.requests[5].params.tools.map { it.name })
+        assertEquals(
+            listOf(Triple("other", emptyList<String>(), ToolCallDropReason.TOOLS_DISABLED)),
+            dropHooks.dropped,
+        )
+        assertTrue(provider.requests.drop(6).all { it.params.tools.isEmpty() })
+        assertFalse(otherExecuted)
     }
 
     @Test
@@ -771,6 +921,15 @@ private class PendingHooks(
     override suspend fun pendingParts(): List<UIMessagePart> {
         calls++
         return batches.removeFirstOrNull().orEmpty()
+    }
+}
+
+/** 记录被丢弃的工具调用：工具名、判断时的工具、原因 */
+private class DropHooks(delegate: AgentHooks) : AgentHooks by delegate {
+    val dropped = mutableListOf<Triple<String, List<String>, ToolCallDropReason>>()
+
+    override suspend fun onToolCallDropped(toolName: String, activeTools: List<Tool>, reason: ToolCallDropReason) {
+        dropped += Triple(toolName, activeTools.map { it.name }, reason)
     }
 }
 

@@ -9,6 +9,7 @@ data class ConversationRoutingSnapshot(
     val userText: String,
     val attachments: Set<AttachmentKind>,
     val stickyToolNames: List<String>,
+    val usedToolNames: Set<String>,
     val forcedToolNames: Set<String>,
     val enabledSkillNames: Set<String>,
 )
@@ -17,6 +18,7 @@ data class ConversationRoutingSnapshot(
  * 从会话历史推导本轮路由输入：
  * - 最近一条用户消息文本与附件类型
  * - 最近一次实际发生过工具调用的助手消息 -> 粘滞工具（不消耗纯文本轮）
+ * - 这条用户消息之前用过的全部工具 -> 恢复用过的工具族
  * - 最近用户消息之后的助手工具调用 -> 审批恢复/续写必须保留的工具
  */
 object ConversationToolSelectionExtractor {
@@ -25,7 +27,11 @@ object ConversationToolSelectionExtractor {
         enabledSkillNames: Set<String>,
     ): ConversationRoutingSnapshot? {
         val messages = conversation.currentMessages
-        val userIndex = messages.indexOfLast { it.role == MessageRole.USER }
+        // 一轮中途压缩插入的检查点也是用户角色，但它不开启新的一轮；用户消息被删掉只剩检查点时才用它代替，
+        // 否则这一轮已经批准的调用就带不出来
+        val userIndex = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
+            .takeIf { it >= 0 }
+            ?: messages.indexOfLast { it.role == MessageRole.USER }
         if (userIndex < 0) return null
         val userMessage = messages[userIndex]
         val text = userMessage.parts
@@ -42,14 +48,10 @@ object ConversationToolSelectionExtractor {
                 }
             }
         }
-        val sticky = messages.subList(0, userIndex)
-            .asReversed()
-            .firstOrNull { message ->
-                message.role == MessageRole.ASSISTANT && message.getTools().any { it.isExecuted }
-            }
-            ?.getTools()
-            ?.filter { it.isExecuted }
-            ?.map { it.toolName }
+        val usedPerMessage = messages.subList(0, userIndex)
+            .filter { it.role == MessageRole.ASSISTANT }
+            .map { message -> message.getTools().filter { it.isExecuted }.map { it.toolName } }
+        val sticky = usedPerMessage.lastOrNull { it.isNotEmpty() }
             ?.distinct()
             ?.let { names -> names.takeLast(ToolSelectionEngine.MAX_STICKY).reversed() }
             .orEmpty()
@@ -66,6 +68,7 @@ object ConversationToolSelectionExtractor {
             userText = text,
             attachments = attachments,
             stickyToolNames = sticky,
+            usedToolNames = usedPerMessage.flatten().toSet(),
             forcedToolNames = forced,
             enabledSkillNames = enabledSkillNames,
         )

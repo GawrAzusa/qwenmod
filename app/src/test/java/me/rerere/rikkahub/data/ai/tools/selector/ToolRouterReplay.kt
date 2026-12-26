@@ -205,6 +205,7 @@ object ToolRouterReplay {
                 userMessageId = case?.id ?: "neg#$index",
                 userText = text,
                 availableSpecs = fixtures.availableSpecs,
+                usedToolNames = emptySet(),
                 mcpServerNames = fixtures.mcpServerNames,
             )
         )
@@ -372,6 +373,7 @@ object ToolRouterReplay {
                     userText = "谢谢，辛苦了。",
                     availableSpecs = fixtures.availableSpecs,
                     stickyToolNames = sticky,
+                    usedToolNames = sticky.toSet(),
                     mcpServerNames = fixtures.mcpServerNames,
                 )
             )
@@ -401,6 +403,7 @@ object ToolRouterReplay {
                 userMessageId = "nokw#fill",
                 userText = "谢谢，辛苦了。",
                 availableSpecs = specs,
+                usedToolNames = emptySet(),
                 mcpServerNames = servers,
             )
         )
@@ -413,6 +416,7 @@ object ToolRouterReplay {
                 userMessageId = "nokw#server",
                 userText = "看看 demo 里的工具",
                 availableSpecs = specs,
+                usedToolNames = emptySet(),
                 mcpServerNames = servers,
             )
         )
@@ -437,6 +441,7 @@ object ToolRouterReplay {
                     userMessageId = "server#$server",
                     userText = prompts.getValue(server),
                     availableSpecs = specs,
+                    usedToolNames = emptySet(),
                     mcpServerNames = servers,
                 )
             )

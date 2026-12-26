@@ -2,7 +2,6 @@ package me.rerere.rikkahub.data.ai.tools.selector
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,6 +15,7 @@ class ToolSelectionSessionStateTest {
         userMessageId = id,
         userText = text,
         availableSpecs = tools,
+        usedToolNames = emptySet(),
         mcpServerNames = setOf("pix"),
     )
 
@@ -24,7 +24,7 @@ class ToolSelectionSessionStateTest {
         val state = ToolSelectionSessionState()
         val first = state.select("c", input("m1"))
         val second = state.select("c", input("m1"))
-        assertSame(first, second)
+        assertEquals(first, second)
         val third = state.select("c", input("m2"))
         assertTrue(third !== first)
     }
@@ -143,11 +143,12 @@ class ToolSelectionSessionStateTest {
                 userMessageId = id,
                 userText = text,
                 availableSpecs = BuiltInToolRouting.specs,
+                usedToolNames = emptySet(),
             )
         }
         val first = state.select("memory", memoryInput("m1", "帮我记住：我养了一只猫"))
         assertTrue(first.selectedNames.contains("memory_write"))
-        assertEquals("memory", state.debugSnapshot("memory")?.stickyFamilyDomain)
+        assertEquals(setOf("memory"), state.debugSnapshot("memory")?.stickyFamilies)
 
         val followUp = state.select("memory", memoryInput("m2", "好的，谢谢"))
         assertTrue(followUp.selectedNames.contains("memory_write"))
@@ -155,7 +156,7 @@ class ToolSelectionSessionStateTest {
 
         val otherConversation = state.select("other", memoryInput("m3", "好的，谢谢"))
         assertFalse(otherConversation.selectedNames.contains("memory_write"))
-        assertEquals(null, state.debugSnapshot("other")?.stickyFamilyDomain)
+        assertEquals(emptySet<String>(), state.debugSnapshot("other")?.stickyFamilies)
     }
 
     @Test

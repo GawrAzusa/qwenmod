@@ -3,7 +3,8 @@ package me.rerere.rikkahub.data.ai.tools.selector
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * R38 会话级路由状态：粘滞由历史推导，这里只维护自动升档计数和一次性 `/tools` 命令。
+ * R38 会话级路由状态：自动升档计数、一次性 `/tools` 命令、当前这一轮的工具清单和要保留的工具族
+ * 最近用过的工具不在这里，由历史推导
  * 纯 JVM 逻辑，方便单测；Android 侧只在 ChatService/ChatToolFactory 中调用。
  */
 class ToolSelectionSessionState {
@@ -12,8 +13,12 @@ class ToolSelectionSessionState {
         var escalationRemaining: Int = 0,
         var lastMessageId: String? = null,
         var lastResult: ToolSelectionResult? = null,
-        // 记忆/日历等多步工作流域一旦被命中，本会话后续轮次保留整族（避免同话题换措辞后写族被剥掉）
-        var stickyFamilyDomain: String? = null,
+        // 这一轮当前注入的工具，按发给模型的顺序；中途补入、工具断开之后和 lastResult 不同，下一轮拿它比较
+        var injectedNames: List<String> = emptyList(),
+        // 这一轮更早声明过的工具，中途补入和重建上下文时更新，后来断开或不再声明的也留着
+        var declaredNames: Set<String> = emptySet(),
+        // 本会话用过或命中过的记忆/日历等多步工作流域，后续轮次用剩下的名额保留（避免同话题换措辞后写族被剥掉）
+        val stickyFamilies: MutableSet<String> = linkedSetOf(),
         val overrides: MutableMap<String, ExplicitToolCommand> = mutableMapOf(),
         val nextTurnOverride: MutableMap<String, ExplicitToolCommand> = mutableMapOf(),
         val outcomeRecorded: ArrayDeque<String> = ArrayDeque(),
@@ -64,37 +69,36 @@ class ToolSelectionSessionState {
     ): ToolSelectionResult {
         val state = states.computeIfAbsent(conversationId) { ConvState() }
         synchronized(state) {
-            // 同一轮里压缩/审批恢复会再次 createContext：直接复用第一次的选择，避免消耗升档轮次。
-            if (state.lastMessageId == input.userMessageId && state.lastResult != null) {
-                return checkNotNull(state.lastResult)
-            }
+            val last = state.lastResult
+            if (last != null && state.lastMessageId == input.userMessageId) return state.restoreTurn(last, input)
             val override = input.explicitCommand
                 ?: state.overrides.remove(input.userMessageId)
                 ?: state.nextTurnOverride.remove(conversationId)
+            // 常驻工具每一轮都在，用过它不需要为此保留整族
+            state.stickyFamilies += input.availableSpecs
+                .filter { it.name in input.usedToolNames && it.domain in BuiltInToolRouting.FAMILY_DOMAINS && !it.core }
+                .map { it.domain }
             val useEscalation = state.escalationRemaining > 0 && override == null && input.fullEscapeReason == null
-            val stickyFamilyNames = state.stickyFamilyDomain?.let { domain ->
-                input.availableSpecs
-                    .filter { it.domain == domain && !it.core }
-                    .map { it.name }
-            }.orEmpty()
-            val result = ToolSelectionEngine.select(
+            val routed = ToolSelectionEngine.select(
                 input = input.copy(
                     explicitCommand = override,
                     escalationActive = useEscalation,
-                    stickyToolNames = (stickyFamilyNames + input.stickyToolNames).distinct(),
+                    stickyFamilyDomains = state.stickyFamilies.toSet(),
                 ),
                 k = k,
                 domainQuota = domainQuota,
             )
-            val selectedFamilyDomains = input.availableSpecs.asSequence()
-                .filter { it.domain in BuiltInToolRouting.FAMILY_DOMAINS && !it.core && it.name in result.selectedNames }
-                .map { it.domain }
-                .toSet()
-            if (selectedFamilyDomains.isNotEmpty()) {
-                state.stickyFamilyDomain = state.stickyFamilyDomain
-                    ?.takeIf { it in selectedFamilyDomains }
-                    ?: selectedFamilyDomains.first()
-            }
+            val selected = ToolSelectionEngine.carryOver(
+                routed = routed,
+                previous = last,
+                previousNames = state.injectedNames,
+                availableSpecs = input.availableSpecs,
+                k = k,
+            ) ?: routed
+            val result = selected.copy(
+                toolListChanged = if (last == null) null else selected.selectedNames != state.injectedNames,
+            )
+            state.stickyFamilies += result.familyHits
             if (result.mode == ToolInjectionMode.FULL_ESCAPE &&
                 result.fullEscapeReason == FullEscapeReason.ESCALATION
             ) {
@@ -102,8 +106,44 @@ class ToolSelectionSessionState {
             }
             state.lastMessageId = input.userMessageId
             state.lastResult = result
+            state.injectedNames = result.selectedNames
+            state.declaredNames = emptySet()
             return result
         }
+    }
+
+    /**
+     * 本轮中途补入工具（request_tools 点菜、自愈换全量）之后记下完整清单 [toolNames]，按发给模型的顺序，
+     * 以及到这时为止声明过的 [declaredNames]。同一轮再次选择时照它们还原
+     */
+    fun recordInjected(
+        conversationId: String,
+        userMessageId: String,
+        toolNames: List<String>,
+        declaredNames: Set<String>,
+    ) {
+        val state = states[conversationId] ?: return
+        synchronized(state) {
+            if (state.lastMessageId != userMessageId) return
+            state.injectedNames = toolNames
+            state.declaredNames = declaredNames
+        }
+    }
+
+    /**
+     * 同一轮里压缩、审批恢复会再次 createContext：结果是首次选择加上中途补入和必须保留的工具，不重新路由，
+     * 也不消耗升档轮次。顺序保持不变，补进来的接在后面，不额外破坏提示词缓存
+     *
+     * 已经不可用的工具直接去掉，同一轮里又恢复时只带回调用过的
+     */
+    private fun ConvState.restoreTurn(first: ToolSelectionResult, input: ToolSelectionInput): ToolSelectionResult {
+        val available = input.availableSpecs.mapTo(HashSet()) { it.name }
+        declaredNames = declaredNames + injectedNames
+        injectedNames = (injectedNames + input.forcedToolNames.sorted()).distinct().filter { it in available }
+        return first.withInjected(injectedNames, ToolSelectionSource.MID_TURN).copy(
+            toolListChanged = null,
+            declaredNames = declaredNames,
+        )
     }
 
     /** 记录本轮观察到的 miss 类型，供自愈成功后仍在回合结束时计入连续 miss。 */
@@ -183,7 +223,7 @@ class ToolSelectionSessionState {
                 escalationRemaining = state.escalationRemaining,
                 lastMessageId = state.lastMessageId,
                 lastResult = state.lastResult,
-                stickyFamilyDomain = state.stickyFamilyDomain,
+                stickyFamilies = state.stickyFamilies.toSet(),
             )
         }
     }
@@ -193,7 +233,7 @@ class ToolSelectionSessionState {
         val escalationRemaining: Int,
         val lastMessageId: String?,
         val lastResult: ToolSelectionResult?,
-        val stickyFamilyDomain: String? = null,
+        val stickyFamilies: Set<String> = emptySet(),
     )
 
     companion object {

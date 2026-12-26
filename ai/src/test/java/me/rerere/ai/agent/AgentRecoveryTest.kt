@@ -27,6 +27,7 @@ class AgentRecoveryTest {
     fun `recoverStep rewinds current step and retries once with full tools`() = runTest {
         val selected = listOf(tool("selected_tool"))
         val full = selected + tool("missing_tool")
+        var active = selected
         val provider = RecoveryProvider().apply {
             stream {
                 emit(StreamChunk.TextStart("t1"))
@@ -55,13 +56,14 @@ class AgentRecoveryTest {
                 message: UIMessage,
                 base: UIMessage,
                 activeTools: List<Tool>,
-            ): StepRecovery? {
+            ): Boolean {
                 recoverCalls++
                 // 当前步骤里确实检测到了未注入的工具
                 if (message.parts.filterIsInstance<UIMessagePart.Tool>().any { it.toolName == "missing_tool" }) {
-                    return StepRecovery(tools = full, reason = "self_heal")
+                    active = full
+                    return true
                 }
-                return null
+                return false
             }
         }
         val events = runAgent(
@@ -69,7 +71,7 @@ class AgentRecoveryTest {
                 provider = provider,
                 providerSetting = ProviderSetting.OpenAI(),
                 messages = listOf(UIMessage.user("hi")),
-                tools = selected,
+                tools = { active },
                 stream = true,
             ),
             hooks,
