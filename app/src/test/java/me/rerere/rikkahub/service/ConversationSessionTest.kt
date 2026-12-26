@@ -98,6 +98,29 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `only handed off voice playback requires a foreground app at completion`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val parts = listOf(UIMessagePart.Text("voice"))
+        val handle = session.enqueueVoiceTurn(parts) {}
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        handle.handoffToApp()
+        val done = MutableSharedFlow<Uuid>(replay = 3)
+        val result = TurnResult.Finished(AgentFinishReason.Completed)
+        session.deliverTurnResult(queued, result, done) { false }
+        assertTrue(done.replayCache.isEmpty())
+        session.deliverTurnResult(queued, result, done) { true }
+        assertEquals(listOf(id), done.replayCache)
+        session.deliverTurnResult(QueuedMessage(parts = parts), result, done) { false }
+        session.deliverTurnResult(null, result, done) { false }
+        assertEquals(listOf(id, id, id), done.replayCache)
+        assertNull(handle.completion.await())
+        job.complete(Unit)
+    }
+
+    @Test
     fun `voice handle withdraws only its queued item and never cancels an unrelated job`() = runTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})

@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.assistant
 
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
@@ -54,6 +58,30 @@ class GeminiAssistantUiStateTest {
         )) {
             assertEquals(AssistantMode.EXPANDED_CARD, card.mode("", false, false))
             assertEquals(AssistantMode.MINIMIZED_PILL, card.mode("", false, true))
+        }
+    }
+
+    @Test
+    fun newMenuAndActiveCardsKeepTheSameFrameAndUsableEditorWidth() {
+        assertEquals(26.dp, AssistantCardCornerRadius)
+        assertEquals(16.dp, AssistantCardHorizontalPadding)
+        assertEquals(6.dp, AssistantHeaderTopPadding)
+        assertEquals(10.dp, AssistantCardBottomPadding)
+        assertEquals(4.dp, AssistantActionSpacing)
+        val empty = GeminiAssistantUiState()
+        val modes = listOf(
+            empty.mode("", false, false), empty.mode("", true, false),
+            empty.copy(transcript = "sent").mode("", false, false),
+        )
+        for ((width, minEditor) in listOf(320 to 115, 360 to 150)) {
+            for (scale in listOf(1f, 1.25f, 2.625f, 3f)) with(Density(scale)) {
+                val display = AssistantDragPhysics(IntSize(width.dp.roundToPx(), 1920), IntRect.Zero, imeBottom = 0)
+                val card = modes.map { display.surfaceWidth(it, scale) }.distinct().single()
+                val editor = card - 2 * AssistantCardHorizontalPadding.roundToPx() -
+                    4 * AssistantInlineActionSize.roundToPx() - 2 * AssistantActionSpacing.roundToPx() -
+                    AssistantInlineInputInset.roundToPx()
+                assertTrue(editor >= minEditor.dp.toPx())
+            }
         }
     }
 

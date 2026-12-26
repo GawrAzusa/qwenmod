@@ -4,11 +4,14 @@ import android.service.voice.VoiceInteractionSession
 import androidx.compose.animation.core.TargetBasedAnimation
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
+import me.rerere.rikkahub.service.WakeSessionToken
 import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
@@ -114,6 +117,36 @@ class PowerAssistantOverlayTest {
         assertEquals(origin, lerpMaximizeContainerRect(origin, window, 0f))
         assertEquals(IntRect(8, 247, 392, 740), lerpMaximizeContainerRect(origin, window, 0.5f))
         assertEquals(IntRect(0, 0, 400, 800), lerpMaximizeContainerRect(origin, window, 1f))
+        val layer = GraphicsLayerScope()
+        for (progress in listOf(0f, 0.25f, 0.5f, 0.55f, 1f)) {
+            layer.applyMaximizeTransform(origin, card, 14, window, progress)
+            val rect = lerpMaximizeContainerRect(origin, window, progress)
+            assertEquals(TransformOrigin(0f, 0f), layer.transformOrigin)
+            assertTrue(layer.clip)
+            val left = card.left + layer.translationX
+            val top = card.top + layer.translationY + 14 * layer.scaleY
+            assertEquals(rect.left.toFloat(), left, 0.001f)
+            assertEquals(rect.top.toFloat(), top, 0.001f)
+            assertEquals(rect.right.toFloat(), left + origin.width * layer.scaleX, 0.001f)
+            assertEquals(rect.bottom.toFloat(), top + origin.height * layer.scaleY, 0.001f)
+            if (progress == 0.5f) assertTrue(layer.alpha in 0.08f..0.10f)
+            if (progress >= 0.55f) assertEquals(0f, layer.alpha, 0f)
+        }
+    }
+
+    @Test
+    fun animationAndWatchdogCanOnlyFinishTheirOwnWakeOnce() {
+        val previous = WakeSessionToken()
+        assertFalse(previous.consumeOpenChat(previous))
+        previous.openingFullChat = true
+        assertTrue(previous.consumeOpenChat(previous))
+        assertFalse(previous.consumeOpenChat(previous))
+        val current = WakeSessionToken()
+        assertFalse(current.openingFullChat)
+        current.openingFullChat = true
+        assertFalse(current.consumeOpenChat(previous))
+        assertTrue(current.consumeOpenChat(current))
+        assertFalse(current.consumeOpenChat(current))
     }
 
     @Test

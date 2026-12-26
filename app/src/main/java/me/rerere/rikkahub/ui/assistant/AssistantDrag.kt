@@ -49,7 +49,7 @@ internal fun rememberAssistantDrag(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val start = pointer
                     // Let the field and scrolling content own gestures outside the handle/header.
-                    if (tap == null && down.position.y >= AssistantDragChromeHeight.toPx()) return@awaitEachGesture
+                    if (tap == null && down.position.y >= assistantDragChromeHeightPx()) return@awaitEachGesture
                     val origin = AssistantDragOrigin(currentPosition(size), start)
                     var point = origin.position(start)
                     var dragging = false

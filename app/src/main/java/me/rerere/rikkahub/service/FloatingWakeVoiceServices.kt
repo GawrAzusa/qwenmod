@@ -13,6 +13,8 @@ import android.graphics.Region
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
@@ -203,6 +205,17 @@ internal class WakeStartup(private val start: (request: String?, newChat: Boolea
     }
 }
 
+// Only the first callback for this wake (animation or watchdog) may tear down its window.
+internal class WakeSessionToken {
+    var openingFullChat = false
+
+    fun consumeOpenChat(expectedToken: Any?): Boolean {
+        if (!openingFullChat || expectedToken !== this) return false
+        openingFullChat = false
+        return true
+    }
+}
+
 private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSession(context),
     SavedStateRegistryOwner, ViewModelStoreOwner {
     override val lifecycle = LifecycleRegistry(this)
@@ -214,7 +227,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var scope by mutableStateOf<CoroutineScope?>(null)
     private var driver by mutableStateOf<GeminiAssistantSessionDriver?>(null)
     private var ui by mutableStateOf(GeminiAssistantUiState())
-    private var sessionToken: Any? = null
+    private var sessionToken: WakeSessionToken? = null
     private var conversationId: Uuid? = null
     private var draft by mutableStateOf("")
     private val startup = WakeStartup(::startWake)
@@ -224,7 +237,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var sampledScreenshot: Bitmap? = null
     private var touchable = emptyList<IntRect>()
     private var hidden by mutableStateOf(false)
-    private var openingFullChat = false
+    private val openingFullChat get() = sessionToken?.openingFullChat == true
     private var sessionMinimized = false
     private var wakePulseId by mutableStateOf(0)
 
@@ -322,7 +335,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
 
     private fun launchFullChat(sourceBounds: IntRect): Boolean {
         val id = conversationId ?: return false
-        if (openingFullChat) return false
+        val token = sessionToken ?: return false
+        if (token.openingFullChat) return false
         val intent = conversationIntent(context, id.toString())
         val options = window.window?.decorView?.let { decor ->
             ActivityOptions.makeScaleUpAnimation(
@@ -346,10 +360,18 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 return false
             }
         }
-        // System hide can beat the animation (even before its first composition).
-        openingFullChat = true
+        token.openingFullChat = true
+        // RouteActivity can take focus and suspend Compose frames before the animation ends.
+        Handler(Looper.getMainLooper()).postDelayed({ finishOpenChat(token) }, 420L)
         enforceHostWindowFlags()
         return true
+    }
+
+    private fun finishOpenChat(expectedToken: Any?) {
+        if (sessionToken?.consumeOpenChat(expectedToken) != true) return
+        endWake(handoffToFullChat = true)
+        hide()
+        finish()
     }
 
     // Read the changing conversation, audio level and draft in a separate restart scope.
@@ -370,14 +392,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 finish()
             },
             onLaunchFullChat = ::launchFullChat,
-            onFinishOpenChat = {
-                // Disposal of a previous composition must never finish a replacement wake.
-                if (openingFullChat && wakeToken === sessionToken) {
-                    endWake(handoffToFullChat = true)
-                    hide()
-                    finish()
-                }
-            },
+            onFinishOpenChat = { finishOpenChat(wakeToken) },
             onMinimizedChanged = { minimized ->
                 if (sessionMinimized != minimized) {
                     sessionMinimized = minimized
@@ -516,7 +531,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         val koin = KoinJavaComponent.getKoin()
         val coordinator = koin.get<AssistantOverlayCoordinator>()
         val acting = koin.get<PhoneUseManager>().acting
-        val token = Any()
+        val token = WakeSessionToken()
         sessionToken = token
         coordinator.onVoiceSessionShown(token, stash?.conversationId)
         driver?.onHide()
@@ -644,7 +659,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     private fun endWake(incomingResume: String? = null, handoffToFullChat: Boolean = openingFullChat) {
-        openingFullChat = false
+        sessionToken?.openingFullChat = false
         driver?.onHide(handoffToFullChat = handoffToFullChat)
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null

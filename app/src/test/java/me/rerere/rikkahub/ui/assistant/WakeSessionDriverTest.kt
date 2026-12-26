@@ -613,6 +613,7 @@ class WakeSessionDriverTest {
     private class ApprovalTurn(scope: CoroutineScope) {
         private val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, scope, FakeConversationStore(), {})
+        var foreground = true
         val globalPlayback = MutableSharedFlow<Uuid>(replay = 1)
         val result = CompletableDeferred<TurnResult>()
         lateinit var handle: VoiceTurnHandle
@@ -641,6 +642,7 @@ class WakeSessionDriverTest {
             approval = { key, approved ->
                 session.launchToolApproval(
                     key, if (approved) ToolApprovalState.Approved else ToolApprovalState.Denied("no"), globalPlayback,
+                    appInForeground = { foreground },
                     createJob = { _, block -> scope.launch(start = CoroutineStart.LAZY) { block() } },
                     initialize = { check(session.isInitialized) },
                     continueTurn = {
@@ -859,6 +861,22 @@ class WakeSessionDriverTest {
             assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
             assertTrue(turn.rig.spoken.isEmpty())
         }
+    }
+
+    @Test
+    fun backgroundingAfterMaximizeSilencesPlaybackWithoutCancellingApprovalStream() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val job = checkNotNull(turn.session.getJob())
+        turn.driver.onHide(handoffToFullChat = true)
+        turn.foreground = false
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertTrue(job.isCompleted && !job.isCancelled)
+        assertEquals("final answer", turn.session.state.value.currentMessages.last().toText())
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+        assertTrue(turn.rig.spoken.isEmpty())
     }
 
     @Test

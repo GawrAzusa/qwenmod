@@ -9,7 +9,6 @@ import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
@@ -35,6 +34,7 @@ import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -54,7 +54,6 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -245,15 +244,12 @@ internal fun GeminiAssistantOverlay(
             }
         }
         var maximizeOriginRect by remember { mutableStateOf<IntRect?>(null) }
-        var maximizeStartRadius by remember { mutableStateOf(28.dp) }
         val maximizing = maximizeOriginRect != null
         val maximizeExpand = remember { Animatable(0f) }
-        val maximizeReveal = remember { Animatable(1f) }
         LaunchedEffect(maximizing) {
             if (!maximizing) return@LaunchedEffect
             try {
                 maximizeExpand.animateTo(1f, tween(240, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)))
-                maximizeReveal.animateTo(0f, tween(95, easing = LinearOutSlowInEasing))
             } finally {
                 // Even a cancelled transition must release the voice window above RouteActivity.
                 onFinishOpenChat()
@@ -281,7 +277,6 @@ internal fun GeminiAssistantOverlay(
             keyboard?.hide()
             val origin = assistantCardSurfaceRect(cardRect, handleSpacer)
             if (onLaunchFullChat(origin)) {
-                maximizeStartRadius = if (compact) 58.dp else 28.dp
                 maximizeOriginRect = origin
                 onTouchableBoundsChanged(emptyList())
             }
@@ -297,7 +292,7 @@ internal fun GeminiAssistantOverlay(
             .then(if (!pill && !maximizing) dragCard else Modifier.clearAndSetSemantics { })
             .blockPointerInputWhen(pill || maximizing)
             .graphicsLayer {
-                val f = entrance.value
+                val f = if (maximizing) 1f else entrance.value
                 transformOrigin = TransformOrigin(0.5f, 1f)
                 scaleX = 0.86f + 0.14f * f
                 scaleY = scaleX
@@ -306,18 +301,14 @@ internal fun GeminiAssistantOverlay(
             }.graphicsLayer {
                 val origin = maximizeOriginRect
                 if (origin != null) {
-                    val progress = maximizeExpand.value
-                    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
-                    translationX = (rect.left - cardRect.left).toFloat()
-                    translationY = (rect.top - cardRect.top - handleSpacer).toFloat()
-                    alpha = (1f - progress / 0.38f).coerceIn(0f, 1f)
+                    applyMaximizeTransform(origin, cardRect, handleSpacer, windowSize, maximizeExpand.value)
                 } else if (t < 0.996f) {
                     val delta = travel.center - cardRect.center
                     translationX = delta.x.toFloat()
                     translationY = delta.y.toFloat()
                     scaleX = minOf(travel.width / size.width, travel.height / size.height)
                     scaleY = scaleX
-                    shape = RoundedCornerShape(lerp(30.dp, if (compact) 58.dp else 28.dp, t))
+                    shape = RoundedCornerShape(lerp(30.dp, AssistantCardCornerRadius, t))
                     clip = true
                     alpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f)
                 }
@@ -375,13 +366,11 @@ internal fun GeminiAssistantOverlay(
         // Keep the actual card above the expanding surface until its contents fade out.
         maximizeOriginRect?.let { origin ->
             MaximizeContainerTransformOverlay(
-                origin, windowSize, maximizeStartRadius,
-                expand = { maximizeExpand.value }, reveal = { maximizeReveal.value },
+                origin, windowSize, expand = { maximizeExpand.value },
                 title = state.status(driver != null), preview = reply.ifBlank { state.transcript },
             )
         }
-        val cardFaded by remember { derivedStateOf { maximizeExpand.value >= 0.38f } }
-        if (!cardFaded && (!pill || t > 0.004f)) {
+        if (!pill || t > 0.004f) {
             UnifiedAssistantOverlayCard(
                 title = state.status(driver != null), activity = activity, state = state, driver = driver,
                 draft = draft, onDraftChange = onDraftChange,
@@ -445,13 +434,30 @@ internal fun assistantCardSurfaceRect(cardRect: IntRect, handleSpacerPx: Int): I
 internal fun lerpMaximizeContainerRect(startSurfaceRect: IntRect, windowSize: IntSize, progress: Float): IntRect =
     lerpIntRect(startSurfaceRect, IntRect(IntOffset.Zero, windowSize), progress)
 
+internal fun GraphicsLayerScope.applyMaximizeTransform(
+    origin: IntRect,
+    cardRect: IntRect,
+    handleSpacer: Int,
+    windowSize: IntSize,
+    progress: Float,
+) {
+    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    transformOrigin = TransformOrigin(0f, 0f)
+    scaleX = rect.width.toFloat() / origin.width.coerceAtLeast(1)
+    scaleY = rect.height.toFloat() / origin.height.coerceAtLeast(1)
+    translationX = (rect.left - cardRect.left).toFloat()
+    // The handle spacer is part of the scaled column, but not the visible surface.
+    translationY = rect.top - cardRect.top - handleSpacer * scaleY
+    shape = RoundedCornerShape(lerp(AssistantCardCornerRadius, 0.dp, progress))
+    clip = true
+    alpha = (1f - progress / 0.55f).coerceIn(0f, 1f)
+}
+
 @Composable
 private fun MaximizeContainerTransformOverlay(
     origin: IntRect,
     windowSize: IntSize,
-    startRadius: Dp,
     expand: () -> Float,
-    reveal: () -> Float,
     title: String,
     preview: String,
 ) {
@@ -462,9 +468,9 @@ private fun MaximizeContainerTransformOverlay(
     Surface(
         modifier = Modifier.absoluteOffset { rect.topLeft }
             .size(with(density) { rect.width.toDp() }, with(density) { rect.height.toDp() })
-            .graphicsLayer { alpha = reveal() }
+            .graphicsLayer { alpha = ((1f - progress) / 0.12f).coerceIn(0f, 1f) }
             .clearAndSetSemantics { },
-        shape = RoundedCornerShape(lerp(startRadius, 0.dp, progress)),
+        shape = RoundedCornerShape(lerp(AssistantCardCornerRadius, 0.dp, progress)),
         shadowElevation = lerp(6.dp, 0.dp, progress),
         color = lerpColor(colors.surfaceContainer, colors.background, progress),
         contentColor = colors.onSurface,

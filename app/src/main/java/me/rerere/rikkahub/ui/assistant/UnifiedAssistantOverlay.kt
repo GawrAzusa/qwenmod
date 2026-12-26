@@ -117,9 +117,21 @@ internal data class OverlayActivity(
     val hasReply: Boolean = false,
 )
 
+internal val AssistantCardCornerRadius = 26.dp
+internal val AssistantCardHorizontalPadding = 16.dp
+internal val AssistantCardBottomPadding = 10.dp
+internal val AssistantInlineActionSize = 34.dp
+internal val AssistantActionSpacing = 4.dp
+internal val AssistantInlineInputInset = 2.dp
+
 internal val AssistantHandleSpacerHeight = 14.dp
+internal val AssistantHeaderTopPadding = 6.dp
 internal val AssistantHeaderHeight = 36.dp
-internal val AssistantDragChromeHeight = AssistantHandleSpacerHeight + AssistantHeaderHeight
+internal val AssistantDragChromeHeight = AssistantHandleSpacerHeight + AssistantHeaderTopPadding + AssistantHeaderHeight
+
+// Compose rounds each measured height separately, not their sum.
+internal fun Density.assistantDragChromeHeightPx() =
+    AssistantHandleSpacerHeight.roundToPx() + AssistantHeaderTopPadding.roundToPx() + AssistantHeaderHeight.roundToPx()
 
 // Publish the settled layout, never the transient graphics-layer transform or the shoulders.
 internal fun Density.assistantCardTouchableRects(card: IntRect): List<IntRect> {
@@ -163,8 +175,6 @@ internal fun UnifiedAssistantOverlayCard(
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
-    val radius by animateDpAsState(if (compact) 58.dp else 28.dp, motion.defaultSpatialSpec(), label = "corners")
-    val sidePadding by animateDpAsState(if (compact) 18.dp else 12.dp, motion.defaultSpatialSpec(), label = "sidePadding")
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val canSend = driver != null && state.canSend(draft)
@@ -191,10 +201,13 @@ internal fun UnifiedAssistantOverlayCard(
             Box(Modifier.size(AssistantHandleSize).background(colors.onSurfaceVariant.copy(alpha = 0.72f), CircleShape))
         }
         Surface(
-            shape = RoundedCornerShape(radius), color = colors.surfaceContainer, contentColor = colors.onSurface,
+            shape = RoundedCornerShape(AssistantCardCornerRadius), color = colors.surfaceContainer, contentColor = colors.onSurface,
             shadowElevation = 6.dp,
         ) {
-            Column(Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel).padding(horizontal = sidePadding)) {
+            Column(
+                Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel)
+                    .padding(horizontal = AssistantCardHorizontalPadding).padding(top = AssistantHeaderTopPadding),
+            ) {
                 Row(Modifier.fillMaxWidth().height(AssistantHeaderHeight), verticalAlignment = Alignment.CenterVertically) {
                     if (activity.generating) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -223,7 +236,7 @@ internal fun UnifiedAssistantOverlayCard(
                     val screenIconOnly = state.hasConversation || draft.isNotEmpty() || maxWidth < 360.dp
                     val columns = if (maxWidth >= 400.dp) 4 else 3
                     val trayHeight = (maxHeight - if (state.hasAttachments) 168.dp else 120.dp).coerceIn(88.dp, 258.dp)
-                    Column(outerScroll.padding(bottom = 6.dp)) {
+                    Column(outerScroll.padding(bottom = AssistantCardBottomPadding)) {
                         if (!compact) {
                             val viewport = if (short) Modifier else Modifier.weight(1f, fill = false)
                             ReplyViewport(state, replyText, usableHeight, viewport, onScrollChanged = { value ->
@@ -232,7 +245,11 @@ internal fun UnifiedAssistantOverlayCard(
                             }, body = body)
                         }
                         if (state.hasAttachments && driver != null) AttachmentStrip(state, driver)
-                        val buttonSize = if (readingSlim) 32.dp else 36.dp
+                        val buttonSize = when {
+                            readingSlim -> 32.dp
+                            twoRows -> 36.dp
+                            else -> AssistantInlineActionSize
+                        }
                         ComposerLayout(
                             twoRows = twoRows, readingSlim = readingSlim,
                             leading = {
@@ -250,6 +267,7 @@ internal fun UnifiedAssistantOverlayCard(
                                     )
                                 }
                                 if (!readingSlim) {
+                                    Spacer(Modifier.width(AssistantActionSpacing))
                                     ScreenAction(
                                         iconOnly = screenIconOnly,
                                         enabled = driver != null && !state.sending,
@@ -295,9 +313,10 @@ internal fun UnifiedAssistantOverlayCard(
                                     ),
                                 ) { Icon(HugeIcons.Mic01, micLabel) }
                                 if (!readingSlim) {
+                                    Spacer(Modifier.width(AssistantActionSpacing))
                                     FilledIconButton(
                                         onClick = { if (activity.generating) driver?.stopGeneration() else onSend() },
-                                        enabled = activity.generating || canSend, modifier = Modifier.size(36.dp), shape = CircleShape,
+                                        enabled = activity.generating || canSend, modifier = Modifier.size(buttonSize), shape = CircleShape,
                                     ) {
                                         if (activity.generating) Icon(HugeIcons.Stop, stopLabel)
                                         else Icon(HugeIcons.ArrowUp02, stringResource(R.string.assistant_overlay_send))
@@ -558,8 +577,12 @@ private fun OverlayInput(
     val keyboard = LocalSoftwareKeyboardController.current
     val preview = activity.listening
     val minHeight = if (maxLines == 1) 32.dp else 40.dp
-    val padding = if (maxLines == 1) 0.dp else 4.dp
-    Box(modifier.padding(horizontal = 6.dp, vertical = padding)) {
+    val inputModifier = if (maxLines == 1) {
+        modifier.padding(start = AssistantInlineInputInset)
+    } else {
+        modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+    }
+    Box(inputModifier) {
         BasicTextField(
             value = draft, onValueChange = onDraftChange, enabled = enabled,
             modifier = Modifier.fillMaxWidth().alpha(if (preview) 0f else 1f).focusRequester(focusRequester).onFocusChanged {
@@ -614,7 +637,7 @@ private fun ColorScheme.actionTint(action: OverlayActionItem) = when {
 private fun ScreenAction(iconOnly: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val label = stringResource(R.string.assistant_overlay_screen)
     if (iconOnly) {
-        FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(34.dp), shape = CircleShape) {
+        FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(AssistantInlineActionSize), shape = CircleShape) {
             Icon(HugeIcons.SmartPhone01, contentDescription = label, modifier = Modifier.size(18.dp))
         }
     } else {

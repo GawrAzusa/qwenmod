@@ -4,6 +4,8 @@ import android.app.Application
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -149,15 +151,24 @@ internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult,
     }
 }
 
+private fun isAppInForeground() =
+    ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+
 /** One playback route for both the initial job and every continuation. */
 internal suspend fun ConversationSession.deliverTurnResult(
     message: QueuedMessage?,
     result: TurnResult?,
     generationDone: MutableSharedFlow<Uuid>,
+    appInForeground: () -> Boolean = ::isAppInForeground,
 ) {
-    val reply = message?.takeUnless { isHandedOff(it) }?.reply
+    val reply = message?.reply
     if (reply == null) {
         generationDone.emit(id)
+        return
+    }
+    if (isHandedOff(message)) {
+        // Chat-page auto-play can still be collecting after the activity stops.
+        if (appInForeground()) generationDone.emit(id)
         return
     }
     reply.completeVoiceReply(checkNotNull(result)) {
@@ -172,6 +183,7 @@ internal fun ConversationSession.launchToolApproval(
     decision: ToolApprovalState,
     generationDone: MutableSharedFlow<Uuid>,
     hideFromFloatingOverlay: Boolean = false,
+    appInForeground: () -> Boolean = ::isAppInForeground,
     createJob: (Boolean, suspend () -> Unit) -> Job,
     initialize: suspend () -> Unit,
     continueTurn: suspend () -> TurnResult,
@@ -201,9 +213,9 @@ internal fun ConversationSession.launchToolApproval(
                 currentCoroutineContext().ensureActive()
                 if (owner != null && !canResumeAssistantTurn(owner)) return@afterPreviousGeneration
                 if (!updated.isAwaitingToolApproval) {
-                    deliverTurnResult(owner, continueTurn(), generationDone)
+                    deliverTurnResult(owner, continueTurn(), generationDone, appInForeground)
                 } else if (owner == null || isHandedOff(owner)) {
-                    generationDone.emit(id)
+                    deliverTurnResult(owner, null, generationDone, appInForeground)
                 }
             }
         } catch (e: Exception) {
