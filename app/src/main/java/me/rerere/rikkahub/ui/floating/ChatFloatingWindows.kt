@@ -196,7 +196,7 @@ class ChatFloatingWindows(
                         chatService.handleToolApproval(conversationId, toolCallId, approved)
                     },
                     onStop = { appScope.launch { chatService.stopGeneration(conversationId) } },
-                    onSend = { text -> chatService.sendMessage(conversationId, listOf(UIMessagePart.Text(text))) },
+                    onSend = { text -> chatService.enqueueFloatingMessage(conversationId, listOf(UIMessagePart.Text(text))) },
                     onResumeQueue = { chatService.resumeInbox(conversationId) },
                 )
             }

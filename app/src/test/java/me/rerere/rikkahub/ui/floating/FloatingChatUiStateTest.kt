@@ -95,6 +95,21 @@ class FloatingChatUiStateTest {
     }
 
     @Test
+    fun `floating reply to an idle paused empty inbox queues without resuming`() = runTest {
+        val conversation = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(conversation.id, conversation, backgroundScope, FakeConversationStore(), {})
+        session.inbox.pause()
+        assertTrue(session.inbox.state.value.messages.isEmpty())
+
+        session.enqueueFloatingMessage(listOf(UIMessagePart.Text("follow up")))
+
+        val queue = session.inbox.state.value
+        assertTrue(queue.paused)
+        assertEquals(1, buildFloatingChatUiState(conversation, null, false, null, queue, null).queuedCount)
+        assertNull(session.inbox.takeNext())
+    }
+
+    @Test
     fun `text sent during generation steers unless the inbox is paused`() = runTest {
         for (paused in listOf(false, true)) {
             val conversation = Conversation.ofId(Uuid.random())
