@@ -37,6 +37,8 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -59,7 +61,6 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -88,6 +89,15 @@ private val AnchorSaver = listSaver<AssistantAnchor, Any>(
         )
     },
 )
+
+private fun Modifier.blockPointerInputWhen(blocked: Boolean): Modifier =
+    if (!blocked) this else pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+            }
+        }
+    }
 
 @Composable
 internal fun GeminiAssistantOverlay(
@@ -251,6 +261,7 @@ internal fun GeminiAssistantOverlay(
             .heightIn(max = usableHeight)
             .onSizeChanged { if (it.width > 0 && it.height > 0) lastCardSize = it }
             .then(if (!pill) dragCard else Modifier.clearAndSetSemantics { })
+            .blockPointerInputWhen(pill)
             .graphicsLayer {
                 val f = entrance.value
                 transformOrigin = TransformOrigin(0.5f, 1f)
@@ -320,7 +331,7 @@ internal fun GeminiAssistantOverlay(
                 keyboard?.show()
             }
         }
-        if (t > 0.004f) {
+        if (!pill || t > 0.004f) {
             UnifiedAssistantOverlayCard(
                 title = state.status(driver != null), activity = activity, state = state, driver = driver,
                 draft = draft, onDraftChange = onDraftChange,
@@ -357,11 +368,12 @@ internal fun GeminiAssistantOverlay(
             }
         }
         if (pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
-        if (t < 0.996f) {
+        if (pill || t < 0.996f) {
             UnifiedFloatingMiniOrb(
                 activity, onClick = restore,
                 modifier = Modifier.absoluteOffset { orbRect.topLeft }.size(60.dp)
                     .then(if (pill && !imploding) dragOrb else Modifier.clearAndSetSemantics { })
+                    .blockPointerInputWhen(!pill || imploding)
                     .graphicsLayer {
                         val center = travel.center.toOffset()
                         val position = if (inDismissZone) lerp(center, targetCenter, 1f - 0.35f * implode.value) else center
@@ -377,41 +389,49 @@ internal fun GeminiAssistantOverlay(
     }
 }
 
+private enum class WakeZoomPhase { Waiting, Squeeze, Rebound, Done }
+
 @Composable
 private fun WakeScreenZoomEffect(wakePulseId: Int, wakeScreenshot: Bitmap?, captureHidden: Boolean) {
     if (wakePulseId <= 0) return
-    val latest by rememberUpdatedState(wakeScreenshot)
-    var consumed by remember(wakePulseId) { mutableStateOf(false) }
-    var active by remember(wakePulseId) { mutableStateOf(false) }
-    var bitmap by remember(wakePulseId) { mutableStateOf<Bitmap?>(null) }
+    val latestScreenshot = rememberUpdatedState(wakeScreenshot)
+    var phase by remember(wakePulseId) { mutableStateOf(WakeZoomPhase.Waiting) }
+    var activeBitmap by remember(wakePulseId) { mutableStateOf<Bitmap?>(null) }
     val zoom = remember(wakePulseId) { Animatable(1f) }
     val glow = remember(wakePulseId) { Animatable(0f) }
     val opacity = remember(wakePulseId) { Animatable(1f) }
     LaunchedEffect(wakePulseId, captureHidden) {
-        if (consumed) return@LaunchedEffect
-        consumed = true
-        if (captureHidden) return@LaunchedEffect
+        if (phase != WakeZoomPhase.Waiting) return@LaunchedEffect
         try {
-            bitmap = latest ?: withTimeoutOrNull(55) { snapshotFlow { latest }.filterNotNull().first() }
-            active = true
-            coroutineScope {
-                launch { glow.animateTo(1f, tween(115, easing = FastOutSlowInEasing)) }
-                zoom.animateTo(0.958f, tween(115, easing = FastOutSlowInEasing))
+            if (captureHidden) return@LaunchedEffect
+            activeBitmap = withTimeoutOrNull(135) {
+                snapshotFlow { latestScreenshot.value }.first { it != null && !it.isRecycled }
             }
+            phase = WakeZoomPhase.Squeeze
+            coroutineScope {
+                launch { glow.animateTo(1f, tween(120, easing = FastOutSlowInEasing)) }
+                zoom.animateTo(0.958f, tween(120, easing = FastOutSlowInEasing))
+            }
+            phase = WakeZoomPhase.Rebound
             coroutineScope {
                 launch { glow.animateTo(0f, tween(340)) }
                 launch { opacity.animateTo(0f, tween(360)) }
                 zoom.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 380f))
             }
         } finally {
-            active = false
-            bitmap = null
+            phase = WakeZoomPhase.Done
+            activeBitmap = null
         }
     }
-    if (!active || captureHidden) return
+    if (captureHidden || phase == WakeZoomPhase.Waiting || phase == WakeZoomPhase.Done) return
+    LaunchedEffect(wakePulseId, wakeScreenshot) {
+        if (phase == WakeZoomPhase.Squeeze && activeBitmap == null && wakeScreenshot != null && !wakeScreenshot.isRecycled) {
+            activeBitmap = wakeScreenshot
+        }
+    }
 
     // A draw-only layer: never contributes to the window's input region.
-    val source = bitmap
+    val source = activeBitmap
     val aurora = remember {
         val blue = Color(0xFF21BCFF)
         Brush.sweepGradient(listOf(blue, Color(0xFF7452FF), Color(0xFFFF57AF), blue))

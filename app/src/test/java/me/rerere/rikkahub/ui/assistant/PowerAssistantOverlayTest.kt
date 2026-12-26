@@ -5,6 +5,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import me.rerere.rikkahub.service.isLightLuminanceSample
+import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,6 +30,25 @@ class PowerAssistantOverlayTest {
         assertFalse(isLightLuminanceSample(intArrayOf(0, -1)))
         assertTrue(isLightLuminanceSample(intArrayOf(-1, 0, -1)))
         assertFalse(isLightLuminanceSample(intArrayOf()))
+    }
+
+    @Test
+    fun barSamplesReadOnlyEightFractionalCentersPerEdge() {
+        val points = mutableListOf<Pair<Int, Int>>()
+        val bars = sampleBarLuminance(160, 320) { x, y ->
+            points.add(x to y)
+            if (y == 20) -1 else 0
+        }
+        assertEquals(true to false, bars)
+        assertEquals(listOf(20, 300).flatMap { y -> (10..150 step 20).map { x -> x to y } }, points)
+    }
+
+    @Test
+    fun barSamplesStayInsideASinglePixelBitmap() {
+        assertEquals(true to true, sampleBarLuminance(1, 1) { x, y ->
+            assertEquals(0 to 0, x to y)
+            -1
+        })
     }
 
     @Test

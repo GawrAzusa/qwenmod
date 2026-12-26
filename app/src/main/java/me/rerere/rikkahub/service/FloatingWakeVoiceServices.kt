@@ -48,6 +48,7 @@ import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
@@ -76,19 +77,19 @@ internal fun isLightLuminanceSample(argbPixels: IntArray): Boolean {
     return luminance / argbPixels.size / 255.0 > 0.55
 }
 
+internal fun sampleBarLuminance(width: Int, height: Int, pixelAt: (Int, Int) -> Int): Pair<Boolean, Boolean> {
+    // Sample the centers of the first and last rows of a virtual 8 x 8 grid.
+    fun lightAt(y: Int) = isLightLuminanceSample(IntArray(8) { i -> pixelAt((2 * i + 1) * width / 16, y) })
+    return lightAt(height / 16) to lightAt(15 * height / 16)
+}
+
 private fun Bitmap.lightBarSamples(): Pair<Boolean, Boolean>? = runCatching {
     if (isRecycled) return null
-    // Scaling can return the original. Only the private software copy belongs to us.
-    val sample = Bitmap.createScaledBitmap(this, 8, 8, true).copy(Bitmap.Config.ARGB_8888, false)
+    val sample = if (config == Bitmap.Config.HARDWARE) copy(Bitmap.Config.ARGB_8888, false) ?: return null else this
     try {
-        val strip = IntArray(8)
-        fun lightAt(y: Int): Boolean {
-            sample.getPixels(strip, 0, 8, 0, y, 8, 1)
-            return isLightLuminanceSample(strip)
-        }
-        lightAt(0) to lightAt(7)
+        sampleBarLuminance(sample.width, sample.height, sample::getPixel)
     } finally {
-        sample.recycle()
+        if (sample !== this) sample.recycle()
     }
 }.getOrNull()
 
@@ -202,6 +203,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private val startup = WakeStartup(::startWake)
     private var fromKeyguard = false
     private var screen = MutableStateFlow(AssistantScreenSnapshot())
+    private var lightBars: Pair<Boolean, Boolean>? = null
+    private var sampledScreenshot: Bitmap? = null
     private var touchable = emptyList<IntRect>()
     private var hidden by mutableStateOf(false)
     private var sessionMinimized = false
@@ -220,10 +223,14 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         lifecycle.currentState = Lifecycle.State.CREATED
     }
 
-    private fun applyBarAppearance(host: Window) {
-        val fallback = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
+    private fun defaultLightBars(): Pair<Boolean, Boolean> {
+        val light = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
             Configuration.UI_MODE_NIGHT_YES
-        val (lightTop, lightBottom) = screen.value.screenshot?.lightBarSamples() ?: (fallback to fallback)
+        return light to light
+    }
+
+    private fun applySystemBarAppearance(host: Window) {
+        val (lightTop, lightBottom) = lightBars ?: defaultLightBars()
         WindowCompat.getInsetsController(host, host.decorView).apply {
             isAppearanceLightStatusBars = lightTop
             isAppearanceLightNavigationBars = lightBottom
@@ -255,7 +262,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             host.isNavigationBarContrastEnforced = false
         }
         WindowCompat.setDecorFitsSystemWindows(host, false)
-        applyBarAppearance(host)
+        applySystemBarAppearance(host)
         val mode = LayoutParams.SOFT_INPUT_STATE_HIDDEN or LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         host.setSoftInputMode(mode)
         if (host.attributes.softInputMode != mode) {
@@ -380,6 +387,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             hide()
             return
         }
+        if (!resume && !fromKeyguard) wakePulseId++
         startup.begin(request)
         // A retained, already attached view was explicitly disposed on hide.
         compose?.takeIf { it.isAttachedToWindow }?.createComposition()
@@ -410,8 +418,13 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             sessionMinimized = false
             AssistantAttachmentBridge.discard()
         }
-        // Each new scope gets a fresh composition; never replay an old pulse on restore.
-        wakePulseId = if (request == null && !newChat && !fromKeyguard) wakePulseId + 1 else 0
+        if (scope == null) {
+            lightBars = null
+            sampledScreenshot = null
+        } else {
+            // key(wake) remounts the overlay on retry and new chat. Do not replay the show pulse.
+            wakePulseId = 0
+        }
         val koin = KoinJavaComponent.getKoin()
         val coordinator = koin.get<AssistantOverlayCoordinator>()
         val acting = koin.get<PhoneUseManager>().acting
@@ -427,6 +440,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         ui = GeminiAssistantUiState(ttsEnabled = stash?.ttsEnabled ?: FloatingWakePrefs.voiceReplyEnabled(context.applicationContext) ?: false)
         val wake = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = wake
+        // Context may arrive before onShow, or sampling may have been cancelled by a retry.
+        screen.value.screenshot?.let(::sampleLightBars)
         val picking = AssistantAttachmentBridge.isPicking
         setCaptureHidden(coordinator.state.value.capturingOverlayScreen || acting.value || picking.value)
         wake.launch {
@@ -504,9 +519,27 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (!acceptingContext) return
+        if (!acceptingContext || screen.value.screenshot === screenshot) return
         screen.value = screen.value.copy(screenshot = screenshot)
-        window.window?.let(::applyBarAppearance)
+        if (screenshot != null) {
+            sampleLightBars(screenshot)
+        } else {
+            sampledScreenshot = null
+            lightBars = null
+            window.window?.let(::applySystemBarAppearance)
+        }
+    }
+
+    private fun sampleLightBars(screenshot: Bitmap) {
+        if (screenshot === sampledScreenshot) return
+        scope?.launch {
+            val sampled = withContext(Dispatchers.Default) { screenshot.lightBarSamples() }
+            if (acceptingContext && screen.value.screenshot === screenshot) {
+                sampledScreenshot = screenshot
+                lightBars = sampled
+                window.window?.let(::applySystemBarAppearance)
+            }
+        }
     }
 
     @RequiresApi(29)
@@ -525,6 +558,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         sessionToken = null
         sessionMinimized = false
         acceptingContext = false
+        wakePulseId = 0
+        sampledScreenshot = null
+        lightBars = null
         scope?.cancel()
         scope = null
         driver = null
