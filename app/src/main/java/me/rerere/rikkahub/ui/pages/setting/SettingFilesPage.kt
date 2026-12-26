@@ -117,11 +117,17 @@ fun SettingFilesPage(
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
     val files by filesManager.observe(selectedFolder).collectAsStateWithLifecycle(initialValue = emptyList())
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = Settings.dummy())
-    // 头像图片也保存在 upload 目录；清理时不能只看时间，仍在被角色卡引用的文件必须跳过
-    val protectedAvatarPaths = remember(settings.assistants) {
-        settings.assistants.mapNotNull { assistant ->
-            (assistant.avatar as? Avatar.Image)?.url?.let(filesManager::managedRelativePath)
-        }.toSet()
+    // 头像图片也保存在 upload 目录；清理时不能只看时间，仍在被用户/角色卡引用的文件必须跳过
+    // r41 #13: 用户头像与全部助手头像都要保护；换头像后旧路径不在保护集合内，恢复可清理
+    val protectedAvatarPaths = remember(settings.assistants, settings.displaySetting.userAvatar) {
+        buildSet {
+            (settings.displaySetting.userAvatar as? Avatar.Image)?.url
+                ?.let(filesManager::managedRelativePath)?.let(::add)
+            settings.assistants.forEach { assistant ->
+                (assistant.avatar as? Avatar.Image)?.url
+                    ?.let(filesManager::managedRelativePath)?.let(::add)
+            }
+        }
     }
 
     if (pendingDelete != null) {

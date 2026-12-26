@@ -10,6 +10,7 @@ import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.InputDevice
@@ -43,6 +44,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     // shell-uid process: report com.android.shell so system services accept our calls (Mika/scrcpy pattern)
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
+    // r41 #12: 只有带 FLAG_OWN_DISPLAY_GROUP 的虚拟屏才独立受控，避免误操作主屏显示组
+    private val ownDisplayGroup = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
     // r32 VR-4: 建屏时主屏前台包名；finish 时对比，未变化则静默销毁、不移交
     private val mainForegroundAtCreate = java.util.concurrent.ConcurrentHashMap<Int, String>()
     // r32 VR-3: startApp 之前主屏 recents 里已存在的包名（用户在用的 App，保留现场）
@@ -109,6 +112,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         )
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
+        ownDisplayGroup[id] = trusted
         mainForegroundAtCreate[id] = mainForegroundPackage()
         setFullscreenWindowingMode(id)
         ensureOrientationWatch()
@@ -118,6 +122,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     }
 
     override fun releaseDisplay(displayId: Int) {
+        ownDisplayGroup.remove(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
         mainForegroundAtCreate.remove(displayId)
         preExistingPackages.remove(displayId)
@@ -216,21 +221,57 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         }.onFailure { Log.w(TAG, "orientation sync failed on display $id", it) }
     }
 
-    /** Keep the virtual display awake (Mika DisplayAwake equivalent): userActivity on its display id. */
-    override fun pokeDisplay(displayId: Int) {
-        runCatching {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-            // r41 #12: TOUCH event (1) 而不是 OTHER (0)，部分 ROM 只把真实触摸/按键事件计入超时重置
-            pm.javaClass.getMethod(
-                "userActivity", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
-            ).invoke(pm, displayId, SystemClock.uptimeMillis(), 1, 0)
+    /** r41 #12: 绑定到虚拟屏 displayId 的 PowerManager（公开 userActivity 会按 context 的 displayId 上报）。 */
+    private fun powerManagerForDisplay(displayId: Int): PowerManager? {
+        val display = synchronized(displays) { displays[displayId] }
+            ?.let { runCatching { it.display }.getOrNull() }
+        if (display == null) {
+            Log.w(TAG, "display power manager($displayId) unavailable: virtual display missing")
+            return null
         }
+        return runCatching {
+            val displayContext = context.createDisplayContext(display)
+            displayContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.onFailure { Log.w(TAG, "display power manager($displayId) unavailable", it) }.getOrNull()
+            ?: run {
+                Log.w(TAG, "display power manager($displayId) unavailable: service lookup returned null")
+                null
+            }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun newWakeLockForDisplay(
+        pm: PowerManager, flags: Int, tag: String, displayId: Int,
+    ): PowerManager.WakeLock {
+        val method = pm.javaClass.getMethod(
+            "newWakeLock",
+            Int::class.javaPrimitiveType,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        return method.invoke(pm, flags, tag, displayId) as PowerManager.WakeLock
+    }
+
+    /** Keep the virtual display awake: userActivity on a PowerManager bound to its displayId. */
+    override fun pokeDisplay(displayId: Int) {
+        // 非独立显示组（trusted 降级）与主屏共享电源组，不能替主屏重置 idle 计时
+        if (ownDisplayGroup[displayId] != true) return
+        runCatching {
+            val pm = powerManagerForDisplay(displayId) ?: return
+            // 3 参公开版 userActivity(long when, int event, int flags)：按 PM 绑定 context 的 displayId 上报
+            pm.javaClass.getMethod(
+                "userActivity",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).invoke(pm, SystemClock.uptimeMillis(), 1 /* USER_ACTIVITY_EVENT_TOUCH */, 0)
+        }.onFailure { Log.w(TAG, "pokeDisplay($displayId) failed", it) }
     }
 
     override fun getDisplayState(displayId: Int): Int {
-        if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
-        return runCatching { displayManager.getDisplay(displayId)?.state ?: Display.STATE_UNKNOWN }
+        val vd = synchronized(displays) { displays[displayId] } ?: return Display.STATE_UNKNOWN
+        // r41 #12: 直接读自己的 VirtualDisplay；DisplayManager.getDisplay 对虚拟屏可能拿不到而恒返回 UNKNOWN
+        return runCatching { vd.display?.state ?: Display.STATE_UNKNOWN }
             .getOrDefault(Display.STATE_UNKNOWN)
     }
 
@@ -239,13 +280,39 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         if (!ownDisplay(displayId)) return Display.STATE_UNKNOWN
         var state = getDisplayState(displayId)
         if (state == Display.STATE_ON) return state
-        repeat(3) {
+        // 先 poke：仅 AWAKE 状态会重置 idle 计时
+        repeat(2) {
             pokeDisplay(displayId)
-            SystemClock.sleep(120)
+            SystemClock.sleep(80)
             state = getDisplayState(displayId)
             if (state == Display.STATE_ON) return state
         }
-        return state
+        // 已进入 DOZE/ASLEEP 时 userActivity 不会唤醒；用带 ACQUIRE_CAUSES_WAKEUP 的显示组 wake lock 唤醒
+        if (ownDisplayGroup[displayId] == true) {
+            runCatching {
+                val pm = powerManagerForDisplay(displayId) ?: run {
+                    Log.w(TAG, "wake lock($displayId) skipped: no display PowerManager")
+                    return@runCatching
+                }
+                @Suppress("DEPRECATION")
+                val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
+                val lock = newWakeLockForDisplay(pm, flags, "qianwen:vscreen-wake:$displayId", displayId)
+                lock.setReferenceCounted(false)
+                try {
+                    lock.acquire(500)
+                    SystemClock.sleep(120)
+                    state = getDisplayState(displayId)
+                } finally {
+                    runCatching { lock.release() }
+                        .onFailure { Log.w(TAG, "release wake lock($displayId) failed", it) }
+                }
+                Log.i(TAG, "display $displayId wake lock requested -> state=$state")
+            }.onFailure { Log.w(TAG, "wake lock($displayId) failed", it) }
+        }
+        if (state == Display.STATE_ON) return state
+        pokeDisplay(displayId)
+        SystemClock.sleep(80)
+        return getDisplayState(displayId)
     }
 
     private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }

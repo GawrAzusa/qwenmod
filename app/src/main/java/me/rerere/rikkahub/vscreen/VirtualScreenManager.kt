@@ -240,6 +240,10 @@ class VirtualScreenManager(private val context: Context) {
     /** Downscaled live frames for the floating preview window. */
     val preview: StateFlow<VirtualScreenFrame?> = _preview.asStateFlow()
 
+    // r41 #12: 虚拟屏会话是否活跃；主界面据此让出 FLAG_KEEP_SCREEN_ON，避免虚拟屏任务把主屏也钉亮
+    private val _sessionActive = MutableStateFlow(false)
+    val sessionActive: StateFlow<Boolean> = _sessionActive.asStateFlow()
+
     private val opMutex = Mutex()
 
     @Volatile
@@ -297,6 +301,7 @@ class VirtualScreenManager(private val context: Context) {
         override fun onServiceDisconnected(name: ComponentName?) {
             binder = null
             session = null
+            _sessionActive.value = false
             refresh()
         }
     }
@@ -306,7 +311,7 @@ class VirtualScreenManager(private val context: Context) {
             .daemon(false)
             .processNameSuffix("vscreen")
             // bump the low digits per mod build so Shizuku never reuses a stale service process/dex
-            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 11)
+            .version(BuildConfig.VERSION_CODE.toInt() * 1000 + 15)
     }
 
     init {
@@ -315,6 +320,7 @@ class VirtualScreenManager(private val context: Context) {
             Shizuku.addBinderDeadListener {
                 binder = null
                 session = null
+                _sessionActive.value = false
                 refresh()
             }
             Shizuku.addRequestPermissionResultListener { requestCode, _ ->
@@ -415,6 +421,7 @@ class VirtualScreenManager(private val context: Context) {
         }
         val s = VirtualScreenSession(id, reader, w, h)
         session = s
+        _sessionActive.value = true
         sessionToken++
         lastFrameAt = 0L
         lastProcessAt = 0L
@@ -433,6 +440,7 @@ class VirtualScreenManager(private val context: Context) {
                     val current = session
                     if (current != null) {
                         runCatching { binder?.pokeDisplay(current.displayId) }
+                            .onFailure { Log.w(TAG, "keepAwake pokeDisplay(${current.displayId}) failed", it) }
                         frameHandler?.sendEmptyMessageDelayed(MSG_KEEP_AWAKE, KEEP_AWAKE_INTERVAL_MS)
                     }
                     true
@@ -618,20 +626,26 @@ class VirtualScreenManager(private val context: Context) {
     private suspend fun destroyLocked() {
         val s = session
         session = null
+        _sessionActive.value = false
         sessionToken++
         if (s != null) {
             // r32: hand app tasks back to the main screen (back of stack, kept in recents) before releasing;
             // plain release remains the fallback if the shell side cannot inspect/move tasks.
             // r41 #8: finishDisplay 可能读取主屏节点树并 sleep，统一放到 IO 线程，避免主线程回收死锁
+            // r41 #12: 失败出口不再静默吞异常：finish 失败 / release 兜底失败都写日志
             lastFinishSummary = withContext(Dispatchers.IO) {
                 runCatching { binder?.finishDisplay(s.displayId, handoffFlags()) }
+                    .onFailure { Log.w(TAG, "finishDisplay(${s.displayId}) failed; fallback releaseDisplay", it) }
                     .getOrElse {
                         runCatching { binder?.releaseDisplay(s.displayId) }
+                            .onFailure { e -> Log.w(TAG, "releaseDisplay fallback(${s.displayId}) failed", e) }
                         null
                     }
             }
             runCatching { s.reader.setOnImageAvailableListener(null, null) }
+                .onFailure { Log.w(TAG, "clear frame listener(${s.displayId}) failed", it) }
             runCatching { s.reader.close() }
+                .onFailure { Log.w(TAG, "close ImageReader(${s.displayId}) failed", it) }
         }
         frameHandler?.removeCallbacksAndMessages(null)
         frameThread?.quitSafely()
@@ -661,10 +675,11 @@ class VirtualScreenManager(private val context: Context) {
         val service = requireBinder()
         val awake = ensureDisplayAwake(service, s.displayId)
         val displayNote = consumeAwakeNotice()
-        if (awake != Display.STATE_ON) {
+        if (!awake) {
             error(
-                "${sessionRecreatedPrefix(access.recreatedDisplayId)}Virtual display is not awake " +
-                    "(${displayStateLabel(awake)}); wake attempt failed. Call status / retry create, or tap once.",
+                "${sessionRecreatedPrefix(access.recreatedDisplayId)}Virtual display is not awake" +
+                    (displayNote?.let { " ($it)" } ?: "") +
+                    "; wake attempt failed. Call status / retry create, or tap once.",
             )
         }
         val requestAt = SystemClock.uptimeMillis()
@@ -1085,25 +1100,39 @@ class VirtualScreenManager(private val context: Context) {
         else -> "UNKNOWN($state)"
     }
 
-    /** r41 #12: 输入/截图前检查电源状态，不在 ON 时先尝试唤醒并记录说明。 */
-    private fun ensureDisplayAwake(service: IVirtualScreen, displayId: Int): Int {
+    /**
+     * r41 #12: 输入/截图前检查电源状态并尽最大努力唤醒。
+     * 返回 true 表示可继续注入：STATE_ON 正常；STATE_UNKNOWN 是部分 ROM 虚拟屏不报电源状态
+     * （画面照常渲染），按可用处理并照常 poke；只有明确 OFF/DOZE 且唤醒后仍不是 ON 才返回 false。
+     */
+    private fun ensureDisplayAwake(service: IVirtualScreen, displayId: Int): Boolean {
         awakeNotice = null
         val before = runCatching { service.getDisplayState(displayId) }.getOrDefault(Display.STATE_UNKNOWN)
-        if (before == Display.STATE_ON) return before
-        val after = runCatching { service.wakeDisplay(displayId) }.getOrDefault(before)
-        awakeNotice = if (after == Display.STATE_ON) {
-            "display_state=ON (woke from ${displayStateLabel(before)})"
-        } else {
-            "display_state=${displayStateLabel(after)} (still asleep after wake attempt; input/screenshot may be blank)"
+        if (before == Display.STATE_ON) return true
+        if (before == Display.STATE_UNKNOWN) {
+            // 状态 API 不可用：不硬拦截，照常重置 idle 计时后放行
+            runCatching { service.pokeDisplay(displayId) }
+            return true
         }
-        return after
+        val after = runCatching { service.wakeDisplay(displayId) }.getOrDefault(before)
+        if (after == Display.STATE_ON || after == Display.STATE_UNKNOWN) {
+            runCatching { service.pokeDisplay(displayId) }
+            awakeNotice = if (after == Display.STATE_ON) {
+                "display_state=ON (woke from ${displayStateLabel(before)})"
+            } else {
+                "display_state=UNKNOWN (wake sent after ${displayStateLabel(before)}; assumed active)"
+            }
+            return true
+        }
+        awakeNotice = "display_state=${displayStateLabel(after)} (still asleep after wake attempt; input/screenshot may be blank)"
+        return false
     }
 
     private fun consumeAwakeNotice(): String? = awakeNotice.also { awakeNotice = null }
 
     private suspend fun tapLocked(s: VirtualScreenSession, x: Int, y: Int): Boolean {
         val service = requireBinder()
-        if (ensureDisplayAwake(service, s.displayId) != Display.STATE_ON) return false
+        if (!ensureDisplayAwake(service, s.displayId)) return false
         val ok = service.injectTap(s.displayId, x, y)
         if (ok) {
             lastActionMark = ScreenActionMark(
@@ -1138,7 +1167,7 @@ class VirtualScreenManager(private val context: Context) {
         val service = requireBinder()
         val awake = ensureDisplayAwake(service, access.session.displayId)
         val note = consumeAwakeNotice()
-        val ok = awake == Display.STATE_ON && service.injectStroke(access.session.displayId, xs, ys, times)
+        val ok = awake && service.injectStroke(access.session.displayId, xs, ys, times)
         if (ok) {
             lastActionMark = ScreenActionMark(
                 kind = "swipe",
@@ -1168,7 +1197,7 @@ class VirtualScreenManager(private val context: Context) {
         val service = requireBinder()
         val awake = ensureDisplayAwake(service, s.displayId)
         val note = consumeAwakeNotice()
-        val ok = if (awake != Display.STATE_ON) {
+        val ok = if (!awake) {
             false
         } else if (keyCode == KeyEvent.KEYCODE_WAKEUP) {
             true
@@ -1263,7 +1292,7 @@ class VirtualScreenManager(private val context: Context) {
         val service = requireBinder()
         val awake = ensureDisplayAwake(service, s.displayId)
         val awakeNote = consumeAwakeNotice()
-        if (awake != Display.STATE_ON) {
+        if (!awake) {
             return@withLock VirtualScreenInputResult(false, access.recreatedDisplayId, note = awakeNote)
         }
         // r33 VF-1: 注入前先读焦点输入框的 multiline flag，注入后回读原文校验换行/制表符是否落地

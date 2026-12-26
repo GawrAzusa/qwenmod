@@ -104,6 +104,7 @@ import me.rerere.rikkahub.utils.base64Decode
 import me.rerere.rikkahub.utils.navigateToChatPage
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
+import me.rerere.rikkahub.vscreen.VirtualScreenManager
 import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
@@ -307,6 +308,8 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val virtualScreenManager: VirtualScreenManager = koinInject()
+    val virtualScreenActive by virtualScreenManager.sessionActive.collectAsStateWithLifecycle()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
@@ -406,6 +409,7 @@ private fun ChatPageContent(
                     voiceState = voiceState,
                     onStopVoiceMode = vm.voiceSession::stop,
                     state = inputState,
+                    virtualScreenActive = virtualScreenActive,
                     messageQueue = messageQueue,
                     onRemoveQueuedMessage = vm::removeQueuedMessage,
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
