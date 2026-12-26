@@ -14,7 +14,6 @@ import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.dp
 
 /** One gesture owner per surface. Insets, streaming and layout changes must not restart a drag. */
 @OptIn(ExperimentalComposeUiApi::class)
@@ -37,7 +36,7 @@ internal fun rememberAssistantDrag(
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val start = pointer
                 // Let the field and scrolling content own gestures outside the handle/header.
-                val chrome = 56.dp
+                val chrome = AssistantDragChromeHeight
                 if (tap == null && down.position.y >= chrome.toPx()) return@awaitEachGesture
                 val pass = PointerEventPass.Initial
                 val origin = AssistantDragOrigin(currentPosition(size), start)

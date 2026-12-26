@@ -5,6 +5,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -188,6 +189,12 @@ class AssistantDragPhysicsTest {
             val point = IntOffset(x, 260)
             assertEquals(point, space.release(point, pill, false))
         }
+    }
+
+    @Test
+    fun dragChromeMatchesHandleSpacerAndHeader() {
+        assertEquals(AssistantHandleSpacerHeight + AssistantHeaderHeight, AssistantDragChromeHeight)
+        assertEquals(50.dp, AssistantDragChromeHeight)
     }
 
     @Test

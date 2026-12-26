@@ -115,6 +115,8 @@ internal data class OverlayActivity(
 )
 
 internal val AssistantHandleSpacerHeight = 14.dp
+internal val AssistantHeaderHeight = 36.dp
+internal val AssistantDragChromeHeight = AssistantHandleSpacerHeight + AssistantHeaderHeight
 
 /** The root includes the external handle, not the backdrop or the rest of the window. */
 @Composable
@@ -191,7 +193,7 @@ internal fun UnifiedAssistantOverlayCard(
             shadowElevation = 6.dp,
         ) {
             Column(Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel).padding(horizontal = sidePadding)) {
-                Row(Modifier.fillMaxWidth().height(36.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(AssistantHeaderHeight), verticalAlignment = Alignment.CenterVertically) {
                     if (activity.generating) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
