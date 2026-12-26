@@ -93,7 +93,7 @@ private val WRITE_AM_SUBCOMMANDS = setOf(
 
 private val KNOWN_SHELL_COMMANDS = READ_ONLY_SHELL_COMMANDS + setOf(
     "sort", "uniq", "wm", "dumpsys", "find", "logcat", "date",
-    "pm", "settings", "cmd", "awk", "sed", "am", "service",
+    "pm", "settings", "cmd", "am", "service",
 )
 
 private val WM_QUERY_SUBCOMMANDS = setOf("size", "density")
@@ -456,12 +456,7 @@ private fun assessSegment(words: List<String>): ShizukuPolicyReason {
         "cmd" -> cmdReason(args)
         "am" -> amReason(args)
         "service" -> serviceReason(args)
-        "awk" ->
-            if (isReadOnlyAwk(args)) ShizukuPolicyReason.READONLY
-            else ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY
-        "sed" ->
-            if (isReadOnlySed(args)) ShizukuPolicyReason.READONLY
-            else ShizukuPolicyReason.SCRIPT_NOT_PROVEN_READONLY
+        // awk/sed 的解释器语法无法静态收口（system()/管道/重定向/写入），不再自动放行。
         else -> ShizukuPolicyReason.UNKNOWN_COMMAND
     }
 }

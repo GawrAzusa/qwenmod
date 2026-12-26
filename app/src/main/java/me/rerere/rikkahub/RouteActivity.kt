@@ -156,6 +156,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "RouteActivity"
 private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
+const val ACTION_OPEN_WEB_SERVER = "me.rerere.rikkahub.action.OPEN_WEB_SERVER"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
 
@@ -263,6 +264,7 @@ class RouteActivity : ComponentActivity() {
         }
         val destination = when (intent.action) {
             ACTION_TRANSLATE -> Screen.Translator
+            ACTION_OPEN_WEB_SERVER -> Screen.SettingWeb
             ACTION_MEDIA_CREATION -> {
                 openNewMediaCreation(backStack)
                 null

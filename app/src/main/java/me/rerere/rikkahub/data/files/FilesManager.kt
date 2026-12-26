@@ -277,10 +277,16 @@ class FilesManager(
      */
     fun isManagedChatFile(url: String): Boolean {
         if (!url.startsWith("file:")) return true
-        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        val file = runCatching { uri.toFile() }.getOrNull() ?: return false
-        val relative = getRelativePathInFilesDir(file) ?: return false
+        val relative = managedRelativePath(url) ?: return false
         return relative.substringBefore('/') in DELETABLE_CHAT_FOLDERS
+    }
+
+    /** 返回托管文件在 filesDir 下的相对路径（例如 upload/xxx.png）；非本应用 file URI 返回 null。 */
+    fun managedRelativePath(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        if (uri.scheme != "file") return null
+        val file = runCatching { uri.toFile() }.getOrNull() ?: return null
+        return getRelativePathInFilesDir(file)
     }
 
     suspend fun countChatFiles(): Pair<Int, Long> = withContext(Dispatchers.IO) {
@@ -441,7 +447,10 @@ class FilesManager(
         repository.deleteById(id) > 0
     }
 
-    suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean = withContext(Dispatchers.IO) {
+    suspend fun deleteAll(
+        folder: String = FileFolders.UPLOAD,
+        protectedPaths: Set<String> = emptySet(),
+    ): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, folder)
         val entries = dir.listFiles()
         if (dir.exists() && entries == null) {
@@ -449,7 +458,13 @@ class FilesManager(
         }
 
         var allDeletedFromDisk = true
+        var skippedProtected = false
         entries.orEmpty().forEach { entry ->
+            val relative = getRelativePathInFilesDir(entry)
+            if (relative != null && relative in protectedPaths) {
+                skippedProtected = true
+                return@forEach
+            }
             // MOD r25: 不跟随软链
             if (!SafeDelete.deleteTree(entry)) {
                 allDeletedFromDisk = false
@@ -457,7 +472,16 @@ class FilesManager(
         }
 
         if (allDeletedFromDisk) {
-            repository.deleteByFolder(folder)
+            if (!skippedProtected) {
+                repository.deleteByFolder(folder)
+            } else {
+                // 受保护文件仍在磁盘上，不能整目录清空数据库记录
+                repository.listByFolder(folder).first().forEach { entity ->
+                    if (entity.relativePath !in protectedPaths) {
+                        repository.deleteById(entity.id)
+                    }
+                }
+            }
             return@withContext true
         }
 
@@ -472,10 +496,11 @@ class FilesManager(
     suspend fun deleteOlderThan(
         folder: String = FileFolders.UPLOAD,
         cutoffMillis: Long,
+        protectedPaths: Set<String> = emptySet(),
     ): Boolean = withContext(Dispatchers.IO) {
         var allDeleted = true
         repository.listByFolder(folder).first()
-            .filter { it.createdAt < cutoffMillis }
+            .filter { it.createdAt < cutoffMillis && it.relativePath !in protectedPaths }
             .forEach { entity ->
                 val file = getFile(entity)
                 val deletedFromDisk = !file.exists() || runCatching {

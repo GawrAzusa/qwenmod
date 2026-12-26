@@ -5,7 +5,10 @@ import android.util.Log
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
@@ -29,6 +32,7 @@ import me.rerere.rikkahub.utils.UiState
 import java.io.File
 
 private const val TAG = "BackupVM"
+private const val WEBDAV_CONFIG_RELOAD_DEBOUNCE_MS = 700L
 
 class BackupVM(
     private val settingsStore: SettingsStore,
@@ -47,6 +51,8 @@ class BackupVM(
     val webDavBackupItems = MutableStateFlow<UiState<List<WebDavBackupItem>>>(UiState.Idle)
     val s3BackupItems = MutableStateFlow<UiState<List<S3BackupItem>>>(UiState.Idle)
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
+    private var webDavReloadJob: Job? = null
+    private var webDavLoadJob: Job? = null
 
     init {
         loadBackupFileItems()
@@ -63,25 +69,40 @@ class BackupVM(
         localBackupItems.value = items
     }
 
-    fun loadBackupFileItems() {
+    fun updateWebDavConfig(newConfig: WebDavConfig) {
         viewModelScope.launch {
-            runCatching {
+            settingsStore.update { it.copy(webDavConfig = newConfig) }
+        }
+        // 配置每次键盘输入都会变，防抖后再去远端列目录，避免边打字边请求
+        webDavReloadJob?.cancel()
+        webDavReloadJob = viewModelScope.launch {
+            delay(WEBDAV_CONFIG_RELOAD_DEBOUNCE_MS)
+            loadBackupFileItems(newConfig)
+        }
+    }
+
+    fun loadBackupFileItems(config: WebDavConfig = settings.value.webDavConfig) {
+        webDavLoadJob?.cancel()
+        webDavLoadJob = viewModelScope.launch {
+            try {
                 webDavBackupItems.emit(UiState.Loading)
                 webDavBackupItems.emit(
                     value = UiState.Success(
                         data = webDavSync.listBackupFiles(
-                            config = settings.value.webDavConfig
+                            config = config
                         ).sortedByDescending { it.lastModified }
                     )
                 )
-            }.onFailure {
-                webDavBackupItems.emit(UiState.Error(it))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                webDavBackupItems.emit(UiState.Error(e))
             }
         }
     }
 
-    suspend fun testWebDav() {
-        webDavSync.testConnection(settings.value.webDavConfig)
+    suspend fun testWebDav(config: WebDavConfig = settings.value.webDavConfig) {
+        webDavSync.testConnection(config)
     }
 
     suspend fun backup() {

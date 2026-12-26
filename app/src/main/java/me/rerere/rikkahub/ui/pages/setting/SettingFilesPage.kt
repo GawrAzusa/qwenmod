@@ -77,7 +77,10 @@ import me.rerere.hugeicons.stroke.FileAudio
 import me.rerere.hugeicons.stroke.FileVideo
 import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
@@ -94,6 +97,7 @@ import java.util.concurrent.TimeUnit
 @Composable
 fun SettingFilesPage(
     filesManager: FilesManager = koinInject(),
+    settingsStore: SettingsStore = koinInject(),
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val gridState = rememberLazyStaggeredGridState()
@@ -112,6 +116,13 @@ fun SettingFilesPage(
     var showCleanSheet by remember { mutableStateOf(false) }
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
     val files by filesManager.observe(selectedFolder).collectAsStateWithLifecycle(initialValue = emptyList())
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = Settings.dummy())
+    // 头像图片也保存在 upload 目录；清理时不能只看时间，仍在被角色卡引用的文件必须跳过
+    val protectedAvatarPaths = remember(settings.assistants) {
+        settings.assistants.mapNotNull { assistant ->
+            (assistant.avatar as? Avatar.Image)?.url?.let(filesManager::managedRelativePath)
+        }.toSet()
+    }
 
     if (pendingDelete != null) {
         val target = pendingDelete!!
@@ -163,8 +174,12 @@ fun SettingFilesPage(
                             filesManager.deleteOlderThan(
                                 folder = selectedFolder,
                                 cutoffMillis = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days.toLong()),
+                                protectedPaths = protectedAvatarPaths,
                             )
-                        } ?: filesManager.deleteAll(selectedFolder)
+                        } ?: filesManager.deleteAll(
+                            folder = selectedFolder,
+                            protectedPaths = protectedAvatarPaths,
+                        )
                         toaster.show(if (ok) cleanedToast else cleanFailedToast)
                     }
                 },
