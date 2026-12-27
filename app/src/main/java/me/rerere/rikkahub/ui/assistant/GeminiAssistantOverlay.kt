@@ -123,6 +123,7 @@ internal fun GeminiAssistantOverlay(
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
     voiceReinvokeId: Int = 0,
+    backMinimizeId: Int = 0,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
@@ -151,6 +152,14 @@ internal fun GeminiAssistantOverlay(
         focus.clearFocus()
         keyboard?.hide()
     }
+    LaunchedEffect(backMinimizeId) {
+        if (backMinimizeId == 0) return@LaunchedEffect
+        tts.stop()
+        menuOpen = false
+        focus.clearFocus()
+        keyboard?.hide()
+        minimized = true
+    }
     LaunchedEffect(state.awaitingScreenDecision) {
         if (state.awaitingScreenDecision) {
             minimized = false
@@ -159,6 +168,14 @@ internal fun GeminiAssistantOverlay(
     }
     val cardMode = state.mode(draft, menuOpen || ttsError != null, false)
     val pill = state.mode(draft, menuOpen || ttsError != null, minimized) == AssistantMode.MINIMIZED_PILL
+    val approval = stringResource(R.string.assistant_overlay_approval)
+    val digest = if (pill) remember(state.generating, state.error, state.reply, state.pendingTools, approval) {
+        orbReplyDigest(state) { count, name -> if (count == 1) "$approval · $name" else "$approval ($count) · $name" }
+    } else null
+    var orbReplies by remember { mutableStateOf(OrbReplyState()) }
+    val nextReplies = orbReplies.advance(pill, state, digest)
+    if (nextReplies != orbReplies) SideEffect { orbReplies = nextReplies }
+    val activeDigest = nextReplies.active(digest)
     val motion = MaterialTheme.motionScheme
     val entrance = remember(wakePulseId) { Animatable(0f) }
     LaunchedEffect(wakePulseId) {
@@ -166,8 +183,11 @@ internal fun GeminiAssistantOverlay(
         entrance.animateTo(1f, WakeCardEntranceSpring)
     }
     val morph = remember { Animatable(if (pill) 0f else 1f) }
-    LaunchedEffect(pill) {
+    DisposableEffect(pill) {
         onMinimizedChanged(pill)
+        onDispose { }
+    }
+    LaunchedEffect(pill) {
         if (pill) morph.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 430f))
         else morph.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 380f))
     }
@@ -280,12 +300,17 @@ internal fun GeminiAssistantOverlay(
         // Keep the visual morph on cardRect, but don't republish insets for every animated width.
         val settledCardSize = IntSize(targetWidth, cardSize.height)
         val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
+        val bubbleLayout = OrbBubbleLayout(orbRect, orbSpace, gap = edgeGap)
+        val bubble = activeDigest?.takeIf {
+            orbDrag == null && !imploding && !maximizing && bubbleLayout.availableWidth > 0
+        }
+        var bubbleSize by remember(bubble?.key) { mutableStateOf(IntSize.Zero) }
         val bounds = when {
             imploding || maximizing -> emptyList()
-            pill -> listOf(orbRect)
+            pill -> bubbleLayout.touchableRects(bubbleSize)
             else -> with(density) { assistantCardTouchableRects(settledCardRect) }
         }
-        LaunchedEffect(bounds) { onTouchableBoundsChanged(bounds) }
+        SideEffect { onTouchableBoundsChanged(bounds) }
 
         val t = morph.value.coerceIn(0f, 1f)
         val travel = lerpIntRect(orbRect, cardRect, t)
@@ -339,7 +364,7 @@ internal fun GeminiAssistantOverlay(
                 }
             }
         val playing = speaking || state.phase == AssistantPhase.SPEAKING
-        val reply = remember(state.reply) { state.reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
+        val reply = remember(state.reply) { state.replyText() }
         fun pick(mode: Mode) {
             tts.stop()
             onPickAttachment(mode)
@@ -437,6 +462,22 @@ internal fun GeminiAssistantOverlay(
                     Conversation(state, driver, triggerOpenChat)
                 }
             }
+        }
+        if (bubble != null) key(bubble.key) {
+            val maxWidth = minOf(244.dp, with(density) { bubbleLayout.availableWidth.toDp() })
+            AssistantOrbReplyBubble(
+                digest = bubble,
+                onRight = bubbleLayout.onRight,
+                onDismiss = { orbReplies = orbReplies.dismiss(bubble) },
+                onExpand = {
+                    orbReplies = orbReplies.dismiss(bubble)
+                    restore()
+                },
+                modifier = Modifier.absoluteOffset { bubbleLayout.position(bubbleSize) }
+                    .widthIn(min = minOf(84.dp, maxWidth), max = maxWidth)
+                    .heightIn(max = usableHeight)
+                    .onSizeChanged { bubbleSize = it },
+            )
         }
         if (!maximizing && pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
         if (!maximizing && (pill || t < 0.996f)) {

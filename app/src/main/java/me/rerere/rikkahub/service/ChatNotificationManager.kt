@@ -27,6 +27,9 @@ import me.rerere.rikkahub.utils.sendNotification
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
+internal fun AssistantOverlayCoordinator.isHostedInAssistantOverlay(conversationId: Uuid): Boolean =
+    state.value.activeSession?.conversationId == conversationId
+
 // Live Update 通知节流间隔：流式输出每个chunk都会触发一次更新，
 // notify() 是 binder IPC 且系统本身会对高频更新限流，必须在应用侧节流
 private const val LIVE_UPDATE_NOTIFICATION_THROTTLE_MS = 1000L
@@ -40,9 +43,12 @@ class ChatNotificationManager(
     appScope: AppScope,
     eventBus: AppEventBus,
     private val settingsStore: SettingsStore,
+    private val overlayCoordinator: AssistantOverlayCoordinator,
 ) {
     private val isForeground = MutableStateFlow(false)
     private val liveUpdateLastSentAt = ConcurrentHashMap<Uuid, Long>()
+    // All conversations share one notification ID. Only its last publisher can cancel it.
+    private var liveUpdateOwner: Uuid? = null
 
     init {
         // ProcessLifecycleOwner 要求在主线程注册观察者
@@ -69,6 +75,10 @@ class ChatNotificationManager(
     }
 
     private fun handleGenerationUpdate(event: AppEvent.ChatGenerationUpdate) {
+        if (overlayCoordinator.isHostedInAssistantOverlay(event.conversationId)) {
+            cancelLiveUpdateNotification(event.conversationId)
+            return
+        }
         if (isForeground.value) return
         val displaySetting = settingsStore.settingsFlow.value.displaySetting
         if (!displaySetting.enableNotificationOnMessageGeneration) return
@@ -80,11 +90,13 @@ class ChatNotificationManager(
         liveUpdateLastSentAt[event.conversationId] = now
 
         sendLiveUpdateNotification(event.conversationId, event.lastMessage, event.senderName)
+        liveUpdateOwner = event.conversationId
     }
 
     private fun handleGenerationEnded(event: AppEvent.ChatGenerationEnded) {
         cancelLiveUpdateNotification(event.conversationId)
 
+        if (overlayCoordinator.isHostedInAssistantOverlay(event.conversationId)) return
         val contentPreview = event.contentPreview ?: return
         if (isForeground.value) return
         if (!settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration) return
@@ -164,6 +176,8 @@ class ChatNotificationManager(
 
     private fun cancelLiveUpdateNotification(conversationId: Uuid) {
         liveUpdateLastSentAt.remove(conversationId)
+        if (liveUpdateOwner != conversationId) return
+        liveUpdateOwner = null
         // 前台服务持有通知时系统会保留它；启动失败时则清理普通 ongoing 通知。
         context.cancelNotification(ChatGenerationForegroundService.NOTIFICATION_ID)
     }

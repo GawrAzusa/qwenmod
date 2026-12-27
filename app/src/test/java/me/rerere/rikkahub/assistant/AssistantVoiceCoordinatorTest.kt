@@ -18,11 +18,44 @@ import me.rerere.asr.calculateRmsAmplitude
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.overlayTestStrings
 import me.rerere.rikkahub.service.VoiceTurnHandle
+import me.rerere.rikkahub.ui.assistant.cancelListeningIfUncommitted
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.uuid.Uuid
 
 class AssistantVoiceCoordinatorTest {
+    @Test fun minimizeDisposesCaptureButKeepsCommittedSpeechAndItsWaiter() = runTest {
+        val rig = Rig(this)
+        val voice = rig.voice
+        voice.startListening()
+        voice.cancelListeningIfUncommitted()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, voice.voicePhase.value)
+        voice.startListening()
+        runCurrent()
+        voice.cancelListeningIfUncommitted()
+        runCurrent()
+        assertTrue(rig.recorder.disposed)
+        assertTrue(rig.sent.isEmpty())
+
+        val committed = Rig(this)
+        committed.voice.startListening()
+        runCurrent()
+        committed.voice.stopListeningAndSendNow()
+        runCurrent()
+        committed.voice.cancelListeningIfUncommitted()
+        assertEquals(AssistantVoicePhase.FINALIZING_ASR, committed.voice.voicePhase.value)
+        val state = committed.recorder.state
+        state.value = state.value.copy(voiceTurn = ASRVoiceTurn("turn", true, "final"))
+        runCurrent()
+        committed.voice.cancelListeningIfUncommitted()
+        assertEquals(listOf(UIMessagePart.Text("final")), committed.sent.single())
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, committed.voice.voicePhase.value)
+        committed.reply.complete("ok")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, committed.voice.voicePhase.value)
+    }
+
     @Test fun hardwareWakeRetriesErrorsAndInterruptsPlaybackWithoutDisablingContinuousVoice() = runTest {
         val r = Rig(backgroundScope)
         r.voice.setContinuousVoiceEnabled(true)

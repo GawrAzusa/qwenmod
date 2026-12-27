@@ -6,13 +6,10 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -29,12 +26,10 @@ import kotlin.math.sin
 internal data class AuroraUniforms(val angle: Float, val amplitude: Float, val intensity: Float)
 
 /** One periodic cycle drives both renderers. Never pass non-finite audio samples to the GPU. */
-internal fun auroraUniforms(phase: AssistantPhase, audioLevel: Float, progress: Float): AuroraUniforms {
-    val level = when {
-        phase == AssistantPhase.LISTENING -> speechVisualLevel(audioLevel)
-        audioLevel.isFinite() -> audioLevel.coerceIn(0f, 1f)
-        else -> 0f
-    }
+internal fun auroraUniforms(phase: AssistantPhase, audioLevel: Float, progress: Float): AuroraUniforms =
+    auroraUniformsFromVisualLevel(phase, visualAudioLevel(phase, audioLevel), progress)
+
+internal fun auroraUniformsFromVisualLevel(phase: AssistantPhase, level: Float, progress: Float): AuroraUniforms {
     val angle = (progress * 2.0 * PI).toFloat()
     val breath = 0.88f + 0.12f * sin(angle * 2f)
     val strength = when (phase) {
@@ -107,13 +102,12 @@ private fun DrawScope.brushGlow(u: AuroraUniforms, band: Float) {
 @Composable
 internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float): Modifier {
     if (phase == AssistantPhase.IDLE) return this
-    val progress by rememberInfiniteTransition(label = "aurora").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "aurora phase",
-    )
-    val level by animateFloatAsState(
-        if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f,
-        MaterialTheme.motionScheme.fastEffectsSpec(), label = "aurora audio",
-    )
+    val level = rememberSmoothedSpeechLevel(audioLevel, phase, attack = 190f, release = 80f)
+    val progress = if (phase != AssistantPhase.LISTENING || speechCarrierActive(level)) {
+        rememberInfiniteTransition(label = "aurora").animateFloat(
+            0f, 1f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "aurora phase",
+        )
+    } else null
     val renderer = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { AuroraShader() }.onFailure { Log.w("AssistantGlow", "AGSL unavailable", it) }.getOrNull()
@@ -121,7 +115,7 @@ internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float): Modi
     }
     return drawBehind {
         if (size.isEmpty()) return@drawBehind
-        val u = auroraUniforms(phase, level, progress)
+        val u = auroraUniformsFromVisualLevel(phase, level.value.coerceIn(0f, 1f), progress?.value ?: 0f)
         val band = minOf(112.dp.toPx(), size.height * 0.78f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && renderer != null && drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
             renderer.draw(this, u, band)

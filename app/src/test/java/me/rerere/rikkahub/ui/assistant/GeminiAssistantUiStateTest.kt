@@ -15,10 +15,12 @@ import org.junit.Test
 class GeminiAssistantUiStateTest {
     @Test
     fun speechVisualsGateNoiseAndExpandConversationalLevels() {
-        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f)) {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f, 0.26f)) {
             assertEquals(0f, speechVisualLevel(raw), 0f)
         }
-        assertTrue(speechVisualLevel(0.45f) in 0.55f..0.70f)
+        assertTrue(speechVisualLevel(0.30f) < 0.05f)
+        assertEquals(0.5f, speechVisualLevel(0.54f), 0.0001f)
+        assertTrue(speechVisualLevel(0.74f) > 0.85f)
         assertTrue(speechVisualLevel(0.78f) in 0.95f..1f)
         assertEquals(1f, speechVisualLevel(1.5f), 0f)
         val levels = (0..100).map { speechVisualLevel(it / 100f) }
@@ -32,12 +34,18 @@ class GeminiAssistantUiStateTest {
                 waveformBarHeight(speechVisualLevel(raw), (step * Math.PI / 180).toFloat(), index, bars)
             }
             val quiet = peak(0.20f, bars / 2)
-            val loud = peak(0.72f, bars / 2)
+            for (i in 0 until bars) {
+                assertEquals(
+                    waveformBarHeight(0.75f, 0.3f, i, bars),
+                    waveformBarHeight(0.75f, (0.3 + 2 * Math.PI).toFloat(), i, bars), 0.00001f,
+                )
+            }
+            val loud = peak(0.78f, bars / 2)
             assertTrue(quiet in 0.12f..0.181f)
-            assertTrue(loud >= 4f * quiet)
+            assertTrue(loud >= 4.5f * quiet)
             assertTrue(loud in 0.86f..0.921f)
-            assertTrue(loud > peak(0.72f, 0))
-            assertTrue(loud > peak(0.72f, bars - 1))
+            assertTrue(loud > peak(0.78f, 0))
+            assertTrue(loud > peak(0.78f, bars - 1))
         }
     }
 
@@ -45,11 +53,13 @@ class GeminiAssistantUiStateTest {
     fun listeningGlowIsQuietUntilSpeechAndSurgesOnLoudSyllables() {
         fun sample(raw: Float) = auroraUniforms(AssistantPhase.LISTENING, raw, 0.125f)
         val quiet = sample(0.20f)
-        val loud = sample(0.72f)
+        assertEquals(speechVisualLevel(0.42f), sample(0.42f).amplitude, 0.0001f)
+        assertEquals(sample(0.42f), auroraUniformsFromVisualLevel(AssistantPhase.LISTENING, speechVisualLevel(0.42f), 0.125f))
+        val loud = sample(0.78f)
         assertEquals(0f, quiet.amplitude, 0f)
         assertEquals(0.28f, quiet.intensity, 0.0001f)
         assertTrue(loud.intensity >= quiet.intensity * 3.5f)
-        assertEquals(1f, sample(0.80f).intensity, 0.0001f)
+        assertEquals(1f, sample(0.82f).intensity, 0.0001f)
     }
 
     @Test
@@ -91,9 +101,13 @@ class GeminiAssistantUiStateTest {
         assertEquals(AssistantMode.LISTENING_CAPSULE, wake.mode("  ", false, false))
         assertEquals(AssistantMode.EXPANDED_CARD, wake.mode("draft", false, false))
         assertEquals(AssistantMode.EXPANDED_CARD, wake.mode("", true, false))
+        assertEquals(AssistantMode.MINIMIZED_PILL, GeminiAssistantUiState().mode("", false, true))
+        assertEquals(AssistantMode.MINIMIZED_PILL, wake.mode("draft", true, true))
+        assertEquals(AssistantMode.EXPANDED_CARD, wake.copy(awaitingScreenDecision = true).mode("", false, true))
         for (card in listOf(
             wake.copy(transcript = "hello"), wake.copy(phase = AssistantPhase.THINKING),
-            wake.copy(awaitingScreenDecision = true), wake.copy(isSharing = true), wake.copy(error = "failure"),
+            wake.copy(pendingTools = listOf(UIMessagePart.Tool("id", "test", "{}"))),
+            wake.copy(isSharing = true), wake.copy(error = "failure"),
             wake.copy(userAttachments = listOf(UIMessagePart.Image("file:///one.jpg"))),
             wake.copy(reply = listOf(UIMessagePart.Text("reply"))),
         )) {

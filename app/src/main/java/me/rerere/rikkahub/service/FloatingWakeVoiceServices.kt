@@ -264,6 +264,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var wakePulseId by mutableStateOf(0)
     private var reusingOpenSession = false
     private var voiceReinvokeId by mutableIntStateOf(0)
+    private var backMinimizeId by mutableIntStateOf(0)
 
     private var acceptingContext = true
     private var wakeScreenshotDelivered by mutableStateOf(false)
@@ -354,8 +355,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
 
     override fun onBackPressed() {
         if (!wakeWindowTakesKeys(sessionMinimized, passThrough)) return
-        driver?.onClose()
-        super.onBackPressed()
+        if (driver == null && ui.error != null) {
+            super.onBackPressed()
+            return
+        }
+        driver?.onMinimizeFromBack()
+        backMinimizeId++
     }
 
     private fun launchFullChat(sourceBounds: IntRect): Boolean {
@@ -410,6 +415,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             onDraftChange = { draft = it },
             wakePulseId = wakePulseId,
             voiceReinvokeId = voiceReinvokeId,
+            backMinimizeId = backMinimizeId,
             onRetry = startup::retry,
             onPickAttachment = ::pickAttachment,
             onNewChat = { startup.begin(newChat = true) },
@@ -573,6 +579,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
 
     private fun startWake(request: String?, newChat: Boolean) {
         voiceReinvokeId = 0
+        backMinimizeId = 0
         val stash = request?.let { AssistantAttachmentBridge.peek(it) }
         if (request != null && stash == null) {
             hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
@@ -642,7 +649,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         check(AssistantAttachmentBridge.take(requireNotNull(request)) === stash)
                         draft = stash.draft
                         active.restoreAttachments(stash)
-                    } else if (!newChat) {
+                    } else if (!newChat && backMinimizeId == 0) {
+                        // Back may have arrived while initializeConversation was suspended.
                         active.onShow(fromKeyguard)
                     }
                     startup.clear()

@@ -62,7 +62,7 @@ data class GeminiAssistantUiState(
     val needsCard get() = hasConversation || isSharing || hasAttachments || awaitingScreenDecision ||
         captureStatus != ScreenCaptureStatus.IDLE || microphoneRequired || error != null
     internal fun mode(draft: String, menuOpen: Boolean, minimized: Boolean): AssistantMode = when {
-        minimized -> AssistantMode.MINIMIZED_PILL
+        minimized && !awaitingScreenDecision -> AssistantMode.MINIMIZED_PILL
         needsCard || draft.isNotBlank() || menuOpen -> AssistantMode.EXPANDED_CARD
         else -> AssistantMode.LISTENING_CAPSULE
     }
