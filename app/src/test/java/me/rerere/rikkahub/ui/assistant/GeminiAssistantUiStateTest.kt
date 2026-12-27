@@ -15,11 +15,12 @@ import org.junit.Test
 class GeminiAssistantUiStateTest {
     @Test
     fun speechVisualsGateNoiseAndExpandConversationalLevels() {
-        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f, 0.26f)) {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f)) {
             assertEquals(0f, speechVisualLevel(raw), 0f)
         }
-        assertTrue(speechVisualLevel(0.30f) < 0.05f)
-        assertEquals(0.5f, speechVisualLevel(0.54f), 0.0001f)
+        assertEquals(0.4375f, speechVisualLevel(0.38f), 0.0001f)
+        assertEquals(0.75f, speechVisualLevel(0.52f), 0.0001f)
+        assertEquals(1f, speechVisualLevel(0.80f), 0f)
         assertTrue(speechVisualLevel(0.74f) > 0.85f)
         assertTrue(speechVisualLevel(0.78f) in 0.95f..1f)
         assertEquals(1f, speechVisualLevel(1.5f), 0f)
@@ -29,6 +30,8 @@ class GeminiAssistantUiStateTest {
 
     @Test
     fun cardAndOrbHaveQuietIdleBarsAndStrongCenterPeaks() {
+        assertEquals(0.524899f, waveformBarHeight(1f, 0.3f, 2, 5), 0.00001f)
+        assertEquals(0.376975f, waveformBarHeight(1f, 0.3f, 4, 9), 0.00001f)
         for (bars in listOf(5, 9)) {
             fun peak(raw: Float, index: Int) = (0..360).maxOf { step ->
                 waveformBarHeight(speechVisualLevel(raw), (step * Math.PI / 180).toFloat(), index, bars)
@@ -53,6 +56,7 @@ class GeminiAssistantUiStateTest {
     fun glowOnlyRequestsFramesForActiveWorkOrAudibleSpeech() {
         assertFalse(shouldAnimateGlow(AssistantPhase.IDLE, 1f, pausedForUser = false))
         assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0f, pausedForUser = false))
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0.005f, pausedForUser = false))
         assertTrue(shouldAnimateGlow(AssistantPhase.LISTENING, 0.01f, pausedForUser = false))
         for (phase in listOf(AssistantPhase.THINKING, AssistantPhase.STREAMING, AssistantPhase.SPEAKING)) {
             assertTrue(shouldAnimateGlow(phase, 0f, pausedForUser = false))
@@ -72,16 +76,28 @@ class GeminiAssistantUiStateTest {
     }
 
     @Test
-    fun listeningGlowIsQuietUntilSpeechAndSurgesOnLoudSyllables() {
-        fun sample(raw: Float) = auroraUniforms(AssistantPhase.LISTENING, raw, 0.125f)
-        val quiet = sample(0.20f)
-        assertEquals(speechVisualLevel(0.42f), sample(0.42f).amplitude, 0.0001f)
-        assertEquals(sample(0.42f), auroraUniformsFromVisualLevel(AssistantPhase.LISTENING, speechVisualLevel(0.42f), 0.125f))
-        val loud = sample(0.78f)
-        assertEquals(0f, quiet.amplitude, 0f)
-        assertEquals(0.28f, quiet.intensity, 0.0001f)
-        assertTrue(loud.intensity >= quiet.intensity * 3.5f)
-        assertEquals(1f, sample(0.82f).intensity, 0.0001f)
+    fun glowRespondsToQuietSpeechWithoutAThresholdJumpOrSecondMapping() {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0f, 0.14f)) {
+            assertEquals(0f, glowSpeechVisualLevel(raw), 0f)
+        }
+        assertTrue(glowSpeechVisualLevel(0.141f) in 0f..0.00002f)
+        assertEquals(0.191296f, glowSpeechVisualLevel(0.28f), 0.00001f)
+        assertEquals(0.529984f, glowSpeechVisualLevel(0.40f), 0.00001f)
+        assertEquals(1f, glowSpeechVisualLevel(0.64f), 0f)
+        for (level in listOf(0f, 0.08f, glowSpeechVisualLevel(0.28f), glowSpeechVisualLevel(0.40f), 1f)) {
+            val uniforms = auroraUniforms(AssistantPhase.LISTENING, level, 0.125f)
+            assertEquals(level, uniforms.amplitude, 0f)
+            assertEquals(0.28f + 0.72f * level, uniforms.intensity, 0.0001f)
+        }
+    }
+
+    @Test
+    fun auroraParksAtTheCurrentAngleAndLimitsResumeGaps() {
+        val phase = 0.43f
+        assertEquals(phase, advanceAuroraPhase(phase, 0f), 0f)
+        assertEquals(phase + 0.01f, advanceAuroraPhase(phase, 52f), 0.00001f)
+        assertEquals(phase + 64f / 5200f, advanceAuroraPhase(phase, 60000f), 0.00001f)
+        assertEquals(0.005f, advanceAuroraPhase(0.995f, 52f), 0.00001f)
     }
 
     @Test

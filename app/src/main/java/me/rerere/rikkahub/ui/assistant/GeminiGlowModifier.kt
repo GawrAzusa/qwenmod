@@ -4,14 +4,19 @@ import android.graphics.RuntimeShader
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -21,16 +26,27 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.sin
 
 internal data class AuroraUniforms(val angle: Float, val amplitude: Float, val intensity: Float)
 
-/** One periodic cycle drives both renderers. Never pass non-finite audio samples to the GPU. */
-internal fun auroraUniforms(phase: AssistantPhase, audioLevel: Float, progress: Float): AuroraUniforms =
-    auroraUniformsFromVisualLevel(phase, visualAudioLevel(phase, audioLevel), progress)
+private const val AURORA_CYCLE_DURATION_MS = 5200f
 
-internal fun auroraUniformsFromVisualLevel(phase: AssistantPhase, level: Float, progress: Float): AuroraUniforms {
+internal fun glowSpeechVisualLevel(rawAudioLevel: Float, noiseFloor: Float = 0.14f, ceiling: Float = 0.64f): Float {
+    if (!rawAudioLevel.isFinite() || rawAudioLevel <= noiseFloor) return 0f
+    val x = ((rawAudioLevel - noiseFloor) / (ceiling - noiseFloor)).coerceIn(0f, 1f)
+    return x * x * (3f - 2f * x)
+}
+
+internal fun advanceAuroraPhase(progress: Float, deltaMs: Float) =
+    (progress + deltaMs.coerceIn(0f, 64f) / AURORA_CYCLE_DURATION_MS) % 1f
+
+/** Both renderers receive the same pre-mapped envelope, not raw microphone samples. */
+internal fun auroraUniforms(phase: AssistantPhase, smoothedLevel: Float, progress: Float): AuroraUniforms {
+    val level = if (smoothedLevel.isFinite()) smoothedLevel.coerceIn(0f, 1f) else 0f
     val angle = (progress * 2.0 * PI).toFloat()
     val breath = 0.88f + 0.12f * sin(angle * 2f)
     val strength = when (phase) {
@@ -102,23 +118,46 @@ private fun DrawScope.brushGlow(u: AuroraUniforms, band: Float) {
 internal fun shouldAnimateGlow(phase: AssistantPhase, smoothedLevel: Float, pausedForUser: Boolean): Boolean =
     !pausedForUser && when (phase) {
         AssistantPhase.IDLE -> false
-        AssistantPhase.LISTENING -> speechCarrierActive(smoothedLevel)
+        AssistantPhase.LISTENING -> smoothedLevel > 0.005f
         AssistantPhase.THINKING, AssistantPhase.STREAMING, AssistantPhase.SPEAKING -> true
     }
 
 /** Attach inside the opaque Surface: its shape clips all light, including the two lower corners. */
 @Composable
 internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float, pausedForUser: Boolean): Modifier {
+    // Even an idle card retains the last angle, without running the envelope or the frame clock.
+    var progress by remember { mutableFloatStateOf(0f) }
     if (phase == AssistantPhase.IDLE) return this
-    val level = rememberSmoothedSpeechLevel(audioLevel, phase, attack = 190f, release = 80f)
-    val animateWave = remember(phase, level, pausedForUser) {
+    val targetLevel by rememberUpdatedState(when {
+        pausedForUser -> 0f
+        phase == AssistantPhase.LISTENING -> glowSpeechVisualLevel(audioLevel)
+        audioLevel.isFinite() -> audioLevel.coerceIn(0f, 1f)
+        else -> 0f
+    })
+    val level = remember { Animatable(0f, visibilityThreshold = 0.001f) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { targetLevel }.collect { target ->
+            // Let Animatable interrupt its own spring so frequent samples retain velocity.
+            launch {
+                val stiffness = if (target >= level.value) 90f else 26f
+                level.animateTo(target, spring(Spring.DampingRatioNoBouncy, stiffness))
+            }
+        }
+    }
+    val animateWave by remember(phase, pausedForUser) {
         derivedStateOf { shouldAnimateGlow(phase, level.value, pausedForUser) }
     }
-    val progress = if (animateWave.value) {
-        rememberInfiniteTransition(label = "aurora").animateFloat(
-            0f, 1f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "aurora phase",
-        )
-    } else null
+    // Resume without integrating time spent parked between sentences.
+    LaunchedEffect(animateWave) {
+        if (!animateWave) return@LaunchedEffect
+        var lastFrame = 0L
+        while (isActive) {
+            withFrameNanos { now ->
+                if (lastFrame != 0L) progress = advanceAuroraPhase(progress, (now - lastFrame) / 1_000_000f)
+                lastFrame = now
+            }
+        }
+    }
     val renderer = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { AuroraShader() }.onFailure { Log.w("AssistantGlow", "AGSL unavailable", it) }.getOrNull()
@@ -126,7 +165,7 @@ internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float, pause
     }
     return drawBehind {
         if (size.isEmpty()) return@drawBehind
-        val u = auroraUniformsFromVisualLevel(phase, level.value.coerceIn(0f, 1f), progress?.value ?: 0f)
+        val u = auroraUniforms(phase, level.value, progress)
         val band = minOf(112.dp.toPx(), size.height * 0.78f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && renderer != null && drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
             renderer.draw(this, u, band)

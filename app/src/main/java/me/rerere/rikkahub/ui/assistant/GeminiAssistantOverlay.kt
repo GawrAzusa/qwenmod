@@ -8,6 +8,7 @@ import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
@@ -59,8 +60,10 @@ import androidx.compose.ui.unit.toOffset
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -80,11 +83,10 @@ import me.rerere.rikkahub.ui.components.richtext.MaterialMarkdown
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
 
 private val AnchorSaver = listSaver<AssistantAnchor, Any>(
-    save = { listOf(it.horizontal.name, it.verticalBottomFraction, it.releasedTop, it.displayHeight, it.xFraction ?: -1f) },
+    save = { listOf(it.horizontal.name, it.verticalBottomFraction, it.releasedTop, it.displayHeight) },
     restore = {
         AssistantAnchor(
             HorizontalSnap.valueOf(it[0] as String), it[1] as Float, it[2] as Int, it[3] as Int,
-            (it[4] as Float).takeIf { fraction -> fraction >= 0f },
         )
     },
 )
@@ -99,6 +101,7 @@ private fun Modifier.blockPointerInputWhen(blocked: Boolean): Modifier =
     }
 
 internal const val WakeCardEntranceLeadInMs = 55L
+internal val CardReturnSpring = spring<Float>(Spring.DampingRatioNoBouncy, stiffness = 320f, visibilityThreshold = 0.5f)
 internal val WakeCardEntranceSpring = spring<Float>(dampingRatio = 0.76f, stiffness = 175f)
 
 internal fun wakeCardEntranceDelayMs(wakePulseId: Int) = if (wakePulseId > 0) WakeCardEntranceLeadInMs else 0L
@@ -212,18 +215,25 @@ internal fun GeminiAssistantOverlay(
         }
         val diameter = with(density) { 60.dp.roundToPx() }
         val orbSize = IntSize(diameter, diameter)
-        var cardDrag by remember { mutableStateOf<IntOffset?>(null) }
+        val dragScope = rememberCoroutineScope()
+        val cardOffsetX = remember { Animatable(0f) }
         val cardPosition: (IntSize) -> IntOffset = { size ->
-            cardDrag?.let { cardSpace.clamp(it, size) } ?: cardSpace.resolveAnchor(cardAnchor, size, false)
+            val anchor = cardSpace.resolveAnchor(cardAnchor, size, false)
+            cardSpace.clamp(anchor.copy(x = anchor.x + cardOffsetX.value.roundToInt()), size)
         }
         val cardRect = IntRect(cardPosition(cardSize), cardSize)
         val dragCard = rememberAssistantDrag(
             position = cardPosition,
             onMove = { point, size ->
-                cardDrag = point
-                cardAnchor = cardSpace.captureAnchor(point, size, false)
+                val dragged = cardSpace.clamp(point, size)
+                cardAnchor = cardSpace.captureAnchor(dragged, size, false)
+                val dx = dragged.x - cardSpace.bottomCenter(size).x
+                // Interrupt any return spring in the pointer event, without waiting for another frame.
+                dragScope.launch(start = CoroutineStart.UNDISPATCHED) { cardOffsetX.snapTo(dx.toFloat()) }
             },
-            onRelease = { cardDrag = null },
+            onRelease = {
+                if (cardOffsetX.value != 0f) dragScope.launch { cardOffsetX.animateTo(0f, CardReturnSpring) }
+            },
         )
 
         var orbDrag by remember { mutableStateOf<IntOffset?>(null) }
@@ -288,20 +298,19 @@ internal fun GeminiAssistantOverlay(
                 onFinishOpenChat()
             }
         }
-        // Keep the visual morph on cardRect, but don't republish insets for every animated width.
-        val settledCardSize = IntSize(targetWidth, cardSize.height)
-        val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
         val bubbleLayout = OrbBubbleLayout(orbRect, orbSpace, gap = edgeGap)
         val bubble = activeDigest?.takeIf {
             orbDrag == null && !imploding && !maximizing && bubbleLayout.availableWidth > 0
         }
-        var bubbleSize by remember(bubble?.key) { mutableStateOf(IntSize.Zero) }
-        val bounds = when {
-            imploding || maximizing -> emptyList()
-            pill -> bubbleLayout.touchableRects(bubbleSize)
-            else -> with(density) { assistantCardTouchableRects(settledCardRect) }
+        // A visible bubble publishes its own transformed bounds together with the orb.
+        if (bubble == null) {
+            val bounds = when {
+                imploding || maximizing -> emptyList()
+                pill -> listOf(orbRect)
+                else -> with(density) { assistantCardTouchableRects(cardRect) }
+            }
+            SideEffect { onTouchableBoundsChanged(bounds) }
         }
-        SideEffect { onTouchableBoundsChanged(bounds) }
 
         val t = morph.value.coerceIn(0f, 1f)
         val travel = lerpIntRect(orbRect, cardRect, t)
@@ -335,7 +344,8 @@ internal fun GeminiAssistantOverlay(
                 transformOrigin = TransformOrigin(0.5f, 1f)
                 scaleX = 0.90f + 0.10f * f
                 scaleY = scaleX
-                translationY = 34.dp.toPx() * (1f - f)
+                val clearance = cardSpace.bottomCenter(cardSize).y - cardRect.top
+                translationY = (34.dp.toPx() * (1f - f)).coerceAtMost(clearance.toFloat())
                 alpha = (f / 0.72f).coerceIn(0f, 1f)
             }.graphicsLayer {
                 val origin = maximizeOriginRect
@@ -455,19 +465,16 @@ internal fun GeminiAssistantOverlay(
             }
         }
         if (bubble != null) key(bubble.key) {
-            val maxWidth = minOf(244.dp, with(density) { bubbleLayout.availableWidth.toDp() })
             AssistantOrbReplyBubble(
                 digest = bubble,
-                onRight = bubbleLayout.onRight,
+                layout = bubbleLayout,
+                onTouchableBoundsChanged = onTouchableBoundsChanged,
                 onDismiss = { orbReplies = orbReplies.dismiss(bubble) },
                 onExpand = {
                     orbReplies = orbReplies.dismiss(bubble)
                     restore()
                 },
-                modifier = Modifier.absoluteOffset { bubbleLayout.position(bubbleSize) }
-                    .widthIn(min = minOf(84.dp, maxWidth), max = maxWidth)
-                    .heightIn(max = usableHeight)
-                    .onSizeChanged { bubbleSize = it },
+                modifier = Modifier.heightIn(max = usableHeight),
             )
         }
         if (!maximizing && pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)

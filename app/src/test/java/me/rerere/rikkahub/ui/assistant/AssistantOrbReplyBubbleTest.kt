@@ -20,12 +20,22 @@ class AssistantOrbReplyBubbleTest {
     @Test
     fun compactMarkdownKeepsLabelsAndCodeWithoutBreakingEmoji() {
         val raw = "  ## **Title**\n  [look here](https://example.org) __now__ *please* `inline`\n```kt\nval x = 1\n```\n"
-        assertEquals("Title look here now please inline val x = 1", cleanOrbReplyPreview(raw))
+        assertEquals("Title\nlook here now please inline\nval x = 1", cleanOrbReplyPreview(raw))
         assertEquals("user_id _", cleanOrbReplyPreview("user_id  _"))
         assertEquals("2 * 3 * 4", cleanOrbReplyPreview("2 * 3 * 4"))
         assertEquals("ok…", cleanOrbReplyPreview("ok😀 tail", 4))
-        assertEquals(140, cleanOrbReplyPreview("字".repeat(150)).length)
+        assertEquals("字".repeat(150), cleanOrbReplyPreview("字".repeat(150)))
         assertEquals("", cleanOrbReplyPreview("test", 0))
+    }
+
+    @Test
+    fun digestKeepsFullParagraphsAndTheLastLineAcrossMessageParts() {
+        val paragraph = "完整正文".repeat(80)
+        val reply = listOf(
+            UIMessagePart.Text("## **开头**\r\n\r\n  \t\r\n$paragraph\r[链接](https://example.org)\t  _说明_"),
+            UIMessagePart.Text("```kt\r\nval user_id = 1\r\n```\r\n\r\n`最后`  __一行__😀"),
+        )
+        assertEquals("开头\n\n$paragraph\n链接 说明\nval user_id = 1\n\n最后 一行😀", digest(idle.copy(reply = reply))?.text)
     }
 
     @Test
@@ -129,6 +139,9 @@ class AssistantOrbReplyBubbleTest {
         assertEquals(286, right.availableWidth)
         assertEquals(listOf(left.orb, IntRect(86, 32, 246, 132)), left.touchableRects(size))
         assertEquals(listOf(right.orb, IntRect(144, 500, 304, 600)), right.touchableRects(size))
+        assertEquals(listOf(left.orb, IntRect(96, 57, 176, 107)), left.touchableRects(size, 0.5f, 10f))
+        assertEquals(listOf(right.orb, IntRect(214, 525, 294, 575)), right.touchableRects(size, 0.5f, -10f))
+        assertEquals(listOf(right.orb, IntRect(120, 500, 280, 600)), right.touchableRects(size, translationX = -24f))
         val center = OrbBubbleLayout(IntRect(18, 250, 78, 310), space, 8)
         assertEquals(230, center.position(size).y)
         for (layout in listOf(left, right)) assertEquals(listOf(layout.orb), layout.touchableRects(IntSize.Zero))
