@@ -752,6 +752,10 @@ const ConversationTimeline = React.memo(
     ) => Promise<void>;
   }) => {
     const { t } = useTranslation("page");
+    const {
+      scrollRef: conversationScrollRef,
+      scrollToBottom: scrollConversationToBottom,
+    } = scrollInstance;
     const canQuickJump =
       Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 1;
     const [visibleCount, setVisibleCount] = React.useState(INITIAL_VISIBLE_MESSAGES);
@@ -792,11 +796,11 @@ const ConversationTimeline = React.memo(
       setPendingJumpId(null);
       setHasNewContent(false);
       initializedConversationRef.current = null;
-      const scrollElement = scrollInstance.scrollRef.current;
+      const scrollElement = conversationScrollRef.current;
       if (scrollElement) {
         scrollElement.scrollTop = 0;
       }
-    }, [activeId, scrollInstance]);
+    }, [activeId, conversationScrollRef]);
 
     React.useEffect(() => {
       if (!activeId || detailLoading || detailError) return;
@@ -806,7 +810,7 @@ const ConversationTimeline = React.memo(
       let secondFrame = 0;
       const firstFrame = requestAnimationFrame(() => {
         secondFrame = requestAnimationFrame(() => {
-          void scrollInstance.scrollToBottom({ animation: "instant", ignoreEscapes: true });
+          void scrollConversationToBottom({ animation: "instant", ignoreEscapes: true });
         });
       });
       return () => {
@@ -817,7 +821,7 @@ const ConversationTimeline = React.memo(
       activeId,
       detailError,
       detailLoading,
-      scrollInstance,
+      scrollConversationToBottom,
       selectedNodeMessages.length,
       visiblePendingMessages.length,
     ]);
@@ -827,10 +831,10 @@ const ConversationTimeline = React.memo(
       previousPendingCountRef.current = activePendingMessages.length;
       if (!activeId || activePendingMessages.length <= previousCount) return;
       const frame = requestAnimationFrame(() => {
-        void scrollInstance.scrollToBottom({ animation: "instant", ignoreEscapes: true });
+        void scrollConversationToBottom({ animation: "instant", ignoreEscapes: true });
       });
       return () => cancelAnimationFrame(frame);
-    }, [activeId, activePendingMessages.length, scrollInstance]);
+    }, [activeId, activePendingMessages.length, scrollConversationToBottom]);
 
     React.useEffect(() => {
       if (lastContentKeyRef.current === contentKey) return;
@@ -861,7 +865,7 @@ const ConversationTimeline = React.memo(
     }, [pendingJumpId, visibleCount, selectedNodeMessages]);
 
     const handleLoadEarlier = React.useCallback(() => {
-      const scrollElement = scrollInstance.scrollRef.current;
+      const scrollElement = conversationScrollRef.current;
       const previousHeight = scrollElement?.scrollHeight ?? 0;
       const previousTop = scrollElement?.scrollTop ?? 0;
       setVisibleCount((count) =>
@@ -870,13 +874,13 @@ const ConversationTimeline = React.memo(
       // 在下一帧内容渲染完成后，用高度差把原阅读位置接回来，避免被新插入的历史消息顶走
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          const nextScrollElement = scrollInstance.scrollRef.current;
+          const nextScrollElement = conversationScrollRef.current;
           if (!nextScrollElement) return;
           const addedHeight = nextScrollElement.scrollHeight - previousHeight;
           nextScrollElement.scrollTop = previousTop + addedHeight;
         });
       });
-    }, [scrollInstance, selectedNodeMessages.length]);
+    }, [conversationScrollRef, selectedNodeMessages.length]);
 
     const handleQuickJump = React.useCallback(
       (messageId: string) => {
@@ -1080,7 +1084,20 @@ function ConversationsPageInner() {
   const { detail, detailLoading, detailError, selectedNodeMessages, resetDetail } =
     useConversationDetail(activeId, updateConversationSummary);
   const { currentModel, currentProvider } = useCurrentModel(detail);
-  const conversationScroll = useStickToBottom({ initial: "instant", resize: "instant" });
+  const stickToBottom = useStickToBottom({ initial: "instant", resize: "instant" });
+  const conversationScroll = React.useMemo<StickToBottomInstance>(
+    () => stickToBottom,
+    [
+      stickToBottom.contentRef,
+      stickToBottom.escapedFromLock,
+      stickToBottom.isAtBottom,
+      stickToBottom.isNearBottom,
+      stickToBottom.scrollRef,
+      stickToBottom.scrollToBottom,
+      stickToBottom.state,
+      stickToBottom.stopScroll,
+    ],
+  );
 
   const {
     draftKey,
