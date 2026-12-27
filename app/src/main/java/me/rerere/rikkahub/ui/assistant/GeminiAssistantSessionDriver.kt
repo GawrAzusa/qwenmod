@@ -251,18 +251,17 @@ internal class WakeSessionDriver(
         turn.copy(continuousVoiceEnabled = continuous, userAttachments = parts, error = error ?: turn.error)
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
+    private val GeminiAssistantUiState.blocksInitialInput: Boolean
+        get() = generating || pendingTools.isNotEmpty() || awaitingScreenDecision
+
     override fun onShow(fromKeyguard: Boolean) {
         cancelInitialInput()
-        if (state.value.generating) return
+        if (state.value.blocksInitialInput) return
         initialInput = scope.launch {
             val snapshot = liveChat.filterNotNull().first()
-            if (snapshot.generating || snapshot.pendingTools.isNotEmpty()) return@launch
+            if (snapshot.blocksInitialInput || state.value.blocksInitialInput) return@launch
             val autoListen = shouldAutoListenOnWake()
-            val latest = liveChat.value
-            val current = state.value
-            if (latest?.generating == true || latest?.pendingTools?.isNotEmpty() == true ||
-                current.generating || current.pendingTools.isNotEmpty()
-            ) return@launch
+            if (liveChat.value?.blocksInitialInput == true || state.value.blocksInitialInput) return@launch
             if (autoListen) {
                 startOrFinishListening()
             } else if (!fromKeyguard) {

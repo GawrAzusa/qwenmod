@@ -35,6 +35,7 @@ import me.rerere.rikkahub.assistant.AssistantCapture
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantShareConsent
+import me.rerere.rikkahub.assistant.AssistantTurnContext
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
@@ -218,6 +219,7 @@ class WakeSessionDriverTest {
         val share = AssistantScreenShareController(
             store, StandardTestDispatcher(scope.coroutineContext[TestCoroutineScheduler]),
         ) { consent = it }
+        lateinit var screenForTurn: suspend () -> AssistantTurnContext?
         val driver: GeminiAssistantSessionDriver = WakeSessionDriver(
             scope, MutableStateFlow(AssistantScreenSnapshot()),
             hideOverlay = { capture ->
@@ -244,6 +246,7 @@ class WakeSessionDriverTest {
             shouldAutoListenOnWake = shouldAutoListenOnWake,
             discardUserAttachments = { removedFiles.addAll(it) },
             createVoice = { supplier ->
+                screenForTurn = supplier
                 AssistantVoiceCoordinator(
                     scope = scope,
                     hasPermission = { permission },
@@ -812,6 +815,44 @@ class WakeSessionDriverTest {
         runCurrent()
         assertEquals(listOf(tool), rig.driver.state.value.pendingTools)
         assertEquals(0, rig.recordings)
+    }
+
+    @Test
+    fun screenDecisionBlocksContinuousWakeBeforeAndDuringPreferenceLoad() = runTest {
+        val autoListen = CompletableDeferred<Boolean>()
+        var preferenceReads = 0
+        val rig = Rig(
+            backgroundScope,
+            shouldAutoListenOnWake = {
+                preferenceReads++
+                autoListen.await()
+            },
+            prefs = VoicePrefs().apply { continuous = true },
+        )
+        val driver = rig.driver
+        driver.onShow(false)
+        runCurrent()
+        assertEquals(1, preferenceReads)
+
+        // Request the screen without an active voice turn so generating cannot mask the decision.
+        rig.screenshotError = SecurityException()
+        driver.captureScreen(false)
+        backgroundScope.launch { rig.screenForTurn() }
+        advanceTimeBy(61)
+        runCurrent()
+        assertTrue(driver.state.value.continuousVoiceEnabled)
+        assertTrue(driver.state.value.awaitingScreenDecision)
+        assertFalse(driver.state.value.generating)
+        autoListen.complete(true)
+        runCurrent()
+        assertEquals(0, rig.recordings)
+
+        driver.onShow(false)
+        runCurrent()
+        assertEquals(1, preferenceReads)
+        assertEquals(0, rig.recordings)
+        assertTrue(driver.state.value.awaitingScreenDecision)
+        driver.sendTextOnly()
     }
 
     @Test
