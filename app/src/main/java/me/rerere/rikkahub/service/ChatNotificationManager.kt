@@ -10,6 +10,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.AppScope
@@ -24,7 +26,6 @@ import me.rerere.rikkahub.data.model.GenerationPhase
 import me.rerere.rikkahub.data.model.generationPhase
 import me.rerere.rikkahub.utils.cancelNotification
 import me.rerere.rikkahub.utils.sendNotification
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
 internal fun AssistantOverlayCoordinator.isHostedInAssistantOverlay(conversationId: Uuid): Boolean =
@@ -33,6 +34,44 @@ internal fun AssistantOverlayCoordinator.isHostedInAssistantOverlay(conversation
 // Live Update 通知节流间隔：流式输出每个chunk都会触发一次更新，
 // notify() 是 binder IPC 且系统本身会对高频更新限流，必须在应用侧节流
 private const val LIVE_UPDATE_NOTIFICATION_THROTTLE_MS = 1000L
+private const val COMPLETED_NOTIFICATION_ID = 1
+
+// Both notification IDs are shared. Only the conversation that last posted successfully owns each ID.
+internal class ChatNotificationOwners(private val cancel: (Int) -> Unit) {
+    private val liveUpdateLastSentAt = mutableMapOf<Uuid, Long>()
+    private var liveUpdateOwner: Uuid? = null
+    private var lastCompletedNotificationConversationId: Uuid? = null
+
+    fun postLiveUpdate(conversationId: Uuid, now: Long, post: () -> Boolean) {
+        val lastSentAt = liveUpdateLastSentAt[conversationId]
+        if (lastSentAt != null && now - lastSentAt < LIVE_UPDATE_NOTIFICATION_THROTTLE_MS) return
+        liveUpdateLastSentAt[conversationId] = now
+        if (post()) liveUpdateOwner = conversationId
+    }
+
+    fun postCompleted(conversationId: Uuid, post: () -> Boolean) {
+        if (post()) lastCompletedNotificationConversationId = conversationId
+    }
+
+    fun cancelLiveUpdateNotification(conversationId: Uuid) {
+        liveUpdateLastSentAt.remove(conversationId)
+        if (liveUpdateOwner != conversationId) return
+        liveUpdateOwner = null
+        // 前台服务持有通知时系统会保留它；启动失败时则清理普通 ongoing 通知。
+        cancel(ChatGenerationForegroundService.NOTIFICATION_ID)
+    }
+
+    suspend fun observeBindings(coordinator: AssistantOverlayCoordinator) {
+        coordinator.state.map { it.activeSession?.conversationId }.distinctUntilChanged().collect { boundId ->
+            if (boundId == null) return@collect
+            cancelLiveUpdateNotification(boundId)
+            if (lastCompletedNotificationConversationId == boundId) {
+                lastCompletedNotificationConversationId = null
+                cancel(COMPLETED_NOTIFICATION_ID)
+            }
+        }
+    }
+}
 
 /**
  * 订阅 [AppEventBus] 上的聊天生成事件，负责后台生成相关的系统通知
@@ -46,9 +85,7 @@ class ChatNotificationManager(
     private val overlayCoordinator: AssistantOverlayCoordinator,
 ) {
     private val isForeground = MutableStateFlow(false)
-    private val liveUpdateLastSentAt = ConcurrentHashMap<Uuid, Long>()
-    // All conversations share one notification ID. Only its last publisher can cancel it.
-    private var liveUpdateOwner: Uuid? = null
+    private val notifications = ChatNotificationOwners(context::cancelNotification)
 
     init {
         // ProcessLifecycleOwner 要求在主线程注册观察者
@@ -63,7 +100,10 @@ class ChatNotificationManager(
                 }
             )
         }
-        appScope.launch(Dispatchers.Default) {
+        // Serialize each non-suspending post/owner update with cancellation on bind.
+        val delivery = Dispatchers.Default.limitedParallelism(1)
+        appScope.launch(delivery) { notifications.observeBindings(overlayCoordinator) }
+        appScope.launch(delivery) {
             eventBus.events.collect { event ->
                 when (event) {
                     is AppEvent.ChatGenerationUpdate -> handleGenerationUpdate(event)
@@ -76,7 +116,7 @@ class ChatNotificationManager(
 
     private fun handleGenerationUpdate(event: AppEvent.ChatGenerationUpdate) {
         if (overlayCoordinator.isHostedInAssistantOverlay(event.conversationId)) {
-            cancelLiveUpdateNotification(event.conversationId)
+            notifications.cancelLiveUpdateNotification(event.conversationId)
             return
         }
         if (isForeground.value) return
@@ -84,33 +124,31 @@ class ChatNotificationManager(
         if (!displaySetting.enableNotificationOnMessageGeneration) return
         if (!displaySetting.enableLiveUpdateNotification) return
 
-        val now = SystemClock.elapsedRealtime()
-        val lastSentAt = liveUpdateLastSentAt[event.conversationId]
-        if (lastSentAt != null && now - lastSentAt < LIVE_UPDATE_NOTIFICATION_THROTTLE_MS) return
-        liveUpdateLastSentAt[event.conversationId] = now
-
-        sendLiveUpdateNotification(event.conversationId, event.lastMessage, event.senderName)
-        liveUpdateOwner = event.conversationId
+        notifications.postLiveUpdate(event.conversationId, SystemClock.elapsedRealtime()) {
+            sendLiveUpdateNotification(event.conversationId, event.lastMessage, event.senderName)
+        }
     }
 
     private fun handleGenerationEnded(event: AppEvent.ChatGenerationEnded) {
-        cancelLiveUpdateNotification(event.conversationId)
+        notifications.cancelLiveUpdateNotification(event.conversationId)
 
         if (overlayCoordinator.isHostedInAssistantOverlay(event.conversationId)) return
         val contentPreview = event.contentPreview ?: return
         if (isForeground.value) return
         if (!settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration) return
-        sendGenerationDoneNotification(event.conversationId, event.senderName, contentPreview)
+        notifications.postCompleted(event.conversationId) {
+            sendGenerationDoneNotification(event.conversationId, event.senderName, contentPreview)
+        }
     }
 
     private fun sendGenerationDoneNotification(
         conversationId: Uuid,
         senderName: String,
         contentPreview: String
-    ) {
-        context.sendNotification(
+    ): Boolean {
+        return context.sendNotification(
             channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
-            notificationId = 1
+            notificationId = COMPLETED_NOTIFICATION_ID
         ) {
             title = senderName
             content = contentPreview
@@ -125,11 +163,11 @@ class ChatNotificationManager(
         conversationId: Uuid,
         lastMessage: UIMessage,
         senderName: String
-    ) {
+    ): Boolean {
         // 确定当前状态
         val (chipText, statusText, contentText) = determineNotificationContent(lastMessage)
 
-        context.sendNotification(
+        return context.sendNotification(
             channelId = CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID,
             // 更新前台服务正在使用的同一条通知，避免重复显示生成进度。
             notificationId = ChatGenerationForegroundService.NOTIFICATION_ID
@@ -173,14 +211,6 @@ class ChatNotificationManager(
                 ""
             )
         }
-
-    private fun cancelLiveUpdateNotification(conversationId: Uuid) {
-        liveUpdateLastSentAt.remove(conversationId)
-        if (liveUpdateOwner != conversationId) return
-        liveUpdateOwner = null
-        // 前台服务持有通知时系统会保留它；启动失败时则清理普通 ongoing 通知。
-        context.cancelNotification(ChatGenerationForegroundService.NOTIFICATION_ID)
-    }
 
     private fun getPendingIntent(context: Context, conversationId: Uuid): PendingIntent {
         return PendingIntent.getActivity(

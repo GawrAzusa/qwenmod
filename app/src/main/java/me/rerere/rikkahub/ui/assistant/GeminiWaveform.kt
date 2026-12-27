@@ -59,9 +59,7 @@ internal fun visualAudioLevel(phase: AssistantPhase, raw: Float): Float = when {
     else -> 0f
 }
 
-@Composable
-internal fun speechCarrierActive(level: State<Float>): Boolean =
-    remember(level) { derivedStateOf { level.value > 0f } }.value
+internal fun speechCarrierActive(smoothedLevel: Float) = smoothedLevel > 0f
 
 /** Fraction of available height, including the rounded caps. All harmonics loop at 2π. */
 internal fun waveformBarHeight(level: Float, time: Float, index: Int, bars: Int): Float {
@@ -80,7 +78,8 @@ internal fun GeminiWaveform(
     bars: Int = 9,
 ) {
     val level = rememberSmoothedSpeechLevel(audioLevel)
-    val carrier = if (speechCarrierActive(level)) rememberInfiniteTransition(label = "wave").animateFloat(
+    val active = remember(level) { derivedStateOf { speechCarrierActive(level.value) } }
+    val carrier = if (active.value) rememberInfiniteTransition(label = "wave").animateFloat(
         0f, (2 * PI).toFloat(), infiniteRepeatable(tween(3600, easing = LinearEasing)), label = "ripple",
     ) else null
     Canvas(modifier) {

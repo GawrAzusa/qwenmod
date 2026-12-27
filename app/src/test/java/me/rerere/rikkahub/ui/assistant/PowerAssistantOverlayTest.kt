@@ -133,6 +133,33 @@ class PowerAssistantOverlayTest {
     }
 
     @Test
+    fun backSupersedesPowerBeforeTheFirstExpandedFrameWithoutTakingKeys() {
+        val token = WakeSessionToken()
+        val state = GeminiAssistantUiState()
+        fun commitFrame(): Boolean {
+            val command = requireNotNull(token.displayCommand)
+            val pill = state.mode("", false, command.minimized) == AssistantMode.MINIMIZED_PILL
+            token.onMinimizedChanged(command, pill)
+            return pill
+        }
+        token.onMinimizedChanged(null, pill = true)
+        assertFalse(token.requestBack(passThrough = false))
+        token.reinvoke()
+        assertTrue(token.sessionMinimized)
+        assertFalse(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        assertFalse(token.requestBack(passThrough = true))
+        assertTrue(token.requestBack(passThrough = false))
+        assertTrue(commitFrame())
+        assertTrue(token.sessionMinimized)
+        assertFalse(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        token.reinvoke()
+        assertFalse(commitFrame())
+        assertTrue(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        token.onMinimizedChanged(token.displayCommand, pill = true)
+        assertFalse(token.requestBack(passThrough = false))
+    }
+
+    @Test
     fun onlyAVisibleExpandedWindowTakesKeys() {
         assertTrue(wakeWindowTakesKeys(minimized = false, passThrough = false))
         assertFalse(wakeWindowTakesKeys(minimized = true, passThrough = false))

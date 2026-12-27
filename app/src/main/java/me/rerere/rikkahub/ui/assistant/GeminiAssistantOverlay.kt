@@ -107,6 +107,9 @@ internal fun GeminiAssistantUiState.canListenOnContinuousEnable(playing: Boolean
     voicePhase == AssistantVoicePhase.IDLE && !generating && pendingTools.isEmpty() &&
         !awaitingScreenDecision && !playing && draft.isBlank()
 
+// Each delivery has its own identity, even for repeated presses of the same key.
+internal class WakeDisplayCommand(val minimized: Boolean)
+
 @Composable
 internal fun GeminiAssistantOverlay(
     state: GeminiAssistantUiState,
@@ -122,11 +125,11 @@ internal fun GeminiAssistantOverlay(
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
-    voiceReinvokeId: Int = 0,
-    backMinimizeId: Int = 0,
+    displayCommand: WakeDisplayCommand?,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
-    var minimized by rememberSaveable { mutableStateOf(false) }
+    // Apply the latest command in this frame, not in a coroutine after rendering the card.
+    var minimized by rememberSaveable(displayCommand) { mutableStateOf(displayCommand?.minimized == true) }
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
@@ -144,21 +147,12 @@ internal fun GeminiAssistantOverlay(
         error = state.error != null || ttsError != null, pendingTools = state.pendingTools.isNotEmpty(),
         hasReply = state.reply.isNotEmpty(),
     )
-    LaunchedEffect(voiceReinvokeId) {
-        if (voiceReinvokeId <= 0) return@LaunchedEffect
-        tts.stop()
-        minimized = false
-        menuOpen = false
-        focus.clearFocus()
-        keyboard?.hide()
-    }
-    LaunchedEffect(backMinimizeId) {
-        if (backMinimizeId == 0) return@LaunchedEffect
+    LaunchedEffect(displayCommand) {
+        if (displayCommand == null) return@LaunchedEffect
         tts.stop()
         menuOpen = false
         focus.clearFocus()
         keyboard?.hide()
-        minimized = true
     }
     LaunchedEffect(state.awaitingScreenDecision) {
         if (state.awaitingScreenDecision) {
@@ -169,9 +163,9 @@ internal fun GeminiAssistantOverlay(
     val cardMode = state.mode(draft, menuOpen || ttsError != null, false)
     val pill = state.mode(draft, menuOpen || ttsError != null, minimized) == AssistantMode.MINIMIZED_PILL
     val approval = stringResource(R.string.assistant_overlay_approval)
-    val digest = if (pill) remember(state.generating, state.error, state.reply, state.pendingTools, approval) {
+    val digest = remember(state.userMessageId, state.generating, state.error, state.reply, state.pendingTools, approval) {
         orbReplyDigest(state) { count, name -> if (count == 1) "$approval · $name" else "$approval ($count) · $name" }
-    } else null
+    }
     var orbReplies by remember { mutableStateOf(OrbReplyState()) }
     val nextReplies = orbReplies.advance(pill, state, digest)
     if (nextReplies != orbReplies) SideEffect { orbReplies = nextReplies }
@@ -183,10 +177,7 @@ internal fun GeminiAssistantOverlay(
         entrance.animateTo(1f, WakeCardEntranceSpring)
     }
     val morph = remember { Animatable(if (pill) 0f else 1f) }
-    DisposableEffect(pill) {
-        onMinimizedChanged(pill)
-        onDispose { }
-    }
+    SideEffect { onMinimizedChanged(pill) }
     LaunchedEffect(pill) {
         if (pill) morph.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 430f))
         else morph.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 380f))

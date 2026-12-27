@@ -50,6 +50,28 @@ class GeminiAssistantUiStateTest {
     }
 
     @Test
+    fun glowOnlyRequestsFramesForActiveWorkOrAudibleSpeech() {
+        assertFalse(shouldAnimateGlow(AssistantPhase.IDLE, 1f, pausedForUser = false))
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0f, pausedForUser = false))
+        assertTrue(shouldAnimateGlow(AssistantPhase.LISTENING, 0.01f, pausedForUser = false))
+        for (phase in listOf(AssistantPhase.THINKING, AssistantPhase.STREAMING, AssistantPhase.SPEAKING)) {
+            assertTrue(shouldAnimateGlow(phase, 0f, pausedForUser = false))
+        }
+        for (phase in AssistantPhase.entries) assertFalse(shouldAnimateGlow(phase, 1f, pausedForUser = true))
+        val thinking = GeminiAssistantUiState(phase = AssistantPhase.THINKING)
+        assertFalse(thinking.pausedForUser)
+        val pending = listOf(UIMessagePart.Tool("call", "lookup", "{}"))
+        for (waiting in listOf(thinking.copy(pendingTools = pending), thinking.copy(awaitingScreenDecision = true))) {
+            assertTrue(waiting.generating)
+            assertFalse(shouldAnimateGlow(waiting.phase, 1f, waiting.pausedForUser))
+        }
+        assertFalse(OverlayActivity(generating = true, pendingTools = true).animateOrb)
+        assertTrue(OverlayActivity(generating = true).animateOrb)
+        assertFalse(OverlayActivity(listening = true, audioLevel = 0.2f).animateOrb)
+        assertTrue(OverlayActivity(listening = true, audioLevel = 0.7f).animateOrb)
+    }
+
+    @Test
     fun listeningGlowIsQuietUntilSpeechAndSurgesOnLoudSyllables() {
         fun sample(raw: Float) = auroraUniforms(AssistantPhase.LISTENING, raw, 0.125f)
         val quiet = sample(0.20f)

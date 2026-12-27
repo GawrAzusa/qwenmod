@@ -10,6 +10,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -98,12 +99,22 @@ private fun DrawScope.brushGlow(u: AuroraUniforms, band: Float) {
     }
 }
 
+internal fun shouldAnimateGlow(phase: AssistantPhase, smoothedLevel: Float, pausedForUser: Boolean): Boolean =
+    !pausedForUser && when (phase) {
+        AssistantPhase.IDLE -> false
+        AssistantPhase.LISTENING -> speechCarrierActive(smoothedLevel)
+        AssistantPhase.THINKING, AssistantPhase.STREAMING, AssistantPhase.SPEAKING -> true
+    }
+
 /** Attach inside the opaque Surface: its shape clips all light, including the two lower corners. */
 @Composable
-internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float): Modifier {
+internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float, pausedForUser: Boolean): Modifier {
     if (phase == AssistantPhase.IDLE) return this
     val level = rememberSmoothedSpeechLevel(audioLevel, phase, attack = 190f, release = 80f)
-    val progress = if (phase != AssistantPhase.LISTENING || speechCarrierActive(level)) {
+    val animateWave = remember(phase, level, pausedForUser) {
+        derivedStateOf { shouldAnimateGlow(phase, level.value, pausedForUser) }
+    }
+    val progress = if (animateWave.value) {
         rememberInfiniteTransition(label = "aurora").animateFloat(
             0f, 1f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "aurora phase",
         )

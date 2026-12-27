@@ -7,6 +7,7 @@ import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class AssistantOrbReplyBubbleTest {
     private val idle = GeminiAssistantUiState()
@@ -56,16 +57,66 @@ class AssistantOrbReplyBubbleTest {
     }
 
     @Test
-    fun identicalRepliesCanPopAgainOnEachNewTurn() {
-        val event = requireNotNull(digest(finished))
-        val dismissed = OrbReplyState().step(streaming).step(finished).dismiss(event)
-        for (start in listOf(
-            streaming,
-            idle.copy(voicePhase = AssistantVoicePhase.LISTENING),
-            idle.copy(voicePhase = AssistantVoicePhase.FINALIZING_ASR),
+    fun firstPillFrameOnlySuppressesWhatWasAlreadyRenderedExpanded() {
+        val done = idle.copy(reply = listOf(UIMessagePart.Text("done")))
+        val event = requireNotNull(digest(done))
+        val expanded = OrbReplyState().step(done, pill = false)
+        assertNull(expanded.step(done).active(event))
+        val generating = expanded.step(streaming, pill = false)
+        assertEquals(event, generating.step(done).active(event))
+    }
+
+    @Test
+    fun continuousCaptureCannotReplayASwipedReplyButGenerationCanRepeatItsText() {
+        val done = idle.copy(continuousVoiceEnabled = true, reply = listOf(UIMessagePart.Text("好的")))
+        val speaking = done.copy(phase = AssistantPhase.SPEAKING, voicePhase = AssistantVoicePhase.SPEAKING_TTS)
+        val event = requireNotNull(digest(speaking))
+        val popped = OrbReplyState().step(streaming).step(speaking)
+        assertEquals(event, popped.active(event))
+        var tracker = popped.dismiss(event)
+        for (phase in listOf(
+            AssistantVoicePhase.IDLE, AssistantVoicePhase.LISTENING, AssistantVoicePhase.FINALIZING_ASR,
+            AssistantVoicePhase.CONNECTING, AssistantVoicePhase.LISTENING,
         )) {
-            assertEquals(event, dismissed.step(start).step(finished).active(event))
+            val capture = done.copy(voicePhase = phase)
+            tracker = tracker.step(capture)
+            assertNull(phase.name, tracker.active(digest(capture)))
         }
+        assertEquals(event, tracker.step(done.copy(phase = AssistantPhase.THINKING)).step(done).active(event))
+    }
+
+    @Test
+    fun pendingApprovalDoesNotResetItsOwnDismissalWhileGenerationIsSuspended() {
+        val pending = streaming.copy(pendingTools = tools)
+        val event = requireNotNull(digest(pending))
+        val shown = OrbReplyState().step(streaming, pill = false).step(pending)
+        assertEquals(event, shown.active(event))
+        val dismissed = shown.dismiss(event).step(pending)
+        assertNull(dismissed.active(event))
+        assertEquals(event, dismissed.step(streaming).step(pending).active(event))
+    }
+
+    @Test
+    fun differentTurnIdsDistinguishIdenticalRepliesEvenIfGenerationWasNeverObserved() {
+        val first = finished.copy(userMessageId = Uuid.fromLongs(0, 1))
+        val second = finished.copy(userMessageId = Uuid.fromLongs(0, 2))
+        val dismissed = OrbReplyState().step(streaming).step(first).dismiss(requireNotNull(digest(first)))
+        val next = requireNotNull(digest(second))
+        assertEquals(next, dismissed.step(second).active(next))
+    }
+
+    @Test
+    fun retryCanRepeatTheSameAsrErrorWithoutUnhidingTheSwipedReply() {
+        val failed = finished.copy(voicePhase = AssistantVoicePhase.ERROR, error = "offline")
+        val retry = finished.copy(voicePhase = AssistantVoicePhase.LISTENING)
+        val error = requireNotNull(digest(failed))
+        val dismissed = OrbReplyState().step(streaming).step(finished).dismiss(requireNotNull(digest(finished)))
+        val shown = dismissed.step(failed)
+        assertEquals(error, shown.active(error))
+        val swiped = shown.dismiss(error).step(failed)
+        assertNull(swiped.active(error))
+        assertNull(swiped.step(retry).active(digest(retry)))
+        assertEquals(error, swiped.step(retry).step(failed).active(error))
     }
 
     @Test

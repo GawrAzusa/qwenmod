@@ -37,7 +37,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import kotlin.math.abs
 import kotlin.math.sign
 
@@ -69,33 +68,46 @@ internal fun orbReplyDigest(state: GeminiAssistantUiState, toolPromptFormatter: 
         "tool:${tools.joinToString(",") { it.toolCallId }}",
     )
     if (state.generating) return null
-    state.error?.trim()?.let { return OrbReplyDigest(OrbReplyDigest.Kind.ERROR, it, "err:$it") }
+    val turn = state.userMessageId?.let { "$it:" }.orEmpty()
+    state.error?.trim()?.let { return OrbReplyDigest(OrbReplyDigest.Kind.ERROR, it, "err:$turn$it") }
     val reply = state.replyText()
     if (reply.isBlank()) return null
     val preview = cleanOrbReplyPreview(reply)
     if (preview.isEmpty()) return null
-    return OrbReplyDigest(OrbReplyDigest.Kind.REPLY, preview, "reply:${reply.hashCode()}:${reply.length}")
+    return OrbReplyDigest(OrbReplyDigest.Kind.REPLY, preview, "reply:$turn${reply.hashCode()}:${reply.length}")
 }
 
 internal data class OrbReplyState(
     val wasPill: Boolean = false,
-    val wasGenerating: Boolean = false,
-    val voicePhase: AssistantVoicePhase = AssistantVoicePhase.IDLE,
+    val lastExpandedDigestKey: String? = null,
     val dismissedKey: String? = null,
+    val dismissedErrorKey: String? = null,
 ) {
     fun advance(pill: Boolean, state: GeminiAssistantUiState, digest: OrbReplyDigest?): OrbReplyState {
-        val newCapture = voicePhase != state.voicePhase && (state.voicePhase == AssistantVoicePhase.LISTENING ||
-            state.voicePhase == AssistantVoicePhase.FINALIZING_ASR)
-        val dismissed = when {
-            pill && !wasPill -> digest?.key // Already visible on the card, not a new message.
-            state.generating && !wasGenerating || newCapture -> null
-            else -> dismissedKey
-        }
-        return OrbReplyState(pill, state.generating, state.voicePhase, dismissed)
+        if (!pill) return OrbReplyState(lastExpandedDigestKey = digest?.key)
+        // Only the previous expanded frame was seen. Capture alone is not a new turn.
+        val baseline = if (wasPill) dismissedKey else lastExpandedDigestKey
+        return copy(
+            wasPill = true,
+            dismissedKey = when {
+                state.generating && digest == null -> null
+                baseline?.startsWith("err:") == true && baseline != digest?.key -> null
+                else -> baseline
+            },
+            dismissedErrorKey = dismissedErrorKey?.takeIf { it == digest?.key },
+        )
     }
 
-    fun active(digest: OrbReplyDigest?) = digest?.takeIf { wasPill && it.key != dismissedKey }
-    fun dismiss(digest: OrbReplyDigest) = copy(dismissedKey = digest.key)
+    fun active(digest: OrbReplyDigest?) = digest?.takeIf {
+        wasPill && it.key != dismissedKey && it.key != dismissedErrorKey
+    }
+
+    // An ASR error temporarily covers the previous reply. Swiping it must not unhide that reply.
+    fun dismiss(digest: OrbReplyDigest) = if (digest.kind == OrbReplyDigest.Kind.ERROR) {
+        copy(dismissedErrorKey = digest.key)
+    } else {
+        copy(dismissedKey = digest.key)
+    }
 }
 
 /** The orb space already includes the outer edge margin, cutouts and IME clearance. */
