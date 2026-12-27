@@ -54,6 +54,9 @@ class GeminiAssistantUiStateTest {
 
     @Test
     fun glowOnlyRequestsFramesForActiveWorkOrAudibleSpeech() {
+        assertFalse(speechCarrierActive(0f))
+        assertFalse(speechCarrierActive(0.005f))
+        assertTrue(speechCarrierActive(0.0051f))
         assertFalse(shouldAnimateGlow(AssistantPhase.IDLE, 1f, pausedForUser = false))
         assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0f, pausedForUser = false))
         assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0.005f, pausedForUser = false))
@@ -76,19 +79,44 @@ class GeminiAssistantUiStateTest {
     }
 
     @Test
-    fun glowRespondsToQuietSpeechWithoutAThresholdJumpOrSecondMapping() {
-        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0f, 0.14f)) {
+    fun glowRejectsMicroNoiseButMapsQuietSpeechExactlyOnce() {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0f, 0.14f, 0.141f)) {
             assertEquals(0f, glowSpeechVisualLevel(raw), 0f)
         }
-        assertTrue(glowSpeechVisualLevel(0.141f) in 0f..0.00002f)
-        assertEquals(0.191296f, glowSpeechVisualLevel(0.28f), 0.00001f)
-        assertEquals(0.529984f, glowSpeechVisualLevel(0.40f), 0.00001f)
-        assertEquals(1f, glowSpeechVisualLevel(0.64f), 0f)
+        for (sample in 150..160) assertEquals(0f, glowSpeechVisualLevel(sample / 1000f), 0f)
+        assertEquals(0.074074f, glowSpeechVisualLevel(0.22f), 0.00001f)
+        assertEquals(0.376157f, glowSpeechVisualLevel(0.34f), 0.00001f)
+        assertEquals(0.794416f, glowSpeechVisualLevel(0.48f), 0.00001f)
+        assertEquals(1f, glowSpeechVisualLevel(0.62f), 0f)
         for (level in listOf(0f, 0.08f, glowSpeechVisualLevel(0.28f), glowSpeechVisualLevel(0.40f), 1f)) {
             val uniforms = auroraUniforms(AssistantPhase.LISTENING, level, 0.125f)
             assertEquals(level, uniforms.amplitude, 0f)
             assertEquals(0.28f + 0.72f * level, uniforms.intensity, 0.0001f)
         }
+    }
+
+    @Test
+    fun glowRetargetsWithoutCrossingTheNewLevelAndSettlesToSilence() {
+        val loud = glowSpeechVisualLevel(0.55f)
+        val quiet = glowSpeechVisualLevel(0.30f)
+        var level = 0f
+        repeat(10) { level = stepGlowEnvelope(level, loud, 10f) }
+        // The 90 ms attack already puts us above the new target after 100 ms.
+        assertEquals(0.632169f, level, 0.00001f)
+        var rising = 0.224f // The interrupted spring's value in the original regression.
+        repeat(20) {
+            val previous = level
+            level = stepGlowEnvelope(level, quiet, 10f)
+            assertTrue(level in quiet..previous)
+            val lower = rising
+            rising = stepGlowEnvelope(rising, quiet, 10f)
+            assertTrue(rising in lower..quiet)
+        }
+        assertEquals(0.421325f, level, 0.00001f)
+        assertEquals(quiet, rising, 0f)
+        repeat(120) { level = stepGlowEnvelope(level, 0f, 10f) }
+        assertEquals(0f, level, 0f)
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, level, pausedForUser = false))
     }
 
     @Test

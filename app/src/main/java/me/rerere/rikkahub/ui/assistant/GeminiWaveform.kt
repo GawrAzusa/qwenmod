@@ -1,20 +1,21 @@
 package me.rerere.rikkahub.ui.assistant
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import kotlinx.coroutines.isActive
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -25,7 +26,9 @@ internal fun speechVisualLevel(rawAudioLevel: Float, noiseFloor: Float = 0.24f, 
     return x * (2f - x)
 }
 
-internal fun speechCarrierActive(smoothedLevel: Float) = smoothedLevel > 0f
+internal const val SPEECH_CARRIER_EPSILON = 0.005f
+
+internal fun speechCarrierActive(smoothedLevel: Float) = smoothedLevel > SPEECH_CARRIER_EPSILON
 
 /** Fraction of available height, including the rounded caps. All harmonics loop at 2π. */
 internal fun waveformBarHeight(level: Float, time: Float, index: Int, bars: Int): Float {
@@ -46,9 +49,22 @@ internal fun GeminiWaveform(
     val level by animateFloatAsState(
         speechVisualLevel(audioLevel), spring(dampingRatio = 0.62f, stiffness = 720f), label = "audio",
     )
-    val time by rememberInfiniteTransition(label = "wave").animateFloat(
-        0f, (2 * PI).toFloat(), infiniteRepeatable(tween(2550, easing = LinearEasing)), label = "ripple",
-    )
+    var time by remember { mutableFloatStateOf(0f) }
+    val carrierActive = speechCarrierActive(level)
+    LaunchedEffect(carrierActive) {
+        if (!carrierActive) return@LaunchedEffect
+        val twoPi = (2 * PI).toFloat()
+        var lastFrameNanos = 0L
+        while (isActive) {
+            withFrameNanos { frameNanos ->
+                if (lastFrameNanos != 0L) {
+                    val deltaMs = ((frameNanos - lastFrameNanos) / 1_000_000f).coerceIn(0f, 64f)
+                    time = (time + deltaMs / 2550f * twoPi) % twoPi
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
+    }
     Canvas(modifier) {
         val step = size.width / bars
         val stroke = minOf(step * 0.57f, size.height * 0.16f)
