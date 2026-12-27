@@ -894,7 +894,10 @@ class McpSessionRecoveryTest {
             ),
             statusStore = statusStore,
             toolCatalog = catalog,
-            routerLogger = ToolRouterLogger(FilesContext(temporary.newFolder())),
+            routerLogger = ToolRouterLogger(
+                FilesContext(temporary.newFolder()),
+                recordUserText = { false },
+            ),
             elapsedRealtimeMs = { nowMs },
             reconnectDelayMs = { reconnectDelayMs(it) },
         )
