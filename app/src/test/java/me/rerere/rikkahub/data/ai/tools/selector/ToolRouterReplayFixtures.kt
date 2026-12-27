@@ -3,9 +3,9 @@ package me.rerere.rikkahub.data.ai.tools.selector
 /**
  * R38.7.2 回放语料。
  *
- * 口径：实测注入面 71 工具（内置 43 = 静态 44 去掉当时未启用的 conversation_read，MCP 28）。
- * 每个工具 4 条：前 3 条基础盘（71×3=213），第 4 条 holdout（71 条，逐工具至少 1 条）。
- * 总 284 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
+ * 口径：实测注入面 72 工具（内置 44 = 静态 45 去掉当时未启用的 conversation_read，MCP 28）。
+ * 每个工具 4 条：前 3 条基础盘（72×3=216），第 4 条 holdout（72 条，逐工具至少 1 条）。
+ * 总 288 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
  */
 enum class ReplaySplit { BASE, HOLDOUT }
 
@@ -88,6 +88,12 @@ object ToolRouterReplayFixtures {
             "十分钟后提醒我吃水果",
             "定个闹钟八点响",
             "到点提醒我关火",
+        ),
+        "schedule_self_wake" to listOf(
+            "这件事明天再问问我进展怎么样",
+            "稍后主动找我聊一下状态",
+            "晚点你记得主动联系我",
+            "以后再说，到时候你主动来找我",
         ),
         "get_device_info" to listOf(
             "手机型号和系统版本是什么",

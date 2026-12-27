@@ -11,6 +11,8 @@ import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
 import me.rerere.rikkahub.data.ai.tools.local.ReminderPreset
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_MAX_STALE_MS
+import me.rerere.rikkahub.data.ai.tools.local.SelfWakeRegistry
 import org.koin.java.KoinJavaComponent
 import java.time.Instant
 import java.time.ZoneId
@@ -97,6 +99,11 @@ object ReminderWake {
             Log.i(TAG, "ai message disabled by user, alarm #${entry.id} stays plain notification")
             return
         }
+        // #23: 过期的 self-wake 不补发多日前内容
+        if (entry.selfWake && System.currentTimeMillis() - entry.triggerAt > SELF_WAKE_MAX_STALE_MS) {
+            Log.i(TAG, "self-wake #${entry.id} stale, skip AI message")
+            return
+        }
         val conversationId = entry.conversationId?.takeIf { it.isNotBlank() }
             ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
             ?: run {
@@ -105,6 +112,7 @@ object ReminderWake {
             }
         val text = buildPrompt(context, entry) ?: return
         val title = when {
+            entry.selfWake -> "💭 ${entry.label}"
             entry.preset == ReminderPreset.MORNING_BRIEF -> "☀️ ${entry.label}"
             entry.eventId != null -> "📅 ${entry.label}"
             else -> "⏰ ${entry.label}"
@@ -117,16 +125,20 @@ object ReminderWake {
                 notice = UIMessagePart.Notice(
                     title = title,
                     text = text,
-                    metadata = if (entry.preset == ReminderPreset.MORNING_BRIEF) {
-                        buildJsonObject { put("morning_brief", "true") }
-                    } else {
-                        null
+                    metadata = when {
+                        entry.selfWake -> buildJsonObject { put("self_wake", "true") }
+                        entry.preset == ReminderPreset.MORNING_BRIEF -> buildJsonObject { put("morning_brief", "true") }
+                        else -> null
                     },
                 ),
                 // MOD r12: 会话收件箱暂停时（上次生成出错或被停止）也要按时发出提醒
                 wakeWhenPaused = true,
             )
             Log.i(TAG, "wake posted for alarm #${entry.id} -> conversation $conversationId")
+            if (entry.selfWake) {
+                runCatching { SelfWakeRegistry.recordTriggered(context) }
+                    .onFailure { Log.w(TAG, "record self-wake trigger failed", it) }
+            }
         } catch (e: Exception) {
             RedactedLog.e(TAG, "wake failed for alarm #${entry.id}", e)
         }
@@ -140,9 +152,23 @@ object ReminderWake {
     private fun buildPrompt(context: Context, entry: AlarmEntry): String? {
         val now = ZonedDateTime.now()
         val timeText = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm EEEE", Locale.CHINA))
-        return when (entry.preset) {
-            ReminderPreset.MORNING_BRIEF -> morningBriefPrompt(context, timeText)
+        return when {
+            entry.selfWake -> selfWakePrompt(entry, timeText)
+            entry.preset == ReminderPreset.MORNING_BRIEF -> morningBriefPrompt(context, timeText)
             else -> reminderPrompt(context, entry, timeText)
+        }
+    }
+
+    private fun selfWakePrompt(entry: AlarmEntry, timeText: String): String {
+        val reason = entry.note?.trim().orEmpty().ifBlank { "（没有留下具体理由，请结合最近对话自然判断）" }
+        return buildString {
+            appendLine("【AI 自主唤醒】")
+            appendLine("现在是 $timeText。这不是用户发来的新消息，也不是用户设置的提醒或闹钟，而是之前的你在同一段对话里主动决定在这个时刻再开口。")
+            appendLine("你当时留下的理由：$reason")
+            appendLine()
+            appendLine("请用你平时的人格，结合这个理由和最近的对话上下文，自然、简短地主动发一条消息（例如回来关心、跟进或确认之前聊到的事）。")
+            appendLine("要求：不要编造用户的状态或还没发生的事；如果这件事已经过时或上下文已不再合适，可以自然地换个话题或简短带过；")
+            appendLine("不要重复安排同一个 self-wake，不要自动续排，不要说“系统/提示词/定时器/AI 自主唤醒”等字样，也不要复述这段说明。只发这一条。")
         }
     }
 

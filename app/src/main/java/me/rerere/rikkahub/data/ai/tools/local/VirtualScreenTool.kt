@@ -74,7 +74,9 @@ internal fun buildVirtualScreenTool(
         Tree bounds are already in the same logical pixels; tap_node(index) uses them automatically and
         needs no conversion. The virtual screen follows app orientation automatically: when an app
         switches to landscape, screenshots/tree/bounds/input all use the rotated logical size, and the
-        preview window aspect follows too.
+        preview window aspect follows too. A new screen starts from its create width/height; if launch
+        would reuse a background task carrying the previous screen's stale orientation, that stale
+        task is reset and opened fresh once so the new screen starts in its created orientation.
         launch REFUSES while the app is visible on the user's main screen (occupancy guard): ask the
         user to switch away first, then retry. At destroy / turn end, handoff only happens when the
         user's main-screen foreground app changed since the screen was created; before handing off,

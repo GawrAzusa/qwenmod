@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -47,7 +48,10 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
+import me.rerere.rikkahub.service.BackgroundKeepAlive
+import me.rerere.rikkahub.service.BackgroundSelfTest
 import me.rerere.rikkahub.service.AssistantRoleState
+import me.rerere.rikkahub.service.KeepAliveShortcut
 import me.rerere.rikkahub.service.FloatingWakePrefs
 import me.rerere.rikkahub.service.assistantRoleState
 import me.rerere.rikkahub.service.isShizukuServiceAlive
@@ -57,6 +61,7 @@ import me.rerere.rikkahub.service.requestShizukuWakePermission
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.theme.CustomColors
+import kotlinx.coroutines.launch
 import me.rerere.rikkahub.utils.RuntimePermissionGroupKey
 import me.rerere.rikkahub.utils.RuntimePermissionState
 import me.rerere.rikkahub.utils.canScheduleExactAlarms
@@ -128,6 +133,12 @@ fun SettingPermissionCheckPage() {
     var useSystemAssistant by remember {
         mutableStateOf(FloatingWakePrefs.isSystemAssistantEnabled(context))
     }
+    val scope = rememberCoroutineScope()
+    var keepAliveStatus by remember { mutableStateOf(BackgroundKeepAlive.loadStatus(context)) }
+    var notificationTestResult by remember {
+        mutableStateOf(BackgroundSelfTest.lastNotificationResult(context).orEmpty())
+    }
+    var alarmTestState by remember { mutableStateOf(BackgroundSelfTest.alarmTestState(context)) }
 
     fun refresh() {
         runtimeStates = groups.associate { it.key to context.runtimePermissionState(it) }
@@ -135,6 +146,8 @@ fun SettingPermissionCheckPage() {
         assistantRole = assistantRoleState(context)
         useSystemAssistant = FloatingWakePrefs.isSystemAssistantEnabled(context)
         wakeAutoListen.value = FloatingWakePrefs.isAutoListenOnWake(context)
+        keepAliveStatus = BackgroundKeepAlive.loadStatus(context)
+        alarmTestState = BackgroundSelfTest.alarmTestState(context)
     }
 
     // 从系统设置页返回后自动刷新
@@ -394,6 +407,90 @@ fun SettingPermissionCheckPage() {
                     if (useSystemAssistant) {
                         wakeAutoListenItem(context, wakeAutoListen, settings.getSelectedASRProvider() != null)
                     }
+                }
+            }
+
+            // MOD #27: 后台保活自检——状态展示、OEM 直达入口和测试通知/闹钟
+            item {
+                CardGroup(title = { Text("后台保活自检 · ${keepAliveStatus.oemName}") }) {
+                    item(
+                        headlineContent = { Text("省电与后台限制") },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("电池优化忽略：${if (keepAliveStatus.batteryOptimizationIgnored) "已忽略" else "未忽略（可能被杀后台）"}")
+                                Text("后台限制：${if (keepAliveStatus.backgroundRestricted) "受限（系统限制后台运行）" else "未受限"}")
+                                Text("精确闹钟：${if (keepAliveStatus.exactAlarmAllowed) "已允许" else "未允许"}")
+                            }
+                        },
+                    )
+                    item(
+                        headlineContent = { Text("通知与关键权限") },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("通知总开关：${if (keepAliveStatus.notificationsEnabled) "已开启" else "已关闭"}")
+                                Text("闹钟渠道：${if (keepAliveStatus.alarmChannelEnabled) "可送达" else "被关闭"}；提醒渠道：${if (keepAliveStatus.reminderChannelEnabled) "可送达" else "被关闭"}")
+                                Text("悬浮窗：${if (keepAliveStatus.overlayAllowed) "已允许" else "未允许"}；无障碍：${if (keepAliveStatus.accessibilityEnabled) "已开启" else "未开启"}；通知使用权：${if (keepAliveStatus.notificationListenerEnabled) "已开启" else "未开启"}")
+                            }
+                        },
+                    )
+                }
+            }
+
+            item {
+                CardGroup(title = { Text("厂商后台设置直达") }) {
+                    val shortcuts = listOf(
+                        Triple(KeepAliveShortcut.AUTO_START, "自启动 / 自动启动", "允许应用被系统拉起"),
+                        Triple(KeepAliveShortcut.BACKGROUND_RUN, "后台运行 / 后台高耗电", "允许后台持续运行"),
+                        Triple(KeepAliveShortcut.LOCK_SCREEN_CLEANUP, "锁屏清理 / 内存清理", "防止锁屏后被清理"),
+                        Triple(KeepAliveShortcut.BATTERY_OPTIMIZATION, "电池优化", "系统电池优化白名单"),
+                        Triple(KeepAliveShortcut.APP_DETAILS, "应用详情", "通用兜底入口"),
+                    )
+                    shortcuts.forEach { (shortcut, title, desc) ->
+                        item(
+                            onClick = {
+                                BackgroundKeepAlive.openShortcut(context, keepAliveStatus.oemFamily, shortcut)
+                            },
+                            headlineContent = { Text(title) },
+                            supportingContent = { Text("$desc · 页面不存在时自动降级到系统设置") },
+                            trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                        )
+                    }
+                }
+            }
+
+            item {
+                CardGroup(title = { Text("后台行为自检") }) {
+                    item(
+                        onClick = {
+                            scope.launch {
+                                val result = BackgroundSelfTest.sendTestNotification(context)
+                                notificationTestResult = result.message
+                            }
+                        },
+                        headlineContent = { Text("发送测试通知") },
+                        supportingContent = {
+                            Text(notificationTestResult.ifBlank { "发送一条高优先级通知，检查通知栏是否可见" })
+                        },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
+                    item(
+                        onClick = {
+                            val result = BackgroundSelfTest.scheduleTestAlarm(context)
+                            notificationTestResult = result.message
+                            alarmTestState = BackgroundSelfTest.alarmTestState(context)
+                        },
+                        headlineContent = { Text("2 分钟后测试闹钟") },
+                        supportingContent = {
+                            val state = alarmTestState
+                            Text(
+                                buildString {
+                                    append("安排 2 分钟后的测试提醒，锁屏等待可验证后台链路")
+                                    if (state != null) append("；当前：${state.message}")
+                                }
+                            )
+                        },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
                 }
             }
         }

@@ -1,6 +1,6 @@
 package me.rerere.rikkahub.data.ai.account
 
-import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import me.rerere.rikkahub.data.datastore.SharedFileDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -81,7 +81,7 @@ class ProviderAccountManagerTest {
 
     private suspend fun createStore(): SettingsStore {
         val store = SettingsStore(
-            PreferenceDataStoreFactory.create(scope = storeScope) { File(temp.root, "settings.preferences_pb") },
+            SharedFileDataStore(File(temp.root, "settings.preferences_pb")),
             storeScope,
         )
         store.awaitLoaded()

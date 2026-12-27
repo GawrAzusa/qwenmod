@@ -3,6 +3,10 @@ package me.rerere.workspace.ssh
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import me.rerere.workspace.WorkspaceStorageArea
+import me.rerere.workspace.findTestShell
+import me.rerere.workspace.isWindowsHost
+import me.rerere.workspace.shellVisiblePath
+import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.auth.pubkey.PublickeyAuthenticator
@@ -21,6 +25,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -43,6 +48,7 @@ class SshWorkspaceBackendTest {
     private val pool = SshConnectionPool()
 
     private lateinit var home: File
+    private lateinit var shell: String
 
     // SLOW_USER 的认证会卡住, 直到测试放行, 用来复现建连期间关闭连接池
     private val slowAuthEntered = CountDownLatch(1)
@@ -65,6 +71,9 @@ class SshWorkspaceBackendTest {
 
     @Before
     fun setUp() {
+        val found = findTestShell()
+        assumeTrue("需要 POSIX shell 或 Windows Git Bash 才能运行 SSH 单测", found != null)
+        shell = found!!
         remoteDir = tempFolder.newFolder("remote").canonicalFile
         // 用空的 HOME 跑命令, 避免开发机上的 shell 配置往 stdout 打印内容
         home = tempFolder.newFolder("home").canonicalFile
@@ -76,6 +85,7 @@ class SshWorkspaceBackendTest {
         SshServer.setUpDefaultServer().apply {
             host = "127.0.0.1"
             this.port = port
+            fileSystemFactory = VirtualFileSystemFactory(tempFolder.root.toPath())
             keyPairProvider = SimpleGeneratorHostKeyProvider(File(tempFolder.root, "host_key").toPath())
             passwordAuthenticator = PasswordAuthenticator { username, password, _ ->
                 if (username == SLOW_USER) {
@@ -122,16 +132,8 @@ class SshWorkspaceBackendTest {
                     Thread.sleep(1_500)
                 }
                 // 固定 SHELL, 交互式 shell 测试不受开发机登录 shell 影响
-                ProcessShellFactory(
-                    command,
-                    "/usr/bin/env",
-                    "HOME=${home.path}",
-                    "SHELL=/bin/sh",
-                    "/bin/sh",
-                    "-c",
-                    command
-                )
-                    .createShell(channel)
+                sshTestCommandFactory(shell, home, remoteDir, TEST_REMOTE_DIR)
+                    .createCommand(channel, command)
             }
             start()
         }
@@ -148,7 +150,7 @@ class SshWorkspaceBackendTest {
         username = USER,
         authType = SshAuthType.PASSWORD,
         password = PASSWORD,
-        remoteDir = remoteDir.path,
+        remoteDir = TEST_REMOTE_DIR,
         hostKey = hostKey,
     )
 
@@ -203,7 +205,7 @@ class SshWorkspaceBackendTest {
             username = KEY_USER,
             authType = SshAuthType.PRIVATE_KEY,
             privateKey = privateKey,
-            remoteDir = remoteDir.path,
+            remoteDir = TEST_REMOTE_DIR,
             hostKey = hostKey,
         )
         assertEquals(hostKey, pool.probe(config).hostKey)
@@ -247,7 +249,7 @@ class SshWorkspaceBackendTest {
     @Test
     fun absolutePathsAndSystemArea() {
         val backend = backend()
-        val path = "${remoteDir.path}/deep/dir/file.txt"
+        val path = "$TEST_REMOTE_DIR/deep/dir/file.txt"
 
         val entry = backend.writeAbsoluteText(path, "abc", overwrite = false)
         assertEquals(path, entry.path)
@@ -264,6 +266,8 @@ class SshWorkspaceBackendTest {
 
     @Test
     fun wildcardCharactersAreLiteral() {
+        // Windows NTFS 不允许文件名包含 * ?，无法在本地模拟远端 POSIX 文件名
+        assumeTrue("Windows 文件系统不支持 * ? 文件名", !isWindowsHost)
         val backend = backend()
         backend.writeText("a*b.txt", "star", overwrite = true)
         backend.writeText("axb.txt", "x", overwrite = true)
@@ -276,7 +280,7 @@ class SshWorkspaceBackendTest {
     @Test
     fun missingWorkspaceDirectoryIsCreatedOnFirstUse() {
         val nested = File(remoteDir, "not/yet")
-        val backend = backend(trustedConfig().copy(remoteDir = nested.path))
+        val backend = backend(trustedConfig().copy(remoteDir = "$TEST_REMOTE_DIR/not/yet"))
 
         assertEquals(emptyList<Any>(), backend.listFiles(WorkspaceStorageArea.FILES, ""))
         assertTrue(nested.isDirectory)
@@ -289,7 +293,12 @@ class SshWorkspaceBackendTest {
 
         val pwd = backend.executeCommand("pwd", cwd = "sub", timeoutMillis = 10_000, stdin = null)
         assertEquals(0, pwd.exitCode)
-        assertEquals(File(remoteDir, "sub").path, File(pwd.stdout.trim()).canonicalPath)
+        val pwdPath = pwd.stdout.trim()
+        if (isWindowsHost) {
+            assertEquals(shellVisiblePath(File(remoteDir, "sub")), pwdPath)
+        } else {
+            assertEquals(File(remoteDir, "sub").canonicalPath, File(pwdPath).canonicalPath)
+        }
 
         val result = backend.executeCommand(
             "printf '%s' \"\$CI\"; echo err >&2; exit 3",
@@ -524,7 +533,7 @@ class SshWorkspaceBackendTest {
 
         // 测试服务器没有真正的 PTY, shell 读完 stdin 里的命令后退出
         val output = shell.inputStream.bufferedReader().readLines()
-        assertEquals(listOf(remoteDir.path, "100 30 xterm-256color"), output)
+        assertEquals(listOf(shellVisiblePath(remoteDir), "100 30 xterm-256color"), output)
         assertEquals(3, shell.waitFor())
         assertFalse(shell.connectionLost)
         shell.close()

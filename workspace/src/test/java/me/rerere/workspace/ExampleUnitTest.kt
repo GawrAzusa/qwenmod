@@ -62,10 +62,15 @@ class ExampleUnitTest {
         val baseDir = Files.createTempDirectory("workspace-manager-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val installer = RootfsInstaller(manager)
+        val canSymlink = supportsSymbolicLinks()
         val archive = tarGz(
-            TarTestEntry("bin/", type = '5'),
-            TarTestEntry("bin/hello", content = "echo hello\n".toByteArray(), mode = 493),
-            TarTestEntry("usr/bin/hello-link", type = '2', linkName = "../../bin/hello"),
+            *buildList {
+                add(TarTestEntry("bin/", type = '5'))
+                add(TarTestEntry("bin/hello", content = "echo hello\n".toByteArray(), mode = 493))
+                if (canSymlink) {
+                    add(TarTestEntry("usr/bin/hello-link", type = '2', linkName = "../../bin/hello"))
+                }
+            }.toTypedArray()
         )
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/rootfs.tar.gz") { exchange ->
@@ -80,7 +85,9 @@ class ExampleUnitTest {
             val linuxDir = manager.linuxDir(root)
             assertEquals("echo hello\n", File(linuxDir, "bin/hello").readText())
             assertTrue(File(linuxDir, "bin/hello").canExecute())
-            assertTrue(Files.isSymbolicLink(File(linuxDir, "usr/bin/hello-link").toPath()))
+            if (canSymlink) {
+                assertTrue(Files.isSymbolicLink(File(linuxDir, "usr/bin/hello-link").toPath()))
+            }
         } finally {
             server.stop(0)
         }

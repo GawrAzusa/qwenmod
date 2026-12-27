@@ -35,11 +35,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.google.android.gms.tasks.Task
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +44,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.core.MessageRole
@@ -70,13 +64,12 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import me.rerere.rikkahub.phoneuse.OnDeviceOcr
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.CompanionPrefs
 import org.koin.android.ext.android.inject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -154,7 +147,6 @@ class CompanionDanmakuService : Service() {
     private val usageRecorder: UsageRecorder by inject()
     private val chatService: ChatService by inject()
 
-    private var recognizer: TextRecognizer? = null
     private var overlay: CompanionDanmakuOverlay? = null
     private var projection: MediaProjection? = null
 
@@ -230,12 +222,6 @@ private var shareSession: AssistantScreenShareController.Session? = null
 
     private fun prepareDanmaku() {
         if (overlay != null) return
-        // OCR 只是视觉模型的附加信息：即使 ML Kit 初始化异常也降级为纯视觉，不让服务在 onCreate 崩溃
-        recognizer = runCatching {
-            TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-        }.onFailure {
-            Log.e(TAG, "ml kit init failed, fallback to vision only", it)
-        }.getOrNull()
         overlay = CompanionDanmakuOverlay(this)
     }
 
@@ -298,8 +284,6 @@ private var shareSession: AssistantScreenShareController.Session? = null
     override fun onDestroy() {
         Log.i(TAG, "service destroyed")
         releaseSession(hideOverlay = true)
-        runCatching { recognizer?.close() }
-        recognizer = null
         serviceScope.cancel()
         if (foregroundStarted) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -945,39 +929,14 @@ private var shareSession: AssistantScreenShareController.Session? = null
     }
 
     private suspend fun ocrFrame(frame: Bitmap): String {
-        val textRecognizer = recognizer ?: return ""
-        val crop = cropForOcr(frame) ?: return ""
-        try {
-            val input = InputImage.fromBitmap(crop, 0)
-            val result = withContext(Dispatchers.Main) {
-                textRecognizer.process(input).awaitTask()
-            }
-            return result.text.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
-        } finally {
-            if (!crop.isRecycled) crop.recycle()
-        }
-    }
-
-    private fun cropForOcr(frame: Bitmap): Bitmap? {
-        val left = (frame.width * 0.02f).toInt()
-        val top = (frame.height * 0.46f).toInt()
-        val right = (frame.width * 0.98f).toInt()
-        val bottom = (frame.height * 0.90f).toInt()
-        val w = (right - left).coerceAtLeast(1)
-        val h = (bottom - top).coerceAtLeast(1)
-        if (left < 0 || top < 0 || left + w > frame.width || top + h > frame.height) return null
-        val cropped = Bitmap.createBitmap(frame, left, top, w, h)
-        val maxSide = 1400
-        val scale = minOf(1f, maxSide.toFloat() / max(w, h))
-        if (scale >= 0.99f) return cropped
-        val scaled = Bitmap.createScaledBitmap(
-            cropped,
-            (w * scale).toInt().coerceAtLeast(1),
-            (h * scale).toInt().coerceAtLeast(1),
-            true,
+        val result = OnDeviceOcr.recognize(
+            bitmap = frame,
+            crop = RectF(0.02f, 0.46f, 0.98f, 0.90f),
+            maxChars = OCR_MAX_CHARS,
+            maxSide = 1400,
+            timeoutMs = 1500L,
         )
-        cropped.recycle()
-        return scaled
+        return result.text.replace(Regex("\\s+"), " ").trim().take(OCR_MAX_CHARS)
     }
 
     private suspend fun requestObservation(
@@ -1334,9 +1293,4 @@ private var shareSession: AssistantScreenShareController.Session? = null
         }.onFailure { Log.w(TAG, "update notification failed", it) }
     }
 
-    private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
-        addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
-        addOnFailureListener { error -> if (cont.isActive) cont.resumeWithException(error) }
-        addOnCanceledListener { if (cont.isActive) cont.cancel() }
     }
-}

@@ -71,6 +71,9 @@ interface ToolUIRenderer {
     /** 步骤展开时是否显示内联摘要 */
     fun hasSummary(context: ToolUIContext): Boolean = false
 
+    /** 渲染器是否已在自身摘要里展示审批/取消状态，避免外层再重复一行状态文字 */
+    val rendersApprovalStatus: Boolean get() = false
+
     /** 步骤展开时的内联摘要 */
     @Composable
     fun Summary(context: ToolUIContext) {

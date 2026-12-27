@@ -18,6 +18,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.data.ai.tools.local.AlarmRegistry
 import me.rerere.rikkahub.data.ai.tools.local.ReminderRepeat
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_MAX_STALE_MS
 import me.rerere.rikkahub.data.ai.tools.local.nextDailyTrigger
 import me.rerere.rikkahub.data.ai.tools.local.scheduleAlarmEntry
 
@@ -59,6 +60,14 @@ class AlarmReceiver : BroadcastReceiver() {
         val kind = entry?.kind ?: intent.getStringExtra("kind") ?: "reminder"
         AlarmRegistry.remove(context, id)
 
+        // #23: 过期太久的 self-wake 直接丢弃，不补发多日前内容
+        if (entry?.selfWake == true &&
+            System.currentTimeMillis() - entry.triggerAt > SELF_WAKE_MAX_STALE_MS
+        ) {
+            Log.i(TAG, "self-wake #$id stale, drop without notification")
+            return
+        }
+
         // r11: 日历伴生提醒——事件在系统日历里被删了就什么都不发；
         // r12: 事件被改到更晚就顺延伴生提醒，不提前吵用户
         if (entry?.eventId != null) {
@@ -90,6 +99,8 @@ class AlarmReceiver : BroadcastReceiver() {
 
         // 基础提醒通知：不依赖网络与模型，先保证提醒本身送达
         postBaseNotification(context, id, label, kind, entry?.conversationId)
+        // #27: 后台保活自检测试闹钟送达记录
+        runCatching { BackgroundSelfTest.onAlarmDelivered(context, id) }
 
         // r11: 每日重复——先排下一天（失败只记日志，不影响本次提醒）
         // r12: 复用原 id，PendingIntent 和通知 id 都稳定（第二天覆盖旧通知，不越堆越多）

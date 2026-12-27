@@ -106,7 +106,11 @@ class LocalTools(
         )
     }
 
-    fun getTools(options: List<LocalToolOption>, conversationId: Uuid? = null): List<Tool> {
+    fun getTools(
+        options: List<LocalToolOption>,
+        conversationId: Uuid? = null,
+        assistantId: String? = null,
+    ): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
             tools.add(javascriptTool)
@@ -144,6 +148,20 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.Alarms)) {
             tools.add(buildAlarmTool(context, conversationId))
+        }
+        // MOD #23: AI 自主唤醒未来自己（默认关闭，只在助手显式开启时提供）
+        if (options.contains(LocalToolOption.SelfWake)) {
+            tools.add(
+                buildSelfWakeTool(
+                    context = context,
+                    conversationId = conversationId,
+                    assistantId = assistantId,
+                    assistantEnabled = {
+                        assistantId != null && settingsStore.settingsFlow.value.assistants
+                            .any { it.id.toString() == assistantId && LocalToolOption.SelfWake in it.localTools }
+                    },
+                )
+            )
         }
         if (options.contains(LocalToolOption.Notifications)) {
             tools.add(notificationTool)

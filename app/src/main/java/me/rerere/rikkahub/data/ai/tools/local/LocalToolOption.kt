@@ -80,6 +80,11 @@ sealed class LocalToolOption {
     @SerialName("file_search")
     data object FileSearch : LocalToolOption()
 
+    // MOD #23: AI 自主唤醒未来自己（默认关闭，仅用户可开启）
+    @Serializable
+    @SerialName("self_wake")
+    data object SelfWake : LocalToolOption()
+
     @Serializable
     @SerialName("image_generation")
     data object ImageGeneration : LocalToolOption()
