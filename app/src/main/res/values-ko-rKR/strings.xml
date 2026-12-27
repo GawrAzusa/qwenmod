@@ -37,7 +37,6 @@
   <string name="assistant_page_actions">작업</string>
   <string name="assistant_page_add">추가</string>
   <string name="assistant_page_restore_default">기본 어시스턴트 복원(千问大小姐)</string>
-  <string name="assistant_page_restore_default_exists">기본 어시스턴트가 이미 있습니다</string>
   <string name="assistant_page_add_body">본문 추가</string>
   <string name="assistant_page_add_header">헤더 추가</string>
   <string name="assistant_page_allow_conversation_system_prompt">대화별 시스템 프롬프트</string>

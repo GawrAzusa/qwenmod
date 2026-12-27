@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.AppScope
-import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -44,16 +43,14 @@ class AssistantVM(
     }
 
     /**
-     * 恢复被删除的默认助手（千问大小姐）；默认助手仍在时什么都不做，避免覆盖用户改过的内容。
+     * 按内置默认助手的全部设置新建一个助手（千问大小姐），使用新的随机 id。
+     * 不检查原默认助手是否仍在，每次点击都新建一个独立助手，避免误判已存在或覆盖用户改过的内容。
      */
     fun restoreDefaultAssistant() {
         viewModelScope.launch {
+            val restored = DEFAULT_ASSISTANTS.first().copy(id = kotlin.uuid.Uuid.random())
             settingsStore.update { settings ->
-                if (settings.assistants.any { it.id == DEFAULT_ASSISTANT_ID }) {
-                    settings
-                } else {
-                    settings.copy(assistants = settings.assistants + DEFAULT_ASSISTANTS.first())
-                }
+                settings.copy(assistants = settings.assistants + restored)
             }
         }
     }

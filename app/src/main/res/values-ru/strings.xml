@@ -37,7 +37,6 @@
   <string name="assistant_page_actions">Действия</string>
   <string name="assistant_page_add">Добавить</string>
   <string name="assistant_page_restore_default">Восстановить помощника по умолчанию (千问大小姐)</string>
-  <string name="assistant_page_restore_default_exists">Помощник по умолчанию уже существует</string>
   <string name="assistant_page_add_body">Добавить текст</string>
   <string name="assistant_page_add_header">Добавить заголовок</string>
   <string name="assistant_page_allow_conversation_system_prompt">Системный промпт для каждой беседы</string>

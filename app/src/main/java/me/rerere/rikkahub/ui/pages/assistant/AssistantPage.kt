@@ -66,7 +66,6 @@ import androidx.compose.ui.util.fastForEach
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
-import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.MemoryFile
@@ -78,7 +77,6 @@ import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.longPressReorder
 import me.rerere.rikkahub.ui.context.LocalNavController
-import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.EditState
 import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.heroAnimation
@@ -98,10 +96,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
         vm.addAssistant(it)
     }
     val navController = LocalNavController.current
-    val toaster = LocalToaster.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val defaultAssistantExists = settings.assistants.any { it.id == DEFAULT_ASSISTANT_ID }
-    val restoreExistsMessage = stringResource(R.string.assistant_page_restore_default_exists)
 
     // 搜索关键词状态
     var searchQuery by remember { mutableStateOf("") }
@@ -251,11 +246,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
                 item(key = "restore_default_assistant") {
                     OutlinedButton(
                         onClick = {
-                            if (defaultAssistantExists) {
-                                toaster.show(restoreExistsMessage)
-                            } else {
-                                vm.restoreDefaultAssistant()
-                            }
+                            vm.restoreDefaultAssistant()
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
