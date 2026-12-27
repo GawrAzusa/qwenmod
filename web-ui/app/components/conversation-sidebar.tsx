@@ -1226,14 +1226,9 @@ export const ConversationSidebar = React.memo(
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <a
-              href="https://rikka-ai.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="ml-auto text-xs font-normal text-foreground/80 hover:text-foreground transition-colors"
-            >
-              RikkaHub
-            </a>
+            <span className="ml-auto text-xs font-normal text-foreground/80">
+              千问大小姐
+            </span>
           </div>
         </SidebarFooter>
       </Sidebar>

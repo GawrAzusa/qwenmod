@@ -55,7 +55,8 @@ class UpdateChecker(
                             .get()
                             .addHeader(
                                 "User-Agent",
-                                "RikkaHub ${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE}"
+                                // header 只能是可见 ASCII
+                                "QianwenDaxiajie-Android/${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
                             )
                             .build()
                     ).awaitUse { response ->

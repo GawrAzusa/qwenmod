@@ -1,12 +1,20 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_ASSISTANT_NAME
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_ASSISTANT_PROMPT
+import me.rerere.rikkahub.data.model.Avatar
+
 /** 读盘后和每次修改后都要过一遍，保证内存里的设置始终是规整的。 */
 internal fun Settings.normalized(): Settings =
     withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
 
-// 补齐缺失的内置提供商/助手/TTS，内置提供商和推荐提供商的描述信息始终以代码里的为准
+// 补齐缺失的内置提供商/助手/TTS，内置提供商的描述信息始终以代码里的为准
 internal fun Settings.withBuiltInDefaults(): Settings {
-    var providers = this.providers.ifEmpty { DEFAULT_PROVIDERS }.toMutableList()
+    // 先清掉旧版本落盘的推广中转站，只在一个都不剩时补回内置列表
+    var providers = this.providers
+        .filter { it.id !in REMOVED_PROMO_PROVIDER_IDS }
+        .ifEmpty { DEFAULT_PROVIDERS }
+        .toMutableList()
     DEFAULT_PROVIDERS.forEach { defaultProvider ->
         if (providers.none { it.id == defaultProvider.id }) {
             providers.add(defaultProvider.copyProvider())
@@ -14,7 +22,6 @@ internal fun Settings.withBuiltInDefaults(): Settings {
     }
     providers = providers.map { provider ->
         val defaultProvider = DEFAULT_PROVIDERS.find { it.id == provider.id }
-        val recommendedProvider = RECOMMENDED_PROVIDERS.find { it.id == provider.id }
         when {
             defaultProvider != null -> provider.copyProvider(
                 builtIn = defaultProvider.builtIn,
@@ -22,17 +29,33 @@ internal fun Settings.withBuiltInDefaults(): Settings {
                 shortDescription = defaultProvider.shortDescription,
             )
 
-            // 描述不落盘，从推荐列表添加的提供商读盘后按 id 补回
-            recommendedProvider != null -> provider.copyProvider(
-                description = recommendedProvider.description,
-                shortDescription = recommendedProvider.shortDescription,
-            )
-
             else -> provider
         }
     }.toMutableList()
     // 内置助手可以删除，只在一个都不剩时补回，不按 id 逐个补齐
-    val assistants = this.assistants.ifEmpty { DEFAULT_ASSISTANTS }
+    val assistants = this.assistants.ifEmpty { DEFAULT_ASSISTANTS }.map { assistant ->
+        if (assistant.id == DEFAULT_ASSISTANT_ID) {
+            // 老版本里默认助手是空白模板，读盘时补上「千问大小姐」的名字与人设提示词；
+            // 一旦用户改过任意一项就不再覆盖
+            if (assistant.name.isBlank() && assistant.systemPrompt.isBlank()) {
+                assistant.copy(
+                    name = DEFAULT_ASSISTANT_NAME,
+                    systemPrompt = DEFAULT_ASSISTANT_PROMPT,
+                    avatar = if (assistant.avatar is Avatar.Dummy) Avatar.AppLogo else assistant.avatar,
+                )
+            } else if (assistant.avatar is Avatar.Dummy &&
+                assistant.name == DEFAULT_ASSISTANT_NAME &&
+                assistant.systemPrompt == DEFAULT_ASSISTANT_PROMPT
+            ) {
+                // 之前已补过名字与提示词、但还没有头像的老默认助手，补上应用 logo 头像
+                assistant.copy(avatar = Avatar.AppLogo)
+            } else {
+                assistant
+            }
+        } else {
+            assistant
+        }
+    }
     val ttsProviders = this.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }.toMutableList()
     DEFAULT_TTS_PROVIDERS.forEach { defaultTTSProvider ->
         if (ttsProviders.none { provider -> provider.id == defaultTTSProvider.id }) {

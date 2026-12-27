@@ -1,7 +1,11 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_ASSISTANT_NAME
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_ASSISTANT_PROMPT
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_SECONDARY_ASSISTANT_NAME
 import me.rerere.rikkahub.data.ai.prompts.LEARNING_MODE_PROMPT
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.tts.provider.TTSProviderSetting
@@ -11,12 +15,13 @@ internal val DEFAULT_ASSISTANT_ID = Uuid.parse("0950e2dc-9bd5-4801-afa3-aa887aa3
 internal val DEFAULT_ASSISTANTS = listOf(
     Assistant(
         id = DEFAULT_ASSISTANT_ID,
-        name = "",
-        systemPrompt = ""
+        name = DEFAULT_ASSISTANT_NAME,
+        avatar = Avatar.AppLogo,
+        systemPrompt = DEFAULT_ASSISTANT_PROMPT
     ),
     Assistant(
         id = Uuid.parse("3d47790c-c415-4b90-9388-751128adb0a0"),
-        name = "",
+        name = DEFAULT_SECONDARY_ASSISTANT_NAME,
         systemPrompt = """
             You are a helpful assistant, called {{char}}, based on model {{model_name}}.
 

@@ -253,7 +253,7 @@ private fun httpGetOnce(url: String, connectTimeoutMs: Int, readTimeoutMs: Int):
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "RikkaHub-Mod/3.4.3")
+            setRequestProperty("User-Agent", "QianwenDaxiajie-Android")
         }
         connection = conn
         if (conn.responseCode !in 200..299) {

@@ -185,6 +185,15 @@ fun UIAvatar(
                         )
                     }
 
+                    is Avatar.AppLogo -> {
+                        val logoLayers = rememberAppLogoLayers()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .drawAppLogo(logoLayers)
+                        )
+                    }
+
                     is Avatar.Dummy -> {
                         ProceduralAvatar(
                             name = name,

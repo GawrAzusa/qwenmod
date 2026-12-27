@@ -42,6 +42,8 @@ import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.service.memoryDreamKeepAlive
+import me.rerere.rikkahub.utils.DEFAULT_USER_AGENT
+import me.rerere.rikkahub.utils.sanitizeUserAgent
 import me.rerere.search.SearchService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -221,9 +223,10 @@ val dataSourceModule = module {
                     .addHeader(HttpHeaders.AcceptLanguage, acceptLang)
 
                 if (originalRequest.header(HttpHeaders.UserAgent) == null) {
-                    val userAgent = settingsStore.settingsFlow.value.networkSetting.userAgent
-                        .trim()
-                        .ifEmpty { "RikkaHub-Android/${BuildConfig.VERSION_NAME}" }
+                    // User-Agent 只能是可见 ASCII：旧版存过中文 UA 的也在这里兜底清洗，避免 OkHttp 抛 IllegalArgumentException
+                    val userAgent = sanitizeUserAgent(
+                        settingsStore.settingsFlow.value.networkSetting.userAgent
+                    ).ifEmpty { DEFAULT_USER_AGENT }
                     requestBuilder.addHeader(HttpHeaders.UserAgent, userAgent)
                 }
 

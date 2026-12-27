@@ -272,7 +272,7 @@ private suspend fun saveZipToDownloads(context: Context, zip: File): String = wi
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RikkaHubToolRouter")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/千问大小姐ToolRouter")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -287,11 +287,11 @@ private suspend fun saveZipToDownloads(context: Context, zip: File): String = wi
             runCatching { resolver.delete(uri, null, null) }
             throw t
         }
-        "下载/RikkaHubToolRouter/$displayName"
+        "下载/千问大小姐ToolRouter/$displayName"
     } else {
         val dir = File(
             context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
-            "RikkaHubToolRouter",
+            "千问大小姐ToolRouter",
         ).apply { mkdirs() }
         val dst = File(dir, displayName)
         zip.copyTo(dst, overwrite = true)
