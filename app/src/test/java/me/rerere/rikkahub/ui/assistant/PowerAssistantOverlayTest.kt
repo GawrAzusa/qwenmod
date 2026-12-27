@@ -25,10 +25,12 @@ import org.junit.Test
 class PowerAssistantOverlayTest {
     @Test
     fun wakeZoomReboundsFromRestOvershootsAndSettlesBeforeHandoff() {
-        assertEquals(0.92f, WakeZoomSqueezeScale, 0f)
-        assertTrue(WakeZoomRebound.dampingRatio < 1f)
-        assertEquals(0.52f, WakeZoomRebound.dampingRatio, 0f)
-        assertEquals(260f, WakeZoomRebound.stiffness, 0f)
+        assertEquals(0.935f, WakeZoomSqueezeScale, 0f)
+        assertEquals(240, WakeZoomSqueezeDurationMs)
+        assertTrue(WakeZoomSqueezeDurationMs in 220..280)
+        assertEquals(80, WakeZoomHandoffDurationMs)
+        assertEquals(0.62f, WakeZoomRebound.dampingRatio, 0f)
+        assertEquals(135f, WakeZoomRebound.stiffness, 0f)
         assertEquals(0.0005f, WakeZoomRebound.visibilityThreshold)
         val rebound = TargetBasedAnimation(
             animationSpec = WakeZoomRebound,
@@ -38,8 +40,23 @@ class PowerAssistantOverlayTest {
         )
         assertEquals(0f, rebound.getVelocityVectorFromNanos(0L).value, 0.0001f)
         val peak = (0L..rebound.durationNanos step 8_333_333L).maxOf { rebound.getValueFromNanos(it) }
-        assertTrue(peak > 1f && peak < 1.02f)
+        assertTrue(peak > 1f && peak < 1.015f)
+        val durationMs = rebound.durationNanos / 1_000_000L
+        assertTrue("Rebound took $durationMs ms", durationMs in 600L..1050L)
         assertEquals(1f, rebound.getValueFromNanos(rebound.durationNanos), 0.0005f)
+    }
+
+    @Test
+    fun cardGlidesInAfterTheWakeOnlyLeadIn() {
+        assertEquals(55L, WakeCardEntranceLeadInMs)
+        assertEquals(55L, wakeCardEntranceDelayMs(1))
+        assertEquals(0L, wakeCardEntranceDelayMs(0))
+        assertEquals(0L, wakeCardEntranceDelayMs(-1))
+        assertEquals(0.76f, WakeCardEntranceSpring.dampingRatio, 0f)
+        assertEquals(175f, WakeCardEntranceSpring.stiffness, 0f)
+        val entrance = TargetBasedAnimation(WakeCardEntranceSpring, Float.VectorConverter, 0f, 1f)
+        val durationMs = entrance.durationNanos / 1_000_000L
+        assertTrue("Card entrance took $durationMs ms", durationMs in 400L..700L)
     }
 
     @Test

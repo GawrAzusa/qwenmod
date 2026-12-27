@@ -65,6 +65,7 @@ import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.WakeScreenEdgeAurora
 import me.rerere.rikkahub.ui.assistant.WakeScreenZoomEffect
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import org.koin.java.KoinJavaComponent
@@ -207,7 +208,7 @@ internal class WakeStartup(private val start: (request: String?, newChat: Boolea
 
 // Only the first callback for this wake (animation or watchdog) may tear down its window.
 internal class WakeSessionToken {
-    var openingFullChat = false
+    var openingFullChat by mutableStateOf(false)
 
     fun consumeOpenChat(expectedToken: Any?): Boolean {
         if (!openingFullChat || expectedToken !== this) return false
@@ -238,7 +239,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var touchable = emptyList<IntRect>()
     private var hidden by mutableStateOf(false)
     private val openingFullChat get() = sessionToken?.openingFullChat == true
-    private var sessionMinimized = false
+    private var sessionMinimized by mutableStateOf(false)
     private var wakePulseId by mutableStateOf(0)
 
     private var acceptingContext = true
@@ -431,12 +432,22 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                 key(wake) {
                     Box(Modifier.fillMaxSize()) {
                         val currentScreen by screen.collectAsState()
-                        WakeScreenZoomEffect(
+                        WakeScreenEdgeAurora(
                             wakePulseId = wakePulseId,
-                            wakeScreenshot = currentScreen.screenshot,
-                            awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
+                            phase = ui.phase,
+                            listening = ui.listening || ui.voiceBusy,
+                            audioLevel = ui.audioLevel,
+                            minimized = sessionMinimized,
+                            maximizing = openingFullChat,
                             captureHidden = hidden,
-                        )
+                        ) { pulse, flowTurns ->
+                            WakeScreenZoomEffect(
+                                wakePulseId = pulse,
+                                wakeScreenshot = currentScreen.screenshot,
+                                awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
+                                flowTurns = flowTurns,
+                            )
+                        }
                         WakeAssistantContent()
                     }
                 }
