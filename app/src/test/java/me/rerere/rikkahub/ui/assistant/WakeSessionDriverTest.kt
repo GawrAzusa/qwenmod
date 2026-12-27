@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +45,7 @@ import me.rerere.rikkahub.data.model.deleteMessage
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.data.model.selectBranch
+import me.rerere.rikkahub.data.model.withToolApproval
 import me.rerere.rikkahub.overlayTestStrings
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
@@ -51,6 +53,7 @@ import me.rerere.rikkahub.service.InboxTurn
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.VoiceTurnHandle
+import me.rerere.rikkahub.service.WakeSessionToken
 import me.rerere.rikkahub.service.WakeStartup
 import me.rerere.rikkahub.service.checkVoiceAdmission
 import me.rerere.rikkahub.service.completeVoiceReply
@@ -72,6 +75,9 @@ class WakeSessionDriverTest {
         enqueue: ((List<UIMessagePart>) -> VoiceTurnHandle)? = null,
         strings: (Int) -> String = { "resource:$it" },
         shouldAutoListenOnWake: suspend () -> Boolean = { true },
+        currentTask: () -> SessionActivity? = { null },
+        onCancel: () -> Boolean = { false },
+        onLeave: () -> Unit = {},
         checkAdmission: () -> Unit = {},
     ) : ASRController {
         override val state = MutableStateFlow(ASRState())
@@ -82,11 +88,12 @@ class WakeSessionDriverTest {
         var disposed = 0
         var hidden = false
         var released = false
+        var conversationStops = 0
         var stoppedTts = false
         var response: String? = null
         val id = Uuid.random()
         var completion: CompletableDeferred<String?>? = null
-        var interrupted = false
+        var cancels = 0
         val spoken = mutableListOf<String>()
         var consent: String? = null
         val sent = mutableListOf<List<UIMessagePart>>()
@@ -125,6 +132,13 @@ class WakeSessionDriverTest {
             shareController = share,
             conversation = conversation ?: chat,
             toolApproval = approval,
+            ordinaryTask = currentTask,
+            cancelOwnTurns = {
+                cancels++
+                onCancel()
+            },
+            stopConversation = { conversationStops++ },
+            releaseConversation = onLeave,
             shouldAutoListenOnWake = shouldAutoListenOnWake,
             discardUserAttachments = { removedFiles.addAll(it) },
             createVoice = { supplier ->
@@ -139,7 +153,7 @@ class WakeSessionDriverTest {
                     send = enqueue ?: {
                         checkAdmission()
                         sent.add(it)
-                        VoiceTurnHandle(id, completion ?: CompletableDeferred(response)) { interrupted = true }
+                        VoiceTurnHandle(id, completion ?: CompletableDeferred(response))
                     },
                     speak = {
                         spoken.add(it)
@@ -571,11 +585,42 @@ class WakeSessionDriverTest {
         assertEquals(AssistantPhase.THINKING, driver.state.value.phase)
         driver.stopGeneration()
         runCurrent()
-        assertTrue(rig.interrupted)
+        assertEquals(1, rig.cancels)
         rig.completion!!.complete("too late")
         runCurrent()
         assertTrue(rig.spoken.isEmpty())
         assertEquals(AssistantPhase.IDLE, driver.state.value.phase)
+    }
+
+    @Test
+    fun anotherTurnsFailureIsShownWithoutItsReply() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.completion = CompletableDeferred()
+        rig.driver.listen()
+        runCurrent()
+        rig.finish("mine")
+        runCurrent()
+        rig.chat.value = GeminiAssistantUiState(
+            userMessageId = Uuid.random(), reply = listOf(UIMessagePart.Text("other")), error = "failed",
+        )
+        runCurrent()
+        assertEquals("failed", rig.driver.state.value.error)
+        assertTrue(rig.driver.state.value.reply.isEmpty())
+    }
+
+    @Test
+    fun readingTheOwnReplyStaysVisibleWhenAnotherTurnStarts() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.response = "answer"
+        rig.driver.setTtsEnabled(true)
+        rig.driver.listen()
+        runCurrent()
+        rig.finish("mine")
+        runCurrent()
+        assertEquals(listOf("answer"), rig.spoken)
+        rig.chat.value = GeminiAssistantUiState(phase = AssistantPhase.THINKING, userMessageId = Uuid.random())
+        runCurrent()
+        assertEquals(AssistantPhase.SPEAKING, rig.driver.state.value.phase)
     }
 
     @Test
@@ -625,7 +670,7 @@ class WakeSessionDriverTest {
                 conversation.assistantState(session.replyMessageId.value, job != null)
             },
             enqueue = { parts ->
-                handle = session.enqueueVoiceTurn(parts) { error("already dispatched") }
+                handle = session.enqueueVoiceTurn(parts)
                 val queued = (session.inbox.takeNext() as InboxTurn.Message).message
                 val job = scope.launch(start = CoroutineStart.LAZY) {
                     session.initialize(load = { initial })
@@ -643,6 +688,7 @@ class WakeSessionDriverTest {
                 session.launchToolApproval(
                     key, if (approved) ToolApprovalState.Approved else ToolApprovalState.Denied("no"), globalPlayback,
                     appInForeground = { foreground },
+                    hideFromFloatingOverlay = true,
                     createJob = { _, block -> scope.launch(start = CoroutineStart.LAZY) { block() } },
                     initialize = { check(session.isInitialized) },
                     continueTurn = {
@@ -654,6 +700,9 @@ class WakeSessionDriverTest {
                     onFailure = { throw it },
                 )
             },
+            currentTask = { session.ordinaryTask },
+            onCancel = { session.cancelFromAssistant {} },
+            onLeave = { session.releaseAssistantOwnership() },
         )
         val driver get() = rig.driver
 
@@ -720,6 +769,7 @@ class WakeSessionDriverTest {
         assertTrue(approval !== compression && approval.isActive)
         assertTrue(turn.handle.completion.isActive)
 
+        turn.driver.onClose()
         turn.driver.onHide()
         runCurrent()
         assertTrue(approval.isCancelled)
@@ -829,7 +879,7 @@ class WakeSessionDriverTest {
     fun maximizingPreservesPendingApprovalAndChecksForegroundWhenChatResumesIt() = runTest {
         for (foreground in listOf(false, true)) {
             val turn = pauseForApproval()
-            turn.driver.onHide(handoffToFullChat = true)
+            turn.driver.onHide()
             runCurrent()
             val session = turn.session
             assertNull(session.assistantTurn)
@@ -865,7 +915,7 @@ class WakeSessionDriverTest {
             if (alreadyStreaming) runCurrent()
             val job = checkNotNull(turn.session.getJob())
             assertNull(turn.session.backgroundTrackableJob.value)
-            turn.driver.onHide(handoffToFullChat = true)
+            turn.driver.onHide()
             runCurrent()
             assertNull(turn.session.assistantTurn)
             assertTrue(job.isActive)
@@ -885,7 +935,7 @@ class WakeSessionDriverTest {
         turn.driver.approve("tool", true)
         runCurrent()
         val job = checkNotNull(turn.session.getJob())
-        turn.driver.onHide(handoffToFullChat = true)
+        turn.driver.onHide()
         turn.foreground = false
         turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
         runCurrent()
@@ -901,6 +951,7 @@ class WakeSessionDriverTest {
         turn.driver.approve("tool", true)
         runCurrent()
         val job = checkNotNull(turn.session.getJob())
+        turn.driver.onClose()
         turn.driver.onHide()
         runCurrent()
         assertTrue(job.isCancelled)
@@ -928,7 +979,7 @@ class WakeSessionDriverTest {
     fun stopOrCloseRevokesPendingApprovalAndIgnoresLateTap() = runTest {
         for (close in listOf(false, true)) {
             val turn = pauseForApproval()
-            if (close) turn.driver.onHide() else turn.driver.stopGeneration()
+            if (close) turn.driver.onClose() else turn.driver.stopGeneration()
             assertTrue(turn.handle.completion.isCancelled)
             // A tap can arrive before the overlay collects the updated conversation.
             turn.driver.approve("tool", true)
@@ -1505,5 +1556,330 @@ class WakeSessionDriverTest {
         runCurrent()
         assertEquals("resource:${R.string.assistant_wake_share_denied}", rig.driver.state.value.error)
         assertFalse(rig.driver.state.value.isSharing)
+    }
+
+    /** 放大到一半时按 Home、锁屏或再按电源键，以及放大之后再唤起，都会在同一个对话上再走一次离开或关闭 */
+    @Test
+    fun aTurnHandedOverIsNeverTakenBackByALaterWake() = runTest {
+        for (foreground in listOf(false, true)) {
+            val turn = pauseForApproval()
+            val session = turn.session
+            turn.driver.approve("tool", true)
+            runCurrent()
+            val job = checkNotNull(session.getJob())
+            val token = WakeSessionToken().apply { openingFullChat = true }
+            // 窗口提前收起时先收掉令牌，放大动画和看门狗随后才到
+            token.openingFullChat = false
+            turn.driver.onHide()
+            assertFalse(token.consumeOpenChat(token))
+            assertSame(job, session.backgroundTrackableJob.value)
+
+            val next = Rig(
+                backgroundScope,
+                currentTask = { session.ordinaryTask },
+                onCancel = { session.cancelFromAssistant { error("nothing is queued") } },
+                onLeave = { session.releaseAssistantOwnership() },
+            )
+            next.driver.onHide()
+            next.driver.onClose()
+            next.driver.onHide()
+            assertTrue(job.isActive)
+            assertSame(job, session.backgroundTrackableJob.value)
+            turn.foreground = foreground
+            turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+            runCurrent()
+            assertEquals("final answer", session.state.value.currentMessages.last().toText())
+            assertEquals(if (foreground) listOf(session.id) else emptyList(), turn.globalPlayback.replayCache)
+        }
+    }
+
+    @Test
+    fun stopInALaterWakeReachesTheTurnHandedOver() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        turn.driver.onHide()
+        val next = Rig(
+            backgroundScope,
+            currentTask = { turn.session.ordinaryTask },
+            onCancel = { turn.session.cancelFromAssistant { error("nothing is queued") } },
+        )
+        next.driver.stopGeneration()
+        assertEquals(1, next.conversationStops)
+    }
+
+    @Test
+    fun leavingBeforeSendingDropsTheInput() = runTest {
+        val listening = Rig(backgroundScope)
+        listening.driver.onShow(false)
+        runCurrent()
+        assertEquals(1, listening.recordings)
+        listening.driver.onHide()
+        listening.finish("late")
+        runCurrent()
+        assertTrue(listening.sent.isEmpty())
+        assertEquals(1, listening.disposed)
+
+        val choosing = stalledSharedTurn()
+        choosing.driver.onHide()
+        choosing.driver.sendTextOnly()
+        runCurrent()
+        assertTrue(choosing.sent.isEmpty())
+    }
+
+    @Test
+    fun stopLeavesACompressionAloneWhileTheAssistantHasItsOwnInput() = runTest {
+        var hasOwnTurn = true
+        val rig = Rig(backgroundScope, currentTask = { SessionActivity.Compressing }, onCancel = { hasOwnTurn })
+        rig.driver.stopGeneration()
+        assertEquals(0, rig.conversationStops)
+
+        // 截图还没决定，输入没有发出去，会话里还没有自己的回合
+        hasOwnTurn = false
+        rig.screenshotError = IllegalStateException("unavailable")
+        rig.driver.captureScreen(false)
+        rig.driver.send("mine") {}
+        advanceTimeBy(61)
+        runCurrent()
+        assertTrue(rig.driver.state.value.awaitingScreenDecision)
+        rig.driver.stopGeneration()
+        assertEquals(0, rig.conversationStops)
+        assertTrue(rig.sent.isEmpty())
+
+        rig.driver.stopGeneration()
+        assertEquals(1, rig.conversationStops)
+    }
+
+    @Test
+    fun stopNeverReachesATaskThatStartsAfterItsOwnInputIsWithdrawn() = runTest {
+        var task: SessionActivity? = null
+        val rig = Rig(backgroundScope, currentTask = { task }, onCancel = {
+            task = SessionActivity.Generating
+            true
+        })
+        rig.driver.stopGeneration()
+        assertEquals(1, rig.cancels)
+        assertEquals(0, rig.conversationStops)
+    }
+
+    @Test
+    fun stopReachesATaskStartedBeforeTheWake() = runTest {
+        var task: SessionActivity? = SessionActivity.Generating
+        val rig = Rig(backgroundScope, currentTask = { task })
+        rig.completion = CompletableDeferred()
+        rig.driver.stopGeneration()
+        assertEquals(1, rig.conversationStops)
+
+        rig.driver.send("mine") {}
+        runCurrent()
+        rig.driver.stopGeneration()
+        assertEquals(2, rig.cancels)
+        assertEquals(2, rig.conversationStops)
+
+        rig.driver.setTtsEnabled(true)
+        rig.completion = CompletableDeferred("answer")
+        rig.driver.listen()
+        runCurrent()
+        rig.finish("mine")
+        runCurrent()
+        assertEquals(listOf("answer"), rig.spoken)
+        rig.driver.stopGeneration()
+        runCurrent()
+        assertTrue(rig.stoppedTts)
+        assertEquals(2, rig.cancels)
+        assertEquals(2, rig.conversationStops)
+
+        task = null
+        rig.driver.stopGeneration()
+        assertEquals(2, rig.conversationStops)
+    }
+
+    @Test
+    fun stopWithdrawsOnlyTheOwnTurnWhileItWaitsForCompression() = runTest {
+        val turn = pauseForApproval()
+        val compression = CompletableDeferred<Unit>()
+        turn.session.setJob(compression, activity = SessionActivity.Compressing)
+        turn.driver.stopGeneration()
+        runCurrent()
+        assertTrue(turn.handle.completion.isCancelled)
+        assertTrue(compression.isActive)
+        assertEquals(0, turn.rig.conversationStops)
+        turn.driver.stopGeneration()
+        assertEquals(1, turn.rig.conversationStops)
+    }
+
+    private enum class EarlierStop { APPROVAL, FAILURE }
+
+    /** 前面的普通任务停下来后，排在后面的助手回合先收到失败，消息还留在队列里 */
+    private inner class BlockedTurn(private val test: TestScope, private val stop: EarlierStop) {
+        private val earlierTool = UIMessagePart.Tool("earlier", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        private val initial = Conversation.ofId(Uuid.random()).updateCurrentMessages(listOf(UIMessage.user("earlier")))
+        val session = ConversationSession(initial.id, initial, test.backgroundScope, FakeConversationStore(), {})
+        val generationDone = MutableSharedFlow<Uuid>(replay = 1)
+        val result = CompletableDeferred<TurnResult>()
+        val rig = Rig(
+            test.backgroundScope,
+            conversation = combine(session.state, session.generationJob) { conversation, job ->
+                conversation.assistantState(session.replyMessageId.value, job != null)
+            },
+            approval = { toolCallId, _ ->
+                session.tryUpdate { it.withToolApproval(toolCallId, ToolApprovalState.Approved) }
+                session.setJob(CompletableDeferred<Unit>())
+            },
+            enqueue = { parts -> session.enqueueVoiceTurn(parts) },
+            currentTask = { session.ordinaryTask },
+            onCancel = { session.cancelFromAssistant {} },
+            onLeave = { session.releaseAssistantOwnership() },
+        )
+        val queue get() = session.inbox.state.value.messages
+
+        suspend fun block() {
+            session.initialize(load = { initial })
+            val earlier = CompletableDeferred<Unit>()
+            session.setJob(earlier)
+            test.runCurrent()
+            rig.driver.listen()
+            test.runCurrent()
+            rig.finish("later")
+            test.runCurrent()
+            assertTrue(queue.single().assistantOwned)
+            when (stop) {
+                EarlierStop.APPROVAL -> {
+                    val reply = UIMessage.assistant("").copy(parts = listOf(earlierTool))
+                    session.update { it.updateCurrentMessages(it.currentMessages + reply) }
+                    session.inbox.failReplyWaiters("approval")
+                }
+                EarlierStop.FAILURE -> session.inbox.pause()
+            }
+            earlier.complete(Unit)
+            test.runCurrent()
+            assertEquals(AssistantVoicePhase.ERROR, rig.driver.state.value.voicePhase)
+            assertEquals(1, queue.size)
+        }
+
+        /** 前面的任务处理好之后，排队的回合开始运行 */
+        fun dispatch(): Job {
+            session.tryUpdate { it.withToolApproval("earlier", ToolApprovalState.Approved) }
+            session.inbox.resume()
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = test.backgroundScope.launch(start = CoroutineStart.LAZY) {
+                val user = UIMessage.user("later").copy(id = queued.id)
+                session.update { it.updateCurrentMessages(it.currentMessages + user) }
+                val nodeId = Uuid.random()
+                val tool = UIMessagePart.Tool("later", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+                val outcome = result.await()
+                val waiting = outcome is TurnResult.Finished && outcome.reason is AgentFinishReason.AwaitingApproval
+                val reply = UIMessage.assistant("answer").let { if (waiting) it.copy(parts = listOf(tool)) else it }
+                session.publishReply(coroutineContext.job, nodeId, reply)
+                session.deliverTurnResult(queued, outcome, generationDone) { true }
+            }
+            session.setJob(job, message = queued)
+            // 点一下输入框，错误提示消失后才会显示停止按钮
+            rig.driver.cancelListening()
+            test.runCurrent()
+            assertTrue(rig.driver.state.value.generating)
+            return job
+        }
+    }
+
+    @Test
+    fun anEarlierQuestionStaysVisibleWhileTheNextInputIsQueued() = runTest {
+        val turn = BlockedTurn(this, EarlierStop.APPROVAL)
+        turn.block()
+        assertEquals("earlier", turn.rig.driver.state.value.pendingTools.single().toolCallId)
+        assertTrue(turn.rig.driver.state.value.reply.isEmpty())
+    }
+
+    @Test
+    fun approvingAnEarlierQuestionShowsItsProgress() = runTest {
+        val turn = BlockedTurn(this, EarlierStop.APPROVAL)
+        turn.block()
+        turn.rig.driver.approve("earlier", true)
+        runCurrent()
+        val state = turn.rig.driver.state.value
+        assertEquals(AssistantPhase.THINKING, state.phase)
+        assertNull(state.error)
+        assertTrue(state.pendingTools.isEmpty())
+        assertTrue(state.reply.isEmpty())
+    }
+
+    @Test
+    fun closingWithdrawsQueuedInputWhoseWaiterAlreadyFailed() = runTest {
+        for (stop in EarlierStop.entries) {
+            val turn = BlockedTurn(this, stop)
+            turn.block()
+            turn.rig.driver.onClose()
+            turn.rig.driver.onHide()
+            assertTrue(stop.name, turn.queue.isEmpty())
+            assertEquals(stop == EarlierStop.APPROVAL, turn.session.state.value.pendingToolCalls.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun stoppingWithdrawsQueuedInputWhoseWaiterAlreadyFailed() = runTest {
+        for (stop in EarlierStop.entries) {
+            val turn = BlockedTurn(this, stop)
+            turn.block()
+            turn.rig.driver.stopGeneration()
+            assertTrue(stop.name, turn.queue.isEmpty())
+            assertEquals(stop == EarlierStop.APPROVAL, turn.session.state.value.pendingToolCalls.isNotEmpty())
+            assertEquals(0, turn.rig.conversationStops)
+        }
+    }
+
+    @Test
+    fun leavingKeepsQueuedInputWhoseWaiterAlreadyFailed() = runTest {
+        for (stop in EarlierStop.entries) {
+            val turn = BlockedTurn(this, stop)
+            turn.block()
+            turn.rig.driver.onHide()
+            val message = turn.queue.single()
+            assertFalse(stop.name, message.assistantOwned)
+            assertNull(stop.name, message.reply)
+        }
+    }
+
+    @Test
+    fun stopReachesTheOwnTurnWhoseWaiterFailedBeforeItRan() = runTest {
+        for (stop in EarlierStop.entries) {
+            val turn = BlockedTurn(this, stop)
+            turn.block()
+            val job = turn.dispatch()
+            turn.rig.driver.stopGeneration()
+            runCurrent()
+            assertTrue(stop.name, job.isCancelled)
+            assertNull(turn.session.getJob())
+            assertEquals(0, turn.rig.conversationStops)
+        }
+    }
+
+    @Test
+    fun leavingReleasesTheOwnTurnWhoseWaiterFailedBeforeItRan() = runTest {
+        for (stop in EarlierStop.entries) {
+            val turn = BlockedTurn(this, stop)
+            turn.block()
+            val job = turn.dispatch()
+            turn.rig.driver.onHide()
+            assertSame(job, turn.session.backgroundTrackableJob.value)
+            turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+            runCurrent()
+            assertEquals("answer", turn.session.state.value.currentMessages.last().toText())
+            assertEquals(stop.name, listOf(turn.session.id), turn.generationDone.replayCache)
+        }
+    }
+
+    @Test
+    fun closingRevokesAQuestionOfTheOwnTurnWhoseWaiterFailedBeforeItRan() = runTest {
+        val turn = BlockedTurn(this, EarlierStop.FAILURE)
+        turn.block()
+        turn.dispatch()
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.AwaitingApproval(setOf("later"))))
+        runCurrent()
+        assertNull(turn.session.getJob())
+        assertEquals("later", turn.session.state.value.pendingToolCalls.single().toolCallId)
+        turn.rig.driver.onClose()
+        turn.rig.driver.onHide()
+        assertTrue(turn.session.state.value.pendingToolCalls.isEmpty())
+        assertNull(turn.session.assistantTurn)
     }
 }

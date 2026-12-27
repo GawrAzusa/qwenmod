@@ -36,6 +36,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.isVoiceTurnInput
 import kotlin.uuid.Uuid
 
@@ -46,7 +47,15 @@ interface GeminiAssistantSessionDriver {
     val state: StateFlow<GeminiAssistantUiState>
     val requestInitialTypingFocus: StateFlow<Boolean>
     fun onShow(fromKeyguard: Boolean)
-    fun onHide(handoffToFullChat: Boolean = false)
+
+    /**
+     * 离开：已经发出的回合移交给对话继续跑，没发出去的丢弃，窗口收起的所有路径都会走到；
+     * 正在选附件时例外，草稿、附件和截图留在暂存里，选完回来恢复
+     */
+    fun onHide()
+
+    /** 结束：撤回排队的输入，取消自己的回合并撤销待审批的工具；用户主动关闭时在 [onHide] 之前调用 */
+    fun onClose()
     fun listen()
     fun setTtsEnabled(enabled: Boolean)
     fun cancelListening()
@@ -87,6 +96,10 @@ internal class WakeSessionDriver(
     private val shareController: AssistantScreenShareController,
     conversation: Flow<GeminiAssistantUiState>,
     private val toolApproval: (String, Boolean) -> Unit,
+    private val ordinaryTask: () -> SessionActivity?,
+    private val cancelOwnTurns: () -> Boolean,
+    private val stopConversation: () -> Unit,
+    private val releaseConversation: () -> Unit,
     private val shouldAutoListenOnWake: suspend () -> Boolean,
     private val discardUserAttachments: (List<UIMessagePart>) -> Unit = {},
     createVoice: (suspend () -> AssistantTurnContext?) -> AssistantVoiceCoordinator,
@@ -167,7 +180,11 @@ internal class WakeSessionDriver(
     private val chatState = combine(
         combine(liveChat.filterNotNull(), voice.submittedTurnId) { chat, turnId ->
             if (turnId == null || chat.userMessageId == turnId) chat
-            else chat.copy(phase = AssistantPhase.IDLE, reply = emptyList(), pendingTools = emptyList(), error = null)
+            // 会话末尾不是自己这一轮（还在排队，或别处又发了消息）：只藏起它的回复，进度、错误和等审批的工具照常显示
+            else chat.copy(
+                phase = if (chat.generating) AssistantPhase.THINKING else AssistantPhase.IDLE,
+                reply = emptyList(),
+            )
         },
         screens.flatMapLatest { manager ->
             combine(manager.attachedScreen, manager.status) { preview, status -> preview to status }
@@ -198,8 +215,9 @@ internal class WakeSessionDriver(
         chat.copy(
             phase = when {
                 voicePhase == AssistantVoicePhase.ERROR -> AssistantPhase.IDLE
-                chat.generating -> chat.phase
+                // 朗读自己的回复时，别的任务可能已经开始了
                 voicePhase == AssistantVoicePhase.SPEAKING_TTS -> AssistantPhase.SPEAKING
+                chat.generating -> chat.phase
                 voicePhase == AssistantVoicePhase.THINKING_STREAMING -> AssistantPhase.THINKING
                 voicePhase == AssistantVoicePhase.CONNECTING || voicePhase == AssistantVoicePhase.LISTENING ||
                     voicePhase == AssistantVoicePhase.FINALIZING_ASR -> AssistantPhase.LISTENING
@@ -348,13 +366,32 @@ internal class WakeSessionDriver(
         voice.submitText(text, allowAttachmentOnly = currentScreen.attachedScreen.value != null, onSent = onSent)
     }
 
-    override fun stopGeneration() = voice.interruptResponse()
+    override fun stopGeneration() {
+        val phase = voice.voicePhase.value
+        // 先记下此刻的任务，撤回自己的之后，排在后面的消息可能马上开始
+        val task = ordinaryTask()
+        voice.interruptResponse()
+        if (phase == AssistantVoicePhase.SPEAKING_TTS) return
+        // 还没发出去的输入也算自己的；自己的在等压缩结束时只取消自己的，压缩照常做完
+        val ownInput = cancelOwnTurns() || phase == AssistantVoicePhase.THINKING_STREAMING
+        if (task == SessionActivity.Generating || task != null && !ownInput) stopConversation()
+    }
 
-    override fun approve(toolCallId: String, approved: Boolean) = toolApproval(toolCallId, approved)
+    override fun approve(toolCallId: String, approved: Boolean) {
+        // 错误可能就是在提示先处理审批，不清掉就看不到之后的进度
+        if (voice.voicePhase.value == AssistantVoicePhase.ERROR) voice.interruptResponse()
+        toolApproval(toolCallId, approved)
+    }
 
-    override fun onHide(handoffToFullChat: Boolean) {
+    override fun onClose() {
+        voice.close()
+        cancelOwnTurns()
+    }
+
+    override fun onHide() {
         cancelInitialInput()
-        voice.close(handoffInFlightTurn = handoffToFullChat)
+        voice.close()
+        releaseConversation()
         shareController.stopSharing()
         if (AssistantAttachmentBridge.detach(this)) {
             currentScreen.setSystemAssistScreenshot(null)

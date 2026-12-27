@@ -172,4 +172,28 @@ class GeminiAssistantUiStateTest {
             assertFalse(chat.listening)
         }
     }
+
+    @Test
+    fun screenStaysOnOnlyWhileTheAssistantIsWorking() {
+        val idle = GeminiAssistantUiState()
+        val thinking = idle.copy(phase = AssistantPhase.THINKING, voicePhase = AssistantVoicePhase.THINKING_STREAMING)
+        for (working in listOf(
+            thinking,
+            idle.copy(phase = AssistantPhase.STREAMING),
+            idle.copy(phase = AssistantPhase.SPEAKING),
+            idle.copy(voicePhase = AssistantVoicePhase.CONNECTING),
+            idle.copy(voicePhase = AssistantVoicePhase.LISTENING),
+            idle.copy(voicePhase = AssistantVoicePhase.FINALIZING_ASR),
+        )) assertTrue(working.toString(), working.keepScreenOn(readingAloud = false))
+        val pending = listOf(UIMessagePart.Tool("tool", "lookup", "{}"))
+        for (waiting in listOf(
+            idle,
+            idle.copy(voicePhase = AssistantVoicePhase.ERROR),
+            thinking.copy(pendingTools = pending),
+            thinking.copy(awaitingScreenDecision = true),
+        )) {
+            assertFalse(waiting.toString(), waiting.keepScreenOn(readingAloud = false))
+            assertTrue(waiting.toString(), waiting.keepScreenOn(readingAloud = true))
+        }
+    }
 }

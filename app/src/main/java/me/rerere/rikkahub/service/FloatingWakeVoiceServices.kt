@@ -77,6 +77,9 @@ private const val STASH_REQUEST = "attachment_request"
 internal fun shouldDismissWakeOnSystemClose(minimized: Boolean, pickingAttachment: Boolean): Boolean =
     !minimized && !pickingAttachment
 
+/** 窗口最小化、隐形或正在展开成聊天页时系统仍会把焦点给它，返回键和键盘要留给下面的应用 */
+internal fun wakeWindowTakesKeys(minimized: Boolean, passThrough: Boolean): Boolean = !minimized && !passThrough
+
 internal fun shouldAwaitWakeScreenshot(
     resume: Boolean,
     fromKeyguard: Boolean,
@@ -238,6 +241,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private var touchable = emptyList<IntRect>()
     private var hidden by mutableStateOf(false)
     private val openingFullChat get() = sessionToken?.openingFullChat == true
+    // 隐形或正在展开成聊天页时，触摸和按键都不归助手
+    private val passThrough get() = hidden || openingFullChat
     private var sessionMinimized = false
     private var wakePulseId by mutableStateOf(0)
 
@@ -288,7 +293,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         }
         host.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         host.clearFlags(LayoutParams.FLAG_DIM_BEHIND or LayoutParams.FLAG_ALT_FOCUSABLE_IM)
-        if (sessionMinimized || openingFullChat) {
+        if (!wakeWindowTakesKeys(sessionMinimized, passThrough)) {
             host.addFlags(LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_NOT_FOCUSABLE)
         } else {
             host.clearFlags(LayoutParams.FLAG_NOT_FOCUSABLE)
@@ -329,7 +334,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onBackPressed() {
-        if (sessionMinimized) return
+        if (!wakeWindowTakesKeys(sessionMinimized, passThrough)) return
+        driver?.onClose()
         super.onBackPressed()
     }
 
@@ -369,7 +375,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
 
     private fun finishOpenChat(expectedToken: Any?) {
         if (sessionToken?.consumeOpenChat(expectedToken) != true) return
-        endWake(handoffToFullChat = true)
+        endWake()
         hide()
         finish()
     }
@@ -388,9 +394,11 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             onPickAttachment = ::pickAttachment,
             onNewChat = { startup.begin(newChat = true) },
             onClose = {
+                driver?.onClose()
                 endWake()
                 finish()
             },
+            onLeave = ::hide,
             onLaunchFullChat = ::launchFullChat,
             onFinishOpenChat = { finishOpenChat(wakeToken) },
             onMinimizedChanged = { minimized ->
@@ -608,6 +616,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (!value) compose?.requestLayout()
         val host = requireNotNull(window.window)
         host.attributes = host.attributes.apply { alpha = if (value) 0f else 1f }
+        enforceHostWindowFlags()
         host.decorView.requestApplyInsets()
     }
 
@@ -615,7 +624,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         outInsets.contentInsets.setEmpty()
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
         outInsets.touchableRegion.setEmpty()
-        if (hidden || openingFullChat || scope == null) return
+        if (passThrough || scope == null) return
         for (rect in touchable) {
             outInsets.touchableRegion.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
         }
@@ -658,9 +667,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (acceptingContext) screen.value = screen.value.copy(structure = structure)
     }
 
-    private fun endWake(incomingResume: String? = null, handoffToFullChat: Boolean = openingFullChat) {
+    private fun endWake(incomingResume: String? = null) {
         sessionToken?.openingFullChat = false
-        driver?.onHide(handoffToFullChat = handoffToFullChat)
+        driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
         sessionMinimized = false
