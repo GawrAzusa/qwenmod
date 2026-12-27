@@ -1,6 +1,7 @@
 package me.rerere.common.android
 
 import kotlinx.serialization.Serializable
+import me.rerere.common.http.CredentialRedactor
 import kotlin.uuid.Uuid
 
 private const val MAX_RECENT_LOGS = 100
@@ -37,17 +38,29 @@ sealed class LogEntry {
 
 object Logging {
     private val recentLogs = arrayListOf<LogEntry>()
+
     @Volatile
     private var requestLoggingEnabled = false
 
+    // 日志页可以整段复制分享，和 RedactedLog 一样在入口把异常文本、URL 里的凭证脱敏
     fun log(tag: String, message: String) {
-        addLog(LogEntry.TextLog(tag = tag, message = message))
+        addLog(LogEntry.TextLog(tag = tag, message = CredentialRedactor.redactText(message)))
     }
 
     fun logRequest(entry: LogEntry.RequestLog) {
         if (!requestLoggingEnabled) return
-        addLog(entry)
+        addLog(
+            entry.copy(
+                url = CredentialRedactor.redactUrl(entry.url),
+                requestHeaders = entry.requestHeaders.redactHeaders(),
+                responseHeaders = entry.responseHeaders.redactHeaders(),
+                error = entry.error?.let(CredentialRedactor::redactText),
+            )
+        )
     }
+
+    private fun Map<String, String>.redactHeaders(): Map<String, String> =
+        mapValues { (name, value) -> CredentialRedactor.redactHeaderValue(name, value) }
 
     fun isRequestLoggingEnabled(): Boolean = requestLoggingEnabled
 

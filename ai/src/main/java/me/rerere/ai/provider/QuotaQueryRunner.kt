@@ -7,6 +7,7 @@ import me.rerere.ai.util.fetchBody
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.getByKey
+import me.rerere.common.http.setCheckedHeader
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,7 +49,7 @@ internal suspend fun OkHttpClient.runQuotaQuery(
         .apply {
             query.headers
                 .filter { it.name.isNotBlank() }
-                .forEach { header(it.name.trim(), render(it.value)) }
+                .forEach { setCheckedHeader(it.name.trim(), render(it.value)) }
         }
         .apply {
             when (query.method) {

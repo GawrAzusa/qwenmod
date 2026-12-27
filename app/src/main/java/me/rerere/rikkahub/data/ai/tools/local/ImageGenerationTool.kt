@@ -12,7 +12,7 @@ import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.common.http.await
+import me.rerere.common.http.awaitUse
 import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaGenerationRequest
@@ -122,7 +122,7 @@ private suspend fun MediaGenerationOutput.readImage(
     data?.let { return it to mimeType }
     val address = checkNotNull(url) { "绘图服务未返回图片地址。" }
     val request = Request.Builder().url(address).headers(provider.downloadHeaders(address).toHeaders()).build()
-    return client.newCall(request).await().use { response ->
+    return client.newCall(request).awaitUse { response ->
         check(response.isSuccessful) { "图片下载失败：HTTP ${response.code}" }
         val type = response.body.contentType()
         check(type == null || type.type == "image" || type.subtype == "octet-stream") { "下载结果不是图片。" }

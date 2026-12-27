@@ -2,9 +2,10 @@ package me.rerere.tts.provider.providers
 
 import android.content.Context
 import android.util.Base64
-import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
 import me.rerere.tts.model.TTSRequest
@@ -47,7 +48,7 @@ class QwenTTSProvider : TTSProvider<TTSProviderSetting.Qwen> {
             })
         }
 
-        Log.i(TAG, "generateSpeech: $requestBody")
+        RedactedLog.i(TAG, "generateSpeech: $requestBody")
 
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl.trimEnd('/')}/services/audio/tts/SpeechSynthesizer")
@@ -57,10 +58,10 @@ class QwenTTSProvider : TTSProvider<TTSProviderSetting.Qwen> {
             .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(httpRequest).execute().use { response ->
+        httpClient.newCall(httpRequest).awaitUse { response ->
             if (!response.isSuccessful) {
                 val errorBody = response.body.string()
-                Log.e(
+                RedactedLog.e(
                     TAG,
                     "Qwen TTS request failed: ${response.code} ${response.message}, body: $errorBody"
                 )
@@ -130,7 +131,7 @@ class QwenTTSProvider : TTSProvider<TTSProviderSetting.Qwen> {
                 null
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to parse SSE data: $data", e)
+            RedactedLog.e(TAG, "Failed to parse SSE data: $data", e)
             null
         }
     }

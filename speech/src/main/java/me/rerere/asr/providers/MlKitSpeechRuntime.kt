@@ -1,7 +1,7 @@
 package me.rerere.asr.providers
 
 import android.os.Build
-import android.util.Log
+import me.rerere.common.android.RedactedLog
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.common.audio.AudioSource
@@ -158,7 +158,7 @@ internal class MlKitSpeechRuntime(
             entry.bytes = null
             if (!wasWarm || initial != FeatureStatus.AVAILABLE) {
                 check(withTimeoutOrNull(30_000L) { client.warmup() } != null) { "Warmup timed out" }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Log.i(ASR_TAG, "Prewarmed $label")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) RedactedLog.i(ASR_TAG, "Prewarmed $label")
             }
             entry.warmed = true
             return if (key.engine == LocalEngine.Advanced) AndroidOnDeviceModelStatus.AdvancedReady(tag)
@@ -213,7 +213,7 @@ internal class MlKitSpeechRuntime(
 }
 
 internal fun warn(message: String, error: Throwable? = null) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Log.w(ASR_TAG, message, error)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) RedactedLog.w(ASR_TAG, message, error)
 }
 
 internal val speechRuntime = MlKitSpeechRuntime(CoroutineScope(SupervisorJob() + Dispatchers.IO), ::DeviceSpeechClient)

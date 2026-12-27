@@ -19,6 +19,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.util.json
+import me.rerere.common.http.CredentialRedactor
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.TimeMark
@@ -106,7 +107,7 @@ internal class AgentLoop(
 
     /** 返回 true 表示本次模型请求被用户插话打断，需要带着插话立刻重新请求 */
     private suspend fun generateStep(): Boolean {
-        var recoveryAttempts = 0
+var recoveryAttempts = 0
         while (true) {
             appendPendingParts(force = steerInterrupted)
             val current = message
@@ -130,11 +131,11 @@ internal class AgentLoop(
             if (interrupted) {
                 // 保留被打断前已经流出的半截内容，丢弃这批没跑完的工具调用（否则下一轮会去执行它们）；
                 // 下轮把插话拼进来重新请求。已执行完的历史工具调用保留。
+                // 半截内容同样做这一步的收尾处理（比如把 data: 图片转存成文件）：之后的步骤不会再处理这些 part
                 val cleaned = generated.copy(
                     parts = generated.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
-                    finishedAt = null,
                 )
-                update(cleaned)
+                update(hooks.finishStep(cleaned, newPartsFrom = base.parts.size).copy(finishedAt = null))
                 return true
             }
             val finished = hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now())
@@ -372,7 +373,8 @@ internal class AgentLoop(
         // 取消必须向上传播，否则停止生成会被误报为工具执行错误
         throw e
     } catch (e: Throwable) {
-        errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
+        // 工具结果会发给模型并存进会话，异常里 URL 带的 key、OkHttp 报出的非法头值都要先遮掉
+        errorOutput(CredentialRedactor.redactText("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}"))
     }
 
     private fun findTool(name: String) = stepTools.find { it.name == name }

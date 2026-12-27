@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.components.message
 
 import android.content.Intent
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +32,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -42,9 +44,13 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Share08
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.utils.exportToUriViaTempFile
+import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
 import java.io.File
 
@@ -70,7 +76,9 @@ internal fun EditedFilesList(
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val appScope: AppScope = koinInject()
 
     var selectedPath by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf(false) }
@@ -82,13 +90,10 @@ internal fun EditedFilesList(
     ) { uri ->
         val path = selectedPath.also { selectedPath = null } ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                val outputStream = withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri) }
-                    ?: return@runCatching
-                outputStream.use { output ->
-                    workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
-                }
+        // MOD: SSH 工作区的大文件要读很久，放在应用作用域里，消息滚出列表或离开聊天页不会把导出打断
+        appScope.launch {
+            context.exportToUriViaTempFile(uri, toaster) { output ->
+                workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
             }
         }
     }
@@ -172,11 +177,14 @@ internal fun EditedFilesList(
                         val p = selectedPath ?: return@Card
                         selectedPath = null
                         scope.launch {
-                            runCatching {
-                                val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
-                                val file = File(dir, p.substringAfterLast('/'))
-                                file.outputStream().use { output ->
-                                    workspaceRepository.exportAbsoluteFile(workspaceId, p, output)
+                            try {
+                                val file = withContext(Dispatchers.IO) {
+                                    val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
+                                    File(dir, p.substringAfterLast('/')).also { file ->
+                                        file.outputStream().use { output ->
+                                            workspaceRepository.exportAbsoluteFile(workspaceId, p, output)
+                                        }
+                                    }
                                 }
                                 val uri = FileProvider.getUriForFile(
                                     context,
@@ -189,6 +197,14 @@ internal fun EditedFilesList(
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 context.startActivity(Intent.createChooser(intent, null))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.e("ChatMessageEditedFiles", "share edited file failed", e)
+                                toaster.show(
+                                    context.getString(R.string.chat_page_export_failed, e.message.orEmpty()),
+                                    type = ToastType.Error,
+                                )
                             }
                         }
                     },

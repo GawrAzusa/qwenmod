@@ -9,8 +9,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
 import android.util.Base64
-import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +30,9 @@ import me.rerere.asr.ASRStatus
 import me.rerere.asr.appendAmplitude
 import me.rerere.asr.calculateRmsAmplitude
 import me.rerere.asr.pcm16ToWav
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.addCheckedHeader
+import me.rerere.common.http.awaitUse
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -118,8 +121,10 @@ class MiMoASRController(
                 // 等当前正在跑的 flushJob 完成, 避免并发 flush 导致结果乱序
                 flushJob?.join()
                 flushSegment()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Final flush failed", e)
+                RedactedLog.e(TAG, "Final flush failed", e)
                 setError(e.message ?: "MiMo ASR final flush failed")
             } finally {
                 _state.update { it.copy(status = ASRStatus.Idle) }
@@ -186,7 +191,7 @@ class MiMoASRController(
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Audio recording failed", e)
+                RedactedLog.e(TAG, "Audio recording failed", e)
                 setError(e.message ?: "Audio recording failed")
             } finally {
                 releaseRecorder()
@@ -199,7 +204,10 @@ class MiMoASRController(
         if (flushJob?.isActive == true) return
         flushJob = scope.launch(Dispatchers.IO) {
             runCatching { flushSegment() }
-                .onFailure { Log.e(TAG, "Segment flush failed", it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    RedactedLog.e(TAG, "Segment flush failed", it)
+                }
         }
     }
 
@@ -247,13 +255,13 @@ class MiMoASRController(
 
         val request = Request.Builder()
             .url("${provider.baseUrl.trimEnd('/')}/chat/completions")
-            .addHeader("api-key", provider.apiKey)
+            .addCheckedHeader("api-key", provider.apiKey)
             .addHeader("Content-Type", "application/json")
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
         val text = withContext(Dispatchers.IO) {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).awaitUse { resp ->
                 val respBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw IOException("MiMo ASR HTTP ${resp.code}: $respBody")

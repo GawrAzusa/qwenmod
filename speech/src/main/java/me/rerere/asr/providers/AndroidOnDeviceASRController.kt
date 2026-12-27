@@ -9,7 +9,7 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.util.Log
+import me.rerere.common.android.RedactedLog
 import com.google.mlkit.genai.speechrecognition.SpeechRecognizerResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -329,7 +329,7 @@ private suspend fun LocalCapture.recognizeWithMlKit(
     val result = speechRuntime.select(
         engine, language, autoDownload, waitMs = if (singleTurn) 8_000L else 45_000L, started = setupStarted,
     ) { locale, client ->
-        Log.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
+        RedactedLog.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
         try {
             listen(stop = {
                 try {
@@ -458,7 +458,7 @@ private suspend fun LocalCapture.recognizeWithAndroid(
         SpeechRecognizer.createSpeechRecognizer(context)
     }
     try {
-        Log.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
+        RedactedLog.i(ASR_TAG, "Selected $engine · ${locale.toLanguageTag()}")
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.toLanguageTag())

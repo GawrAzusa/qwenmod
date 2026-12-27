@@ -30,8 +30,8 @@ android {
         applicationId = "me.rerere.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 232
-        versionName = "3.7.5"
+        versionCode = 233
+        versionName = "3.7.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -361,6 +361,7 @@ dependencies {
 
     // tests
     testImplementation(libs.junit)
+    testImplementation(libs.modelcontextprotocol.kotlin.sdk.server)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

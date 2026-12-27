@@ -1,7 +1,6 @@
 package me.rerere.tts.controller
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +16,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.tts.model.PlaybackState
 import me.rerere.tts.model.PlaybackStatus
 import me.rerere.tts.model.TTSResponse
@@ -254,7 +254,7 @@ class TtsController(
                         awaitOrCreate(chunk, provider)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        Log.e(TAG, "Synthesis error", e)
+                        RedactedLog.e(TAG, "Synthesis error", e)
                         _error.update { e.message ?: "TTS synthesis error" }
                         processedCount++
                         continue
@@ -265,7 +265,7 @@ class TtsController(
                         audio.play(response)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        Log.e(TAG, "Playback error", e)
+                        RedactedLog.e(TAG, "Playback error", e)
                         _error.update { e.message ?: "Audio playback error" }
                     }
 
@@ -320,9 +320,9 @@ class TtsController(
         provider: TTSProviderSetting,
         chunk: TtsChunk
     ): TTSResponse {
-        return retryingSynthesis(
+return retryingSynthesis(
             onRetry = { attempt, retryDelayMs, e ->
-                Log.w(
+                RedactedLog.w(
                     TAG,
                     "Synthesis attempt $attempt/$MAX_SYNTHESIS_ATTEMPTS failed for chunk ${chunk.index}; " +
                         "retrying in ${retryDelayMs}ms",

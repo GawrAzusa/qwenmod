@@ -1,14 +1,14 @@
 package me.rerere.rikkahub.service
 
 import android.app.AlarmManager
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.BatteryManager
+import android.os.Build
 import android.os.PowerManager
-import android.app.KeyguardManager
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +24,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.ui.ImageGenSize
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -98,6 +99,7 @@ internal object CompanionPrefs {
  */
 internal object CompanionContent {
     private const val MAX_VOICE_CHARS = 500
+
     // MOD r18: 随聊语音消息气泡，像早安语音那样短一点：目标 60～90 字，硬上限 100 字
     private const val MAX_VOICE_BUBBLE_CHARS = 100
     private const val MIN_SENTENCE_CUT_CHARS = 30
@@ -269,7 +271,7 @@ internal object CompanionContent {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "$filePrefix synthesis failed", e)
+            RedactedLog.w(TAG, "$filePrefix synthesis failed", e)
             null
         } ?: return null
 
@@ -339,7 +341,7 @@ internal object CompanionContent {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "daily photo generation failed", e)
+            RedactedLog.w(TAG, "daily photo generation failed", e)
             null
         } ?: return false
 
@@ -374,8 +376,10 @@ internal object CompanionContent {
         val byteRate = sampleRate * channels * bitsPerSample / 8
         val out = ByteArrayOutputStream()
         fun intBytes(v: Int) = byteArrayOf(
-            (v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte(),
-            ((v shr 16) and 0xFF).toByte(), ((v shr 24) and 0xFF).toByte(),
+            (v and 0xFF).toByte(),
+            ((v shr 8) and 0xFF).toByte(),
+            ((v shr 16) and 0xFF).toByte(),
+            ((v shr 24) and 0xFF).toByte(),
         )
         fun shortBytes(v: Int) = byteArrayOf((v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte())
         out.write("RIFF".toByteArray())
@@ -436,7 +440,9 @@ internal object CompanionAlarmScheduler {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         val intent = Intent(context, CompanionAlarmReceiver::class.java).setAction(ACTION_SLEEP_NUDGE)
         val pending = PendingIntent.getBroadcast(
-            context, REQUEST_CODE, intent,
+            context,
+            REQUEST_CODE,
+            intent,
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
         )
         if (pending != null) {
@@ -451,7 +457,9 @@ internal object CompanionAlarmScheduler {
             putExtra(EXTRA_CONVERSATION_ID, conversationId)
         }
         return PendingIntent.getBroadcast(
-            context, REQUEST_CODE, intent,
+            context,
+            REQUEST_CODE,
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
@@ -503,8 +511,8 @@ class CompanionAlarmReceiver : BroadcastReceiver() {
                     val charging = battery?.isCharging == true
                     val chatService = org.koin.java.KoinJavaComponent.getKoin().get<ChatService>()
                     val targetId = Uuid.parse(conversationId)
-                    // 目标可能是首次使用的固定日常会话：先确保会话已落库，通知才能发进去
-                    chatService.initializeConversation(targetId)
+                    // 目标可能是首次使用的固定日常会话：先在内存里建好，通知才能发进去；后台入口不切换当前助手
+                    chatService.ensureConversationLoaded(targetId)
                     chatService.postNotice(
                         conversationId = targetId,
                         key = "companion-sleep-$today",

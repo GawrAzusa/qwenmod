@@ -7,10 +7,10 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.http.content.LocalFileContent
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondFile
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -18,9 +18,6 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.net.URLEncoder
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
@@ -28,6 +25,9 @@ import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkahub.web.dto.UploadedFileDto
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URLEncoder
 
 private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
 
@@ -201,27 +201,61 @@ private val WEB_SERVABLE_FOLDERS = setOf(
     "chat_drafts",
 )
 
-// MOD r25.3 (W2)：可执行的文本类一律降级为附件下载（octet-stream + attachment），
-// 只对图片/音视频/PDF 保留内联展示。/api/files/id 与 /api/files/path 共用。
-private val EXECUTABLE_CONTENT_TYPES = setOf(
-    "text/html", "application/xhtml+xml", "image/svg+xml",
-    "text/xml", "application/xml", "text/css",
-    "text/javascript", "application/javascript", "application/ecmascript",
+// MOD: 只对浏览器按媒体处理、不会当文档执行脚本的类型内联返回，其余一律降级为附件下载
+// 上传时的 mime 由客户端决定，用黑名单会漏掉 *+xml、text/xsl、空或未知类型（浏览器会按 XML/HTML 渲染或嗅探）
+// /api/files/id 与 /api/files/path 共用
+private val INLINE_IMAGE_TYPES = setOf(
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    // Android 给 .bmp 的首选类型
+    "image/x-ms-bmp",
+    // 非标准别名，部分手机相册和输入法会这样标
+    "image/jpg",
+    "image/heic",
+    "image/heif",
 )
+private val INLINE_EXACT_TYPES = INLINE_IMAGE_TYPES + setOf("application/pdf", "text/plain")
+private val INLINE_MEDIA_TOP_TYPES = setOf("audio", "video")
+
+internal data class FileResponseMode(val contentType: ContentType, val isAttachment: Boolean)
+
+internal fun resolveFileResponseMode(declaredType: String?): FileResponseMode {
+    val parsed = declaredType
+        ?.let { raw -> runCatching { ContentType.parse(raw) }.getOrNull() }
+        ?.takeIf { it.contentType.isNotBlank() && it.contentSubtype.isNotBlank() }
+        ?: return downloadMode()
+    val type = parsed.contentType.lowercase()
+    val subtype = parsed.contentSubtype.lowercase()
+    val isInline = "$type/$subtype" in INLINE_EXACT_TYPES ||
+        // audio/x+xml 之类仍会被当成 XML 文档渲染
+        (type in INLINE_MEDIA_TOP_TYPES && !subtype.contains("xml") && subtype.isToken())
+    if (!isInline) return downloadMode()
+    // 只保留 charset，其余参数没有用处
+    val charset = parsed.parameter("charset")
+    val inlineType = ContentType(type, subtype).let { base ->
+        if (type == "text" && !charset.isNullOrBlank()) base.withParameter("charset", charset) else base
+    }
+    return FileResponseMode(inlineType, isAttachment = false)
+}
+
+private fun downloadMode() = FileResponseMode(ContentType.Application.OctetStream, isAttachment = true)
+
+private fun String.isToken(): Boolean = all { it.isLetterOrDigit() || it in "!#$&-^_.+" }
 
 private suspend fun ApplicationCall.respondInlineOrDownload(
     file: File,
-    contentType: String,
+    contentType: String?,
     downloadName: String,
 ) {
-    val normalizedContentType = contentType.substringBefore(';').trim().lowercase()
-    if (normalizedContentType in EXECUTABLE_CONTENT_TYPES) {
-        response.header(HttpHeaders.ContentType, ContentType.Application.OctetStream.toString())
+    val mode = resolveFileResponseMode(contentType)
+    if (mode.isAttachment) {
         response.header(HttpHeaders.ContentDisposition, buildAttachmentContentDisposition(downloadName))
-    } else {
-        response.header(HttpHeaders.ContentType, contentType)
     }
-    respondFile(file)
+    respond(LocalFileContent(file, mode.contentType))
 }
 
 /** Content-Disposition: attachment，带 ASCII 回退名和 RFC 5987 的 UTF-8 文件名 */

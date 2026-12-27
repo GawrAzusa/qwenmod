@@ -89,16 +89,6 @@ data class UIMessage(
     }
 
     /**
-     * 落库兜底 (F-CXG1-1)：剥离所有尚未转存成本地文件的 data: 图片，避免单张损坏图片
-     * 让整个会话无法保存。正常路径应在 onGenerationFinish 里转成 file://（见 FilesManager）。
-     */
-    fun withoutBase64ImageParts(): UIMessage = if (!hasBase64Part()) {
-        this
-    } else {
-        copy(parts = parts.filterNot { it is UIMessagePart.Image && it.url.startsWith("data:", ignoreCase = true) })
-    }
-
-    /**
      * 最后一次请求的 usage
      *
      * 没有 [lastUsage] 的旧消息退回用 [usage]：多步消息的 usage 是累计值，会比实际偏大。

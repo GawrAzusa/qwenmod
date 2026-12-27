@@ -1,6 +1,5 @@
 package me.rerere.search
 
-import android.util.Log
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -18,6 +17,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -90,7 +91,7 @@ object GrokSearchService : SearchService<SearchServiceOptions.GrokOptions> {
                 put("store", JsonPrimitive(false))
             }
 
-            Log.i(TAG, "search: $query")
+            RedactedLog.i(TAG, "search: $query")
 
             val request = Request.Builder()
                 .url(serviceOptions.customUrl)
@@ -99,41 +100,42 @@ object GrokSearchService : SearchService<SearchServiceOptions.GrokOptions> {
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val responseBody = response.body.string().let {
-                    json.decodeFromString<GrokResponse>(it)
-                }
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val responseBody = response.body.string().let {
+                        json.decodeFromString<GrokResponse>(it)
+                    }
 
-                val messageOutput = responseBody.output.firstOrNull {
-                    it.type == "message" && it.role == "assistant"
-                }
-                val textContent = messageOutput?.content?.firstOrNull {
-                    it.type == "output_text"
-                }
+                    val messageOutput = responseBody.output.firstOrNull {
+                        it.type == "message" && it.role == "assistant"
+                    }
+                    val textContent = messageOutput?.content?.firstOrNull {
+                        it.type == "output_text"
+                    }
 
-                val answer = textContent?.text
+                    val answer = textContent?.text
 
-                val items = textContent?.annotations
-                    ?.filter { it.type == "url_citation" && !it.url.isNullOrBlank() }
-                    ?.distinctBy { it.url }
-                    ?.take(commonOptions.resultSize)
-                    ?.map { annotation ->
-                        SearchResultItem(
-                            title = annotation.url!!,
-                            url = annotation.url,
-                            text = ""
+                    val items = textContent?.annotations
+                        ?.filter { it.type == "url_citation" && !it.url.isNullOrBlank() }
+                        ?.distinctBy { it.url }
+                        ?.take(commonOptions.resultSize)
+                        ?.map { annotation ->
+                            SearchResultItem(
+                                title = annotation.url!!,
+                                url = annotation.url,
+                                text = ""
+                            )
+                        } ?: emptyList()
+
+                    return@withContext Result.success(
+                        SearchResult(
+                            answer = answer,
+                            items = items
                         )
-                    } ?: emptyList()
-
-                return@withContext Result.success(
-                    SearchResult(
-                        answer = answer,
-                        items = items
                     )
-                )
-            } else {
-                error("response failed #${response.code}: ${response.body?.string()}")
+                } else {
+                    error("response failed #${response.code}: ${response.body?.string()}")
+                }
             }
         }
     }

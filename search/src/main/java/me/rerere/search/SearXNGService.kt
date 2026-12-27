@@ -1,6 +1,5 @@
 package me.rerere.search
 
-import android.util.Log
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
@@ -13,6 +12,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.CredentialRedactor
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -85,35 +87,35 @@ object SearXNGService : SearchService<SearchServiceOptions.SearXNGOptions> {
                 }
                 .build()
 
-            Log.i(TAG, "search: $url")
+            RedactedLog.i(TAG, "search: ${CredentialRedactor.redactUrl(url.toString())}")
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body.string()
-                val searchResponse = runCatching {
-                    json.decodeFromString<SearXNGResponse>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println("SearXNG response body: $bodyRaw")
-                    error("Failed to decode SearXNG response: ${it.message}")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body.string()
+                    val searchResponse = runCatching {
+                        json.decodeFromString<SearXNGResponse>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "SearXNG response body: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode SearXNG response: ${it.message}")
+                    }.getOrThrow()
 
-                // 转换为标准格式，取前 N 个结果
-                val items = searchResponse.results
-                    .take(commonOptions.resultSize)
-                    .map { result ->
-                        SearchResultItem(
-                            title = result.title,
-                            url = result.url,
-                            text = result.content
-                        )
-                    }
+                    // 转换为标准格式，取前 N 个结果
+                    val items = searchResponse.results
+                        .take(commonOptions.resultSize)
+                        .map { result ->
+                            SearchResultItem(
+                                title = result.title,
+                                url = result.url,
+                                text = result.content
+                            )
+                        }
 
-                return@withContext Result.success(SearchResult(items = items))
-            } else {
-                val errorBody = response.body?.string()
-                println("SearXNG API error: ${response.code} - $errorBody")
-                error("SearXNG request failed with status ${response.code}")
+                    return@withContext Result.success(SearchResult(items = items))
+                } else {
+                    val errorBody = response.body?.string()
+                    RedactedLog.w(TAG, "SearXNG API error: ${response.code} - $errorBody")
+                    error("SearXNG request failed with status ${response.code}")
+                }
             }
         }
     }
@@ -125,7 +127,6 @@ object SearXNGService : SearchService<SearchServiceOptions.SearXNGOptions> {
     ): Result<ScrapedResult> {
         return Result.failure(Exception("Scraping is not supported for SearXNG"))
     }
-
 
     @Serializable
     data class SearXNGResponse(

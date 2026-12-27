@@ -86,6 +86,7 @@ import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
+import me.rerere.rikkahub.ui.components.ai.ChatAttachmentImportEffects
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
@@ -315,13 +316,17 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // 创建分支要先复制附件，完成之前再点不再建第二个；失败或取消后任务结束，可以再点。
+    // 界面不显示它，不需要触发重组
+    val forkTask = remember { object { var job: Job? = null } }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
-        inputState = inputState,
+        importer = vm.attachmentImporter,
         setting = setting,
-        onAttachmentAdded = { showFilesSheet = false },
     )
+    // 导入结果与失败提示；有附件加入时收起附件面板
+    ChatAttachmentImportEffects(vm.attachmentImporter, onAdded = { showFilesSheet = false })
     val allowAudioVideoAttachments =
         currentChatModel?.findProvider(setting.providers) is ProviderSetting.Google
 
@@ -410,7 +415,8 @@ private fun ChatPageContent(
                     voiceState = voiceState,
                     onStopVoiceMode = vm.voiceSession::stop,
                     state = inputState,
-                    virtualScreenActive = virtualScreenActive,
+virtualScreenActive = virtualScreenActive,
+                    attachmentImporter = vm.attachmentImporter,
                     messageQueue = messageQueue,
                     inputPhase = inputPhase,
                     onRemoveQueuedMessage = vm::removeQueuedMessage,
@@ -492,9 +498,11 @@ private fun ChatPageContent(
                     inputState.setContents(it.parts)
                 },
                 onForkMessage = {
-                    scope.launch {
-                        val fork = vm.forkMessage(message = it)
-                        navigateToChatPage(navController, chatId = fork.id)
+                    if (forkTask.job?.isActive != true) {
+                        forkTask.job = scope.launch {
+                            val fork = vm.forkMessage(message = it) ?: return@launch
+                            navigateToChatPage(navController, chatId = fork.id)
+                        }
                     }
                 },
                 onDelete = {

@@ -11,11 +11,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.ALARM_CLOCK_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.ALARM_REMINDER_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
-import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
 import me.rerere.rikkahub.data.ai.tools.local.AlarmRegistry
 import me.rerere.rikkahub.data.ai.tools.local.ReminderRepeat
 import me.rerere.rikkahub.data.ai.tools.local.nextDailyTrigger
@@ -46,7 +46,7 @@ class AlarmReceiver : BroadcastReceiver() {
             try {
                 handleAlarm(appContext, intent, id)
             } catch (t: Throwable) {
-                Log.e(TAG, "handle alarm #$id failed", t)
+                RedactedLog.e(TAG, "handle alarm #$id failed", t)
             } finally {
                 runCatching { pendingResult.finish() }
             }
@@ -107,7 +107,7 @@ class AlarmReceiver : BroadcastReceiver() {
         // r11: 到点让 AI 在原会话里说话（总闸在 WakePrefs；生成由 ChatService 负责，会自动占前台服务保活）
         if (entry != null) {
             runCatching { ReminderWake.wake(context, entry) }
-                .onFailure { Log.e(TAG, "ReminderWake failed for alarm #$id", it) }
+                .onFailure { RedactedLog.e(TAG, "ReminderWake failed for alarm #$id", it) }
         }
     }
 
@@ -135,6 +135,7 @@ class AlarmReceiver : BroadcastReceiver() {
             )
         }
 
+        val category = if (kind == "alarm") NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER
         val builder = NotificationCompat.Builder(
             context,
             if (kind == "alarm") ALARM_CLOCK_NOTIFICATION_CHANNEL_ID else ALARM_REMINDER_NOTIFICATION_CHANNEL_ID,
@@ -143,7 +144,7 @@ class AlarmReceiver : BroadcastReceiver() {
             .setContentTitle(label)
             .setContentText(if (kind == "alarm") "闹钟" else "提醒")
             .setPriority(if (kind == "alarm") NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
-            .setCategory(if (kind == "alarm") NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
+            .setCategory(category)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
         runCatching { notificationManager.notify(ALARM_NOTIFICATION_ID_BASE + id, builder.build()) }

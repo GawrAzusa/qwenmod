@@ -19,6 +19,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -106,13 +107,14 @@ object KimiSearchService : SearchService<SearchServiceOptions.KimiOptions> {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            val bodyRaw = response.body.string()
-            if (!response.isSuccessful) {
-                error("Kimi search failed: ${response.errorMessage(bodyRaw)}")
-            }
+            httpClient.newCall(request).awaitUse { response ->
+                val bodyRaw = response.body.string()
+                if (!response.isSuccessful) {
+                    error("Kimi search failed: ${response.errorMessage(bodyRaw)}")
+                }
 
-            mapSearchResult(json.decodeFromString<KimiSearchResponse>(bodyRaw))
+                mapSearchResult(json.decodeFromString<KimiSearchResponse>(bodyRaw))
+            }
         }
     }
 
@@ -135,24 +137,25 @@ object KimiSearchService : SearchService<SearchServiceOptions.KimiOptions> {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            val bodyRaw = response.body.string()
-            if (!response.isSuccessful) {
-                error("Kimi fetch failed: ${response.errorMessage(bodyRaw)}")
-            }
+            httpClient.newCall(request).awaitUse { response ->
+                val bodyRaw = response.body.string()
+                if (!response.isSuccessful) {
+                    error("Kimi fetch failed: ${response.errorMessage(bodyRaw)}")
+                }
 
-            val fetchResponse = json.decodeFromString<KimiFetchResponse>(bodyRaw)
-            ScrapedResult(
-                urls = listOf(
-                    ScrapedResultUrl(
-                        url = fetchResponse.url.ifBlank { url },
-                        content = fetchResponse.markdown,
-                        metadata = ScrapedResultMetadata(
-                            title = fetchResponse.title.ifBlank { null },
+                val fetchResponse = json.decodeFromString<KimiFetchResponse>(bodyRaw)
+                ScrapedResult(
+                    urls = listOf(
+                        ScrapedResultUrl(
+                            url = fetchResponse.url.ifBlank { url },
+                            content = fetchResponse.markdown,
+                            metadata = ScrapedResultMetadata(
+                                title = fetchResponse.title.ifBlank { null },
+                            )
                         )
                     )
                 )
-            )
+            }
         }
     }
 

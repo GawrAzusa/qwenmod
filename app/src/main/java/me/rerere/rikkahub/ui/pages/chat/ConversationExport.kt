@@ -118,6 +118,7 @@ import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkahub.utils.getActivity
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
+import me.rerere.rikkahub.utils.exportToUri
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
@@ -165,21 +166,12 @@ fun ChatExportSheet(
         pendingSavePath = null
         if (uri == null) return
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val output = context.contentResolver.openOutputStream(uri)
-                        ?: error("Cannot open $uri")
-                    output.use { out -> source.inputStream().use { it.copyTo(out) } }
-                }
-            }.onSuccess {
-                toaster.show(
-                    context.getString(R.string.chat_page_export_success, uri.displayName(context) ?: source.name),
-                    type = ToastType.Success,
-                )
-            }.onFailure {
-                it.printStackTrace()
-                toaster.show(context.getString(R.string.chat_page_export_failed, it.message.orEmpty()), type = ToastType.Error)
-            }
+            val saved = context.exportToUri(uri, toaster) { out -> source.inputStream().use { it.copyTo(out) } }
+            if (!saved) return@launch
+            toaster.show(
+                context.getString(R.string.chat_page_export_success, uri.displayName(context) ?: source.name),
+                type = ToastType.Success,
+            )
         }
     }
 

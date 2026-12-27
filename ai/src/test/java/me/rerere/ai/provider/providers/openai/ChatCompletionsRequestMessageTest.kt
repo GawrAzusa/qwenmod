@@ -71,6 +71,25 @@ class ChatCompletionsRequestMessageTest {
     }
 
     @Test
+    fun `image that cannot be encoded becomes placeholder text in user and assistant messages`() {
+        // 本地附件已不存在，编码失败
+        val missingImage = UIMessagePart.Image("file:///missing/image.png")
+        val result = invokeBuildMessages(
+            listOf(
+                UIMessage(role = MessageRole.USER, parts = listOf(missingImage)),
+                UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("ok"), missingImage)),
+            )
+        )
+
+        result.forEach { message ->
+            val image = message.jsonObject["content"]!!.jsonArray.last().jsonObject
+            assertEquals("text", image["type"]!!.jsonPrimitive.content)
+            assertEquals("Error: Failed to encode image to base64", image["text"]!!.jsonPrimitive.content)
+        }
+        assertEquals(2, result.size)
+    }
+
+    @Test
     fun `multi-round reasoning and tool calls should be correctly ordered`() {
         // Scenario: Assistant message with multiple rounds of reasoning and tool calls
         // [Reasoning1, Text1, Tool1(executed), Reasoning2, Text2, Tool2(executed), Text3]

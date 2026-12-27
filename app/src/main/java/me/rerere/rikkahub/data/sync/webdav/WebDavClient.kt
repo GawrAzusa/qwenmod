@@ -15,11 +15,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
+import io.ktor.util.cio.readChannel
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.utils.io.readAvailable
-import io.ktor.util.cio.readChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import me.rerere.common.http.CredentialRedactor
 import me.rerere.rikkahub.data.datastore.WebDavConfig
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
@@ -55,7 +56,7 @@ class WebDavClient(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "PUT: $url")
+            Log.d(TAG, "PUT: ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Put
@@ -85,7 +86,7 @@ class WebDavClient(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "PUT (stream file): $url")
+            Log.d(TAG, "PUT (stream file): ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Put
@@ -112,7 +113,7 @@ class WebDavClient(
     suspend fun get(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "GET: $url")
+            Log.d(TAG, "GET: ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Get
@@ -133,7 +134,7 @@ class WebDavClient(
     suspend fun getStream(path: String): Result<InputStream> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "GET (stream): $url")
+            Log.d(TAG, "GET (stream): ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Get
@@ -153,7 +154,7 @@ class WebDavClient(
     suspend fun downloadToFile(path: String, targetFile: File): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "GET (download to file): $url")
+            Log.d(TAG, "GET (download to file): ${CredentialRedactor.redactUrl(url)}")
 
             httpClient.prepareRequest(url) {
                 method = HttpMethod.Get
@@ -184,7 +185,7 @@ class WebDavClient(
     suspend fun delete(path: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "DELETE: $url")
+            Log.d(TAG, "DELETE: ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Delete
@@ -205,7 +206,7 @@ class WebDavClient(
     suspend fun head(path: String): Result<WebDavResourceInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "HEAD: $url")
+            Log.d(TAG, "HEAD: ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod.Head
@@ -230,7 +231,7 @@ class WebDavClient(
     suspend fun mkcol(path: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "MKCOL: $url")
+            Log.d(TAG, "MKCOL: ${CredentialRedactor.redactUrl(url)}")
 
             val response: HttpResponse = httpClient.request(url) {
                 method = HttpMethod("MKCOL")
@@ -241,7 +242,11 @@ class WebDavClient(
             if (!response.status.isSuccess() && response.status != HttpStatusCode.MethodNotAllowed) {
                 val errorBody = response.bodyAsText()
                 Log.e(TAG, "mkcol failed: ${response.status} - $errorBody")
-                throw WebDavException("Failed to create collection: ${response.status}", response.status.value, errorBody)
+                throw WebDavException(
+                    "Failed to create collection: ${response.status}",
+                    response.status.value,
+                    errorBody
+                )
             }
 
             Log.d(TAG, "mkcol success: $path")
@@ -255,7 +260,7 @@ class WebDavClient(
     ): Result<List<WebDavResourceInfo>> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
-            Log.d(TAG, "PROPFIND: $url, depth: $depth")
+            Log.d(TAG, "PROPFIND: ${CredentialRedactor.redactUrl(url)}, depth: $depth")
 
             val propfindBody = """<?xml version="1.0" encoding="UTF-8"?>
                 |<D:propfind xmlns:D="DAV:">
@@ -297,12 +302,12 @@ class WebDavClient(
     suspend fun ensureCollectionExists(path: String = ""): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val targetUrl = config.buildUrl(path)
-            Log.d(TAG, "Ensuring collection exists: $targetUrl")
+            Log.d(TAG, "Ensuring collection exists: ${CredentialRedactor.redactUrl(targetUrl)}")
 
             // Try propfind first to check if it exists
             val propfindResult = propfind(path, depth = 0)
             if (propfindResult.isSuccess) {
-                Log.d(TAG, "Collection already exists: $targetUrl")
+                Log.d(TAG, "Collection already exists: ${CredentialRedactor.redactUrl(targetUrl)}")
                 return@runCatching
             }
 

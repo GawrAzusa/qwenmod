@@ -15,12 +15,16 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+private const val TAG = "ZhipuSearchService"
 
 object ZhipuSearchService : SearchService<SearchServiceOptions.ZhipuOptions> {
     override val name: String = "Zhipu"
@@ -70,19 +74,17 @@ object ZhipuSearchService : SearchService<SearchServiceOptions.ZhipuOptions> {
                 .addHeader("Authorization", "Bearer ${serviceOptions.apiKey}")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body?.string() ?: error("Failed to get response body")
-                val response = runCatching {
-                    json.decodeFromString<ZhipuDto>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println(bodyRaw)
-                    error("Failed to decode response: $bodyRaw")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body?.string() ?: error("Failed to get response body")
+                    val response = runCatching {
+                        json.decodeFromString<ZhipuDto>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "Failed to decode response: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode response: $bodyRaw")
+                    }.getOrThrow()
 
-                return@withContext Result.success(
-                    SearchResult(
+                    return@withContext Result.success(SearchResult(
                         items = response.searchResult.map {
                             SearchResultItem(
                                 title = it.title,
@@ -91,9 +93,10 @@ object ZhipuSearchService : SearchService<SearchServiceOptions.ZhipuOptions> {
                             )
                         }
                     ))
-            } else {
-                println(response.body?.string())
-                error("response failed #${response.code}")
+                } else {
+                    RedactedLog.w(TAG, "response failed #${response.code}: ${response.body?.string()}")
+                    error("response failed #${response.code}")
+                }
             }
         }
     }

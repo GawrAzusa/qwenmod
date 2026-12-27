@@ -94,7 +94,7 @@ class BackupManagerTest {
     }
 
     @Test fun newArchiveContainsStandaloneDatabaseAndNoWalOrShm() = runBlocking {
-        val archive = manager.createBackup(includeDatabase = true, includeFiles = false)
+        val archive = createBackup(includeDatabase = true, includeFiles = false)
         ZipFile(archive).use { zip ->
             assertTrue(zip.getEntry("settings.json") != null)
             assertTrue(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE) != null)
@@ -106,7 +106,7 @@ class BackupManagerTest {
     }
 
     @Test fun launchCountStaysInSettingsJsonThroughBackupAndStaging() = runBlocking {
-        val archive = manager.createBackup(includeDatabase = false, includeFiles = false)
+        val archive = createBackup(includeDatabase = false, includeFiles = false)
         val archived = ZipFile(archive).use { zip ->
             launchCountOf(zip.getInputStream(zip.getEntry("settings.json")).readBytes().decodeToString())
         }
@@ -117,7 +117,7 @@ class BackupManagerTest {
     }
 
     @Test fun archiveWithoutLaunchCountRestoresItAsZero() = runBlocking {
-        val current = manager.createBackup(includeDatabase = false, includeFiles = false)
+        val current = createBackup(includeDatabase = false, includeFiles = false)
         val settingsJson = ZipFile(current).use { zip ->
             zip.getInputStream(zip.getEntry("settings.json")).readBytes().decodeToString()
         }
@@ -132,6 +132,12 @@ class BackupManagerTest {
         assertEquals(0, launchCountOf(staged))
     }
 
+    private suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File {
+        val archive = File(directory, "backup-${System.nanoTime()}.zip")
+        manager.createBackup(archive, includeDatabase, includeFiles)
+        return archive
+    }
+
     private fun launchCountOf(settingsJson: String): Int? =
         JsonInstant.parseToJsonElement(settingsJson).jsonObject["launchCount"]?.jsonPrimitive?.int
 
@@ -142,7 +148,7 @@ class BackupManagerTest {
         File(session, "record/out_0.png").writeText("image")
         File(session, "record/out_1.mp4.part").writeText("half a video")
         File(session, "draft/asset.jpg").writeText("asset")
-        val archive = manager.createBackup(includeDatabase = false, includeFiles = true)
+        val archive = createBackup(includeDatabase = false, includeFiles = true)
         ZipFile(archive).use { zip ->
             assertTrue(zip.getEntry("media_creation/session/record/out_0.png") != null)
             assertTrue(zip.getEntry("media_creation/session/draft/asset.jpg") != null)

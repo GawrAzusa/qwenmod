@@ -21,16 +21,19 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import coil3.compose.rememberAsyncImagePainter
-import me.rerere.ui.toast.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
 import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Download01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
+
+private const val TAG = "ImagePreviewDialog"
 
 @Composable
 fun ImagePreviewDialog(
@@ -83,7 +86,7 @@ fun ImagePreviewDialog(
                                 toaster.show(message = resources.getString(R.string.image_preview_saved), type = ToastType.Success)
                             }.onFailure {
                                 saving.dismiss()
-                                it.printStackTrace()
+                                RedactedLog.w(TAG, "Save image failed", it)
                                 toaster.show(
                                     message = it.toString(),
                                     type = ToastType.Error

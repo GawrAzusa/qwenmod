@@ -1,6 +1,5 @@
 package me.rerere.ai.provider.providers.google
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -53,14 +52,17 @@ import me.rerere.ai.util.isRemoteImageUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.mediaEncodeFailedText
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
 import me.rerere.common.http.stringOrNull
+import me.rerere.common.http.toRedactedLogString
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -105,8 +107,7 @@ internal class InteractionsAPI(
         val requestBody = buildRequestBody(messages, params, stream = false)
         val request = buildRequest(providerSetting, params, requestBody)
 
-        // await() waits for the response headers; reading the body can still block.
-        client.newCall(request).await().use { response ->
+        client.newCall(request).awaitUse { response ->
             if (!response.isSuccessful) {
                 throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
             }
@@ -130,7 +131,7 @@ internal class InteractionsAPI(
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
                 trySend(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    RedactedLog.w(TAG, "onEvent: chunk dropped (${e?.message})")
                 }
             }
         }
@@ -148,14 +149,14 @@ internal class InteractionsAPI(
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    Log.e(TAG, "Failed to parse stream event", e)
+                    RedactedLog.e(TAG, "Failed to parse stream event", e)
                     close(e)
                 }
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 val exception = parseStreamFailure(t, response)
-                Log.e(TAG, "onFailure: $exception / $response")
+                RedactedLog.e(TAG, "onFailure: $exception / ${response?.toRedactedLogString()}", t)
                 close(exception)
             }
 
@@ -401,32 +402,52 @@ internal class InteractionsAPI(
                 put("type", "image")
                 put("uri", url)
             }
-        } else encodeBase64(false).getOrNull()?.let { encoded ->
-            buildJsonObject {
-                put("type", "image")
-                put("mime_type", encoded.mimeType)
-                // encodeBase64(false) 已返回纯 base64 与真实 mime，不再把 data URL 整串塞进 data (F-RAI-11)
-                put("data", encoded.base64)
-            }
+        } else {
+            encodeBase64(false).fold(
+                onSuccess = { encoded ->
+                    buildJsonObject {
+                        put("type", "image")
+                        put("mime_type", encoded.mimeType)
+                        // encodeBase64(false) 已返回纯 base64 与真实 mime，不再把 data URL 整串塞进 data (F-RAI-11)
+                        put("data", encoded.base64)
+                    }
+                },
+                onFailure = { encodeFailedContent("image", it) },
+            )
         }
 
-        is UIMessagePart.Video -> encodeBase64(false).getOrNull()?.let { base64Data ->
-            buildJsonObject {
-                put("type", "video")
-                put("mime_type", "video/mp4")
-                put("data", base64Data)
-            }
-        }
+        is UIMessagePart.Video -> encodeBase64(false).fold(
+            onSuccess = { base64Data ->
+                buildJsonObject {
+                    put("type", "video")
+                    put("mime_type", "video/mp4")
+                    put("data", base64Data)
+                }
+            },
+            onFailure = { encodeFailedContent("video", it) },
+        )
 
-        is UIMessagePart.Audio -> encodeBase64(false).getOrNull()?.let { base64Data ->
-            buildJsonObject {
-                put("type", "audio")
-                put("mime_type", "audio/mp3")
-                put("data", base64Data)
-            }
-        }
+        is UIMessagePart.Audio -> encodeBase64(false).fold(
+            onSuccess = { base64Data ->
+                buildJsonObject {
+                    put("type", "audio")
+                    put("mime_type", "audio/mp3")
+                    put("data", base64Data)
+                }
+            },
+            onFailure = { encodeFailedContent("audio", it) },
+        )
 
         else -> null
+    }
+
+    // 丢掉这块内容会让只有附件的消息为空而被拒，模型也不知道少了附件，所以换成占位文字
+    private fun encodeFailedContent(media: String, error: Throwable): JsonObject {
+        RedactedLog.w(TAG, "encode $media failed", error)
+        return buildJsonObject {
+            put("type", "text")
+            put("text", mediaEncodeFailedText(media))
+        }
     }
 
     private fun UIMessagePart.ServerTool.toInteractionsServerToolSteps(): List<JsonObject> {

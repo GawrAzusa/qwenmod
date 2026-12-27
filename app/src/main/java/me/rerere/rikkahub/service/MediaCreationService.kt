@@ -11,16 +11,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.CredentialRedactor
+import me.rerere.common.http.awaitUse
+import me.rerere.common.http.toCheckedHeaders
 import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaGenerationStatus
@@ -35,7 +36,6 @@ import me.rerere.rikkahub.MEDIA_CREATION_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.MediaCreationFiles
-import me.rerere.rikkahub.data.remote.RemoteFileStore
 import me.rerere.rikkahub.data.model.MediaCreationAsset
 import me.rerere.rikkahub.data.model.MediaCreationOutput
 import me.rerere.rikkahub.data.model.MediaCreationParams
@@ -44,9 +44,9 @@ import me.rerere.rikkahub.data.model.MediaCreationStatus
 import me.rerere.rikkahub.data.model.buildMediaGenerationRequest
 import me.rerere.rikkahub.data.model.deriveMediaCreationTitle
 import me.rerere.rikkahub.data.model.supportedBy
+import me.rerere.rikkahub.data.remote.RemoteFileStore
 import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.utils.sendNotification
-import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -148,8 +148,9 @@ class MediaCreationService(
                 if (record.status == MediaCreationStatus.SUCCEEDED) {
                     record
                 } else {
+                    val hasRemoteTask = record.taskId != null
                     record.copy(
-                        status = if (record.taskId != null) MediaCreationStatus.RUNNING else MediaCreationStatus.PREPARING,
+                        status = if (hasRemoteTask) MediaCreationStatus.RUNNING else MediaCreationStatus.PREPARING,
                         error = null,
                         outputs = emptyList(),
                     )
@@ -217,7 +218,7 @@ class MediaCreationService(
                     }
                 }
             }.onFailure {
-                Log.e(TAG, "resumePending failed", it)
+                RedactedLog.e(TAG, "resumePending failed", it)
             }
         }
     }
@@ -246,7 +247,7 @@ class MediaCreationService(
         } catch (e: Throwable) {
             // 被取消时记录的状态由取消方负责
             currentCoroutineContext().ensureActive()
-            Log.e(TAG, "Generation $recordId failed", e)
+            RedactedLog.e(TAG, "Generation $recordId failed", e)
             repository.updateRecord(recordId) {
                 it.copy(status = MediaCreationStatus.FAILED, error = e.toDisplayMessage())
             }
@@ -349,7 +350,7 @@ class MediaCreationService(
                 repository.updateRecord(recordId) { it.copy(status = task.status.toCreationStatus(it.status)) }
             }.onFailure { error ->
                 failures++
-                Log.w(TAG, "Query $taskId failed ($failures)", error)
+                RedactedLog.w(TAG, "Query $taskId failed ($failures)", error)
                 if (!error.isRetryable() || failures >= MAX_QUERY_FAILURES) throw error
             }
             check(Instant.now() < deadline) { context.getString(R.string.media_creation_error_timeout) }
@@ -396,7 +397,10 @@ class MediaCreationService(
             when {
                 data != null -> file.writeBytes(data)
                 url != null -> {
-                    Log.i(TAG, "Downloading output $index (${output.mimeType}) from $url")
+                    Log.i(
+                        TAG,
+                        "Downloading output $index (${output.mimeType}) from ${CredentialRedactor.redactUrl(url)}"
+                    )
                     download(setting, url, file)
                     Log.i(TAG, "Downloaded output $index: ${file.length()} bytes -> ${file.name}")
                 }
@@ -440,7 +444,7 @@ class MediaCreationService(
         attempts: Int = DOWNLOAD_ATTEMPTS,
     ) {
         // 个别厂商的结果地址没有签名，要带着密钥去取
-        val request = Request.Builder().url(url).headers(setting.downloadHeaders(url).toHeaders()).build()
+        val request = Request.Builder().url(url).headers(setting.downloadHeaders(url).toCheckedHeaders()).build()
         var attempt = 0
         while (true) {
             attempt++
@@ -450,7 +454,7 @@ class MediaCreationService(
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (attempt >= attempts) throw e
-                Log.w(TAG, "Download failed ($attempt/$attempts)", e)
+                RedactedLog.w(TAG, "Download failed ($attempt/$attempts)", e)
                 delay(POLL_INTERVAL)
             }
         }
@@ -458,34 +462,23 @@ class MediaCreationService(
 
     private suspend fun downloadOnce(request: Request, target: File) {
         val partial = File(target.parentFile, target.name + MediaCreationFiles.PARTIAL_SUFFIX)
-        val call = okHttpClient.newCall(request)
         try {
-            coroutineScope {
-                // 断流时线程卡在 read() 里，走不到 ensureActive()：取消时关掉连接，让 read() 立刻抛出来
-                val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        call.cancel()
-                    }
+            // 断流时线程卡在 read() 里，走不到 ensureActive()：awaitUse 在取消时关掉连接，让 read() 立刻抛出来
+            okHttpClient.newCall(request).awaitUse { response ->
+                check(response.isSuccessful) {
+                    context.getString(R.string.media_creation_error_download_failed, response.code)
                 }
-                call.await().use { response ->
-                    check(response.isSuccessful) {
-                        context.getString(R.string.media_creation_error_download_failed, response.code)
-                    }
-                    response.body.byteStream().use { input ->
-                        partial.outputStream().use { output ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                            }
+                response.body.byteStream().use { input ->
+                    partial.outputStream().use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
                         }
                     }
                 }
-                canceller.cancel()
             }
             check(partial.renameTo(target)) { context.getString(R.string.media_creation_error_save_failed) }
         } finally {

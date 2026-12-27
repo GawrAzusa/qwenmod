@@ -14,6 +14,15 @@ android {
     }
 }
 
+// NetworkModuleLoggingRuleTest 扫描这些模块的源码，声明为输入才会在它们变化时重跑
+tasks.withType<Test>().configureEach {
+    listOf("ai", "search", "speech", "mediagen").forEach { module ->
+        inputs.dir(rootProject.file("$module/src/main"))
+            .withPropertyName("networkModuleSources-$module")
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+}
+
 dependencies {
     // okhttp
     api(libs.okhttp)

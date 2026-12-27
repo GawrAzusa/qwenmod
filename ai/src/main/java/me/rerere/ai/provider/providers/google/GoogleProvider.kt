@@ -1,7 +1,6 @@
 package me.rerere.ai.provider.providers.google
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -9,8 +8,8 @@ import kotlinx.coroutines.channels.onFailure
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
@@ -38,13 +37,13 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
-import me.rerere.ai.provider.runQuotaQuery
+import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.google.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.provider.providers.parseStreamFailure
+import me.rerere.ai.provider.runQuotaQuery
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.GoogleThoughtMetadata
@@ -65,13 +64,17 @@ import me.rerere.ai.util.guessRemoteImageMimeType
 import me.rerere.ai.util.isRemoteImageUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
+import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.mediaEncodeFailedText
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.removeElements
-import me.rerere.ai.util.logResponseContent
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.addCheckedHeader
+import me.rerere.common.http.awaitUse
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
+import me.rerere.common.http.toRedactedLogString
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -133,7 +136,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     .build()
             } else {
                 request.newBuilder()
-                    .addHeader("x-goog-api-key", key)
+                    .addCheckedHeader("x-goog-api-key", key)
                     .build()
             }
         }
@@ -150,39 +153,40 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     .get()
                     .build()
             )
-            val response = client.newCall(request).await()
-            if (response.isSuccessful) {
-                val body = response.body?.string() ?: error("empty body")
-                logResponseContent(TAG) { "listModels: $body" }
-                val bodyObject = json.parseToJsonElement(body).jsonObject
-                val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
+            client.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val body = response.body?.string() ?: error("empty body")
+                    logResponseContent(TAG) { "listModels: $body" }
+                    val bodyObject = json.parseToJsonElement(body).jsonObject
+                    val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
 
-                models.mapNotNull {
-                    val modelObject = it.jsonObject
+                    models.mapNotNull {
+                        val modelObject = it.jsonObject
 
-                    // 忽略非chat/embedding模型；部分模型不返回 supportedGenerationMethods，无法判断类型，直接跳过
-                    val supportedGenerationMethods =
-                        (modelObject["supportedGenerationMethods"] as? JsonArray)
-                            ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                        // 忽略非chat/embedding模型；部分模型不返回 supportedGenerationMethods，无法判断类型，直接跳过
+                        val supportedGenerationMethods =
+                            (modelObject["supportedGenerationMethods"] as? JsonArray)
+                                ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                                ?: return@mapNotNull null
+                        if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
+                            return@mapNotNull null
+                        }
+
+                        val modelId = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                            ?.substringAfter("/")
+                            ?.takeIf { it.isNotBlank() }
                             ?: return@mapNotNull null
-                    if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
-                        return@mapNotNull null
+                        Model(
+                            modelId = modelId,
+                            // 部分兼容接口不返回 displayName，回退到 modelId
+                            displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
+                                ?.takeIf { it.isNotBlank() } ?: modelId,
+                            type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
+                        )
                     }
-
-                    val modelId = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
-                        ?.substringAfter("/")
-                        ?.takeIf { it.isNotBlank() }
-                        ?: return@mapNotNull null
-                    Model(
-                        modelId = modelId,
-                        // 部分兼容接口不返回 displayName，回退到 modelId
-                        displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
-                            ?.takeIf { it.isNotBlank() } ?: modelId,
-                        type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
-                    )
+                } else {
+                    emptyList()
                 }
-            } else {
-                emptyList()
             }
         }
 
@@ -219,23 +223,24 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .build()
         )
 
-        val response = client.newCall(request).await()
-        if (!response.isSuccessful) {
-            throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+        client.newCall(request).awaitUse { response ->
+            if (!response.isSuccessful) {
+                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+            }
+
+            val bodyStr = response.body?.string() ?: ""
+            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+            val candidate = bodyJson["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?: error("No candidates in response")
+            TextGenerationResult(
+                id = Uuid.random().toString(),
+                model = params.model.modelId,
+                message = parseMessage(candidate),
+                finishReason = candidate["finishReason"]?.jsonPrimitive?.contentOrNull,
+                usage = parseUsageMeta(bodyJson["usageMetadata"] as? JsonObject),
+            )
         }
-
-        val bodyStr = response.body?.string() ?: ""
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-        val candidate = bodyJson["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-            ?: error("No candidates in response")
-        TextGenerationResult(
-            id = Uuid.random().toString(),
-            model = params.model.modelId,
-            message = parseMessage(candidate),
-            finishReason = candidate["finishReason"]?.jsonPrimitive?.contentOrNull,
-            usage = parseUsageMeta(bodyJson["usageMetadata"] as? JsonObject),
-        )
     }
 
     override suspend fun streamText(
@@ -285,7 +290,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
                 trySend(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    RedactedLog.w(TAG, "onEvent: chunk dropped (${e?.message})")
                 }
             }
         }
@@ -304,7 +309,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    Log.e(TAG, "Failed to parse stream event", e)
+                    RedactedLog.e(TAG, "Failed to parse stream event", e)
                     close(e)
                 }
             }
@@ -314,16 +319,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 t: Throwable?,
                 response: Response?
             ) {
-                t?.printStackTrace()
                 val exception = parseStreamFailure(t, response)
 
-                println("[onFailure] 发生错误: $exception")
-                Log.e(TAG, "onFailure: $exception / $response")
+                RedactedLog.e(TAG, "onFailure: $exception / ${response?.toRedactedLogString()}", t)
                 close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
-                println("[onClosed] 连接已关闭")
                 sendChunks(decoder.onClosed())
                 close()
             }
@@ -332,7 +334,6 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         val eventSource = client.newEventSource(request, listener)
 
         awaitClose {
-            println("[awaitClose] 关闭eventSource")
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
@@ -787,43 +788,63 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     }
                 }
             } else {
-                encodeBase64(false).getOrNull()?.let { encoded ->
-                    buildJsonObject {
-                        put("inlineData", buildJsonObject {
-                            put("mimeType", encoded.mimeType)
-                            put("data", encoded.base64)
-                        })
-                        metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
-                            put("thoughtSignature", it)
+                encodeBase64(false).fold(
+                    onSuccess = { encoded ->
+                        buildJsonObject {
+                            put("inlineData", buildJsonObject {
+                                put("mimeType", encoded.mimeType)
+                                put("data", encoded.base64)
+                            })
+                            metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
+                                put("thoughtSignature", it)
+                            }
                         }
-                    }
-                }
+                    },
+                    onFailure = { encodeFailedPart("image", it) },
+                )
             }
         }
 
         is UIMessagePart.Video -> {
-            encodeBase64(false).getOrNull()?.let { base64Data ->
-                buildJsonObject {
-                    put("inlineData", buildJsonObject {
-                        put("mimeType", "video/mp4")
-                        put("data", base64Data)
-                    })
-                }
-            }
+            encodeBase64(false).fold(
+                onSuccess = { base64Data ->
+                    buildJsonObject {
+                        put("inlineData", buildJsonObject {
+                            put("mimeType", "video/mp4")
+                            put("data", base64Data)
+                        })
+                    }
+                },
+                onFailure = { encodeFailedPart("video", it) },
+            )
         }
 
         is UIMessagePart.Audio -> {
-            encodeBase64(false).getOrNull()?.let { base64Data ->
-                buildJsonObject {
-                    put("inlineData", buildJsonObject {
-                        put("mimeType", "audio/mp3")
-                        put("data", base64Data)
-                    })
-                }
-            }
+            encodeBase64(false).fold(
+                onSuccess = { base64Data ->
+                    buildJsonObject {
+                        put("inlineData", buildJsonObject {
+                            put("mimeType", "audio/mp3")
+                            put("data", base64Data)
+                        })
+                    }
+                },
+                onFailure = { encodeFailedPart("audio", it) },
+            )
         }
 
         else -> null
+    }
+
+    // 丢掉这个 part 会让只有附件的消息 parts 为空而被拒，模型也不知道少了附件，所以换成占位文字
+    private fun UIMessagePart.encodeFailedPart(media: String, error: Throwable): JsonObject {
+        RedactedLog.w(TAG, "encode $media failed", error)
+        return buildJsonObject {
+            put("text", mediaEncodeFailedText(media))
+            metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
+                put("thoughtSignature", it)
+            }
+        }
     }
 
     private fun UIMessagePart.Tool.toFunctionCallPart() = buildJsonObject {
@@ -842,24 +863,19 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 put("name", toolName)
                 put("id", toolCallId)
 
-                // 1. 拆分出纯文本部分
-                val textParts = output.filterIsInstance<UIMessagePart.Text>()
-                
-                // 2. 提取所有的多模态(图片/视频/音频)，并直接转为 Google 要求的格式
-                // 过滤出最终包含 inlineData 的数据块
-                val mediaGoogleParts = output
+                // 多模态输出转成 Google part 后分流：inlineData / fileData 放进 functionResponse.parts，
+                // 编码失败得到的占位文字没有对应的 part 类型，并入 response 的文本
+                val (mediaGoogleParts, textGoogleParts) = output
                     .filter { it !is UIMessagePart.Text }
                     .mapNotNull { it.toGooglePart() }
-                    .filter { it.containsKey("inlineData") } 
+                    .partition { it.mediaDataKey() != null }
+                val texts = output.filterIsInstance<UIMessagePart.Text>().map { it.text } +
+                    textGoogleParts.mapNotNull { it["text"]?.jsonPrimitive?.contentOrNull }
 
-                // 3. 构建给模型看的结构化 response 节点
+                // 构建给模型看的结构化 response 节点
                 put("response", buildJsonObject {
-                    // 处理文本结果
-                    if (textParts.isNotEmpty()) {
-                        put(
-                            "result", 
-                            textParts.joinToString("\n") { it.text }
-                        )
+                    if (texts.isNotEmpty()) {
+                        put("result", texts.joinToString("\n"))
                     } else if (mediaGoogleParts.isEmpty()) {
                         // 如果工具啥都没返回，给个兜底成功状态
                         put("result", " ")
@@ -874,25 +890,24 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     }
                 })
 
-                // 4. 将真实的 Base64 多媒体数据挂载到 parts 中，并建立指针绑定
+                // 将多媒体数据挂载到 parts 中，并通过 displayName 与 $ref 绑定
                 if (mediaGoogleParts.isNotEmpty()) {
                     putJsonArray("parts") {
                         mediaGoogleParts.forEachIndexed { index, googlePart ->
                             val refName = "media_ref_$index"
-                            val inlineData = googlePart["inlineData"]!!.jsonObject
+                            val dataKey = googlePart.mediaDataKey()!!
+                            val data = googlePart[dataKey]!!.jsonObject
 
                             add(buildJsonObject {
-                                // 重新组装 inlineData，并在内部注入 displayName
-                                put("inlineData", buildJsonObject {
-                                    // 复制原有的 mimeType 和 data
-                                    inlineData.forEach { (k, v) -> put(k, v) }
+                                put(dataKey, buildJsonObject {
+                                    data.forEach { (k, v) -> put(k, v) }
                                     // 添加能够让 $ref 认出它的唯一名称
                                     put("displayName", refName)
                                 })
-                                
+
                                 // 保留可能存在的其他字段
                                 googlePart.forEach { (k, v) ->
-                                    if (k != "inlineData") put(k, v)
+                                    if (k != dataKey) put(k, v)
                                 }
                             })
                         }
@@ -900,6 +915,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 }
             })
         }
+
+    // FunctionResponsePart 只接受 inlineData 与 fileData 两种数据
+    private fun JsonObject.mediaDataKey(): String? = when {
+        containsKey("inlineData") -> "inlineData"
+        containsKey("fileData") -> "fileData"
+        else -> null
+    }
 
     private fun UIMessagePart.ServerTool.toGoogleServerToolParts(): List<JsonObject> {
         val metadata = metadataAs<ServerToolMetadata>()

@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.WorkspaceStorageMount
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
+import me.rerere.rikkahub.utils.writeUriViaTempFile
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.RootfsInstallStage
 import me.rerere.workspace.WorkspaceCommandResult
@@ -227,19 +228,19 @@ class WorkspaceDetailVM(
         }
     }
 
-    fun exportFile(entry: WorkspaceFileEntry, uri: Uri, resolver: ContentResolver) {
+    /**
+     * 先把文件完整读到 [cacheDir] 的临时文件，再覆盖写进用户选的 [uri]：读取中途失败或离开页面不碰原文件，
+     * 写目标时中断才删掉半截目标
+     */
+    fun exportFile(entry: WorkspaceFileEntry, uri: Uri, resolver: ContentResolver, cacheDir: File) {
         viewModelScope.launch {
-            runCatching {
+            try {
+                val area = state.value.area
                 // 部分 ROM 的 SAF 返回的 Uri 并没有真正创建文件, 打开时会抛 FileNotFoundException
-                val outputStream = withContext(Dispatchers.IO) { resolver.openOutputStream(uri) }
-                    ?: error("无法打开目标文件")
-                repository.exportFile(
-                    id = id,
-                    area = state.value.area,
-                    path = entry.path,
-                    outputStream = outputStream,
-                )
-            }.onFailure { error ->
+                resolver.writeUriViaTempFile(uri, cacheDir) { repository.exportFile(id, area, entry.path, it) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 _state.update { it.copy(error = error.message ?: "导出文件失败") }
             }
         }

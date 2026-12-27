@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FileUtils
 import me.rerere.rikkahub.data.skills.InvalidSkillDir
@@ -23,6 +24,8 @@ import java.net.URL
 import java.util.LinkedHashMap
 import java.util.zip.ZipInputStream
 import kotlin.collections.iterator
+
+private const val TAG = "SkillsVM"
 
 class SkillsVM(
     private val context: Application,
@@ -174,7 +177,7 @@ class SkillsVM(
                 refreshSkills()
                 withContext(Dispatchers.Main) { onResult(true, name) }
             } catch (e: Exception) {
-                e.printStackTrace()
+                RedactedLog.w(TAG, "Import skill failed", e)
                 withContext(Dispatchers.Main) {
                     onResult(
                         false,

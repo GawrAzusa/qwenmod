@@ -1,8 +1,9 @@
 package me.rerere.rikkahub.utils
 
 import android.content.Context
-import android.util.Log
 import androidx.core.content.edit
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.toRedactedStackTrace
 
 private const val TAG = "CrashHandler"
 private const val PREFS_NAME = "crash_handler"
@@ -15,7 +16,7 @@ object CrashHandler {
         val appContext = context.applicationContext
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            Log.e(TAG, "Uncaught exception on thread ${thread.name}", throwable)
+            RedactedLog.e(TAG, "Uncaught exception on thread ${thread.name}", throwable)
             markCrashed(appContext, thread, throwable)
             defaultHandler?.uncaughtException(thread, throwable)
         }
@@ -39,7 +40,7 @@ object CrashHandler {
     private fun markCrashed(context: Context, thread: Thread, throwable: Throwable) {
         val stackTrace = buildString {
             appendLine("Thread: ${thread.name}")
-            appendLine(throwable.stackTraceToString())
+            appendLine(throwable.toRedactedStackTrace())
         }.take(MAX_STACKTRACE_LENGTH)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit(commit = true) {

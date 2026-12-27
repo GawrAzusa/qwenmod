@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.Shape
 import java.security.MessageDigest
 import kotlin.math.abs
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,14 +53,19 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Edit03
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Avatar
+import me.rerere.rikkahub.ui.components.ai.importChatFiles
 import me.rerere.rikkahub.ui.components.ai.useCropLauncher
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.rememberAvatarShape
+import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
 
 @Composable
@@ -106,16 +113,29 @@ fun UIAvatar(
     var showUrlInput by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("") }
 
-    fun saveAvatarImage(uri: Uri) {
-        val localUris = filesManager.createChatFilesByContents(listOf(uri))
-        localUris.firstOrNull()?.let { localUri ->
-            onUpdate?.invoke(Avatar.Image(localUri.toString()))
+    val toaster = LocalToaster.current
+    val resources = LocalResources.current
+
+    suspend fun saveAvatarImage(uri: Uri) {
+        val localUri = filesManager.importChatFiles(listOf(uri)).firstOrNull()
+        if (localUri == null) {
+            toaster.show(resources.getString(R.string.chat_input_attachment_read_failed), type = ToastType.Error)
+            return
         }
+        onUpdate?.invoke(Avatar.Image(localUri.toString()))
     }
 
+    val scope = rememberCoroutineScope()
     val launchImageCrop = useCropLauncher(
-        onCroppedImageReady = { croppedUri ->
-            saveAvatarImage(croppedUri)
+        // 裁剪结果归这里所有，复制完删掉
+        onCroppedImageReady = { cropped ->
+            scope.launch {
+                try {
+                    saveAvatarImage(cropped.toUri())
+                } finally {
+                    cropped.delete()
+                }
+            }
         },
         aspectRatio = 1f,
     )

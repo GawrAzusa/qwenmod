@@ -1,7 +1,6 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
@@ -12,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import me.rerere.common.android.RedactedLog
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
@@ -61,7 +61,7 @@ class OpenAITTSProvider internal constructor(
         providerSetting: TTSProviderSetting.OpenAI,
         request: TTSRequest
     ): Flow<AudioChunk> {
-        Log.i(TAG, "generateSpeech: model=${providerSetting.model}, voice=${providerSetting.voice}, chars=${request.text.length}")
+        RedactedLog.i(TAG, "generateSpeech: model=${providerSetting.model}, voice=${providerSetting.voice}, chars=${request.text.length}")
         return generateSpeech(providerSetting, request.text)
     }
 

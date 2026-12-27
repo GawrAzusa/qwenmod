@@ -17,11 +17,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.NO_REGENERATION_INPUT
+import me.rerere.rikkahub.service.canRegenerate
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.ConversationDto
@@ -31,6 +34,7 @@ import me.rerere.rikkahub.web.dto.EditMessageRequest
 import me.rerere.rikkahub.web.dto.ErrorEvent
 import me.rerere.rikkahub.web.dto.ForkConversationRequest
 import me.rerere.rikkahub.web.dto.ForkConversationResponse
+import me.rerere.rikkahub.web.dto.MessageSearchResultDto
 import me.rerere.rikkahub.web.dto.MoveConversationRequest
 import me.rerere.rikkahub.web.dto.MoveConversationToFolderRequest
 import me.rerere.rikkahub.web.dto.PagedResult
@@ -38,13 +42,11 @@ import me.rerere.rikkahub.web.dto.RegenerateRequest
 import me.rerere.rikkahub.web.dto.SelectMessageNodeRequest
 import me.rerere.rikkahub.web.dto.SendMessageRequest
 import me.rerere.rikkahub.web.dto.ToolApprovalRequest
-import me.rerere.rikkahub.web.dto.MessageSearchResultDto
 import me.rerere.rikkahub.web.dto.UpdateConversationConfigRequest
 import me.rerere.rikkahub.web.dto.UpdateConversationInjectionsRequest
 import me.rerere.rikkahub.web.dto.UpdateConversationTitleRequest
 import me.rerere.rikkahub.web.dto.toDto
 import me.rerere.rikkahub.web.dto.toListDto
-import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -297,7 +299,7 @@ fun Route.conversationRoutes(
             request.parts.requireManagedAttachments(filesManager)
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
 
-            chatService.initializeConversation(uuid)
+            chatService.ensureConversationLoaded(uuid)
             if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
             chatService.sendMessage(uuid, request.parts, answer = true)
 
@@ -312,7 +314,6 @@ fun Route.conversationRoutes(
             // MOD r25 (F-RDATA-20)：同样拒绝托管目录之外的 file:// 附件
             request.parts.requireManagedAttachments(filesManager)
 
-            chatService.initializeConversation(uuid)
             chatService.editMessage(uuid, messageId, request.parts)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -323,7 +324,6 @@ fun Route.conversationRoutes(
             val request = call.receive<ForkConversationRequest>()
             val messageId = request.messageId.toUuid("message id")
 
-            chatService.initializeConversation(uuid)
             val fork = chatService.forkConversationAtMessage(uuid, messageId)
 
             call.respond(HttpStatusCode.Created, ForkConversationResponse(conversationId = fork.id.toString()))
@@ -334,7 +334,6 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
 
-            chatService.initializeConversation(uuid)
             chatService.deleteMessage(uuid, messageId)
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
@@ -346,7 +345,6 @@ fun Route.conversationRoutes(
             val nodeId = call.parameters["nodeId"].toUuid("node id")
             val request = call.receive<SelectMessageNodeRequest>()
 
-            chatService.initializeConversation(uuid)
             chatService.selectMessageNode(uuid, nodeId, request.selectIndex)
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
@@ -363,6 +361,7 @@ fun Route.conversationRoutes(
             if (conversation.getMessageNodeByMessageId(messageId) == null) {
                 throw NotFoundException("Message not found")
             }
+            if (!conversation.canRegenerate(messageId)) throw BadRequestException(NO_REGENERATION_INPUT)
 
             chatService.regenerateAtMessage(uuid, messageId)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
@@ -390,7 +389,8 @@ fun Route.conversationRoutes(
 
             chatService.addConversationReference(uuid)
             try {
-                chatService.initializeConversation(uuid)
+                // 网页端打开会话和聊天页一样切换当前助手；其余写操作只加载会话
+                chatService.openConversation(uuid)
                 heartbeat {
                     period = 1.seconds
                 }

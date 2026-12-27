@@ -62,4 +62,12 @@ class ClaudeImageSourceTest {
         assertEquals("url", source["type"]!!.jsonPrimitive.content)
         assertEquals("https://example.com/pic.jpg", source["url"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun `image that cannot be encoded becomes a non-empty placeholder text block`() {
+        val block = firstUserBlock("data:text/plain;base64,QUJD")
+
+        assertEquals("text", block["type"]!!.jsonPrimitive.content)
+        assertEquals("Error: Failed to encode image to base64", block["text"]!!.jsonPrimitive.content)
+    }
 }

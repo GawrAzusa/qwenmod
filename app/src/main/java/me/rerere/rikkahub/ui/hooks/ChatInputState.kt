@@ -1,9 +1,9 @@
 package me.rerere.rikkahub.ui.hooks
 
-import android.net.Uri
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import me.rerere.ai.ui.UIMessagePart
@@ -20,6 +20,22 @@ class ChatInputState {
         private set
     private var editingParts by mutableStateOf<List<UIMessagePart>?>(null)
     private var editingAttachmentUrls: Set<String> = emptySet()
+
+    /** MOD: 正在复制、稍后才会加进来的附件数；不为 0 时不能发送，否则消息会缺附件，附件随后落进下一条 */
+    var pendingImports by mutableIntStateOf(0)
+        private set
+
+    fun isImporting() = pendingImports > 0
+
+    /** 在 [block] 执行期间计入 [pendingImports]，不论成功、失败还是取消都会复位 */
+    suspend fun <T> trackImport(block: suspend () -> T): T {
+        pendingImports++
+        try {
+            return block()
+        } finally {
+            pendingImports--
+        }
+    }
 
     fun clearInput() {
         textContent.setTextAndPlaceCursorAtEnd("")
@@ -142,38 +158,6 @@ class ChatInputState {
 
     fun isEmpty(): Boolean {
         return textContent.text.isBlank() && messageContent.isEmpty()
-    }
-
-    fun addImages(uris: List<Uri>) {
-        val newMessage = messageContent.toMutableList()
-        uris.forEach { uri ->
-            newMessage.add(UIMessagePart.Image(uri.toString()))
-        }
-        messageContent = newMessage
-    }
-
-    fun addVideos(uris: List<Uri>) {
-        val newMessage = messageContent.toMutableList()
-        uris.forEach { uri ->
-            newMessage.add(UIMessagePart.Video(uri.toString()))
-        }
-        messageContent = newMessage
-    }
-
-    fun addAudios(uris: List<Uri>) {
-        val newMessage = messageContent.toMutableList()
-        uris.forEach { uri ->
-            newMessage.add(UIMessagePart.Audio(uri.toString()))
-        }
-        messageContent = newMessage
-    }
-
-    fun addFiles(uris: List<UIMessagePart.Document>) {
-        val newMessage = messageContent.toMutableList()
-        uris.forEach {
-            newMessage.add(it)
-        }
-        messageContent = newMessage
     }
 
     /**

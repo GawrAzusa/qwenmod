@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.remote
 
-import android.util.Log
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -9,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.sync.s3.S3Client
 import me.rerere.rikkahub.data.sync.s3.S3Config
@@ -86,7 +86,7 @@ class RemoteFileStore internal constructor(
         }
         if (sweepDue) {
             scope.launch {
-                runCatching { sweep() }.onFailure { Log.w(TAG, "sweep failed", it) }
+                runCatching { sweep() }.onFailure { RedactedLog.w(TAG, "sweep failed", it) }
             }
         }
 

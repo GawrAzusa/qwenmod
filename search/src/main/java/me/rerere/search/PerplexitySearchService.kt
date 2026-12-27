@@ -1,6 +1,5 @@
 package me.rerere.search
 
-import android.util.Log
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -16,6 +15,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -81,7 +82,7 @@ object PerplexitySearchService : SearchService<SearchServiceOptions.PerplexityOp
                 }
             }
 
-            Log.i(TAG, "search: $body")
+            RedactedLog.i(TAG, "search: $body")
 
             val request = Request.Builder()
                 .url(PERPLEXITY_ENDPOINT)
@@ -90,31 +91,32 @@ object PerplexitySearchService : SearchService<SearchServiceOptions.PerplexityOp
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val responseBody = response.body.string().let {
-                    json.decodeFromString<PerplexityResponse>(it)
-                }
-
-                val items = responseBody.results
-                    .filter { !it.title.isNullOrBlank() && !it.url.isNullOrBlank() }
-                    .take(commonOptions.resultSize)
-                    .map {
-                        SearchResultItem(
-                            title = it.title!!,
-                            url = it.url!!,
-                            text = it.snippet ?: it.text ?: ""
-                        )
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val responseBody = response.body.string().let {
+                        json.decodeFromString<PerplexityResponse>(it)
                     }
 
-                return@withContext Result.success(
-                    SearchResult(
-                        answer = responseBody.answer,
-                        items = items
+                    val items = responseBody.results
+                        .filter { !it.title.isNullOrBlank() && !it.url.isNullOrBlank() }
+                        .take(commonOptions.resultSize)
+                        .map {
+                            SearchResultItem(
+                                title = it.title!!,
+                                url = it.url!!,
+                                text = it.snippet ?: it.text ?: ""
+                            )
+                        }
+
+                    return@withContext Result.success(
+                        SearchResult(
+                            answer = responseBody.answer,
+                            items = items
+                        )
                     )
-                )
-            } else {
-                error("response failed #${response.code}: ${response.body?.string()}")
+                } else {
+                    error("response failed #${response.code}: ${response.body?.string()}")
+                }
             }
         }
     }

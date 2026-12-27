@@ -25,7 +25,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
@@ -57,6 +55,8 @@ import org.koin.compose.koinInject
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
+    // 与 state 同属一方的导入入口，在图片上画完后的保存也走它
+    importer: ChatAttachmentImporter,
 ) {
     val filesManager: FilesManager = koinInject()
     val managedFiles by filesManager.observe().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -74,8 +74,7 @@ internal fun MediaFileInputRow(
         }
     }
 
-    // 正在哪张图片上画，非空时显示画板
-    val scope = rememberCoroutineScope()
+    // 正在哪张图片上画，非空时显示画板；画好的图换掉原来那张，位置不变
     var drawingOn by remember { mutableStateOf<UIMessagePart.Image?>(null) }
     drawingOn?.let { part ->
         SketchDialog(
@@ -83,20 +82,7 @@ internal fun MediaFileInputRow(
             onDismiss = { drawingOn = null },
             onConfirm = { result ->
                 drawingOn = null
-                scope.launch {
-                    val uri = filesManager.createChatFileBySketch(result) ?: return@launch
-                    // 画好的图换掉原来那张，位置不变；等保存的这会儿原图已经被移走的话就不加了
-                    if (part !in state.messageContent) {
-                        filesManager.deleteChatFiles(listOf(uri))
-                        return@launch
-                    }
-                    state.messageContent = state.messageContent.map {
-                        if (it == part) UIMessagePart.Image(uri.toString()) else it
-                    }
-                    if (state.shouldDeleteFileOnRemove(part)) {
-                        filesManager.deleteChatFiles(listOf(part.url.toUri()))
-                    }
-                }
+                importer.replaceWithSketch(part, result)
             },
         )
     }

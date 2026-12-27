@@ -148,6 +148,7 @@ import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.SharedFileIntentPolicy
+import me.rerere.rikkahub.utils.isAllowedSharedFileUri
 import me.rerere.rikkahub.utils.missingStartupRuntimePermissions
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import org.koin.android.ext.android.inject
@@ -305,9 +306,8 @@ class RouteActivity : ComponentActivity() {
 
     private fun extractSharedFiles(intent: Intent): List<String> {
         val uris = mutableListOf<android.net.Uri>()
-        val appPackage = packageName
         fun addIfAllowed(uri: android.net.Uri?) {
-            if (uri != null && SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, appPackage)) {
+            if (uri != null && isAllowedSharedFileUri(uri)) {
                 uris.add(uri)
             }
         }
