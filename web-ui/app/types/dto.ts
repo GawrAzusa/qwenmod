@@ -91,6 +91,34 @@ export interface MessageNodeDto {
   selectIndex: number;
 }
 
+export interface QueuedMessageDto {
+  id: string;
+  parts: UIMessagePart[];
+  answer: boolean;
+  queueHint: string;
+  isEditing?: boolean;
+}
+
+export interface QueuedSteerDto {
+  id: string;
+  text: string;
+  createdAt: number;
+  timing: string;
+}
+
+export interface ConversationQueueDto {
+  messages: QueuedMessageDto[];
+  steers: QueuedSteerDto[];
+  paused: boolean;
+}
+
+export interface SendMessageResponseDto {
+  status: string;
+  admission?: "steer" | "queue" | "rejected" | string | null;
+  steerTiming?: string | null;
+  queueHint?: string | null;
+}
+
 export interface ConversationDto {
   id: string;
   assistantId: string;
@@ -107,6 +135,9 @@ export interface ConversationDto {
   createAt: number;
   updateAt: number;
   isGenerating: boolean;
+  queue?: ConversationQueueDto;
+  messageOffset?: number;
+  totalMessages?: number;
 }
 
 export interface ConversationSnapshotEventDto {

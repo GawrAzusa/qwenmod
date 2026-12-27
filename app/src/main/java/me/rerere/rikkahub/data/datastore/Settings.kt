@@ -26,6 +26,8 @@ import me.rerere.search.SearchServiceOptions
 import me.rerere.tts.provider.TTSProviderSetting
 import kotlin.uuid.Uuid
 
+const val DEFAULT_WEB_SERVER_ACCESS_PASSWORD = "qwendxj521"
+
 @Serializable
 data class Settings(
     @Transient
@@ -81,8 +83,8 @@ data class Settings(
     val quickMessages: List<QuickMessage> = emptyList(),
     val webServerEnabled: Boolean = false,
     val webServerPort: Int = 8080,
-    val webServerJwtEnabled: Boolean = false,
-    val webServerAccessPassword: String = "",
+    val webServerJwtEnabled: Boolean = true,
+    val webServerAccessPassword: String = DEFAULT_WEB_SERVER_ACCESS_PASSWORD,
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val sponsorAlertDismissedAt: Int = 0,

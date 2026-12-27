@@ -15,6 +15,31 @@ export interface ConversationQuickJumpItem {
   preview?: string;
 }
 
+const FULL_QUICK_JUMP_LIMIT = 128;
+const SAMPLED_QUICK_JUMP_MARKERS = 48;
+
+interface QuickJumpMarker {
+  item: ConversationQuickJumpItem;
+  index: number;
+}
+
+function buildQuickJumpMarkers(items: ConversationQuickJumpItem[]): QuickJumpMarker[] {
+  if (items.length <= FULL_QUICK_JUMP_LIMIT) {
+    return items.map((item, index) => ({ item, index }));
+  }
+
+  const lastIndex = items.length - 1;
+  const markers: QuickJumpMarker[] = [];
+  for (let step = 0; step < SAMPLED_QUICK_JUMP_MARKERS; step += 1) {
+    const index = Math.round((step * lastIndex) / (SAMPLED_QUICK_JUMP_MARKERS - 1));
+    const item = items[index];
+    if (!item) continue;
+    if (markers.length > 0 && markers[markers.length - 1]?.index === index) continue;
+    markers.push({ item, index });
+  }
+  return markers;
+}
+
 interface ConversationQuickJumpProps {
   items: ConversationQuickJumpItem[];
   /** 长会话按窗口渲染时，由父组件负责先展开目标消息再滚动。 */
@@ -61,12 +86,26 @@ export function ConversationQuickJump({ items, onJump }: ConversationQuickJumpPr
   const { t } = useTranslation();
   const { scrollRef } = useStickToBottomContext();
   const [activeMessageId, setActiveMessageId] = React.useState<string | null>(null);
-  const canQuickJump = items.length > 1 && items.length <= 128;
+  const canQuickJump = items.length > 1;
+  const markers = React.useMemo(() => buildQuickJumpMarkers(items), [items]);
   const activeIndex = React.useMemo(() => {
     if (!activeMessageId) return 0;
     const index = items.findIndex((item) => item.id === activeMessageId);
     return index >= 0 ? index + 1 : 0;
   }, [activeMessageId, items]);
+  const activeMarkerId = React.useMemo(() => {
+    if (!activeMessageId || markers.length === 0) return null;
+    const currentIndex = Math.max(0, activeIndex - 1);
+    let candidate = markers[0];
+    for (const marker of markers) {
+      if (marker.index <= currentIndex) {
+        candidate = marker;
+      } else {
+        break;
+      }
+    }
+    return candidate?.item.id ?? null;
+  }, [activeIndex, activeMessageId, markers]);
 
   const resolveActiveMessageId = React.useCallback(() => {
     const scrollElement = scrollRef.current;
@@ -145,15 +184,15 @@ export function ConversationQuickJump({ items, onJump }: ConversationQuickJumpPr
   }
 
   return (
-    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 lg:block">
-      <div className="pointer-events-auto absolute top-1/2 -right-5 -translate-y-1/2">
+    <div className="pointer-events-none fixed inset-y-0 right-4 z-30 hidden w-8 lg:block">
+      <div className="pointer-events-auto absolute top-1/2 right-0 -translate-y-1/2">
         <div className="flex flex-col items-start gap-1">
-          {items.map((item, index) => {
-            const isActive = activeMessageId === item.id;
+          {markers.map(({ item, index }) => {
+            const isActive = activeMarkerId === item.id;
             const roleLabel = getRoleLabel(item.role, t);
 
             return (
-              <Tooltip key={`quick-jump-${item.id}`}>
+              <Tooltip key={`quick-jump-${item.id}-${index}`}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"

@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
+import me.rerere.rikkahub.web.PayloadTooLargeException
 import me.rerere.rikkahub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkahub.web.dto.UploadedFileDto
 import java.io.ByteArrayOutputStream
@@ -30,6 +31,8 @@ import java.io.File
 import java.net.URLEncoder
 
 private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
+private const val MAX_UPLOAD_FILE_COUNT = 10
+private const val MAX_UPLOAD_TOTAL_SIZE_BYTES = 40 * 1024 * 1024 // 40 MB
 
 fun Route.filesRoutes(
     filesManager: FilesManager,
@@ -40,21 +43,36 @@ fun Route.filesRoutes(
         post("/upload") {
             val multipart = call.receiveMultipart()
             val uploadedFiles = mutableListOf<UploadedFileDto>()
+            var uploadedCount = 0
+            var uploadedTotalBytes = 0L
 
             while (true) {
                 val part = multipart.readPart() ?: break
                 try {
                     when (part) {
                         is PartData.FileItem -> {
+                            if (uploadedCount >= MAX_UPLOAD_FILE_COUNT) {
+                                throw BadRequestException("Too many files: max $MAX_UPLOAD_FILE_COUNT")
+                            }
+                            val remainingTotalBytes = MAX_UPLOAD_TOTAL_SIZE_BYTES - uploadedTotalBytes
+                            if (remainingTotalBytes <= 0) {
+                                throw PayloadTooLargeException("Total upload size too large: max 40 MB")
+                            }
                             val originalFileName = part.originalFileName
                                 ?.takeIf { it.isNotBlank() }
                                 ?: "file"
                             val displayName = sanitizeDisplayName(originalFileName)
                             val mimeType = part.contentType?.toString() ?: "application/octet-stream"
-                            val bytes = readPartBytes(part, MAX_UPLOAD_FILE_SIZE_BYTES)
+                            val maxBytesForPart = minOf(
+                                MAX_UPLOAD_FILE_SIZE_BYTES.toLong(),
+                                remainingTotalBytes,
+                            ).toInt()
+                            val bytes = readPartBytes(part, maxBytesForPart)
                             if (bytes.isEmpty()) {
                                 throw BadRequestException("Uploaded file is empty")
                             }
+                            uploadedCount++
+                            uploadedTotalBytes += bytes.size
 
                             val entity = filesManager.saveUploadFromBytes(
                                 bytes = bytes,
@@ -321,7 +339,7 @@ private suspend fun readPartBytes(part: PartData.FileItem, maxBytes: Int): ByteA
 
         totalBytes += read
         if (totalBytes > maxBytes) {
-            throw BadRequestException("File too large: max ${maxBytes / (1024 * 1024)} MB")
+            throw PayloadTooLargeException("Upload too large")
         }
 
         output.write(buffer, 0, read)

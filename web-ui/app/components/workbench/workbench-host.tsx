@@ -29,6 +29,25 @@ function readStringField(payload: Record<string, unknown>, key: string): string 
 const CODE_PREVIEW_URL = "/code-preview.html";
 const CODE_PREVIEW_READY = "rikkahub:code-preview-ready";
 const CODE_PREVIEW_RENDER = "rikkahub:code-preview-render";
+const MERMAID_BUNDLE_URL = "/mermaid.min.js";
+
+let mermaidBundlePromise: Promise<string> | null = null;
+
+/** 按需读取打包进 APK 的 Mermaid 单文件脚本，失败时允许下次重试 */
+function loadMermaidBundle(): Promise<string> {
+  if (!mermaidBundlePromise) {
+    mermaidBundlePromise = fetch(MERMAID_BUNDLE_URL)
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.text();
+      })
+      .catch((error) => {
+        mermaidBundlePromise = null;
+        throw error;
+      });
+  }
+  return mermaidBundlePromise;
+}
 
 /**
  * 在独立的沙箱预览页里渲染完整 HTML 文档：srcdoc 会继承 Web UI 的严格 CSP，内联脚本跑不了，
@@ -36,7 +55,15 @@ const CODE_PREVIEW_RENDER = "rikkahub:code-preview-render";
  * 只给 allow-scripts：预览页是不透明来源，碰不到 Web UI 的存储与 API
  * 预览页渲染后会丢掉自己的监听器，文档变化时由调用方换 key 重新挂载
  */
-function SandboxedPreviewFrame({ title, html }: { title: string; html: string }) {
+function SandboxedPreviewFrame({
+  title,
+  html,
+  mermaidScript,
+}: {
+  title: string;
+  html: string;
+  mermaidScript?: string;
+}) {
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
 
   React.useEffect(() => {
@@ -46,11 +73,11 @@ function SandboxedPreviewFrame({ title, html }: { title: string; html: string })
       if (!frameWindow || event.source !== frameWindow || event.origin !== "null") return;
       const data = event.data as { type?: unknown } | null;
       if (data?.type !== CODE_PREVIEW_READY) return;
-      frameWindow.postMessage({ type: CODE_PREVIEW_RENDER, html }, "*");
+      frameWindow.postMessage({ type: CODE_PREVIEW_RENDER, html, mermaidScript }, "*");
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [html]);
+  }, [html, mermaidScript]);
 
   return (
     <iframe
@@ -66,6 +93,8 @@ function SandboxedPreviewFrame({ title, html }: { title: string; html: string })
 function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
   const { t } = useTranslation();
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
+  const [mermaidBundle, setMermaidBundle] = React.useState<string | null>(null);
+  const [mermaidBundleError, setMermaidBundleError] = React.useState<string | null>(null);
 
   const language = readStringField(panel.payload, "language");
   const normalizedLanguage = getCodePreviewLanguage(language);
@@ -80,6 +109,25 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
   React.useEffect(() => {
     setMode(canRenderPreview ? "preview" : "source");
   }, [canRenderPreview, panel.payload]);
+
+  React.useEffect(() => {
+    if (normalizedLanguage !== "mermaid") return;
+    let cancelled = false;
+    setMermaidBundleError(null);
+    loadMermaidBundle().then(
+      (bundle) => {
+        if (!cancelled) setMermaidBundle(bundle);
+      },
+      (error) => {
+        if (!cancelled) {
+          setMermaidBundleError(error instanceof Error ? error.message : String(error));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [normalizedLanguage]);
 
   const iframeDoc = React.useMemo(() => {
     if (normalizedLanguage === "html") {
@@ -134,19 +182,45 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
       <pre id="error"></pre>
     </div>
     <script type="module">
-      import mermaid from "https://esm.sh/mermaid@11";
-
       const source = decodeURIComponent("${encodedCode}");
       const diagram = document.getElementById("diagram");
       const errorEl = document.getElementById("error");
 
-      mermaid.initialize({
-        startOnLoad: false,
-        // MOD r25 (F-RWEB-21)：loose 会放行图内 HTML 里的脚本/事件属性，改 strict
-        securityLevel: "strict",
-      });
+      async function loadMermaid() {
+        const bundled = window.__RIKKAHUB_MERMAID_SOURCE__;
+        if (typeof bundled !== "string" || bundled.length === 0) {
+          throw new Error("Mermaid 本地资源未加载");
+        }
+        if (window.mermaid) return window.mermaid;
+
+        const blobUrl = URL.createObjectURL(
+          new Blob([bundled], { type: "text/javascript" })
+        );
+        try {
+          await new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = blobUrl;
+            script.onload = resolve;
+            script.onerror = () => reject(new Error("Mermaid 本地资源加载失败"));
+            document.head.appendChild(script);
+          });
+        } finally {
+          URL.revokeObjectURL(blobUrl);
+        }
+        if (!window.mermaid) {
+          throw new Error("Mermaid 本地资源未初始化");
+        }
+        return window.mermaid;
+      }
 
       try {
+        const mermaid = await loadMermaid();
+        mermaid.initialize({
+          startOnLoad: false,
+          suppressErrorRendering: true,
+          // MOD r25 (F-RWEB-21)：loose 会放行图内 HTML 里的脚本/事件属性，改 strict
+          securityLevel: "strict",
+        });
         const id = "mermaid-" + Math.random().toString(36).slice(2);
         const result = await mermaid.render(id, source.trim());
         if (diagram) {
@@ -198,8 +272,19 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
             <div className="h-full overflow-auto p-4">
               <Markdown content={code} allowCodePreview={false} />
             </div>
+          ) : normalizedLanguage === "mermaid" && !mermaidBundle ? (
+            <div className="flex h-full items-center justify-center p-4 text-center text-muted-foreground text-xs">
+              {mermaidBundleError
+                ? `${t("workbench.mermaid_load_failed")} (${mermaidBundleError})`
+                : t("workbench.mermaid_loading")}
+            </div>
           ) : (
-            <SandboxedPreviewFrame key={iframeDoc} title={panel.title} html={iframeDoc} />
+            <SandboxedPreviewFrame
+              key={iframeDoc}
+              title={panel.title}
+              html={iframeDoc}
+              mermaidScript={normalizedLanguage === "mermaid" ? (mermaidBundle ?? undefined) : undefined}
+            />
           )
         ) : (
           <pre className="h-full overflow-auto bg-muted/30 p-4 text-xs">

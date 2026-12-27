@@ -736,20 +736,31 @@ class ChatService(
     }
 
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
-        if (content.isEmptyInputMessage()) return
+        sendMessageWithAdmission(conversationId, content, answer)
+    }
+
+    /**
+     * MOD Web #37: 发送并返回准入结果（插话 / 入队 / 拒绝），供 Web 端展示发送结果状态。
+     */
+    fun sendMessageWithAdmission(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+        answer: Boolean = true,
+    ): InputAdmissionDecision? {
+        if (content.isEmptyInputMessage()) return null
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
             // MOD r18: 所有文本/附件/长按发送共用统一准入，不再只看 isGenerating + Generating。
             val phase = session.inputPhase()
-            when (val admission = decideInputAdmission(content, answer, phase)) {
-                is InputAdmissionDecision.Reject -> return
+            return when (val admission = decideInputAdmission(content, answer, phase)) {
+                is InputAdmissionDecision.Reject -> null
                 is InputAdmissionDecision.Steer -> {
                     if (phase == InputPhase.AwaitingApproval) {
                         acceptApprovalSteerLocked(session, admission)
                     } else {
                         session.inbox.enqueueSteer(admission.text, admission.timing)
                     }
-                    return
+                    admission
                 }
                 is InputAdmissionDecision.Queue -> {
                     // 没有排队的用户输入时，新消息就是用户要继续的意思；等待中的通知跟着这一轮发出
@@ -765,6 +776,7 @@ class ChatService(
                     }
                     session.inbox.enqueue(content, answer, queueHint = hint)
                     dispatchInbox(conversationId)
+                    if (hint == admission.hint) admission else admission.copy(hint = hint)
                 }
             }
         }

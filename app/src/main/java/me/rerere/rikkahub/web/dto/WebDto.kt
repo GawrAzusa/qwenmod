@@ -10,6 +10,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationConfig
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.service.InboxState
 
 // ========== Request DTOs ==========
 
@@ -18,6 +19,15 @@ data class SendMessageRequest(
     val parts: List<UIMessagePart>,
     // 新会话首条消息归入的文件夹；已存在的会话忽略
     val folderId: String? = null,
+)
+
+@Serializable
+data class SendMessageResponse(
+    val status: String = "accepted",
+    // steer = 已插话；queue = 已进入队列；rejected = 空消息被拒
+    val admission: String? = null,
+    val steerTiming: String? = null,
+    val queueHint: String? = null,
 )
 
 @Serializable
@@ -209,7 +219,35 @@ data class ConversationDto(
     val folderId: String? = null,
     val createAt: Long,
     val updateAt: Long,
-    val isGenerating: Boolean = false
+    val isGenerating: Boolean = false,
+    val queue: ConversationQueueDto = ConversationQueueDto(),
+    // messages 对应完整 messageNodes 的起始下标；大于 0 表示前面还有未下发的历史节点
+    val messageOffset: Int = 0,
+    val totalMessages: Int = messages.size,
+)
+
+@Serializable
+data class QueuedMessageDto(
+    val id: String,
+    val parts: List<UIMessagePart>,
+    val answer: Boolean = true,
+    val queueHint: String = "NONE",
+    val isEditing: Boolean = false,
+)
+
+@Serializable
+data class QueuedSteerDto(
+    val id: String,
+    val text: String,
+    val createdAt: Long,
+    val timing: String = "NEXT_STEP",
+)
+
+@Serializable
+data class ConversationQueueDto(
+    val messages: List<QueuedMessageDto> = emptyList(),
+    val steers: List<QueuedSteerDto> = emptyList(),
+    val paused: Boolean = false,
 )
 
 @Serializable
@@ -257,6 +295,11 @@ data class MessageSearchResultDto(
 data class WebAuthTokenResponse(
     val token: String,
     val expiresAt: Long,
+)
+
+@Serializable
+data class WebAuthLogoutResponse(
+    val success: Boolean = true,
 )
 
 // ========== Error Response ==========
@@ -342,23 +385,58 @@ fun me.rerere.rikkahub.data.model.Folder.toDto() = FolderDto(
     createAt = createAt.toEpochMilli(),
 )
 
-fun Conversation.toDto(isGenerating: Boolean = false) = ConversationDto(
-    id = id.toString(),
-    assistantId = assistantId.toString(),
-    title = title,
-    messages = messageNodes.map { it.toDto() },
-    chatSuggestions = chatSuggestions,
-    isPinned = isPinned,
-    customSystemPrompt = customSystemPrompt,
-    modeInjectionIds = modeInjectionIds.map { it.toString() },
-    lorebookIds = lorebookIds.map { it.toString() },
-    config = config,
-    workspaceCwd = workspaceCwd,
-    folderId = folderId?.toString(),
-    createAt = createAt.toEpochMilli(),
-    updateAt = updateAt.toEpochMilli(),
-    isGenerating = isGenerating
+fun InboxState.toQueueDto() = ConversationQueueDto(
+    messages = messages.map { message ->
+        QueuedMessageDto(
+            id = message.id.toString(),
+            parts = message.parts,
+            answer = message.answer,
+            queueHint = message.queueHint.name,
+            isEditing = message.isEditing,
+        )
+    },
+    steers = steers.map { steer ->
+        QueuedSteerDto(
+            id = steer.id.toString(),
+            text = steer.text,
+            createdAt = steer.createdAt,
+            timing = steer.timing.name,
+        )
+    },
+    paused = paused,
 )
+
+fun Conversation.toDto(
+    isGenerating: Boolean = false,
+    queue: ConversationQueueDto = ConversationQueueDto(),
+    tailLimit: Int? = null,
+    before: Int? = null,
+) = messageNodes.let { allNodes ->
+    val total = allNodes.size
+    val end = before?.coerceIn(0, total) ?: total
+    val start = tailLimit?.let { (end - it.coerceAtLeast(1)).coerceAtLeast(0) } ?: 0
+    val window = if (start == 0 && end == total) allNodes else allNodes.subList(start, end)
+    ConversationDto(
+        id = id.toString(),
+        assistantId = assistantId.toString(),
+        title = title,
+        messages = window.map { it.toDto() },
+        chatSuggestions = chatSuggestions,
+        isPinned = isPinned,
+        customSystemPrompt = customSystemPrompt,
+        modeInjectionIds = modeInjectionIds.map { it.toString() },
+        lorebookIds = lorebookIds.map { it.toString() },
+        config = config,
+        workspaceCwd = workspaceCwd,
+        folderId = folderId?.toString(),
+        createAt = createAt.toEpochMilli(),
+        updateAt = updateAt.toEpochMilli(),
+        isGenerating = isGenerating,
+        queue = queue,
+        messageOffset = start,
+        totalMessages = total,
+    )
+}
 
 fun MessageNode.toDto() = MessageNodeDto(
     id = id.toString(),

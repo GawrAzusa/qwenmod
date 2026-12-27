@@ -22,6 +22,10 @@
           var data = event.data;
           if (!data || data.type !== RENDER || typeof data.html !== "string") return;
           window.removeEventListener("message", onMessage);
+          // document.open/write 只替换文档，不替换 window；Mermaid 离线包挂在 window 上留给页面脚本读取
+          if (typeof data.mermaidScript === "string") {
+            window.__RIKKAHUB_MERMAID_SOURCE__ = data.mermaidScript;
+          }
           document.open();
           document.write(data.html);
           document.close();

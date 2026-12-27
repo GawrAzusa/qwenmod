@@ -7,19 +7,27 @@ import org.junit.Test
 class WebJwtTest {
     private val now = 1_750_000_000_000L
 
-    private fun sign(secret: String = "secret", expiresAt: Long = now + 60_000) = WebJwt.sign(
+    private fun sign(
+        secret: String = "secret",
+        expiresAt: Long = now + 60_000,
+        tokenVersion: Int = 1,
+        tokenId: String = "test-token",
+    ) = WebJwt.sign(
         secret = secret,
         issuer = "rikkahub-web",
         audience = "rikkahub-web-client",
         subject = "web-access",
         issuedAtMillis = now,
         expiresAtMillis = expiresAt,
+        tokenVersion = tokenVersion,
+        tokenId = tokenId,
     )
 
     private fun verify(
         token: String,
         secret: String = "secret",
         audience: String = "rikkahub-web-client",
+        tokenVersion: Int = 1,
         nowMillis: Long = now,
     ) = WebJwt.verify(
         token = token,
@@ -27,6 +35,7 @@ class WebJwtTest {
         issuer = "rikkahub-web",
         audience = audience,
         subject = "web-access",
+        tokenVersion = tokenVersion,
         nowMillis = nowMillis,
     )
 
@@ -36,13 +45,17 @@ class WebJwtTest {
     }
 
     @Test
-    fun `accepts tokens issued by java-jwt before the migration`() {
-        // Same header/claims layout java-jwt produced, signed with HMAC256("secret")
+    fun `rejects tokens with a different token version`() {
+        assertFalse(verify(sign(tokenVersion = 1), tokenVersion = 2))
+    }
+
+    @Test
+    fun `rejects legacy java-jwt tokens without version claim`() {
+        // 旧版 java-jwt 签发的 token 没有 ver 声明，改造后一律拒绝（签名密钥也已更换）
         val token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9." +
             "eyJzdWIiOiJ3ZWItYWNjZXNzIiwiYXVkIjoicmlra2FodWItd2ViLWNsaWVudCIsImlzcyI6InJpa2thaHViLXdlYiIsImV4cCI6MTgwMDAwMDAwMCwiaWF0IjoxNzAwMDAwMDAwfQ." +
             "YqARR0VPeii0WuIw5zKJnJx6sR7XXclvWRSrQWaV9QA"
-        assertTrue(verify(token))
-        assertFalse(verify(token, secret = "other"))
+        assertFalse(verify(token))
     }
 
     @Test
@@ -63,6 +76,7 @@ class WebJwtTest {
             subject = "web-access",
             issuedAtMillis = now,
             expiresAtMillis = now + 3_600_000_000,
+            tokenVersion = 1,
         ).split('.')[1]
         assertFalse(verify("$header.$forged.$signature"))
         assertFalse(verify("$header.$payload"))

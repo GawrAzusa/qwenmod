@@ -4,9 +4,6 @@ import android.content.Context
 import android.util.Log
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -91,7 +88,7 @@ class WebServerManager(
                 _state.value = baseState.copy(isRunning = true)
                 // 仅局域网模式注册 mDNS
                 if (!localhostOnly) {
-                    runCatching {
+                    try {
                         nsdRegistrar.register(
                             port = port,
                             serviceName = serviceName,
@@ -103,20 +100,29 @@ class WebServerManager(
                                 )
                             }
                         )
-                    }.onFailure {
-                        Log.w(TAG, "NSD register failed", it)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "NSD register failed", e)
                     }
                 }
                 Log.i(TAG, "Web server started successfully on $host:$port")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start web server", e)
-                _state.value = baseState.copy(error = e.message)
+                stopServerObjects()
+                _state.value = baseState.copy(error = e.message ?: "Failed to start web server")
             }
         }
     }
 
     fun reportError(message: String) {
+        stopServerObjects()
         _state.value = _state.value.copy(isRunning = false, isLoading = false, error = message)
+        appScope.launch {
+            try {
+                nsdRegistrar.unregister()
+            } catch (e: Exception) {
+                Log.w(TAG, "NSD unregister failed", e)
+            }
+        }
     }
 
     fun stop() {
@@ -125,12 +131,11 @@ class WebServerManager(
         appScope.launch {
             try {
                 Log.i(TAG, "Stopping web server")
-                server?.stop(1000, 2000)
-                server = null
-                runCatching {
+                stopServerObjects()
+                try {
                     nsdRegistrar.unregister()
-                }.onFailure {
-                    Log.w(TAG, "NSD unregister failed", it)
+                } catch (e: Exception) {
+                    Log.w(TAG, "NSD unregister failed", e)
                 }
                 _state.value = _state.value.copy(isLoading = false)
                 Log.i(TAG, "Web server stopped")
@@ -148,6 +153,11 @@ class WebServerManager(
     ) {
         stop()
         start(port, serviceName, localhostOnly)
+    }
+
+    private fun stopServerObjects() {
+        runCatching { server?.stop(500, 1000) }
+        server = null
     }
 
     private fun isPortAvailable(port: Int): Boolean {

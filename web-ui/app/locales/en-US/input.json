@@ -110,9 +110,13 @@
     "export_conversation_with_reasoning": "Export Conversation as Markdown (with reasoning)",
     "unsupported_file_skipped": "{{count}} file(s) skipped due to unsupported format",
     "placeholder_ready": "Type a message...",
+    "placeholder_steer": "Type a message, press Enter to steer or queue...",
     "placeholder_not_ready": "Please select a conversation first",
     "send_hint_enter": "Press Enter to send, Shift + Enter for newline",
     "send_hint_newline": "Press Shift + Enter to send, Enter for newline",
+    "send_message": "Send message",
+    "stop_generating": "Stop generating",
+    "stop_failed": "Failed to stop generation",
     "long_text_as_file": "Long text converted to file attachment"
   }
 }

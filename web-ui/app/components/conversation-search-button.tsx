@@ -1,21 +1,21 @@
 import * as React from "react";
 
 import dayjs from "dayjs";
-import { Circle, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogTrigger,
-} from "~/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle } from "~/components/ui/dialog";
 import { ScrollArea } from "~/components/ui/scroll-area";
+import {
+  openConversationSearch,
+  setConversationSearchOpen,
+  useConversationSearchOpen,
+} from "~/hooks/use-conversation-search";
 import api from "~/services/api";
 import type { MessageSearchResultDto } from "~/types";
 
-export interface ConversationSearchButtonProps {
+export interface ConversationSearchDialogProps {
   onSelect: (id: string) => void;
 }
 
@@ -63,9 +63,25 @@ function formatRelativeTime(updateAt: number, t: (key: string) => string): strin
   }).format(native);
 }
 
-export function ConversationSearchButton({ onSelect }: ConversationSearchButtonProps) {
+export function ConversationSearchButton() {
   const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="w-full justify-start"
+      type="button"
+      onClick={openConversationSearch}
+    >
+      <Search className="size-4" />
+      {t("conversation_search.search_conversations")}
+    </Button>
+  );
+}
+
+export function ConversationSearchDialog({ onSelect }: ConversationSearchDialogProps) {
+  const { t } = useTranslation();
+  const open = useConversationSearchOpen();
   const [query, setQuery] = React.useState("");
   const [searching, setSearching] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -122,13 +138,7 @@ export function ConversationSearchButton({ onSelect }: ConversationSearchButtonP
   }, [open, query, t]);
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button variant="ghost" size="sm" className="w-full justify-start" type="button">
-          <Search className="size-4" />
-          {t("conversation_search.search_conversations")}
-        </Button>
-      </DialogTrigger>
+    <Dialog open={open} onOpenChange={setConversationSearchOpen}>
       <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
         <DialogTitle className="sr-only">
           {t("conversation_search.search_conversations")}
@@ -180,7 +190,7 @@ export function ConversationSearchButton({ onSelect }: ConversationSearchButtonP
                   className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-muted"
                   onClick={() => {
                     onSelect(item.conversationId);
-                    setOpen(false);
+                    setConversationSearchOpen(false);
                   }}
                 >
                   <div className="min-w-0 flex-1">

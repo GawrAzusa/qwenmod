@@ -121,6 +121,106 @@
   --shadow-2xl: 0 1px 3px 0px hsl(0 0% 0% / 0.25);
 }
 
+:root[data-theme="deepseek"] {
+  --background: #ffffff;
+  --foreground: #111827;
+  --card: #ffffff;
+  --card-foreground: #111827;
+  --popover: #ffffff;
+  --popover-foreground: #111827;
+  --primary: #4164f5;
+  --primary-foreground: #ffffff;
+  --secondary: #eef1f7;
+  --secondary-foreground: #111827;
+  --muted: #eef1f6;
+  --muted-foreground: #667085;
+  --accent: #e6edff;
+  --accent-foreground: #2447d8;
+  --destructive: #dc3d43;
+  --destructive-foreground: #ffffff;
+  --border: #d8dee9;
+  --input: #cfd6e2;
+  --ring: #4164f5;
+  --chart-1: #4164f5;
+  --chart-2: #6c86ff;
+  --chart-3: #94a7ff;
+  --chart-4: #2447d8;
+  --chart-5: #64748b;
+  --sidebar: #f2f4f8;
+  --sidebar-foreground: #111827;
+  --sidebar-primary: #4164f5;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e2e9ff;
+  --sidebar-accent-foreground: #2447d8;
+  --sidebar-border: #dce2ec;
+  --sidebar-ring: #4164f5;
+  --radius: 0.75rem;
+  --shadow-x: 0;
+  --shadow-y: 1px;
+  --shadow-blur: 3px;
+  --shadow-spread: 0px;
+  --shadow-opacity: 0.1;
+  --shadow-color: #0f172a;
+  --shadow-2xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-xs: 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.05);
+  --shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 8px 24px rgba(15, 23, 42, 0.1);
+  --shadow-xl: 0 12px 32px rgba(15, 23, 42, 0.12);
+  --shadow-2xl: 0 20px 48px rgba(15, 23, 42, 0.16);
+}
+
+:root.dark[data-theme="deepseek"] {
+  --background: #0f1116;
+  --foreground: #f1f4f8;
+  --card: #1a1e27;
+  --card-foreground: #f1f4f8;
+  --popover: #202532;
+  --popover-foreground: #f1f4f8;
+  --primary: #6e8bff;
+  --primary-foreground: #ffffff;
+  --secondary: #242a37;
+  --secondary-foreground: #f1f4f8;
+  --muted: #242a37;
+  --muted-foreground: #a4aebe;
+  --accent: #27335a;
+  --accent-foreground: #c0ceff;
+  --destructive: #ff5d63;
+  --destructive-foreground: #ffffff;
+  --border: #343c4c;
+  --input: #414a5d;
+  --ring: #6e8bff;
+  --chart-1: #6e8bff;
+  --chart-2: #93a8ff;
+  --chart-3: #4164f5;
+  --chart-4: #c0ceff;
+  --chart-5: #94a3b8;
+  --sidebar: #13161d;
+  --sidebar-foreground: #f1f4f8;
+  --sidebar-primary: #6e8bff;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #27335a;
+  --sidebar-accent-foreground: #c0ceff;
+  --sidebar-border: #2b3240;
+  --sidebar-ring: #6e8bff;
+  --radius: 0.75rem;
+  --shadow-x: 0;
+  --shadow-y: 1px;
+  --shadow-blur: 3px;
+  --shadow-spread: 0px;
+  --shadow-opacity: 0.1;
+  --shadow-color: #000000;
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.28), 0 1px 2px -1px rgba(0, 0, 0, 0.22);
+  --shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.38);
+  --shadow-xl: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --shadow-2xl: 0 20px 48px rgba(0, 0, 0, 0.5);
+}
+
 :root[data-theme="claude"] {
   --background: oklch(0.9818 0.0054 95.0986);
   --foreground: oklch(0.3438 0.0269 95.7226);
@@ -680,6 +780,52 @@
 
 [data-theme="claude"] [data-message-bubble] {
   font-family: var(--font-serif);
+}
+
+/* Conversation layout: plain assistant replies and soft user bubbles */
+[data-message-avatar-row] {
+  display: none;
+}
+
+[data-message-role] {
+  padding-bottom: 0.25rem;
+}
+
+[data-message-role="user"] [data-message-bubble],
+[data-message-pending] [data-message-bubble] {
+  max-width: min(78%, 40rem);
+  border-radius: 1.25rem;
+  background: var(--muted);
+  color: var(--foreground);
+  padding: 0.65rem 1rem;
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+[data-message-role="assistant"] [data-message-bubble] {
+  max-width: none;
+  color: var(--foreground);
+  font-size: 15px;
+  line-height: 1.75;
+}
+
+[data-message-role="assistant"] [data-message-actions] {
+  opacity: 1;
+  color: var(--muted-foreground);
+  margin-top: -0.35rem;
+}
+
+[data-message-actions] button {
+  color: var(--muted-foreground);
+}
+
+[data-message-actions] button:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+[data-message-role="assistant"] .markdown-body {
+  color: var(--foreground);
 }
 
 /* Keep the utility class for compatibility with existing usage. */

@@ -5,7 +5,6 @@ import { cjk } from "@streamdown/cjk";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import rehypeRaw from "rehype-raw";
 import { cn } from "~/lib/utils";
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
 import { useOptionalWorkbench } from "~/components/workbench/workbench-context";
@@ -99,9 +98,10 @@ export default function Markdown({
     // 渲染并在 Web UI 同源执行，直接偷走 localStorage 里的 JWT 和整份设置。
     // 现在保留 Streamdown 默认链（含 rehype-raw + sanitize + harden），只在其后追加 KaTeX。
     const base = Object.values(defaultRehypePlugins) as NonNullable<RehypePlugins>;
+    // KaTeX trust 保持默认关闭：不渲染 \href、\htmlStyle、\includegraphics 等可注入链接/样式/图片的命令
     return enableLatex
-      ? [...base, [rehypeKatex, { trust: true, strict: false }]]
-      : [...base, rehypeRaw];
+      ? [...base, [rehypeKatex, { trust: false, strict: false }]]
+      : base;
   }, [enableLatex]);
   const processedContent = React.useMemo(() => preProcess(content), [content]);
   const handlePreviewCode = React.useCallback(

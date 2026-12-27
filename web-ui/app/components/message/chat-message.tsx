@@ -658,7 +658,7 @@ export const ChatMessage = React.memo(({
 
   return (
     <div
-      className={cn("flex flex-col gap-4", isUser ? "items-end" : "items-start")}
+      className={cn("group flex flex-col gap-3", isUser ? "items-end" : "items-start")}
       data-message-role={message.role.toLowerCase()}
       data-message-loading={loading || undefined}
     >
@@ -676,7 +676,7 @@ export const ChatMessage = React.memo(({
             data-message-bubble
             className={cn(
               "flex flex-col gap-2 text-sm",
-              isUser ? "max-w-[85%] rounded-lg bg-muted px-4 py-3" : "w-full",
+              isUser ? "max-w-[85%] rounded-lg bg-muted px-3.5 py-2.5" : "w-full",
             )}
           >
             <MessageParts
@@ -691,7 +691,13 @@ export const ChatMessage = React.memo(({
 
       {showActions && (
         // Offset half the difference between the 24px button and its 14px icon.
-        <div data-message-actions className={isUser ? "-mr-1.25" : "-ml-1.25"}>
+        <div
+          data-message-actions
+          className={cn(
+            "transition-opacity duration-150 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+            isUser ? "-mr-1.25" : "-ml-1.25",
+          )}
+        >
           <ChatMessageActionsRow
             node={node}
             message={message}

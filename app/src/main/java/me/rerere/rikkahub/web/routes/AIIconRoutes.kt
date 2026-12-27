@@ -9,6 +9,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
+import me.rerere.rikkahub.utils.AI_ICON_NAME_MAX_LENGTH
 import me.rerere.rikkahub.utils.computeAIIconByName
 import me.rerere.rikkahub.web.BadRequestException
 
@@ -20,13 +21,17 @@ fun Route.aiIconRoutes(context: Context) {
             if (name.isEmpty()) {
                 throw BadRequestException("Missing name")
             }
+            if (name.length > AI_ICON_NAME_MAX_LENGTH) {
+                throw BadRequestException("Name too long")
+            }
 
             val iconPath = computeAIIconByName(name)
             if (iconPath != null) {
                 val assetPath = "icons/$iconPath"
                 runCatching {
                     context.assets.open(assetPath).use { input ->
-                        call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+                        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.response.header(HttpHeaders.Vary, HttpHeaders.Authorization)
                         call.response.header(HttpHeaders.ContentType, resolveContentType(iconPath).toString())
                         call.respondOutputStream {
                             input.copyTo(this)
@@ -37,7 +42,8 @@ fun Route.aiIconRoutes(context: Context) {
                 }
             }
 
-            call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
+            call.response.header(HttpHeaders.CacheControl, "private, max-age=3600")
+            call.response.header(HttpHeaders.Vary, HttpHeaders.Authorization)
             call.respondText(
                 text = buildFallbackSvg(name),
                 contentType = ContentType.Image.SVG,

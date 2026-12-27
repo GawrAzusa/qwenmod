@@ -29,10 +29,35 @@
     },
     "welcome_prompt": "有什么可以帮助你的？",
     "load_earlier": "显示更早的 {{count}} 条消息",
+    "loading_earlier": "加载更早消息...",
     "scroll_to_bottom": "回到底部",
     "scroll_new_content": "有新内容 · 回到底部",
     "pending": {
-      "sending": "发送中"
+      "sending": "发送中",
+      "rejected": "消息为空，未发送",
+      "steered_next_step": "已插话 · 下一步生效",
+      "steered_after_tool": "已插话 · 当前工具执行后生效",
+      "steered_cancel_tool": "已插话 · 已取消待审批操作",
+      "queued": "已加入队列",
+      "queued_attachment": "已加入队列 · 附件消息不可插话",
+      "queued_compressing": "已加入队列 · 正在压缩上下文",
+      "queued_terminal": "已加入队列 · 正在收尾当前回复",
+      "queued_paused": "已加入队列 · 队列已暂停",
+      "queued_steer_fallback": "已加入队列 · 插话未及时生效",
+      "queued_answer_false": "已加入队列",
+      "queued_voice_turn": "已加入队列 · 等待当前语音轮次"
+    },
+    "queue": {
+      "title": "待发送队列",
+      "paused": "已暂停",
+      "resume": "继续发送",
+      "send_now": "立即发送",
+      "remove": "移除",
+      "empty_message": "空消息",
+      "attachment_count": "{{count}} 个附件",
+      "steer": "插话：{{text}}",
+      "hint_waiting": "等待发送",
+      "action_failed": "队列操作失败"
     },
     "user": {
       "default_name": "用户"

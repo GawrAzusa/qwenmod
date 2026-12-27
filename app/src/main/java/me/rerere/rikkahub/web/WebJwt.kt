@@ -11,12 +11,15 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Web API 用的 HS256 JWT 签发和校验，只覆盖 Web 端登录需要的声明（iss / aud / sub / iat / exp）。
- * 格式与之前的 auth0 java-jwt 一致，升级前签发的 token 仍然有效。
+ * Web API 用的 HS256 JWT 签发和校验，声明包含 iss / aud / sub / iat / exp / jti / ver。
+ *
+ * ver 是服务端持久化的 token 版本号，退出登录时递增即可撤销全部旧 token；
+ * 签名密钥来自 [WebAuthKeyStore] 生成的随机密钥与当前访问密码派生，不再直接使用密码本身。
  */
 internal object WebJwt {
     private const val ALGORITHM = "HS256"
@@ -36,6 +39,8 @@ internal object WebJwt {
         subject: String,
         issuedAtMillis: Long,
         expiresAtMillis: Long,
+        tokenVersion: Int,
+        tokenId: String = UUID.randomUUID().toString(),
     ): String {
         val payload = buildJsonObject {
             put("iss", issuer)
@@ -43,6 +48,8 @@ internal object WebJwt {
             put("sub", subject)
             put("iat", issuedAtMillis / 1000)
             put("exp", expiresAtMillis / 1000)
+            put("jti", tokenId)
+            put("ver", tokenVersion)
         }
         val content = "$header.${encode(payload.toString().toByteArray(Charsets.UTF_8))}"
         return "$content.${encode(hmac(secret, content))}"
@@ -54,6 +61,7 @@ internal object WebJwt {
         issuer: String,
         audience: String,
         subject: String,
+        tokenVersion: Int,
         nowMillis: Long = System.currentTimeMillis(),
     ): Boolean {
         val parts = token.split('.')
@@ -75,6 +83,7 @@ internal object WebJwt {
             else -> emptyList()
         }
         if (audience !in audiences) return false
+        if (payload.long("ver") != tokenVersion.toLong()) return false
 
         val nowSeconds = nowMillis / 1000
         val expiresAt = payload.long("exp") ?: return false

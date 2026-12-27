@@ -12,14 +12,14 @@ import java.util.concurrent.atomic.AtomicInteger
 class WebHostHeaderTest {
     @Test
     fun `strips port from hostname and ipv4`() {
-        assertEquals("rikkahub.local", normalizeHostHeader("RikkaHub.local:8080"))
+        assertEquals("qwen.local", normalizeHostHeader("Qwen.local:8080"))
         assertEquals("192.168.1.5", normalizeHostHeader("192.168.1.5:8080"))
         assertEquals("localhost", normalizeHostHeader("localhost"))
     }
 
     @Test
     fun `strips trailing dot of fully qualified mdns name`() {
-        assertEquals("rikkahub.local", normalizeHostHeader("rikkahub.local.:8080"))
+        assertEquals("qwen.local", normalizeHostHeader("qwen.local.:8080"))
     }
 
     @Test

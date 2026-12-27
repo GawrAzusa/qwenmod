@@ -194,9 +194,7 @@ function ChatInputInner({
   className,
 }: ChatInputProps) {
   const { t } = useTranslation("input");
-  const sendOnEnter = useSettingsStore(
-    (state) => state.settings?.displaySetting.sendOnEnter ?? true,
-  );
+  // Web 端发送逻辑固定为 Enter 发送、Shift+Enter 换行（与桌面聊天习惯一致）
   const pasteLongTextAsFile = useSettingsStore(
     (state) => state.settings?.displaySetting.pasteLongTextAsFile ?? false,
   );
@@ -234,13 +232,14 @@ function ChatInputInner({
   const isEmpty = value.trim().length === 0 && attachments.length === 0;
 
   const canStop = ready && Boolean(onStop) && isGenerating && !disabled;
-  const canSend = ready && !isGenerating && !disabled && !isEmpty;
+  // 生成中仍然允许发送：后端会按状态自动转为插话或排入队列
+  const canSend = ready && !disabled && !isEmpty;
   const canUpload =
-    ready && !disabled && !isGenerating && !uploading && !submitting;
+    ready && !disabled && !uploading && !submitting;
   const canSwitchModel =
     ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting;
-  const actionDisabled = submitting || uploading || (!canStop && !canSend);
+  const sendDisabled = !canSend || submitting || uploading;
 
   React.useEffect(() => {
     if (!canUpload) {
@@ -305,8 +304,8 @@ function ChatInputInner({
     [onAddParts, ready, t],
   );
 
-  const handlePrimaryAction = React.useCallback(async () => {
-    if (actionDisabled) {
+  const handleSendAction = React.useCallback(async () => {
+    if (!canSend || submitting || uploading) {
       return;
     }
 
@@ -314,14 +313,7 @@ function ChatInputInner({
     setError(null);
 
     try {
-      if (canStop) {
-        await onStop?.();
-        return;
-      }
-
-      if (canSend) {
-        await onSend();
-      }
+      await onSend();
     } catch (submitError) {
       const message =
         submitError instanceof Error
@@ -331,7 +323,28 @@ function ChatInputInner({
     } finally {
       setSubmitting(false);
     }
-  }, [actionDisabled, canSend, canStop, onSend, onStop, t]);
+  }, [canSend, onSend, submitting, t, uploading]);
+
+  const handleStopAction = React.useCallback(async () => {
+    if (!canStop || submitting) {
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+
+    try {
+      await onStop?.();
+    } catch (stopError) {
+      const message =
+        stopError instanceof Error
+          ? stopError.message
+          : t("chat.stop_failed");
+      setError(message);
+    } finally {
+      setSubmitting(false);
+    }
+  }, [canStop, onStop, submitting, t]);
 
   const handleTextChange = React.useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -377,19 +390,16 @@ function ChatInputInner({
   const handleKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.key !== "Enter") return;
-      if (isGenerating) return;
       if (event.nativeEvent.isComposing) return;
+      if (!ready || disabled) return;
 
-      // 镜像逻辑：
-      // sendOnEnter = true: Enter 发送，Shift+Enter 换行
-      // sendOnEnter = false: Shift+Enter 发送，Enter 换行
-      const shouldSend = sendOnEnter ? !event.shiftKey : event.shiftKey;
-      if (!shouldSend) return;
+      // Enter 发送（生成中会由后端自动插话或入队），Shift+Enter 换行
+      if (event.shiftKey) return;
 
       event.preventDefault();
-      void handlePrimaryAction();
+      void handleSendAction();
     },
-    [handlePrimaryAction, isGenerating, sendOnEnter],
+    [disabled, handleSendAction, ready],
   );
 
   const handleUploadInputChange = React.useCallback(
@@ -482,11 +492,12 @@ function ChatInputInner({
     [canUpload, uploadFiles],
   );
 
-  const sendHint = sendOnEnter
-    ? t("chat.send_hint_enter")
-    : t("chat.send_hint_newline");
+  const sendHint =
+    t("chat.send_hint_enter");
   const placeholder = ready
-    ? t("chat.placeholder_ready")
+    ? isGenerating && !isEditing
+      ? t("chat.placeholder_steer")
+      : t("chat.placeholder_ready")
     : t("chat.placeholder_not_ready");
 
   return (
@@ -496,10 +507,10 @@ function ChatInputInner({
         className,
       )}
     >
-      <div className="mx-auto w-full max-w-3xl px-4 py-4">
+      <div className="mx-auto w-full max-w-[56rem] px-3 py-2 sm:px-4 sm:py-4">
         <div
           className={cn(
-            "relative flex flex-col gap-2 rounded-3xl border border-border/60 bg-muted/50 p-2.5 transition-colors focus-within:border-border",
+            "relative flex flex-col gap-1.5 rounded-[22px] border border-border bg-card p-2 shadow-[0_8px_30px_rgba(15,23,42,0.08)] transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10 sm:gap-2 sm:rounded-[28px] sm:p-3",
             dragActive &&
               "border-primary/40 bg-primary/5 ring-2 ring-primary/30",
           )}
@@ -532,14 +543,14 @@ function ChatInputInner({
           ) : null}
 
           {suggestions.length > 0 ? (
-            <div className="flex gap-2 overflow-x-auto rounded-lg px-1 py-1">
+            <div className="flex gap-1.5 overflow-x-auto rounded-lg px-0.5 py-0.5 sm:gap-2 sm:px-1 sm:py-1">
               {suggestions.map((suggestion, index) => (
                 <button
                   key={`${suggestion}-${index}`}
                   type="button"
                   disabled={!canUseQuickMessage}
                   className={cn(
-                    "shrink-0 rounded-lg border bg-background px-3 py-1 text-xs text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50",
+                    "shrink-0 rounded-full border bg-background px-2.5 py-1 text-[11px] leading-4 text-foreground transition-colors hover:border-primary/30 hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50 sm:px-3 sm:py-1.5 sm:text-xs",
                   )}
                   onClick={() => {
                     handleSuggestionSelect(suggestion);
@@ -573,7 +584,7 @@ function ChatInputInner({
                     <button
                       className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                       onClick={async () => {
-                        if (!ready || disabled || isGenerating || submitting)
+                        if (!ready || disabled || submitting)
                           return;
 
                         const fileId = getPartFileId(part);
@@ -617,10 +628,10 @@ function ChatInputInner({
               }}
             placeholder={placeholder}
             disabled={!ready || disabled}
-            className="min-h-[64px] max-h-[200px] resize-none border-0 bg-transparent dark:bg-transparent p-2 text-sm shadow-none focus-visible:ring-0"
-            rows={2}
+            className="min-h-[40px] max-h-[140px] resize-none border-0 bg-transparent dark:bg-transparent px-1.5 py-1 text-[15px] leading-6 shadow-none focus-visible:ring-0 sm:min-h-[72px] sm:max-h-[220px] sm:p-2 sm:leading-7"
+            rows={1}
           />
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-0.5">
               <DropdownMenu
                 open={uploadMenuOpen}
@@ -714,29 +725,40 @@ function ChatInputInner({
             <div className="flex min-w-0 shrink-0 items-center gap-0.5 sm:gap-1">
               <ModelList
                 disabled={!canSwitchModel}
-                className="max-w-[120px] sm:max-w-56"
+                className="max-w-[96px] sm:max-w-56"
                 conversation={conversation}
               />
               <ReasoningPickerButton disabled={!canSwitchModel} conversation={conversation} />
+              {isGenerating ? (
+                <Button
+                  aria-label={t("chat.stop_generating")}
+                  title={t("chat.stop_generating")}
+                  onClick={() => {
+                    void handleStopAction();
+                  }}
+                  disabled={!canStop || submitting}
+                  size="icon"
+                  className="size-8 shrink-0 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive/90 sm:size-9"
+                >
+                  {submitting ? (
+                    <LoaderCircle className="size-4 animate-spin" />
+                  ) : (
+                    <Square className="size-4" />
+                  )}
+                </Button>
+              ) : null}
               <Button
-                aria-label={canStop ? "停止生成" : "发送消息"}
+                aria-label={t("chat.send_message")}
                 title={sendHint}
                 onClick={() => {
-                  void handlePrimaryAction();
+                  void handleSendAction();
                 }}
-                disabled={actionDisabled}
+                disabled={sendDisabled}
                 size="icon"
-                className={cn(
-                  "size-9 shrink-0 rounded-full",
-                  isGenerating && !submitting
-                    ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                    : "bg-primary text-primary-foreground hover:bg-primary/90",
-                )}
+                className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:bg-primary/25 disabled:text-white/80 sm:size-9"
               >
-                {submitting || uploading ? (
+                {submitting && !isGenerating ? (
                   <LoaderCircle className="size-4 animate-spin" />
-                ) : isGenerating ? (
-                  <Square className="size-4" />
                 ) : (
                   <ArrowUp className="size-4" />
                 )}

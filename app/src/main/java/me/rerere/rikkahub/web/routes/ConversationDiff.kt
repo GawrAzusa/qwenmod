@@ -13,6 +13,10 @@ internal fun ConversationDto.singleNodeDiffOrNull(current: ConversationDto): Nod
         return null
     }
 
+    if (messageOffset != current.messageOffset) {
+        return null
+    }
+
     if (
         title != current.title ||
         chatSuggestions != current.chatSuggestions ||

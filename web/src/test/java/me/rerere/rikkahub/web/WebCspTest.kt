@@ -68,4 +68,11 @@ class WebCspTest {
         val connectSrc = CODE_PREVIEW_CSP.split(';').map { it.trim() }.single { it.startsWith("connect-src ") }
         assertFalse(connectSrc.contains("'self'"))
     }
+
+    @Test
+    fun `code preview csp allows bundled mermaid blob scripts`() {
+        val scriptSrc = CODE_PREVIEW_CSP.split(';').map { it.trim() }.single { it.startsWith("script-src ") }
+        assertTrue(scriptSrc.contains("blob:"))
+        assertFalse(CODE_PREVIEW_CSP.contains("script-src 'self'"))
+    }
 }

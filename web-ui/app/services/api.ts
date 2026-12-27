@@ -197,6 +197,15 @@ export async function requestWebAuthToken(password: string): Promise<WebAuthToke
   return response;
 }
 
+export async function logoutWebAuth(): Promise<void> {
+  try {
+    await api.post("auth/logout");
+  } catch {
+    // 服务端不可达或 token 已失效时仍然清掉本地会话
+  }
+  clearWebAuthToken();
+}
+
 export interface SSEEvent<T> {
   event: string;
   data: T;

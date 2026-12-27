@@ -13,7 +13,6 @@ import io.ktor.server.http.content.singlePageApplication
 import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.compression.Compression
 import io.ktor.server.plugins.cors.routing.CORS
-import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.request.path
 import io.ktor.server.response.header
 import io.ktor.server.routing.routing
@@ -75,13 +74,14 @@ internal fun buildAppCsp(inlineScriptHashes: Collection<String>): String {
 }
 
 /**
- * 代码预览页的 CSP：预览内容是模型生成的任意 HTML / Mermaid，需要内联脚本和 CDN 脚本，
+ * 代码预览页的 CSP：预览内容是模型生成的任意 HTML / Mermaid，需要内联脚本、CDN 脚本和
+ * 本地 Mermaid 离线包的 blob: 脚本（父页面读取 /mermaid.min.js 后经 postMessage 传入），
  * 隔离靠父页面给 iframe 的 sandbox="allow-scripts"（不透明来源，碰不到 Web UI 的存储与带凭据的 API），
  * 这里只收紧到 https 外链、不许回连本服务、只允许被同源页面嵌入
  */
 internal const val CODE_PREVIEW_CSP =
     "default-src 'none'; " +
-        "script-src 'unsafe-inline' https:; " +
+        "script-src 'unsafe-inline' https: blob:; " +
         "style-src 'unsafe-inline' https:; " +
         "img-src https: data: blob:; " +
         "media-src https: data: blob:; " +
@@ -133,7 +133,8 @@ fun startWebServer(
             anyMethod()
         }
         install(SSE)
-        install(DefaultHeaders)
+        // 不安装 DefaultHeaders：它会自动补 `Server: Ktor/3.6.2` 暴露服务端版本；
+        // 安全头在下面的 SecurityHeaders 插件里统一设置
         // MOD r25：用 ApplicationPlugin 挂安全头（intercept 在 embeddedServer 的 module 里
         // 拿不到 call，改用 onCall 钩子）
         val appCsp = loadAppCsp()

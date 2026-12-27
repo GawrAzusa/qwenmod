@@ -22,6 +22,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.InputAdmissionDecision
 import me.rerere.rikkahub.service.NO_REGENERATION_INPUT
 import me.rerere.rikkahub.service.canRegenerate
 import me.rerere.rikkahub.utils.JsonInstant
@@ -41,12 +42,14 @@ import me.rerere.rikkahub.web.dto.PagedResult
 import me.rerere.rikkahub.web.dto.RegenerateRequest
 import me.rerere.rikkahub.web.dto.SelectMessageNodeRequest
 import me.rerere.rikkahub.web.dto.SendMessageRequest
+import me.rerere.rikkahub.web.dto.SendMessageResponse
 import me.rerere.rikkahub.web.dto.ToolApprovalRequest
 import me.rerere.rikkahub.web.dto.UpdateConversationConfigRequest
 import me.rerere.rikkahub.web.dto.UpdateConversationInjectionsRequest
 import me.rerere.rikkahub.web.dto.UpdateConversationTitleRequest
 import me.rerere.rikkahub.web.dto.toDto
 import me.rerere.rikkahub.web.dto.toListDto
+import me.rerere.rikkahub.web.dto.toQueueDto
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -150,11 +153,22 @@ fun Route.conversationRoutes(
         // GET /api/conversations/{id} - Get single conversation
         get("/{id}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
+            val tailLimit = call.request.queryParameters["tail"]?.let { raw ->
+                val value = raw.toIntOrNull() ?: throw BadRequestException("tail must be an integer")
+                if (value !in 1..200) throw BadRequestException("tail must be between 1 and 200")
+                value
+            }
+            val before = call.request.queryParameters["before"]?.let { raw ->
+                val value = raw.toIntOrNull() ?: throw BadRequestException("before must be an integer")
+                if (value < 0) throw BadRequestException("before must be >= 0")
+                value
+            }
             val conversation = chatService.getConversation(uuid)
                 ?: throw NotFoundException("Conversation not found")
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            call.respond(conversation.toDto(isGenerating))
+            val queue = chatService.getInboxFlow(uuid).first().toQueueDto()
+            call.respond(conversation.toDto(isGenerating, queue, tailLimit = tailLimit, before = before))
         }
 
         // DELETE /api/conversations/{id} - Delete conversation
@@ -215,7 +229,8 @@ fun Route.conversationRoutes(
             }
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating))
+            val queue = chatService.getInboxFlow(uuid).first().toQueueDto()
+            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating, queue))
         }
 
         // POST /api/conversations/{id}/config - Update the chat configuration held by the conversation
@@ -252,7 +267,8 @@ fun Route.conversationRoutes(
             }
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating))
+            val queue = chatService.getInboxFlow(uuid).first().toQueueDto()
+            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating, queue))
         }
 
         // POST /api/conversations/{id}/move - Move conversation to another assistant
@@ -301,9 +317,46 @@ fun Route.conversationRoutes(
 
             chatService.ensureConversationLoaded(uuid)
             if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
-            chatService.sendMessage(uuid, request.parts, answer = true)
+            val admission = chatService.sendMessageWithAdmission(uuid, request.parts, answer = true)
+            val response = when (admission) {
+                is InputAdmissionDecision.Steer -> SendMessageResponse(
+                    admission = "steer",
+                    steerTiming = admission.timing.name,
+                )
+                is InputAdmissionDecision.Queue -> SendMessageResponse(
+                    admission = "queue",
+                    queueHint = admission.hint.name,
+                )
+                is InputAdmissionDecision.Reject, null -> SendMessageResponse(admission = "rejected")
+            }
 
+            call.respond(HttpStatusCode.Accepted, response)
+        }
+
+        // DELETE /api/conversations/{id}/queue/{itemId} - Remove a queued message / steer
+        delete("/{id}/queue/{itemId}") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val itemId = call.parameters["itemId"].toUuid("queue item id")
+            chatService.ensureConversationLoaded(uuid)
+            chatService.removeInboxItem(uuid, itemId)
+            call.respond(HttpStatusCode.OK, mapOf("status" to "removed"))
+        }
+
+        // POST /api/conversations/{id}/queue/{itemId}/send-now - Move a queued message to head or turn it into a steer
+        post("/{id}/queue/{itemId}/send-now") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val itemId = call.parameters["itemId"].toUuid("queue item id")
+            chatService.ensureConversationLoaded(uuid)
+            chatService.sendQueuedMessageNow(uuid, itemId)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+        }
+
+        // POST /api/conversations/{id}/queue/resume - Resume a paused inbox queue
+        post("/{id}/queue/resume") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            chatService.ensureConversationLoaded(uuid)
+            chatService.resumeInbox(uuid)
+            call.respond(HttpStatusCode.OK, mapOf("status" to "resumed"))
         }
 
         // POST /api/conversations/{id}/messages/{messageId}/edit - Edit a message as a new branch version
@@ -386,6 +439,7 @@ fun Route.conversationRoutes(
         sse("/{id}/stream") {
             val id = call.parameters["id"] ?: return@sse
             val uuid = runCatching { Uuid.parse(id) }.getOrNull() ?: return@sse
+            val tailLimit = call.request.queryParameters["tail"]?.toIntOrNull()?.coerceIn(1, 200)
 
             chatService.addConversationReference(uuid)
             try {
@@ -405,9 +459,12 @@ fun Route.conversationRoutes(
                     chatService
                         .getGenerationJobStateFlow(uuid)
                         .map { it != null }
-                        .distinctUntilChanged()
-                ) { conversation, isGenerating ->
-                    ConversationStreamPayload.Conversation(conversation.toDto(isGenerating))
+                        .distinctUntilChanged(),
+                    chatService.getInboxFlow(uuid),
+                ) { conversation, isGenerating, inbox ->
+                    ConversationStreamPayload.Conversation(
+                        conversation.toDto(isGenerating, inbox.toQueueDto(), tailLimit = tailLimit)
+                    )
                 }
 
                 val errorEvents = chatService.errors.map { errors ->
@@ -435,7 +492,7 @@ fun Route.conversationRoutes(
                                         seq = sequence,
                                         conversationId = currentDto.id,
                                         nodeId = nodeDiff.node.id,
-                                        nodeIndex = nodeDiff.nodeIndex,
+                                        nodeIndex = nodeDiff.nodeIndex + currentDto.messageOffset,
                                         node = nodeDiff.node,
                                         updateAt = currentDto.updateAt,
                                         isGenerating = currentDto.isGenerating

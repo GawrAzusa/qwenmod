@@ -1,10 +1,20 @@
 package me.rerere.rikkahub.utils
 
-private val iconCache = mutableMapOf<String, String>()
+private const val AI_ICON_CACHE_MAX_ENTRIES = 128
+const val AI_ICON_NAME_MAX_LENGTH = 128
+
+// 有界 LRU 缓存：name 可能来自外部请求，不能无限累积 key；访问全部加锁保证线程安全
+private val iconCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+        return size > AI_ICON_CACHE_MAX_ENTRIES
+    }
+}
 
 // https://lobehub.com/zh/icons
 fun computeAIIconByName(name: String): String? {
-    iconCache[name]?.let { return it }
+    synchronized(iconCache) {
+        iconCache[name]?.let { return it }
+    }
 
     val lowerName = name.lowercase()
     val result = when {
@@ -67,7 +77,11 @@ fun computeAIIconByName(name: String): String? {
         else -> null
     }
 
-    result?.let { iconCache[name] = it }
+    result?.let {
+        synchronized(iconCache) {
+            iconCache[name] = it
+        }
+    }
     return result
 }
 

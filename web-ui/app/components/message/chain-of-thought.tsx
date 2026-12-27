@@ -1,5 +1,5 @@
 import * as React from "react";
-import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Card } from "~/components/ui/card";
 import { cn } from "~/lib/utils";
@@ -74,7 +74,12 @@ function ChainOfThought<T>({
           onClick={() => setExpanded((prev) => !prev)}
         >
           <span className="flex w-6 items-center justify-center">
-            {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+            <ChevronDown
+              className={cn(
+                "size-4 transition-transform duration-300 ease-out",
+                expanded && "rotate-180",
+              )}
+            />
           </span>
           <span>
             {expanded
@@ -172,7 +177,7 @@ function ChainOfThoughtStepContent({
   );
 
   const stepClassName = cn(
-    "flex gap-2 rounded-md",
+    "flex gap-2 rounded-md transition-colors duration-200",
     shouldFillMaxWidth ? "w-full" : "w-fit max-w-full",
     clickable && "hover:bg-muted/60 focus-within:ring-ring/50 focus-within:ring-[3px]",
   );
@@ -184,13 +189,19 @@ function ChainOfThoughtStepContent({
   );
 
   const indicator = onClick ? (
-    <ChevronRight className="text-muted-foreground size-4" />
+    <ChevronRight
+      className={cn(
+        "text-muted-foreground size-4 shrink-0 transition-transform duration-300 ease-out",
+        expanded && "rotate-90",
+      )}
+    />
   ) : hasContent ? (
-    expanded ? (
-      <ChevronUp className="text-muted-foreground size-4" />
-    ) : (
-      <ChevronDown className="text-muted-foreground size-4" />
-    )
+    <ChevronDown
+      className={cn(
+        "text-muted-foreground size-4 shrink-0 transition-transform duration-300 ease-out",
+        expanded && "rotate-180",
+      )}
+    />
   ) : null;
 
   return (
@@ -219,16 +230,26 @@ function ChainOfThoughtStepContent({
           </div>
         )}
 
-        {hasContent && !(collapsedAdaptiveWidth && !contentVisible) && (
+        {hasContent && (
           <div
             className={cn(
-              "grid transition-all duration-200 ease-out",
+              "grid transition-[grid-template-rows] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
               shouldFillMaxWidth && "w-full",
             )}
             style={{ gridTemplateRows: contentVisible ? "1fr" : "0fr" }}
+            aria-hidden={!contentVisible}
           >
-            <div className="overflow-hidden">
-              <div className="px-1 pb-2 pt-1">{children}</div>
+            <div className="min-h-0 overflow-hidden">
+              <div
+                className={cn(
+                  "px-1 pb-2 pt-1 transition-[opacity,transform] duration-300 ease-out",
+                  contentVisible
+                    ? "translate-y-0 opacity-100"
+                    : "-translate-y-1 opacity-0",
+                )}
+              >
+                {children}
+              </div>
             </div>
           </div>
         )}

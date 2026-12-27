@@ -84,7 +84,7 @@ export const ConversationScrollButton = ({
 
   return (
     visible &&
-    !isAtBottom && (
+    (hasNewContent || !isAtBottom) && (
       <Button
         className={cn(
           "absolute bottom-4 left-[50%] translate-x-[-50%] gap-1.5 rounded-full px-3 shadow-md dark:bg-background dark:hover:bg-muted",

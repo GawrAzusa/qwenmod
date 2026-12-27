@@ -14,7 +14,9 @@ import {
   MoreHorizontal,
   MoveRight,
   Palette,
+  ArrowDown,
   ArrowUp,
+  Keyboard,
   Pencil,
   Pin,
   PinOff,
@@ -47,6 +49,12 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from "~/components/ui/popover";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import {
   Sidebar,
@@ -59,6 +67,7 @@ import {
   SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
+  useSidebar,
 } from "~/components/ui/sidebar";
 import { UIAvatar } from "~/components/ui/ui-avatar";
 import {
@@ -71,7 +80,7 @@ import { ConversationSearchButton } from "~/components/conversation-search-butto
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
-import { clearWebAuthToken } from "~/services/api";
+import { logoutWebAuth } from "~/services/api";
 import type {
   AssistantAvatar,
   AssistantProfile,
@@ -79,6 +88,19 @@ import type {
   ConversationListDto,
   FolderDto,
 } from "~/types";
+
+const SHORTCUT_HINTS: Array<{ labelKey: string; keys: string[] }> = [
+  { labelKey: "conversation_sidebar.shortcut_send", keys: ["Enter"] },
+  { labelKey: "conversation_sidebar.shortcut_newline", keys: ["Shift", "Enter"] },
+  { labelKey: "conversation_sidebar.shortcut_stop", keys: ["Esc"] },
+  { labelKey: "conversation_sidebar.shortcut_search", keys: ["Ctrl/⌘", "K"] },
+  { labelKey: "conversation_sidebar.shortcut_new", keys: ["Ctrl/⌘", "Shift", "O"] },
+  { labelKey: "conversation_sidebar.shortcut_regenerate", keys: ["Alt", "R"] },
+  {
+    labelKey: "conversation_sidebar.shortcut_scroll_top_bottom",
+    keys: ["Ctrl/⌘", "Home/End"],
+  },
+];
 
 const THEME_OPTIONS: Array<{
   value: Theme;
@@ -113,6 +135,10 @@ const COLOR_THEME_OPTIONS: Array<{
   {
     value: "claude",
     labelKey: "color_claude",
+  },
+  {
+    value: "deepseek",
+    labelKey: "color_deepseek",
   },
   {
     value: "t3-chat",
@@ -209,6 +235,8 @@ export interface ConversationSidebarProps {
   onDelete?: (id: string) => Promise<void>;
   onCreateConversation?: () => void;
   webAuthEnabled?: boolean;
+  autoScroll?: boolean;
+  onAutoScrollChange?: (enabled: boolean) => void;
   folders?: FolderDto[];
   selectedFolderId?: string | null;
   onSelectFolder?: (folderId: string | null) => void;
@@ -758,8 +786,6 @@ export const ConversationSidebar = React.memo(
     error,
     hasMore,
     loadMore,
-    userName,
-    userAvatar,
     assistants,
     assistantTags,
     currentAssistantId,
@@ -772,6 +798,8 @@ export const ConversationSidebar = React.memo(
     onDelete,
     onCreateConversation,
     webAuthEnabled = false,
+    autoScroll = true,
+    onAutoScrollChange,
     folders = [],
     selectedFolderId = null,
     onSelectFolder,
@@ -781,8 +809,30 @@ export const ConversationSidebar = React.memo(
     onMoveToFolder,
   }: ConversationSidebarProps) => {
     const { t, i18n } = useTranslation();
+    const { setOpenMobile } = useSidebar();
     const { theme, setTheme, colorTheme, setColorTheme, customThemeCss, setCustomThemeCss } =
       useTheme();
+
+    const handleSelectConversation = React.useCallback(
+      (id: string) => {
+        setOpenMobile(false);
+        onSelect(id);
+      },
+      [onSelect, setOpenMobile],
+    );
+
+    const handleCreateConversationClick = React.useCallback(() => {
+      setOpenMobile(false);
+      onCreateConversation?.();
+    }, [onCreateConversation, setOpenMobile]);
+
+    const previousActiveIdRef = React.useRef(activeId);
+    React.useEffect(() => {
+      if (previousActiveIdRef.current !== activeId) {
+        previousActiveIdRef.current = activeId;
+        setOpenMobile(false);
+      }
+    }, [activeId, setOpenMobile]);
 
     const [pickerOpen, setPickerOpen] = React.useState(false);
     const [customThemeOpen, setCustomThemeOpen] = React.useState(false);
@@ -865,8 +915,8 @@ export const ConversationSidebar = React.memo(
       scrollContainer.scrollTo({ top: 0, behavior: "smooth" });
     }, []);
 
-    const handleWebLogout = React.useCallback(() => {
-      clearWebAuthToken();
+    const handleWebLogout = React.useCallback(async () => {
+      await logoutWebAuth();
       toast.success("Web session cleared");
       window.location.reload();
     }, []);
@@ -889,19 +939,15 @@ export const ConversationSidebar = React.memo(
     return (
       <Sidebar collapsible="offcanvas" variant="sidebar">
         <SidebarHeader>
-          <div className="flex items-center gap-3 rounded-lg px-2.5 py-2.5">
-            <UIAvatar
-              size="default"
-              name={userName}
-              avatar={userAvatar}
-              className="ring-1 ring-sidebar-border/70"
+          <div className="flex items-center gap-2.5 px-2.5 py-3">
+            <img
+              alt=""
+              className="size-8 shrink-0 rounded-[10px] object-cover shadow-sm ring-1 ring-sidebar-border/60"
+              src="/logo.png"
             />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-medium leading-none">{userName}</div>
-              <div className="mt-1 truncate text-xs text-muted-foreground">
-                {t("conversation_sidebar.welcome_back")}
-              </div>
-            </div>
+            <span className="truncate text-[17px] font-semibold tracking-tight">
+              千问大小姐
+            </span>
           </div>
         </SidebarHeader>
         <SidebarContent className="min-h-0">
@@ -911,13 +957,13 @@ export const ConversationSidebar = React.memo(
                 variant="ghost"
                 size="sm"
                 className="w-full justify-start"
-                onClick={onCreateConversation}
+                onClick={handleCreateConversationClick}
               >
                 <Plus className="size-4" />
                 {t("conversation_sidebar.new_conversation")}
               </Button>
 
-              <ConversationSearchButton onSelect={onSelect} />
+              <ConversationSearchButton />
             </div>
           </SidebarGroup>
 
@@ -987,7 +1033,7 @@ export const ConversationSidebar = React.memo(
                       isActive={item.id === activeId}
                       assistants={assistants}
                       folders={folders}
-                      onSelect={onSelect}
+                      onSelect={handleSelectConversation}
                       onPin={onPin}
                       onRegenerateTitle={onRegenerateTitle}
                       onMoveToAssistant={onMoveToAssistant}
@@ -1128,13 +1174,35 @@ export const ConversationSidebar = React.memo(
           />
 
           <div className="flex items-center gap-2">
+            {onAutoScrollChange && (
+              <Button
+                variant={autoScroll ? "default" : "outline"}
+                size="icon-sm"
+                type="button"
+                onClick={() => {
+                  onAutoScrollChange(!autoScroll);
+                }}
+                aria-label={t("conversation_sidebar.auto_scroll_label", {
+                  state: autoScroll
+                    ? t("conversation_sidebar.auto_scroll_on")
+                    : t("conversation_sidebar.auto_scroll_off"),
+                })}
+                title={t("conversation_sidebar.auto_scroll_label", {
+                  state: autoScroll
+                    ? t("conversation_sidebar.auto_scroll_on")
+                    : t("conversation_sidebar.auto_scroll_off"),
+                })}
+              >
+                <ArrowDown className="size-4" />
+              </Button>
+            )}
             {webAuthEnabled && (
               <Button
                 variant="outline"
                 size="icon-sm"
                 className="text-foreground"
                 type="button"
-                onClick={handleWebLogout}
+                onClick={() => void handleWebLogout()}
                 aria-label="Clear web session"
                 title="Clear web session"
               >
@@ -1226,9 +1294,46 @@ export const ConversationSidebar = React.memo(
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <span className="ml-auto text-xs font-normal text-foreground/80">
-              千问大小姐
-            </span>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  type="button"
+                  className="shrink-0 text-foreground"
+                  aria-label={t("conversation_sidebar.shortcut_hint_title")}
+                  title={t("conversation_sidebar.shortcut_hint_title")}
+                >
+                  <Keyboard className="size-4" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent side="top" align="end" className="w-72 p-3">
+                <PopoverTitle className="mb-2 text-xs font-medium text-muted-foreground">
+                  {t("conversation_sidebar.shortcut_hint_title")}
+                </PopoverTitle>
+                <div className="flex flex-col gap-1.5">
+                  {SHORTCUT_HINTS.map((shortcut) => (
+                    <div key={shortcut.labelKey} className="flex items-center justify-between gap-3">
+                      <span className="min-w-0 truncate text-xs text-muted-foreground">
+                        {t(shortcut.labelKey)}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {shortcut.keys.map((key, keyIndex) => (
+                          <React.Fragment key={key}>
+                            {keyIndex > 0 && (
+                              <span className="text-[10px] text-muted-foreground">+</span>
+                            )}
+                            <kbd className="rounded border border-border/70 bg-muted px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground shadow-xs">
+                              {key}
+                            </kbd>
+                          </React.Fragment>
+                        ))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
           </div>
         </SidebarFooter>
       </Sidebar>

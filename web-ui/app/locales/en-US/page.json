@@ -29,10 +29,35 @@
     },
     "welcome_prompt": "How can I help you?",
     "load_earlier": "Show earlier {{count}} messages",
+    "loading_earlier": "Loading earlier messages...",
     "scroll_to_bottom": "Scroll to bottom",
     "scroll_new_content": "New messages · Scroll to bottom",
     "pending": {
-      "sending": "Sending"
+      "sending": "Sending",
+      "rejected": "Message is empty and was not sent",
+      "steered_next_step": "Steered · applies on the next step",
+      "steered_after_tool": "Steered · applies after the current tool",
+      "steered_cancel_tool": "Steered · pending approval cancelled",
+      "queued": "Queued",
+      "queued_attachment": "Queued · attachments can't be steered",
+      "queued_compressing": "Queued · compressing context",
+      "queued_terminal": "Queued · finishing the current reply",
+      "queued_paused": "Queued · queue is paused",
+      "queued_steer_fallback": "Queued · steer was not consumed in time",
+      "queued_answer_false": "Queued",
+      "queued_voice_turn": "Queued · waiting for the current voice turn"
+    },
+    "queue": {
+      "title": "Pending queue",
+      "paused": "Paused",
+      "resume": "Resume",
+      "send_now": "Send now",
+      "remove": "Remove",
+      "empty_message": "Empty message",
+      "attachment_count": "{{count}} attachment(s)",
+      "steer": "Steer: {{text}}",
+      "hint_waiting": "Waiting to send",
+      "action_failed": "Queue action failed"
     },
     "user": {
       "default_name": "User"
