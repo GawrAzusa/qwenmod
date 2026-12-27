@@ -111,6 +111,7 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
             Log.i(TAG, "skip app init in process $processName")
             return
         }
+        me.rerere.rikkahub.service.AppForegroundTracker.install(this)
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             // r13: 没有恢复暂存目录时（绝大多数启动）不做主线程 runBlocking + IO 线程切换

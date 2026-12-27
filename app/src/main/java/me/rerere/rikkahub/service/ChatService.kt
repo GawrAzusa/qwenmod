@@ -149,21 +149,25 @@ internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult,
     }
 }
 
+private fun isAppInForeground() = AppForegroundTracker.isResumed()
+
 /** One playback route for both the initial job and every continuation. */
 internal suspend fun ConversationSession.deliverTurnResult(
     message: QueuedMessage?,
     result: TurnResult?,
     generationDone: MutableSharedFlow<Uuid>,
+    appInForeground: () -> Boolean = ::isAppInForeground,
 ) {
     val reply = message?.reply
-    if (reply == null) {
-        generationDone.emit(id)
+    if (reply != null && !isHandedOff(message)) {
+        reply.completeVoiceReply(checkNotNull(result)) {
+            state.value.voiceTurnReplies(message.id)
+                .joinToString("\n") { it.toText() }.trim()
+        }
         return
     }
-    reply.completeVoiceReply(checkNotNull(result)) {
-        state.value.voiceTurnReplies(message.id)
-            .joinToString("\n") { it.toText() }.trim()
-    }
+    val handedOffVoice = consumeHandedOffVoiceDelivery(message, result)
+    if (!handedOffVoice || appInForeground()) generationDone.emit(id)
 }
 
 /** Bind before starting: an approval can arrive while the previous job is still flushing. */
@@ -172,6 +176,7 @@ internal fun ConversationSession.launchToolApproval(
     decision: ToolApprovalState,
     generationDone: MutableSharedFlow<Uuid>,
     hideFromFloatingOverlay: Boolean = false,
+    appInForeground: () -> Boolean = ::isAppInForeground,
     createJob: (Boolean, suspend () -> Unit) -> Job,
     initialize: suspend () -> Unit,
     continueTurn: suspend () -> TurnResult,
@@ -201,9 +206,9 @@ internal fun ConversationSession.launchToolApproval(
                 currentCoroutineContext().ensureActive()
                 if (owner != null && !canResumeAssistantTurn(owner)) return@afterPreviousGeneration
                 if (!updated.isAwaitingToolApproval) {
-                    deliverTurnResult(owner, continueTurn(), generationDone)
-                } else if (owner == null) {
-                    generationDone.emit(id)
+                    deliverTurnResult(owner, continueTurn(), generationDone, appInForeground)
+                } else if (owner == null || isHandedOff(owner)) {
+                    deliverTurnResult(owner, null, generationDone, appInForeground)
                 }
             }
         } catch (e: Exception) {

@@ -613,6 +613,7 @@ class WakeSessionDriverTest {
     private class ApprovalTurn(scope: CoroutineScope) {
         private val initial = Conversation.ofId(Uuid.random())
         val session = ConversationSession(initial.id, initial, scope, FakeConversationStore(), {})
+        var foreground = true
         val globalPlayback = MutableSharedFlow<Uuid>(replay = 1)
         val result = CompletableDeferred<TurnResult>()
         lateinit var handle: VoiceTurnHandle
@@ -641,6 +642,7 @@ class WakeSessionDriverTest {
             approval = { key, approved ->
                 session.launchToolApproval(
                     key, if (approved) ToolApprovalState.Approved else ToolApprovalState.Denied("no"), globalPlayback,
+                    appInForeground = { foreground },
                     createJob = { _, block -> scope.launch(start = CoroutineStart.LAZY) { block() } },
                     initialize = { check(session.isInitialized) },
                     continueTurn = {
@@ -821,6 +823,89 @@ class WakeSessionDriverTest {
             assertTrue(turn.globalPlayback.replayCache.isEmpty())
             turn.driver.onHide()
         }
+    }
+
+    @Test
+    fun maximizingPreservesPendingApprovalAndChecksForegroundWhenChatResumesIt() = runTest {
+        for (foreground in listOf(false, true)) {
+            val turn = pauseForApproval()
+            turn.driver.onHide(handoffToFullChat = true)
+            runCurrent()
+            val session = turn.session
+            assertNull(session.assistantTurn)
+            assertNull(turn.handle.completion.await())
+            assertEquals("tool", session.state.value.pendingToolCalls.single().toolCallId)
+            turn.driver.approve("tool", true)
+            runCurrent()
+            turn.foreground = foreground
+            val completed = TurnResult.Finished(AgentFinishReason.Completed)
+            turn.result.complete(completed)
+            runCurrent()
+            assertEquals("final answer", session.state.value.currentMessages.last().toText())
+            assertEquals(if (foreground) listOf(session.id) else emptyList(), turn.globalPlayback.replayCache)
+            assertTrue(turn.rig.spoken.isEmpty())
+
+            session.inbox.enqueue(listOf(UIMessagePart.Text("ordinary")))
+            val ordinary = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = CompletableDeferred<Unit>()
+            session.setJob(job, message = ordinary)
+            val done = MutableSharedFlow<Uuid>(replay = 1)
+            session.deliverTurnResult(ordinary, completed, done) { false }
+            job.complete(Unit)
+            assertEquals(listOf(session.id), done.replayCache)
+        }
+    }
+
+    @Test
+    fun maximizingBeforeOrDuringApprovalStreamTransfersTheSameJobWithoutSpeaking() = runTest {
+        for (alreadyStreaming in listOf(false, true)) {
+            val turn = pauseForApproval()
+            turn.driver.setTtsEnabled(true)
+            turn.driver.approve("tool", true)
+            if (alreadyStreaming) runCurrent()
+            val job = checkNotNull(turn.session.getJob())
+            assertNull(turn.session.backgroundTrackableJob.value)
+            turn.driver.onHide(handoffToFullChat = true)
+            runCurrent()
+            assertNull(turn.session.assistantTurn)
+            assertTrue(job.isActive)
+            assertSame(job, turn.session.backgroundTrackableJob.value)
+            assertNull(turn.handle.completion.await())
+            turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+            runCurrent()
+            assertTrue(job.isCompleted && !job.isCancelled)
+            assertEquals(listOf(turn.session.id), turn.globalPlayback.replayCache)
+            assertTrue(turn.rig.spoken.isEmpty())
+        }
+    }
+
+    @Test
+    fun backgroundingAfterMaximizeSilencesPlaybackWithoutCancellingApprovalStream() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val job = checkNotNull(turn.session.getJob())
+        turn.driver.onHide(handoffToFullChat = true)
+        turn.foreground = false
+        turn.result.complete(TurnResult.Finished(AgentFinishReason.Completed))
+        runCurrent()
+        assertTrue(job.isCompleted && !job.isCancelled)
+        assertEquals("final answer", turn.session.state.value.currentMessages.last().toText())
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
+        assertTrue(turn.rig.spoken.isEmpty())
+    }
+
+    @Test
+    fun ordinaryCloseStillCancelsOwnedStream() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.approve("tool", true)
+        runCurrent()
+        val job = checkNotNull(turn.session.getJob())
+        turn.driver.onHide()
+        runCurrent()
+        assertTrue(job.isCancelled)
+        assertTrue(turn.handle.completion.isCancelled)
+        assertTrue(turn.globalPlayback.replayCache.isEmpty())
     }
 
     @Test

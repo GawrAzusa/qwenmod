@@ -58,8 +58,7 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
     fun surfaceWidth(mode: AssistantMode, density: Float): Int {
         val safeWidthDp = width / density
         val dp = when (mode) {
-            AssistantMode.LISTENING_CAPSULE -> (safeWidthDp * 0.82f).coerceIn(260f, 480f)
-            AssistantMode.EXPANDED_CARD -> (safeWidthDp * 0.928f).coerceAtMost(580f)
+            AssistantMode.LISTENING_CAPSULE, AssistantMode.EXPANDED_CARD -> (safeWidthDp * 0.928f).coerceAtMost(580f)
             AssistantMode.MINIMIZED_PILL -> 60f
         }
         return (dp * density).roundToInt().coerceIn(0, width)

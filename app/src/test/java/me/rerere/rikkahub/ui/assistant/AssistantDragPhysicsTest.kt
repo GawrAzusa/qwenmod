@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.assistant
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -113,18 +114,17 @@ class AssistantDragPhysicsTest {
     }
 
     @Test
-    fun widthsFollowTheInteractionTierAndRespectCutoutsAndCaps() {
-        for ((safeWidth, capsule, reply) in listOf(
-            Triple(300, 260, 278), Triple(360, 295, 334), Triple(448, 367, 416),
-            Triple(600, 480, 557), Triple(840, 480, 580), Triple(1280, 480, 580),
+    fun emptyAndActiveCardsShareWidthAcrossInsetsAndCaps() {
+        for ((safeWidth, cardWidth) in listOf(
+            300 to 278, 320 to 297, 360 to 334, 448 to 416, 600 to 557, 840 to 580, 1280 to 580,
         )) {
             val display = space.copy(window = IntSize(safeWidth + 50, 1920))
-            assertEquals(capsule, display.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 1f))
-            assertEquals(reply, display.surfaceWidth(AssistantMode.EXPANDED_CARD, 1f))
+            assertEquals(cardWidth, display.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 1f))
+            assertEquals(cardWidth, display.surfaceWidth(AssistantMode.EXPANDED_CARD, 1f))
             assertEquals(60, display.surfaceWidth(AssistantMode.MINIMIZED_PILL, 1f))
         }
         val tiny = space.copy(window = IntSize(230, 600))
-        assertEquals(180, tiny.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 2f))
+        assertEquals(167, tiny.surfaceWidth(AssistantMode.LISTENING_CAPSULE, 2f))
         val tablet = space.copy(window = IntSize(2258, 1840))
         assertEquals(1523, tablet.surfaceWidth(AssistantMode.EXPANDED_CARD, 2.625f))
     }
@@ -193,8 +193,10 @@ class AssistantDragPhysicsTest {
 
     @Test
     fun dragChromeMatchesHandleSpacerAndHeader() {
-        assertEquals(AssistantHandleSpacerHeight + AssistantHeaderHeight, AssistantDragChromeHeight)
-        assertEquals(50.dp, AssistantDragChromeHeight)
+        assertEquals(AssistantHandleSpacerHeight + AssistantHeaderTopPadding + AssistantHeaderHeight, AssistantDragChromeHeight)
+        assertEquals(56.dp, AssistantDragChromeHeight)
+        assertEquals(56, Density(1f).assistantDragChromeHeightPx())
+        assertEquals(148, Density(2.625f).assistantDragChromeHeightPx())
     }
 
     @Test

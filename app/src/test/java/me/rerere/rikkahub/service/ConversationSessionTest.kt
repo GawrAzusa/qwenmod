@@ -52,6 +52,134 @@ class ConversationSessionTest {
     }
 
     @Test
+    fun `handoff unblocks only the matching queued voice item and preserves queue order`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val parts = listOf(UIMessagePart.Text("voice"))
+        val first = session.enqueueVoiceTurn(parts) {}
+        val next = session.enqueueVoiceTurn(parts, queueHint = QueueHint.VOICE_TURN_REQUIRED) { error("removed") }
+        next.handoffToApp()
+        next.cancel() // A late callback from the old wake cannot withdraw the transferred message.
+        val (untouched, transferred) = session.inbox.state.value.messages
+        assertSame(first.completion, untouched.reply)
+        assertTrue(untouched.assistantOwned)
+        assertEquals(next.turnId, transferred.id)
+        assertEquals(parts, transferred.parts)
+        assertNull(transferred.reply)
+        assertFalse(transferred.assistantOwned)
+        assertEquals(QueueHint.NONE, transferred.queueHint)
+        assertTrue(queuedMessageAction(transferred, InputPhase.Streaming).enabled)
+        assertNull(next.completion.await())
+        first.cancel()
+    }
+
+    @Test
+    fun `voice handed off in the queue checks foreground when dispatched`() = runTest {
+        for (foreground in listOf(false, true)) {
+            val id = Uuid.random()
+            val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+            val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+            handle.handoffToApp()
+            val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+            val job = CompletableDeferred<Unit>()
+            session.setJob(job, message = queued)
+            val done = MutableSharedFlow<Uuid>(replay = 1)
+            session.deliverTurnResult(queued, TurnResult.Finished(AgentFinishReason.Completed), done) { foreground }
+            job.complete(Unit)
+            assertEquals(if (foreground) listOf(id) else emptyList(), done.replayCache)
+        }
+    }
+
+    @Test
+    fun `queued handoff survives partial approvals until the final delivery`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+        handle.handoffToApp()
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        val toolIds = setOf("first", "second", "last")
+        val tools = toolIds.map {
+            UIMessagePart.Tool(it, "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        }
+        session.publishReply(job, Uuid.random(), UIMessage.assistant("").copy(parts = tools))
+        val done = MutableSharedFlow<Uuid>(replay = 3)
+        val pending = TurnResult.Finished(AgentFinishReason.AwaitingApproval(toolIds))
+        session.deliverTurnResult(queued, pending, done) { false }
+        job.complete(Unit)
+        assertTrue(done.replayCache.isEmpty())
+        val completed = TurnResult.Finished(AgentFinishReason.Completed)
+        for (toolId in toolIds) {
+            session.launchToolApproval(
+                toolId, ToolApprovalState.Approved, done,
+                appInForeground = { toolId == "first" },
+                createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
+                initialize = {},
+                continueTurn = {
+                    assertEquals("last", toolId)
+                    completed
+                },
+                onFailure = { throw it },
+            )
+            runCurrent()
+            // Only the foreground partial approval notifies chat, not the next decision or completion.
+            assertEquals(listOf(session.id), done.replayCache)
+        }
+        assertTrue(session.state.value.pendingToolCalls.isEmpty())
+        session.deliverTurnResult(null, completed, done) { false }
+        assertEquals(listOf(session.id, session.id), done.replayCache)
+    }
+
+    @Test
+    fun `handoff during submission preserves later stream publications and job identity`() = runTest {
+        val initial = Conversation.ofId(Uuid.random())
+        val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+        session.initialize(load = { initial })
+        val handle = session.enqueueVoiceTurn(listOf(UIMessagePart.Text("voice"))) {}
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        session.submittingMessage = queued
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        handle.handoffToApp()
+        handle.cancel()
+        assertNull(checkNotNull(session.submittingMessage).reply)
+        assertFalse(checkNotNull(session.submittingMessage).assistantOwned)
+        assertNull(session.assistantTurn)
+        assertSame(job, session.backgroundTrackableJob.value)
+        assertTrue(job.isActive)
+        val reply = UIMessage.assistant("still streaming")
+        session.publishReply(job, Uuid.random(), reply)
+        assertEquals(reply, session.state.value.currentMessages.last())
+        job.complete(Unit)
+        assertNull(session.backgroundTrackableJob.value)
+    }
+
+    @Test
+    fun `only handed off voice playback requires a foreground app at completion`() = runTest {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})
+        val parts = listOf(UIMessagePart.Text("voice"))
+        val handle = session.enqueueVoiceTurn(parts) {}
+        val queued = (session.inbox.takeNext() as InboxTurn.Message).message
+        val job = CompletableDeferred<Unit>()
+        session.setJob(job, message = queued)
+        handle.handoffToApp()
+        val done = MutableSharedFlow<Uuid>(replay = 3)
+        val result = TurnResult.Finished(AgentFinishReason.Completed)
+        session.deliverTurnResult(queued, result, done) { false }
+        assertTrue(done.replayCache.isEmpty())
+        session.deliverTurnResult(queued, result, done) { true }
+        assertEquals(listOf(id), done.replayCache)
+        session.deliverTurnResult(QueuedMessage(parts = parts), result, done) { false }
+        session.deliverTurnResult(null, result, done) { false }
+        assertEquals(listOf(id, id, id), done.replayCache)
+        assertNull(handle.completion.await())
+        job.complete(Unit)
+    }
+
+    @Test
     fun `voice handle withdraws only its queued item and never cancels an unrelated job`() = runTest {
         val id = Uuid.random()
         val session = ConversationSession(id, Conversation.ofId(id), backgroundScope, FakeConversationStore(), {})

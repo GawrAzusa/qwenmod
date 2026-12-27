@@ -7,12 +7,14 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -32,10 +34,12 @@ import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
@@ -107,7 +111,8 @@ internal fun GeminiAssistantOverlay(
     wakePulseId: Int,
     onRetry: () -> Unit,
     onClose: () -> Unit,
-    onOpenChat: () -> Unit,
+    onLaunchFullChat: (IntRect) -> Boolean,
+    onFinishOpenChat: () -> Unit,
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
@@ -238,11 +243,24 @@ internal fun GeminiAssistantOverlay(
                 onClose()
             }
         }
+        var maximizeOriginRect by remember { mutableStateOf<IntRect?>(null) }
+        var maximizeCardOffset by remember { mutableStateOf<IntOffset?>(null) }
+        val maximizing = maximizeOriginRect != null
+        val maximizeExpand = remember { Animatable(0f) }
+        LaunchedEffect(maximizing) {
+            if (!maximizing) return@LaunchedEffect
+            try {
+                maximizeExpand.animateTo(1f, tween(240, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)))
+            } finally {
+                // Even a cancelled transition must release the voice window above RouteActivity.
+                onFinishOpenChat()
+            }
+        }
         // Keep the visual morph on cardRect, but don't republish insets for every animated width.
         val settledCardSize = IntSize(targetWidth, cardSize.height)
         val settledCardRect = IntRect(cardPosition(settledCardSize), settledCardSize)
         val bounds = when {
-            imploding -> emptyList()
+            imploding || maximizing -> emptyList()
             pill -> listOf(orbRect)
             else -> with(density) { assistantCardTouchableRects(settledCardRect) }
         }
@@ -251,31 +269,50 @@ internal fun GeminiAssistantOverlay(
         val t = morph.value.coerceIn(0f, 1f)
         val travel = lerpIntRect(orbRect, cardRect, t)
         val compact = cardMode == AssistantMode.LISTENING_CAPSULE
+        val handleSpacer = with(density) { AssistantHandleSpacerHeight.roundToPx() }
+        val triggerOpenChat: () -> Unit = open@{
+            if (maximizeOriginRect != null || imploding || driver == null) return@open
+            tts.stop()
+            focus.clearFocus()
+            keyboard?.hide()
+            val origin = assistantCardSurfaceRect(cardRect, handleSpacer)
+            if (onLaunchFullChat(origin)) {
+                maximizeCardOffset = cardRect.topLeft
+                maximizeOriginRect = origin
+                onTouchableBoundsChanged(emptyList())
+            }
+        }
         val surface = Modifier.layout { measurable, constraints ->
             val child = measurable.measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {
-                child.place(cardPosition(IntSize(child.width, child.height)))
+                val placed = maximizeCardOffset ?: cardPosition(IntSize(child.width, child.height))
+                child.place(placed)
             }
         }.width(width.coerceAtMost(with(density) { cardSpace.width.toDp() }))
             .heightIn(max = usableHeight)
             .onSizeChanged { if (it.width > 0 && it.height > 0) lastCardSize = it }
-            .then(if (!pill) dragCard else Modifier.clearAndSetSemantics { })
-            .blockPointerInputWhen(pill)
+            .then(if (!pill && !maximizing) dragCard else Modifier.clearAndSetSemantics { })
+            .blockPointerInputWhen(pill || maximizing)
             .graphicsLayer {
-                val f = entrance.value
+                val f = if (maximizing) 1f else entrance.value
                 transformOrigin = TransformOrigin(0.5f, 1f)
                 scaleX = 0.86f + 0.14f * f
                 scaleY = scaleX
                 translationY = 24.dp.toPx() * (1f - f)
                 alpha = f.coerceIn(0f, 1f)
             }.graphicsLayer {
-                if (t < 0.996f) {
+                val origin = maximizeOriginRect
+                if (origin != null) {
+                    applyMaximizeTransform(
+                        origin, checkNotNull(maximizeCardOffset), handleSpacer, windowSize, maximizeExpand.value,
+                    )
+                } else if (t < 0.996f) {
                     val delta = travel.center - cardRect.center
                     translationX = delta.x.toFloat()
                     translationY = delta.y.toFloat()
                     scaleX = minOf(travel.width / size.width, travel.height / size.height)
                     scaleY = scaleX
-                    shape = RoundedCornerShape(lerp(30.dp, if (compact) 58.dp else 28.dp, t))
+                    shape = RoundedCornerShape(lerp(30.dp, AssistantCardCornerRadius, t))
                     clip = true
                     alpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f)
                 }
@@ -317,8 +354,8 @@ internal fun GeminiAssistantOverlay(
         val focusRequester = remember { FocusRequester() }
         val window = LocalWindowInfo.current
         val currentlyMinimized by rememberUpdatedState(pill)
-        LaunchedEffect(driver) {
-            if (driver == null) return@LaunchedEffect
+        LaunchedEffect(driver, maximizing) {
+            if (driver == null || maximizing) return@LaunchedEffect
             driver.requestInitialTypingFocus.first { it }
             // A retained session can compose before its window regains focus.
             snapshotFlow { window.isWindowFocused && !currentlyMinimized && morph.value >= 0.98f }.first { it }
@@ -329,6 +366,13 @@ internal fun GeminiAssistantOverlay(
                 withFrameNanos { }
                 keyboard?.show()
             }
+        }
+        // Keep the actual card above the expanding surface until its contents fade out.
+        maximizeOriginRect?.let { origin ->
+            MaximizeContainerTransformOverlay(
+                origin, windowSize, expand = { maximizeExpand.value },
+                title = state.status(driver != null), preview = reply.ifBlank { state.transcript },
+            )
         }
         if (!pill || t > 0.004f) {
             UnifiedAssistantOverlayCard(
@@ -343,7 +387,7 @@ internal fun GeminiAssistantOverlay(
                         keyboard?.hide()
                     }
                 },
-                onOpenChat = onOpenChat,
+                onOpenChat = triggerOpenChat,
                 onMinimize = { menuOpen = false; minimized = true }, onClose = onClose,
                 modifier = surface, compact = compact, usableHeight = usableHeight,
                 replyText = reply, playing = playing, plusMenuOpen = menuOpen, onMenuChange = { menuOpen = it },
@@ -362,12 +406,12 @@ internal fun GeminiAssistantOverlay(
                     if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
                 } else {
                     if (state.microphoneRequired) MicrophonePermission(onClose)
-                    Conversation(state, driver, onOpenChat)
+                    Conversation(state, driver, triggerOpenChat)
                 }
             }
         }
-        if (pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
-        if (pill || t < 0.996f) {
+        if (!maximizing && pill && orbDismissVisible) OrbDismissTarget(targetCenter, inDismissZone)
+        if (!maximizing && (pill || t < 0.996f)) {
             UnifiedFloatingMiniOrb(
                 activity, onClick = restore,
                 modifier = Modifier.absoluteOffset { orbRect.topLeft }.size(60.dp)
@@ -384,6 +428,100 @@ internal fun GeminiAssistantOverlay(
                         scaleY = scaleX
                     },
             )
+        }
+    }
+}
+
+internal fun assistantCardSurfaceRect(cardRect: IntRect, handleSpacerPx: Int): IntRect =
+    cardRect.copy(top = (cardRect.top + handleSpacerPx).coerceAtMost(cardRect.bottom))
+
+internal fun lerpMaximizeContainerRect(startSurfaceRect: IntRect, windowSize: IntSize, progress: Float): IntRect =
+    lerpIntRect(startSurfaceRect, IntRect(IntOffset.Zero, windowSize), progress)
+
+internal data class MaximizeLayerTransform(
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+    val translationY: Float,
+)
+
+internal fun computeMaximizeLayerTransform(
+    origin: IntRect,
+    placedCardOffset: IntOffset,
+    liveCardSize: IntSize,
+    handleSpacer: Int,
+    windowSize: IntSize,
+    progress: Float,
+): MaximizeLayerTransform {
+    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    val liveSurfaceWidth = liveCardSize.width.coerceAtLeast(1)
+    val liveSurfaceHeight = (liveCardSize.height - handleSpacer).coerceAtLeast(1)
+    val scaleY = rect.height.toFloat() / liveSurfaceHeight
+    return MaximizeLayerTransform(
+        scaleX = rect.width.toFloat() / liveSurfaceWidth,
+        scaleY = scaleY,
+        translationX = (rect.left - placedCardOffset.x).toFloat(),
+        // The handle spacer is part of the scaled column, but not the visible surface.
+        translationY = rect.top - placedCardOffset.y - handleSpacer * scaleY,
+    )
+}
+
+internal fun GraphicsLayerScope.applyMaximizeTransform(
+    origin: IntRect,
+    placedCardOffset: IntOffset,
+    handleSpacer: Int,
+    windowSize: IntSize,
+    progress: Float,
+) {
+    val transform = computeMaximizeLayerTransform(
+        origin, placedCardOffset, IntSize(size.width.roundToInt(), size.height.roundToInt()),
+        handleSpacer, windowSize, progress,
+    )
+    transformOrigin = TransformOrigin(0f, 0f)
+    scaleX = transform.scaleX
+    scaleY = transform.scaleY
+    translationX = transform.translationX
+    translationY = transform.translationY
+    shape = RoundedCornerShape(lerp(AssistantCardCornerRadius, 0.dp, progress))
+    clip = true
+    alpha = (1f - progress / 0.55f).coerceIn(0f, 1f)
+}
+
+@Composable
+private fun MaximizeContainerTransformOverlay(
+    origin: IntRect,
+    windowSize: IntSize,
+    expand: () -> Float,
+    title: String,
+    preview: String,
+) {
+    val progress = expand()
+    val rect = lerpMaximizeContainerRect(origin, windowSize, progress)
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    Surface(
+        modifier = Modifier.absoluteOffset { rect.topLeft }
+            .size(with(density) { rect.width.toDp() }, with(density) { rect.height.toDp() })
+            .graphicsLayer { alpha = ((1f - progress) / 0.12f).coerceIn(0f, 1f) }
+            .clearAndSetSemantics { },
+        shape = RoundedCornerShape(lerp(AssistantCardCornerRadius, 0.dp, progress)),
+        shadowElevation = lerp(6.dp, 0.dp, progress),
+        color = lerpColor(colors.surfaceContainer, colors.background, progress),
+        contentColor = colors.onSurface,
+    ) {
+        Column(
+            Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp)
+                .graphicsLayer { alpha = ((progress - 0.12f) / 0.55f).coerceIn(0f, 1f) },
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.weight(1f))
+            if (preview.isNotBlank()) {
+                Text(
+                    preview, Modifier.padding(bottom = 16.dp), maxLines = 3,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Spacer(Modifier.fillMaxWidth().height(48.dp).background(colors.surfaceContainerHigh, CircleShape))
         }
     }
 }

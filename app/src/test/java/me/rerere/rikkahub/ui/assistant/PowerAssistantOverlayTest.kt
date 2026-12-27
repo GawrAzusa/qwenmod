@@ -4,11 +4,15 @@ import android.service.voice.VoiceInteractionSession
 import androidx.compose.animation.core.TargetBasedAnimation
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
+import me.rerere.rikkahub.service.WakeSessionToken
 import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
@@ -102,6 +106,70 @@ class PowerAssistantOverlayTest {
             assertEquals(0 to 0, x to y)
             -1
         })
+    }
+
+    @Test
+    fun maximizeExpandsFromVisibleCardWithoutHandleToEveryDisplayEdge() {
+        val card = IntRect(16, 480, 384, 680)
+        val origin = assistantCardSurfaceRect(card, 14)
+        assertEquals(IntRect(16, 494, 384, 680), origin)
+        assertEquals(card.bottom, assistantCardSurfaceRect(card, 220).top)
+        val window = IntSize(400, 800)
+        assertEquals(origin, lerpMaximizeContainerRect(origin, window, 0f))
+        assertEquals(IntRect(8, 247, 392, 740), lerpMaximizeContainerRect(origin, window, 0.5f))
+        assertEquals(IntRect(0, 0, 400, 800), lerpMaximizeContainerRect(origin, window, 1f))
+        val layer = object : GraphicsLayerScope by GraphicsLayerScope() {
+            override val size = Size(card.width.toFloat(), card.height.toFloat())
+        }
+        for (progress in listOf(0f, 0.25f, 0.5f, 0.55f, 1f)) {
+            layer.applyMaximizeTransform(origin, card.topLeft, 14, window, progress)
+            val rect = lerpMaximizeContainerRect(origin, window, progress)
+            assertEquals(TransformOrigin(0f, 0f), layer.transformOrigin)
+            assertTrue(layer.clip)
+            val left = card.left + layer.translationX
+            val top = card.top + layer.translationY + 14 * layer.scaleY
+            assertEquals(rect.left.toFloat(), left, 0.001f)
+            assertEquals(rect.top.toFloat(), top, 0.001f)
+            assertEquals(rect.right.toFloat(), left + origin.width * layer.scaleX, 0.001f)
+            assertEquals(rect.bottom.toFloat(), top + origin.height * layer.scaleY, 0.001f)
+            if (progress == 0.5f) assertTrue(layer.alpha in 0.08f..0.10f)
+            if (progress >= 0.55f) assertEquals(0f, layer.alpha, 0f)
+        }
+    }
+
+    @Test
+    fun maximizeMapsLiveSurfaceCornersAfterDrawerOrStreamResizesCard() {
+        val card = IntRect(16, 480, 384, 680)
+        val spacer = 14
+        val origin = assistantCardSurfaceRect(card, spacer)
+        val window = IntSize(400, 800)
+        for (live in listOf(IntSize(368, 142), IntSize(368, 270), IntSize(320, 526))) {
+            for (progress in listOf(0f, 0.25f, 0.5f, 1f)) {
+                val rect = lerpMaximizeContainerRect(origin, window, progress)
+                val transform = computeMaximizeLayerTransform(origin, card.topLeft, live, spacer, window, progress)
+                val x = card.left + transform.translationX
+                val y = card.top + transform.translationY
+                assertEquals(rect.left.toFloat(), x, 0f)
+                assertEquals(rect.top.toFloat(), y + spacer * transform.scaleY, 0f)
+                assertEquals(rect.right.toFloat(), x + live.width * transform.scaleX, 0f)
+                assertEquals(rect.bottom.toFloat(), y + live.height * transform.scaleY, 0f)
+            }
+        }
+    }
+
+    @Test
+    fun animationAndWatchdogCanOnlyFinishTheirOwnWakeOnce() {
+        val previous = WakeSessionToken()
+        assertFalse(previous.consumeOpenChat(previous))
+        previous.openingFullChat = true
+        assertTrue(previous.consumeOpenChat(previous))
+        assertFalse(previous.consumeOpenChat(previous))
+        val current = WakeSessionToken()
+        assertFalse(current.openingFullChat)
+        current.openingFullChat = true
+        assertFalse(current.consumeOpenChat(previous))
+        assertTrue(current.consumeOpenChat(current))
+        assertFalse(current.consumeOpenChat(current))
     }
 
     @Test

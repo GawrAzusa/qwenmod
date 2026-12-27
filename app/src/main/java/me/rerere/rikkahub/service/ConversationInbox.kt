@@ -29,7 +29,15 @@ data class QueuedMessage(
     val assistantOwned: Boolean = false,
     /** MOD r18: 排队原因，面板显式展示；不会再静默降级成普通队列。 */
     val queueHint: QueueHint = QueueHint.NONE,
+    val handedOffFromVoice: Boolean = false,
 ) : InboxItem
+
+internal fun QueuedMessage.forFullChat() = copy(
+    assistantOwned = false,
+    reply = null,
+    handedOffFromVoice = true,
+    queueHint = if (queueHint == QueueHint.VOICE_TURN_REQUIRED) QueueHint.NONE else queueHint,
+)
 
 /**
  * 运行时事件，例如后台命令结束：正在生成时在下一步请求模型前插进这一轮，空闲时单独开一轮。
@@ -271,6 +279,15 @@ class ConversationInbox {
         if (notices.isEmpty()) return emptyList()
         mutableState.value = current.copy(items = current.items.filterNot { it is QueuedNotice })
         return notices.map { it.notice }
+    }
+
+    @Synchronized
+    internal fun handoffVoiceTurn(id: Uuid) {
+        val current = state.value
+        val message = current.messages.find { it.id == id && it.assistantOwned } ?: return
+        mutableState.value = current.copy(items = current.items.map {
+            if (it === message) message.forFullChat() else it
+        })
     }
 
     @Synchronized
