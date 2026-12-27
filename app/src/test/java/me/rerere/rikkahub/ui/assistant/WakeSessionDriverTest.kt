@@ -6,7 +6,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +35,7 @@ import me.rerere.rikkahub.assistant.AssistantCapture
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantShareConsent
+import me.rerere.rikkahub.assistant.AssistantTurnContext
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
@@ -59,6 +59,7 @@ import me.rerere.rikkahub.service.checkVoiceAdmission
 import me.rerere.rikkahub.service.completeVoiceReply
 import me.rerere.rikkahub.service.deliverTurnResult
 import me.rerere.rikkahub.service.launchToolApproval
+import me.rerere.rikkahub.service.shouldAutoListenOnWake
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -68,6 +69,106 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class WakeSessionDriverTest {
+    @Test
+    fun hardwareWakeDoesNotFlushAnActiveRecording() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.startStatus = ASRStatus.Connecting
+        val driver = rig.driver
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.CONNECTING, driver.state.value.voicePhase)
+        rig.state.value = ASRState(status = ASRStatus.Listening, transcript = "partial")
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, driver.state.value.voicePhase)
+        assertEquals("partial", driver.state.value.partialTranscript)
+        driver.listen()
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.FINALIZING_ASR, driver.state.value.voicePhase)
+        assertEquals(1, rig.recordings)
+        assertEquals(0, rig.disposed)
+        assertTrue(rig.sent.isEmpty())
+        rig.finish("final")
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("final")), rig.sent.single())
+    }
+
+    @Test
+    fun hardwareWakeReplacesTypingFocusChecksPermissionAndKeepsFiles() = runTest {
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { false })
+        val file = UIMessagePart.Image("file:///preview")
+        rig.driver.addUserAttachments(listOf(file))
+        rig.driver.onShow(false)
+        runCurrent()
+        assertTrue(rig.driver.requestInitialTypingFocus.value)
+        rig.permission = false
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertFalse(rig.driver.requestInitialTypingFocus.value)
+        assertTrue(rig.driver.state.value.microphoneRequired)
+        assertEquals(0, rig.recordings)
+        rig.permission = true
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertFalse(rig.driver.state.value.microphoneRequired)
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+        assertEquals(listOf(file), rig.driver.state.value.userAttachments)
+    }
+
+    @Test
+    fun hardwareWakePreservesApprovalAndItsWaiter() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertTrue(turn.driver.state.value.awaitingToolApproval)
+        assertEquals(1, turn.rig.recordings)
+        assertTrue(turn.handle.completion.isActive)
+        assertEquals(0, turn.rig.cancels)
+    }
+
+    @Test
+    fun hardwareWakeOnlyDetachesTheWaiterWhenTheNextTurnCanQueue() = runTest {
+        var paused = false
+        val rig = Rig(backgroundScope, checkAdmission = { check(!paused) { "resume queue" } })
+        val first = CompletableDeferred<String?>()
+        rig.completion = first
+        rig.driver.send("first") {}
+        runCurrent()
+        paused = true
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(0, rig.recordings)
+        assertEquals("resume queue", rig.driver.state.value.error)
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, rig.driver.state.value.voicePhase)
+        paused = false
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+        assertNull(rig.driver.state.value.error)
+        rig.completion = CompletableDeferred()
+        rig.finish("second")
+        runCurrent()
+        assertEquals(2, rig.sent.size)
+        assertTrue(first.complete("old reply"))
+        runCurrent()
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, rig.driver.state.value.voicePhase)
+        assertEquals(0, rig.cancels)
+        assertEquals(0, rig.conversationStops)
+        rig.completion!!.complete("new reply")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+    }
+
+    private class VoicePrefs {
+        var speaker = false
+        var continuous = false
+    }
+
     private class Rig(
         scope: CoroutineScope,
         conversation: Flow<GeminiAssistantUiState>? = null,
@@ -75,6 +176,7 @@ class WakeSessionDriverTest {
         enqueue: ((List<UIMessagePart>) -> VoiceTurnHandle)? = null,
         strings: (Int) -> String = { "resource:$it" },
         shouldAutoListenOnWake: suspend () -> Boolean = { true },
+        prefs: VoicePrefs = VoicePrefs(),
         currentTask: () -> SessionActivity? = { null },
         onCancel: () -> Boolean = { false },
         onLeave: () -> Unit = {},
@@ -90,6 +192,7 @@ class WakeSessionDriverTest {
         var released = false
         var conversationStops = 0
         var stoppedTts = false
+        var playback = CompletableDeferred<Unit>()
         var response: String? = null
         val id = Uuid.random()
         var completion: CompletableDeferred<String?>? = null
@@ -116,6 +219,7 @@ class WakeSessionDriverTest {
         val share = AssistantScreenShareController(
             store, StandardTestDispatcher(scope.coroutineContext[TestCoroutineScheduler]),
         ) { consent = it }
+        lateinit var screenForTurn: suspend () -> AssistantTurnContext?
         val driver: GeminiAssistantSessionDriver = WakeSessionDriver(
             scope, MutableStateFlow(AssistantScreenSnapshot()),
             hideOverlay = { capture ->
@@ -142,6 +246,7 @@ class WakeSessionDriverTest {
             shouldAutoListenOnWake = shouldAutoListenOnWake,
             discardUserAttachments = { removedFiles.addAll(it) },
             createVoice = { supplier ->
+                screenForTurn = supplier
                 AssistantVoiceCoordinator(
                     scope = scope,
                     hasPermission = { permission },
@@ -150,6 +255,10 @@ class WakeSessionDriverTest {
                     createCapture = { AssistantCapture(this, true) },
                     screenContextSupplier = supplier,
                     checkAdmission = checkAdmission,
+                    initialTtsEnabled = { prefs.speaker },
+                    onTtsEnabledChanged = { prefs.speaker = it },
+                    initialContinuousVoiceEnabled = { prefs.continuous },
+                    onContinuousVoiceEnabledChanged = { prefs.continuous = it },
                     send = enqueue ?: {
                         checkAdmission()
                         sent.add(it)
@@ -158,7 +267,7 @@ class WakeSessionDriverTest {
                     speak = {
                         spoken.add(it)
                         try {
-                            awaitCancellation()
+                            playback.await()
                         } finally {
                             stoppedTts = true
                         }
@@ -437,7 +546,7 @@ class WakeSessionDriverTest {
     }
 
     @Test
-    fun hiddenPickerRestoresOriginalDraftFilesScreenAndTtsExactlyOnceWithoutMic() = runTest {
+    fun hiddenPickerRestoresOriginalDraftFilesScreenAndVoiceSettingsExactlyOnceWithoutMic() = runTest {
         val first = Rig(backgroundScope)
         val photo = UIMessagePart.Image("file:///photo.jpg")
         val doc = UIMessagePart.Document("file:///guide.pdf", "guide.pdf", "application/pdf")
@@ -445,7 +554,7 @@ class WakeSessionDriverTest {
         first.screen.setSystemSource { byteArrayOf(1) }
         first.driver.captureScreen(false)
         first.driver.addUserAttachments(listOf(photo))
-        first.driver.setTtsEnabled(true)
+        first.driver.setContinuousVoiceEnabled(true)
         runCurrent()
         val preview = requireNotNull(first.driver.state.value.attachedScreen)
         val request = first.driver.stashAttachments(first.id, "unfinished")
@@ -468,6 +577,7 @@ class WakeSessionDriverTest {
             assertEquals(0, next.recordings)
             assertFalse(next.driver.requestInitialTypingFocus.value)
             assertTrue(next.driver.state.value.ttsEnabled)
+            assertTrue(next.driver.state.value.continuousVoiceEnabled)
             assertSame(preview, next.driver.state.value.attachedScreen)
             assertEquals(listOf(photo, doc), next.driver.state.value.userAttachments)
             next.driver.send(stash.draft) {}
@@ -502,6 +612,247 @@ class WakeSessionDriverTest {
         } finally {
             AssistantAttachmentBridge.discard()
         }
+    }
+
+    @Test
+    fun continuousPreferenceStartsNextWakeWithoutAutoListenAndWaitsForEachReplyAndEcho() = runTest {
+        val prefs = VoicePrefs()
+        fun wake() = Rig(
+            backgroundScope, prefs = prefs,
+            shouldAutoListenOnWake = {
+                shouldAutoListenOnWake(autoListenPref = false, hasSelectedAsrProvider = true, continuousVoicePref = prefs.continuous)
+            },
+        )
+        val first = wake()
+        first.driver.setContinuousVoiceEnabled(true)
+        assertTrue(prefs.continuous)
+        assertTrue(prefs.speaker)
+        first.driver.onHide()
+
+        val next = wake()
+        next.driver.onShow(false)
+        runCurrent()
+        assertTrue(next.driver.state.value.continuousVoiceEnabled)
+        assertTrue(next.driver.state.value.ttsEnabled)
+        assertFalse(next.driver.requestInitialTypingFocus.value)
+        for (i in 1..2) {
+            assertEquals(AssistantVoicePhase.LISTENING, next.driver.state.value.voicePhase)
+            val reply = CompletableDeferred<String?>()
+            next.completion = reply
+            next.playback = CompletableDeferred()
+            next.finish("question $i")
+            runCurrent()
+            assertEquals(AssistantVoicePhase.THINKING_STREAMING, next.driver.state.value.voicePhase)
+            reply.complete("answer $i")
+            runCurrent()
+            assertEquals(AssistantVoicePhase.SPEAKING_TTS, next.driver.state.value.voicePhase)
+            advanceTimeBy(500)
+            assertEquals(i, next.recordings)
+            next.playback.complete(Unit)
+            runCurrent()
+            advanceTimeBy(300)
+            assertEquals(i, next.recordings)
+            runCurrent()
+            assertEquals(i + 1, next.recordings)
+        }
+        next.finish("")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, next.driver.state.value.voicePhase)
+        assertEquals(3, next.disposed)
+        assertEquals(listOf("question 1", "question 2"), next.sent.map { (it.single() as UIMessagePart.Text).text })
+        assertEquals(listOf("answer 1", "answer 2"), next.spoken)
+
+        next.driver.setTtsEnabled(false)
+        next.driver.onHide()
+        val muted = wake()
+        muted.driver.onShow(false)
+        runCurrent()
+        muted.response = "silent"
+        muted.finish("another")
+        runCurrent()
+        assertFalse(muted.driver.state.value.ttsEnabled)
+        assertTrue(muted.spoken.isEmpty())
+        assertEquals(2, muted.recordings)
+        muted.driver.setContinuousVoiceEnabled(false)
+        assertFalse(prefs.continuous)
+        muted.finish("last")
+        runCurrent()
+        assertEquals(2, muted.sent.size)
+        assertEquals(AssistantVoicePhase.IDLE, muted.driver.state.value.voicePhase)
+    }
+
+    @Test
+    fun micInterruptsPlaybackAndKeepsLoopButStopCancelsOnlyCurrentResponse() = runTest {
+        val prefs = VoicePrefs()
+        val rig = Rig(backgroundScope, prefs = prefs)
+        val driver = rig.driver
+        driver.setContinuousVoiceEnabled(true)
+        driver.listen()
+        runCurrent()
+        rig.response = "first"
+        rig.finish("one")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.SPEAKING_TTS, driver.state.value.voicePhase)
+        driver.listen()
+        runCurrent()
+        assertTrue(rig.stoppedTts)
+        assertEquals(AssistantVoicePhase.LISTENING, driver.state.value.voicePhase)
+        rig.response = ""
+        rig.finish("two")
+        runCurrent()
+        assertEquals(3, rig.recordings)
+        rig.completion = CompletableDeferred()
+        rig.finish("three")
+        runCurrent()
+        driver.stopGeneration()
+        runCurrent()
+        assertEquals(1, rig.cancels)
+        assertEquals(AssistantVoicePhase.IDLE, driver.state.value.voicePhase)
+        assertTrue(prefs.continuous)
+
+        driver.listen()
+        runCurrent()
+        rig.stoppedTts = false
+        rig.completion = null
+        rig.response = "last"
+        rig.finish("four")
+        runCurrent()
+        driver.stopGeneration()
+        runCurrent()
+        assertTrue(rig.stoppedTts)
+        assertEquals(AssistantVoicePhase.IDLE, driver.state.value.voicePhase)
+        assertEquals(4, rig.recordings)
+        assertTrue(driver.state.value.continuousVoiceEnabled)
+        assertTrue(prefs.continuous)
+    }
+
+    @Test
+    fun typingOrDisablingDuringGenerationPlaybackOrEchoLetsReplyFinishWithoutReopeningMic() = runTest {
+        val actions = listOf<(GeminiAssistantSessionDriver) -> Unit>(
+            { it.cancelListeningForTyping() },
+            { it.setContinuousVoiceEnabled(false) },
+        )
+        for (action in actions) for (stage in listOf("generation", "speech", "echo")) {
+            val rig = Rig(backgroundScope)
+            val driver = rig.driver
+            val reply = CompletableDeferred<String?>()
+            rig.completion = reply
+            driver.setContinuousVoiceEnabled(true)
+            driver.listen()
+            runCurrent()
+            rig.finish("question")
+            runCurrent()
+            if (stage == "generation") action(driver)
+            reply.complete("answer")
+            runCurrent()
+            if (stage == "speech") action(driver)
+            runCurrent()
+            assertEquals(AssistantVoicePhase.SPEAKING_TTS, driver.state.value.voicePhase)
+            assertEquals(0, rig.cancels)
+            assertFalse(rig.stoppedTts)
+            rig.playback.complete(Unit)
+            runCurrent()
+            if (stage == "echo") action(driver)
+            advanceTimeBy(301)
+            assertEquals(listOf("answer"), rig.spoken)
+            assertEquals(AssistantVoicePhase.IDLE, driver.state.value.voicePhase)
+            assertEquals(1, rig.recordings)
+        }
+    }
+
+    @Test
+    fun permissionLostDuringEchoStopsQuietly() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.driver.setContinuousVoiceEnabled(true)
+        rig.driver.listen()
+        runCurrent()
+        rig.response = "answer"
+        rig.playback.complete(Unit)
+        rig.finish("question")
+        runCurrent()
+        rig.permission = false
+        advanceTimeBy(301)
+        assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+        assertNull(rig.driver.state.value.error)
+        assertEquals(1, rig.recordings)
+    }
+
+    @Test
+    fun enablingContinuousVoiceWaitsForApprovalAndScreenDecisions() {
+        val idle = GeminiAssistantUiState()
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        assertTrue(idle.canListenOnContinuousEnable(playing = false, draft = ""))
+        assertFalse(idle.copy(pendingTools = listOf(tool)).canListenOnContinuousEnable(playing = false, draft = ""))
+        assertFalse(idle.copy(awaitingScreenDecision = true).canListenOnContinuousEnable(playing = false, draft = ""))
+    }
+
+    @Test
+    fun pendingApprovalBlocksAutoListenIncludingContinuousWake() = runTest {
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        for (continuous in listOf(false, true)) {
+            val rig = Rig(backgroundScope, prefs = VoicePrefs().apply { this.continuous = continuous })
+            rig.chat.value = GeminiAssistantUiState(pendingTools = listOf(tool))
+            rig.driver.onShow(false)
+            runCurrent()
+            val state = rig.driver.state.value
+            assertEquals(continuous, state.continuousVoiceEnabled)
+            assertEquals(listOf(tool), state.pendingTools)
+            assertEquals(0, rig.recordings)
+            assertEquals(AssistantVoicePhase.IDLE, state.voicePhase)
+            assertFalse(rig.driver.requestInitialTypingFocus.value)
+        }
+    }
+
+    @Test
+    fun approvalArrivingWhileWakePreferenceLoadsBlocksAutoListen() = runTest {
+        val decision = CompletableDeferred<Boolean>()
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { decision.await() })
+        rig.driver.onShow(false)
+        runCurrent()
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        rig.chat.value = GeminiAssistantUiState(pendingTools = listOf(tool))
+        decision.complete(true)
+        runCurrent()
+        assertEquals(listOf(tool), rig.driver.state.value.pendingTools)
+        assertEquals(0, rig.recordings)
+    }
+
+    @Test
+    fun screenDecisionBlocksContinuousWakeBeforeAndDuringPreferenceLoad() = runTest {
+        val autoListen = CompletableDeferred<Boolean>()
+        var preferenceReads = 0
+        val rig = Rig(
+            backgroundScope,
+            shouldAutoListenOnWake = {
+                preferenceReads++
+                autoListen.await()
+            },
+            prefs = VoicePrefs().apply { continuous = true },
+        )
+        val driver = rig.driver
+        driver.onShow(false)
+        runCurrent()
+        assertEquals(1, preferenceReads)
+
+        // Request the screen without an active voice turn so generating cannot mask the decision.
+        rig.screenshotError = SecurityException()
+        driver.captureScreen(false)
+        backgroundScope.launch { rig.screenForTurn() }
+        advanceTimeBy(61)
+        runCurrent()
+        assertTrue(driver.state.value.continuousVoiceEnabled)
+        assertTrue(driver.state.value.awaitingScreenDecision)
+        assertFalse(driver.state.value.generating)
+        autoListen.complete(true)
+        runCurrent()
+        assertEquals(0, rig.recordings)
+
+        driver.onShow(false)
+        runCurrent()
+        assertEquals(1, preferenceReads)
+        assertEquals(0, rig.recordings)
+        assertTrue(driver.state.value.awaitingScreenDecision)
+        driver.sendTextOnly()
     }
 
     @Test

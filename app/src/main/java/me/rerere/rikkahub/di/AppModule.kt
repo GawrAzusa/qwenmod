@@ -94,8 +94,9 @@ val appModule = module {
                 },
                 shouldAutoListenOnWake = {
                     shouldAutoListenOnWake(
-                        autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),
                         hasSelectedAsrProvider = get<SettingsStore>().awaitLoaded().getSelectedASRProvider() != null,
+                        autoListenPref = FloatingWakePrefs.isAutoListenOnWake(get()),
+                        continuousVoicePref = FloatingWakePrefs.isContinuousVoiceEnabled(get()),
                     )
                 },
                 discardUserAttachments = get<FilesManager>()::discardAssistantFiles,

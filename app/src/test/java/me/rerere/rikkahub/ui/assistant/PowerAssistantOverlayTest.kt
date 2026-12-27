@@ -17,6 +17,8 @@ import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
+import me.rerere.rikkahub.service.shouldReuseOpenWakeSession
+import me.rerere.rikkahub.service.shouldWakeVoiceOnReuse
 import me.rerere.rikkahub.service.wakeWindowTakesKeys
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,11 +27,47 @@ import org.junit.Test
 
 class PowerAssistantOverlayTest {
     @Test
+    fun onlyAnOpenUnlockedSessionCanHandlePowerWithoutAnotherEntrance() {
+        fun reuse(
+            scope: Boolean = true, driver: Boolean = true, maximizing: Boolean = false,
+            pickingAttachment: Boolean = false, stash: Boolean = false, keyguard: Boolean = false, locked: Boolean = false,
+        ) = shouldReuseOpenWakeSession(scope, driver, maximizing, pickingAttachment, stash, keyguard, locked)
+
+        assertTrue(reuse())
+        assertFalse(reuse(scope = false))
+        assertFalse(reuse(driver = false))
+        assertFalse(reuse(maximizing = true))
+        assertFalse(reuse(pickingAttachment = true))
+        assertFalse(reuse(stash = true))
+        assertFalse(reuse(keyguard = true))
+        assertFalse(reuse(locked = true))
+    }
+
+    @Test
+    fun onlyVisibleReusedWindowsCanWakeTheMicrophone() {
+        assertTrue(shouldWakeVoiceOnReuse(captureHidden = false, pickingAttachment = false))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = true, pickingAttachment = false))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = false, pickingAttachment = true))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = true, pickingAttachment = true))
+    }
+
+    @Test
+    fun screenshotRimStopsAtReboundOrEndOfSurgeEvenForLateScreenshots() {
+        assertEquals(0.78f, wakeZoomRimIntensity(WakeZoomSqueezeScale, glow = 1f), 0f)
+        assertEquals(0f, wakeZoomRimIntensity(1f, glow = 1f), 0f)
+        assertEquals(0f, wakeZoomRimIntensity(1.01f, glow = 1f), 0f)
+        val finished = edgeAuroraIntensity(WakeSurgeMs.toFloat())
+        assertEquals(0f, wakeZoomRimIntensity(WakeZoomSqueezeScale, glow = finished), 0f)
+    }
+
+    @Test
     fun wakeZoomReboundsFromRestOvershootsAndSettlesBeforeHandoff() {
-        assertEquals(0.92f, WakeZoomSqueezeScale, 0f)
-        assertTrue(WakeZoomRebound.dampingRatio < 1f)
-        assertEquals(0.52f, WakeZoomRebound.dampingRatio, 0f)
-        assertEquals(260f, WakeZoomRebound.stiffness, 0f)
+        assertEquals(0.935f, WakeZoomSqueezeScale, 0f)
+        assertEquals(240, WakeZoomSqueezeDurationMs)
+        assertTrue(WakeZoomSqueezeDurationMs in 220..280)
+        assertEquals(80, WakeZoomHandoffDurationMs)
+        assertEquals(0.62f, WakeZoomRebound.dampingRatio, 0f)
+        assertEquals(135f, WakeZoomRebound.stiffness, 0f)
         assertEquals(0.0005f, WakeZoomRebound.visibilityThreshold)
         val rebound = TargetBasedAnimation(
             animationSpec = WakeZoomRebound,
@@ -39,8 +77,23 @@ class PowerAssistantOverlayTest {
         )
         assertEquals(0f, rebound.getVelocityVectorFromNanos(0L).value, 0.0001f)
         val peak = (0L..rebound.durationNanos step 8_333_333L).maxOf { rebound.getValueFromNanos(it) }
-        assertTrue(peak > 1f && peak < 1.02f)
+        assertTrue(peak > 1f && peak < 1.015f)
+        val durationMs = rebound.durationNanos / 1_000_000L
+        assertTrue("Rebound took $durationMs ms", durationMs in 600L..1050L)
         assertEquals(1f, rebound.getValueFromNanos(rebound.durationNanos), 0.0005f)
+    }
+
+    @Test
+    fun cardGlidesInAfterTheWakeOnlyLeadIn() {
+        assertEquals(55L, WakeCardEntranceLeadInMs)
+        assertEquals(55L, wakeCardEntranceDelayMs(1))
+        assertEquals(0L, wakeCardEntranceDelayMs(0))
+        assertEquals(0L, wakeCardEntranceDelayMs(-1))
+        assertEquals(0.76f, WakeCardEntranceSpring.dampingRatio, 0f)
+        assertEquals(175f, WakeCardEntranceSpring.stiffness, 0f)
+        val entrance = TargetBasedAnimation(WakeCardEntranceSpring, Float.VectorConverter, 0f, 1f)
+        val durationMs = entrance.durationNanos / 1_000_000L
+        assertTrue("Card entrance took $durationMs ms", durationMs in 400L..700L)
     }
 
     @Test

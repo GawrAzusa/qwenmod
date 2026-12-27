@@ -23,6 +23,34 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class AssistantVoiceCoordinatorTest {
+    @Test fun hardwareWakeRetriesErrorsAndInterruptsPlaybackWithoutDisablingContinuousVoice() = runTest {
+        val r = Rig(backgroundScope)
+        r.voice.setContinuousVoiceEnabled(true)
+        r.voice.wakeListening()
+        runCurrent()
+        r.recorder.state.value = ASRState(status = ASRStatus.Error, errorMessage = "failed")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.ERROR, r.voice.voicePhase.value)
+        r.voice.wakeListening()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+        assertNull(r.voice.errorMessage.value)
+        r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "question"))
+        r.reply.complete("answer")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.SPEAKING_TTS, r.voice.voicePhase.value)
+        r.voice.cancelListeningForTyping()
+        r.voice.wakeListening()
+        runCurrent()
+        assertTrue(r.playbackStopped)
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+        r.voice.setTtsEnabled(false)
+        r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("b", true, "next"))
+        runCurrent()
+        assertEquals(2, r.sent.size)
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+    }
+
     private class Recorder : ASRController {
         override val state = MutableStateFlow(ASRState())
         var disposed = false
@@ -123,6 +151,55 @@ class AssistantVoiceCoordinatorTest {
         runCurrent()
         assertTrue(untouched.ttsEnabled.value)
         assertFalse(toggled.ttsEnabled.value)
+    }
+
+    @Test fun typedSendIsSingleTurnAndRetryStartsWithFreshEndpointAfterManualFlush() = runTest {
+        val r = Rig(this, realtime = false)
+        r.voice.setContinuousVoiceEnabled(true)
+        r.reply.complete("")
+        r.voice.submitText("typed")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        r.voice.retry()
+        runCurrent()
+        r.voice.stopListeningAndSendNow()
+        runCurrent()
+        r.recorder.state.value = ASRState(status = ASRStatus.Idle, transcript = "spoken")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+        assertNull(r.voice.submittedTurnId.value)
+        assertEquals(1, r.recorder.stops)
+        advanceTimeBy(1_001)
+        assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+        assertEquals(2, r.sent.size)
+        assertTrue(r.spoken.isEmpty())
+    }
+
+    @Test fun withdrawalCancellationAndGenerationFailureNeverContinue() = runTest {
+        for (end in listOf("withdrawn", "cancelled", "failed")) {
+            val r = Rig(this)
+            r.voice.setContinuousVoiceEnabled(true)
+            r.voice.startListening()
+            runCurrent()
+            r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "question"))
+            runCurrent()
+            when (end) {
+                "withdrawn" -> r.reply.complete(null)
+                "cancelled" -> r.reply.cancel()
+                "failed" -> r.reply.completeExceptionally(IllegalStateException("failed"))
+            }
+            runCurrent()
+            if (end == "failed") {
+                assertEquals(AssistantVoicePhase.ERROR, r.voice.voicePhase.value)
+                assertEquals("failed", r.voice.errorMessage.value)
+                assertEquals(r.voice.submittedTurnId.value, r.voice.failedReplyTurnId)
+            } else {
+                assertEquals(AssistantVoicePhase.IDLE, r.voice.voicePhase.value)
+                assertNull(r.voice.errorMessage.value)
+            }
+            assertTrue(r.spoken.isEmpty())
+            assertTrue(r.voice.continuousVoiceEnabled.value)
+        }
     }
 
     @Test fun defaultKeyboardAndVoiceStaySilent() = runTest {

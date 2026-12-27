@@ -71,6 +71,9 @@ class AssistantVoiceCoordinator internal constructor(
     private val initialTtsEnabled: () -> Boolean = autoPlay,
     private val loadInitialTtsEnabled: (suspend () -> Boolean?)? = null,
     private val onTtsEnabledChanged: (Boolean) -> Unit = {},
+    private val initialContinuousVoiceEnabled: () -> Boolean = { false },
+    private val onContinuousVoiceEnabledChanged: (Boolean) -> Unit = {},
+    private val continuousListenDelayMs: Long = 300L,
     private var userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
     private var onUserAttachmentsConsumed: () -> Unit = {},
 ) {
@@ -106,6 +109,10 @@ class AssistantVoiceCoordinator internal constructor(
             else settingsStore.awaitLoaded().displaySetting.autoPlayTTSAfterGeneration
         },
         onTtsEnabledChanged = { enabled -> FloatingWakePrefs.setVoiceReplyEnabled(context.applicationContext, enabled) },
+        initialContinuousVoiceEnabled = { FloatingWakePrefs.isContinuousVoiceEnabled(context.applicationContext) },
+        onContinuousVoiceEnabledChanged = { enabled ->
+            FloatingWakePrefs.setContinuousVoiceEnabled(context.applicationContext, enabled)
+        },
         checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
         send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts) },
         speak = { reply ->
@@ -142,6 +149,9 @@ class AssistantVoiceCoordinator internal constructor(
     private var speakerToggled = false
     private val speaker = MutableStateFlow(initialTtsEnabled())
     val ttsEnabled = speaker.asStateFlow()
+    private val continuous = MutableStateFlow(initialContinuousVoiceEnabled())
+    val continuousVoiceEnabled = continuous.asStateFlow()
+    private var suppressedAutoListenForTyping = false
 
     init {
         if (loadInitialTtsEnabled != null) {
@@ -161,6 +171,16 @@ class AssistantVoiceCoordinator internal constructor(
         restoreTtsEnabled(enabled)
         onTtsEnabledChanged(enabled)
         if (!enabled && phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
+    }
+
+    internal fun restoreContinuousVoiceEnabled(enabled: Boolean) {
+        continuous.value = enabled
+    }
+
+    fun setContinuousVoiceEnabled(enabled: Boolean) {
+        restoreContinuousVoiceEnabled(enabled)
+        onContinuousVoiceEnabledChanged(enabled)
+        if (enabled && !speaker.value) setTtsEnabled(true)
     }
 
     private val phase = MutableStateFlow(AssistantVoicePhase.IDLE)
@@ -185,9 +205,31 @@ class AssistantVoiceCoordinator internal constructor(
 
     fun startListening() {
         if (turn?.isActive == true) return
-        phase.value = AssistantVoicePhase.CONNECTING
-        finish = MutableStateFlow(null)
+        suppressedAutoListenForTyping = false
         runTurn(null)
+    }
+
+    /** A hardware wake requests capture, never the mic button's stop-and-send action. */
+    fun wakeListening() {
+        suppressedAutoListenForTyping = false
+        when (phase.value) {
+            AssistantVoicePhase.CONNECTING, AssistantVoicePhase.LISTENING, AssistantVoicePhase.FINALIZING_ASR -> return
+            AssistantVoicePhase.THINKING_STREAMING -> {
+                // Don't discard an input still waiting for a screenshot or a user decision.
+                if (submitted.value == null) return
+                try {
+                    checkAdmission()
+                } catch (e: IllegalStateException) {
+                    failure.value = e.message ?: strings(R.string.assistant_wake_voice_failed)
+                    return
+                }
+                // Detach only our waiter. The session keeps generating and queues the next turn.
+                interruptResponse()
+            }
+            AssistantVoicePhase.SPEAKING_TTS -> interruptResponse()
+            AssistantVoicePhase.IDLE, AssistantVoicePhase.ERROR -> Unit
+        }
+        startListening()
     }
 
     fun retry() = startListening()
@@ -197,12 +239,17 @@ class AssistantVoiceCoordinator internal constructor(
     }
 
     fun submitText(text: String, allowAttachmentOnly: Boolean = false, onSent: () -> Unit = {}) {
+        suppressedAutoListenForTyping = true
         if (text.isBlank() && !allowAttachmentOnly && userAttachmentsSupplier().isEmpty()) return
         if (phase.value == AssistantVoicePhase.SPEAKING_TTS) reset()
         cancelListening()
         if (turn?.isActive == true) return
-        phase.value = AssistantVoicePhase.THINKING_STREAMING
         runTurn(text.trim(), onSent)
+    }
+
+    fun cancelListeningForTyping() {
+        suppressedAutoListenForTyping = true
+        cancelListening()
     }
 
     fun cancelListening() {
@@ -230,42 +277,62 @@ class AssistantVoiceCoordinator internal constructor(
         phase.value = AssistantVoicePhase.IDLE
     }
 
-    private fun runTurn(typed: String?, onSent: () -> Unit = {}) {
+    private fun prepareTurn(typed: String?) {
         failedReplyTurnId = null
         failure.value = null
         partial.value = ""
         submitted.value = null
+        if (typed == null) {
+            finish = MutableStateFlow(null)
+            phase.value = AssistantVoicePhase.CONNECTING
+        } else {
+            phase.value = AssistantVoicePhase.THINKING_STREAMING
+        }
+    }
+
+    private fun canContinueListening() = continuous.value && !suppressedAutoListenForTyping && hasPermission()
+
+    private fun runTurn(typed: String?, onSent: () -> Unit = {}) {
+        prepareTurn(typed)
         val previous = turn
-        val endpoint = finish
         turn = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 previous?.join()
-                val text = typed ?: listen(endpoint).trim()
-                if (typed != null || text.isNotEmpty()) {
+                while (isActive) {
+                    val text = typed ?: listen(finish).trim()
+                    if (typed == null && text.isEmpty()) break
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
                     last.value = text
-                    val handle = enqueue(text)
-                    val reply = if (handle == null) null else {
-                        submitted.value = handle.turnId
-                        onSent()
-                        try {
-                            handle.completion.await()
-                        } catch (e: CancellationException) {
-                            currentCoroutineContext().ensureActive()
-                            null // Only the owned generation was cancelled, not the wake scope.
-                        } catch (e: Exception) {
-                            currentCoroutineContext().ensureActive()
-                            failedReplyTurnId = handle.turnId
-                            failure.value = localizeGenerationFailure(e)
-                            phase.value = AssistantVoicePhase.ERROR
-                            return@launch
-                        }
+                    val handle = enqueue(text) ?: break
+                    submitted.value = handle.turnId
+                    onSent()
+                    val reply = try {
+                        handle.completion.await()
+                    } catch (e: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        break // Only the owned generation was cancelled, not the wake scope.
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        failedReplyTurnId = handle.turnId
+                        failure.value = localizeGenerationFailure(e)
+                        phase.value = AssistantVoicePhase.ERROR
+                        return@launch
                     }
                     currentCoroutineContext().ensureActive()
-                    if (speak != null && !reply.isNullOrBlank() && speaker.value && (typed == null || autoPlay())) {
+                    if (reply == null) break // Withdrawn or handed off; a blank reply is still a completed turn.
+                    var spoke = false
+                    if (speak != null && reply.isNotBlank() && speaker.value && (typed == null || autoPlay())) {
                         phase.value = AssistantVoicePhase.SPEAKING_TTS
                         speak(reply)
+                        spoke = true
                     }
+                    currentCoroutineContext().ensureActive()
+                    if (typed != null || !canContinueListening()) break
+                    if (spoke && continuousListenDelayMs > 0) {
+                        delay(continuousListenDelayMs) // Let the loudspeaker echo decay before reopening the mic.
+                        if (!canContinueListening()) break
+                    }
+                    prepareTurn(null)
                 }
                 phase.value = AssistantVoicePhase.IDLE
             } catch (e: Exception) {

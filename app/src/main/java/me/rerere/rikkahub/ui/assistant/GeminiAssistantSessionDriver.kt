@@ -57,8 +57,11 @@ interface GeminiAssistantSessionDriver {
     /** 结束：撤回排队的输入，取消自己的回合并撤销待审批的工具；用户主动关闭时在 [onHide] 之前调用 */
     fun onClose()
     fun listen()
+    fun wakeVoiceFromHardware()
     fun setTtsEnabled(enabled: Boolean)
+    fun setContinuousVoiceEnabled(enabled: Boolean)
     fun cancelListening()
+    fun cancelListeningForTyping()
     fun captureScreen(retake: Boolean)
     fun sendExistingScreen()
     fun sendTextOnly()
@@ -242,17 +245,23 @@ internal class WakeSessionDriver(
         )
     }
 
-    override val state = combine(voiceState, userAttachments, attachmentError) { turn, parts, error ->
-        turn.copy(userAttachments = parts, error = error ?: turn.error)
+    override val state = combine(
+        voiceState, voice.continuousVoiceEnabled, userAttachments, attachmentError,
+    ) { turn, continuous, parts, error ->
+        turn.copy(continuousVoiceEnabled = continuous, userAttachments = parts, error = error ?: turn.error)
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
+
+    private val GeminiAssistantUiState.blocksInitialInput: Boolean
+        get() = generating || pendingTools.isNotEmpty() || awaitingScreenDecision
 
     override fun onShow(fromKeyguard: Boolean) {
         cancelInitialInput()
-        if (state.value.generating) return
+        if (state.value.blocksInitialInput) return
         initialInput = scope.launch {
-            if (liveChat.filterNotNull().first().generating) return@launch
+            val snapshot = liveChat.filterNotNull().first()
+            if (snapshot.blocksInitialInput || state.value.blocksInitialInput) return@launch
             val autoListen = shouldAutoListenOnWake()
-            if (liveChat.value?.generating == true || state.value.generating) return@launch
+            if (liveChat.value?.blocksInitialInput == true || state.value.blocksInitialInput) return@launch
             if (autoListen) {
                 startOrFinishListening()
             } else if (!fromKeyguard) {
@@ -264,6 +273,15 @@ internal class WakeSessionDriver(
     override fun listen() {
         cancelInitialInput()
         startOrFinishListening()
+    }
+
+    override fun wakeVoiceFromHardware() {
+        cancelInitialInput()
+        microphoneRequired.value = !voice.microphoneGranted()
+        if (microphoneRequired.value) return
+        val current = state.value
+        if (current.pendingTools.isNotEmpty() || current.awaitingScreenDecision) return
+        voice.wakeListening()
     }
 
     private fun startOrFinishListening() {
@@ -280,6 +298,13 @@ internal class WakeSessionDriver(
     }
 
     override fun setTtsEnabled(enabled: Boolean) = voice.setTtsEnabled(enabled)
+
+    override fun setContinuousVoiceEnabled(enabled: Boolean) = voice.setContinuousVoiceEnabled(enabled)
+
+    override fun cancelListeningForTyping() {
+        cancelInitialInput()
+        voice.cancelListeningForTyping()
+    }
 
     override fun cancelListening() {
         cancelInitialInput()
@@ -338,11 +363,11 @@ internal class WakeSessionDriver(
     }
 
     override fun stashAttachments(conversationId: Uuid, draft: String): String {
-        cancelListening()
+        cancelListeningForTyping()
         val preview = currentScreen.attachedScreen.value
         return AssistantAttachmentBridge.begin(
             AssistantAttachmentBridge.Stash(
-                conversationId, draft, userAttachments.value, preview, voice.ttsEnabled.value,
+                conversationId, draft, userAttachments.value, preview, voice.ttsEnabled.value, voice.continuousVoiceEnabled.value,
                 currentScreen.takeIf { preview != null || it.status.value.failed }, discardUserAttachments,
             ), this,
         )
@@ -354,6 +379,7 @@ internal class WakeSessionDriver(
         addUserAttachments(stash.userAttachments + stash.result)
         setAttachmentError(stash.error)
         voice.restoreTtsEnabled(stash.ttsEnabled)
+        voice.restoreContinuousVoiceEnabled(stash.continuousVoiceEnabled)
     }
 
     override fun setSharing(enabled: Boolean) {

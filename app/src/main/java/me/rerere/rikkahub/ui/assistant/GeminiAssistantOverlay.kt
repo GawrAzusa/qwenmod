@@ -8,7 +8,6 @@ import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.snap
@@ -29,15 +28,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.lerp
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -63,9 +59,8 @@ import androidx.compose.ui.unit.toOffset
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -75,6 +70,7 @@ import me.rerere.hugeicons.stroke.ImageAdd01
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.hugeicons.stroke.StopCircle
+import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
@@ -102,6 +98,15 @@ private fun Modifier.blockPointerInputWhen(blocked: Boolean): Modifier =
         }
     }
 
+internal const val WakeCardEntranceLeadInMs = 55L
+internal val WakeCardEntranceSpring = spring<Float>(dampingRatio = 0.76f, stiffness = 175f)
+
+internal fun wakeCardEntranceDelayMs(wakePulseId: Int) = if (wakePulseId > 0) WakeCardEntranceLeadInMs else 0L
+
+internal fun GeminiAssistantUiState.canListenOnContinuousEnable(playing: Boolean, draft: String): Boolean =
+    voicePhase == AssistantVoicePhase.IDLE && !generating && pendingTools.isEmpty() &&
+        !awaitingScreenDecision && !playing && draft.isBlank()
+
 @Composable
 internal fun GeminiAssistantOverlay(
     state: GeminiAssistantUiState,
@@ -117,6 +122,7 @@ internal fun GeminiAssistantOverlay(
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
+    voiceReinvokeId: Int = 0,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
@@ -137,6 +143,14 @@ internal fun GeminiAssistantOverlay(
         error = state.error != null || ttsError != null, pendingTools = state.pendingTools.isNotEmpty(),
         hasReply = state.reply.isNotEmpty(),
     )
+    LaunchedEffect(voiceReinvokeId) {
+        if (voiceReinvokeId <= 0) return@LaunchedEffect
+        tts.stop()
+        minimized = false
+        menuOpen = false
+        focus.clearFocus()
+        keyboard?.hide()
+    }
     LaunchedEffect(state.awaitingScreenDecision) {
         if (state.awaitingScreenDecision) {
             minimized = false
@@ -148,7 +162,8 @@ internal fun GeminiAssistantOverlay(
     val motion = MaterialTheme.motionScheme
     val entrance = remember(wakePulseId) { Animatable(0f) }
     LaunchedEffect(wakePulseId) {
-        entrance.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 380f))
+        delay(wakeCardEntranceDelayMs(wakePulseId))
+        entrance.animateTo(1f, WakeCardEntranceSpring)
     }
     val morph = remember { Animatable(if (pill) 0f else 1f) }
     LaunchedEffect(pill) {
@@ -302,10 +317,10 @@ internal fun GeminiAssistantOverlay(
             .graphicsLayer {
                 val f = if (maximizing) 1f else entrance.value
                 transformOrigin = TransformOrigin(0.5f, 1f)
-                scaleX = 0.86f + 0.14f * f
+                scaleX = 0.90f + 0.10f * f
                 scaleY = scaleX
-                translationY = 24.dp.toPx() * (1f - f)
-                alpha = f.coerceIn(0f, 1f)
+                translationY = 34.dp.toPx() * (1f - f)
+                alpha = (f / 0.72f).coerceIn(0f, 1f)
             }.graphicsLayer {
                 val origin = maximizeOriginRect
                 if (origin != null) {
@@ -340,6 +355,13 @@ internal fun GeminiAssistantOverlay(
             OverlayActionItem(stringResource(state.voiceReplyLabel), HugeIcons.VolumeHigh, selected = state.ttsEnabled) {
                 tts.stop()
                 driver.setTtsEnabled(!state.ttsEnabled)
+            },
+            OverlayActionItem(stringResource(state.continuousVoiceLabel), HugeIcons.Voice, selected = state.continuousVoiceEnabled) {
+                val enable = !state.continuousVoiceEnabled
+                driver.setContinuousVoiceEnabled(enable)
+                if (enable && state.canListenOnContinuousEnable(playing, draft)) {
+                    driver.listen()
+                }
             },
             if (playing || reply.isNotBlank()) OverlayActionItem(
                 stringResource(if (playing) R.string.assistant_overlay_stop_read else R.string.assistant_overlay_read),
@@ -534,19 +556,27 @@ private fun MaximizeContainerTransformOverlay(
 
 private enum class WakeZoomPhase { Waiting, Squeeze, Rebound, Handoff, Done }
 
-internal const val WakeZoomSqueezeScale = 0.92f
+internal const val WakeZoomSqueezeScale = 0.935f
+internal const val WakeZoomSqueezeDurationMs = 240
+internal const val WakeZoomHandoffDurationMs = 80
 internal val WakeZoomRebound = spring(
-    dampingRatio = 0.52f,
-    stiffness = 260f,
+    dampingRatio = 0.62f,
+    stiffness = 135f,
     visibilityThreshold = 0.0005f,
 )
+
+internal fun wakeZoomRimIntensity(scale: Float, glow: Float): Float {
+    val squeeze = ((1f - scale) / (1f - WakeZoomSqueezeScale)).coerceIn(0f, 1f)
+    return minOf(glow, 0.78f * squeeze)
+}
 
 @Composable
 internal fun WakeScreenZoomEffect(
     wakePulseId: Int,
     wakeScreenshot: Bitmap?,
     awaitingWakeScreenshot: Boolean,
-    captureHidden: Boolean,
+    flowTurns: () -> Float,
+    glow: () -> Float,
 ) {
     if (wakePulseId <= 0) return
     val latestScreenshot = rememberUpdatedState(wakeScreenshot)
@@ -554,12 +584,9 @@ internal fun WakeScreenZoomEffect(
     var phase by remember(wakePulseId) { mutableStateOf(WakeZoomPhase.Waiting) }
     var activeBitmap by remember(wakePulseId) { mutableStateOf<Bitmap?>(null) }
     val zoom = remember(wakePulseId) { Animatable(1f) }
-    val glow = remember(wakePulseId) { Animatable(0f) }
     val opacity = remember(wakePulseId) { Animatable(1f) }
-    LaunchedEffect(wakePulseId, captureHidden) {
-        if (phase != WakeZoomPhase.Waiting) return@LaunchedEffect
+    LaunchedEffect(wakePulseId) {
         try {
-            if (captureHidden) return@LaunchedEffect
             val bitmap = latestScreenshot.value?.takeIf { !it.isRecycled } ?: if (latestAwaiting.value) {
                 withTimeoutOrNull(360) {
                     snapshotFlow { latestScreenshot.value to latestAwaiting.value }
@@ -570,31 +597,24 @@ internal fun WakeScreenZoomEffect(
             if (bitmap == null || bitmap.isRecycled) return@LaunchedEffect
             activeBitmap = bitmap
             phase = WakeZoomPhase.Squeeze
-            coroutineScope {
-                launch { glow.animateTo(0.78f, tween(115, easing = FastOutSlowInEasing)) }
-                zoom.animateTo(WakeZoomSqueezeScale, tween(115, easing = FastOutSlowInEasing))
-            }
+            zoom.animateTo(
+                WakeZoomSqueezeScale,
+                tween(WakeZoomSqueezeDurationMs, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)),
+            )
             phase = WakeZoomPhase.Rebound
-            coroutineScope {
-                launch { glow.animateTo(0f, tween(320, easing = FastOutSlowInEasing)) }
-                zoom.animateTo(1f, WakeZoomRebound)
-            }
+            zoom.animateTo(1f, WakeZoomRebound, initialVelocity = 0f)
             // Keep the live window fully masked until the screenshot is back at 1:1.
             phase = WakeZoomPhase.Handoff
-            opacity.animateTo(0f, tween(48))
+            opacity.animateTo(0f, tween(WakeZoomHandoffDurationMs))
         } finally {
             phase = WakeZoomPhase.Done
             activeBitmap = null
         }
     }
-    if (captureHidden || phase == WakeZoomPhase.Waiting || phase == WakeZoomPhase.Done) return
+    if (phase == WakeZoomPhase.Waiting || phase == WakeZoomPhase.Done) return
 
     // A draw-only layer: never contributes to the window's input region.
     val source = activeBitmap?.takeIf { !it.isRecycled } ?: return
-    val aurora = remember {
-        val blue = Color(0xFF21BCFF)
-        Brush.sweepGradient(listOf(blue, Color(0xFF7452FF), Color(0xFFFF57AF), blue))
-    }
     Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }.drawBehind {
         drawRect(Color.Black)
     }) {
@@ -614,15 +634,11 @@ internal fun WakeScreenZoomEffect(
                     }
                 }
             })
-            Spacer(Modifier.fillMaxSize().graphicsLayer { alpha = glow.value }.drawWithCache {
-                val radius = CornerRadius(32.dp.toPx())
+            Spacer(Modifier.fillMaxSize().drawWithCache {
+                val rim = WakeSweepRim(size, density, 32.dp.toPx())
                 onDrawBehind {
-                    for (step in 6 downTo 1) {
-                        drawRoundRect(
-                            aurora, cornerRadius = radius, alpha = 0.065f,
-                            style = Stroke(width = (step * 4).dp.toPx()),
-                        )
-                    }
+                    val intensity = wakeZoomRimIntensity(zoom.value, glow())
+                    if (intensity > 0f) rim.draw(this, flowTurns(), intensity)
                 }
             })
         }

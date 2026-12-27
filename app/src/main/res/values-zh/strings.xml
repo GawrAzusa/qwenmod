@@ -2297,4 +2297,6 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_overlay_attachment_failed">无法添加所选附件</string>
   <string name="assistant_overlay_attachment_unsupported">不支持的文件类型</string>
   <string name="assistant_overlay_photo_attached">照片</string>
+  <string name="assistant_overlay_continuous_voice_on">连续对话：开</string>
+  <string name="assistant_overlay_continuous_voice_off">连续对话：关</string>
 </resources>
