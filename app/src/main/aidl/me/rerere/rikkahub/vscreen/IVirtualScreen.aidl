@@ -20,6 +20,8 @@ interface IVirtualScreen {
     // r41 #12: virtual display power state (Display.STATE_*) and best-effort wake before input
     int getDisplayState(int displayId);
     int wakeDisplay(int displayId);
+    // false: the display shares the main screen's power group and sleeps together with it
+    boolean hasOwnDisplayGroup(int displayId);
     boolean injectTap(int displayId, int x, int y);
     boolean injectStroke(int displayId, in int[] xs, in int[] ys, in long[] times);
     boolean injectKey(int displayId, int keyCode, String packageName);

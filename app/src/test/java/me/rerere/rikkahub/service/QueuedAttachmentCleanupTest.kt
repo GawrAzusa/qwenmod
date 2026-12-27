@@ -135,7 +135,7 @@ class QueuedAttachmentCleanupTest {
             val initial = Conversation.ofId(Uuid.random())
             val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
             val document = UIMessagePart.Document("file:///upload/doc.pdf", "doc.pdf")
-            val handle = session.enqueueVoiceTurn(listOf(image, document)) { error("already dispatched") }
+            session.enqueueVoiceTurn(listOf(image, document))
             val queued = (session.inbox.takeNext() as InboxTurn.Message).message
             session.submittingMessage = queued
             val job = backgroundScope.launch(start = CoroutineStart.LAZY) {
@@ -152,7 +152,7 @@ class QueuedAttachmentCleanupTest {
             }
             session.setJob(job, message = queued)
             if (appended) runCurrent()
-            handle.cancel()
+            session.cancelFromAssistant { error("already dispatched") }
             runCurrent()
             assertTrue(job.isCancelled)
             assertNull(session.submittingMessage)

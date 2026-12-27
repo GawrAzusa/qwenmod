@@ -39,6 +39,10 @@ import me.rerere.asr.appendAmplitude
 import java.util.Locale
 import kotlin.time.TimeSource
 
+// 停止后等识别器交出最后结果的时间；不给中间结果的识别器要靠它才能留下最后一句
+// 到时 hasUnfinishedText 仍成立就继续等，由 listen 的期限报错
+private const val FINAL_DRAIN_MS = 5_000L
+
 internal fun recognitionLocale(language: String): Locale =
     Locale.forLanguageTag(language.trim().replace('_', '-')).takeIf { it.language.isNotEmpty() }
         ?: Locale.getDefault()
@@ -196,6 +200,13 @@ internal class LocalCapture(
     private var committedTurn = ASRVoiceTurn()
     val hasCommitted get() = committed.isNotEmpty()
     val hasPartial get() = state.value.transcript != committed
+
+    /** 单轮模式下已有确认的句子，后面也没有新内容，这时停止不用再等识别器 */
+    fun isTurnSettled(singleTurn: Boolean) = singleTurn && hasCommitted && !hasPartial
+
+    /** 停止时还有没确认的半句，又没有别的句子能算作这一轮的结果：要保留文字并报错，不能当作正常结束 */
+    fun hasUnfinishedText(singleTurn: Boolean) = hasPartial && !(singleTurn && hasCommitted)
+
     private var segment = 1
     private val id get() = "local-$segment"
 
@@ -290,8 +301,9 @@ internal class LocalCapture(
         }
         val stopReader = launch {
             stopRequested.await()
-            // Flush a committed voice turn; otherwise drain only an outstanding partial.
-            if (!hasPartial || singleTurn && hasCommitted) reader.cancel()
+            // 没有中间结果不代表没有声音，先让识别器收尾，正在说的半句才不会丢
+            if (!isTurnSettled(singleTurn)) withTimeoutOrNull(FINAL_DRAIN_MS) { reader.join() }
+            if (!hasUnfinishedText(singleTurn)) reader.cancel()
         }
         try {
             reader.join()
@@ -324,8 +336,8 @@ private suspend fun LocalCapture.recognizeWithMlKit(
                     client.stop()
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
-                    if (!hasCommitted) throw e
-                    warn("$engine · ${locale.toLanguageTag()}: already closed after final speech", e)
+                    if (hasUnfinishedText(singleTurn)) throw e
+                    warn("$engine · ${locale.toLanguageTag()}: already closed when stopping", e)
                 }
             }) {
                 collectResponses(client.responses(), singleTurn, silenceDurationMs)
@@ -388,8 +400,9 @@ internal suspend fun LocalCapture.collectResponses(
         }
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
-        if (!hasCommitted) throw e
-        warn("ML Kit stream ended after a final segment; keeping committed speech", e)
+        val mustReport = if (stopping) hasUnfinishedText(singleTurn) else !hasCommitted
+        if (mustReport) throw e
+        warn("ML Kit stream ended after a final segment or a stop; keeping committed speech", e)
     } finally {
         warmup.cancel()
     }
@@ -404,8 +417,17 @@ internal suspend fun LocalCapture.collectAndroidResults(
 ) = collectSegments(singleTurn, silenceDurationMs) { report, _ ->
     var busyRetries = 0
     while (!stopping) {
-        val result = startListening { report(it, false) }
+        val result = try {
+            startListening { report(it, false) }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!stopping || hasUnfinishedText(singleTurn)) throw e
+            warn("$engine: failed while stopping; keeping committed speech", e)
+            ""
+        }
         if (result.isNullOrBlank()) {
+            // 没认出来和报错一样处理：带着半句退出，外层会报没有最终结果
+            if (stopping && hasUnfinishedText(singleTurn)) break
             discardPartial()
             if (stopping || singleTurn && hasCommitted) break
             busyRetries = if (result == null) busyRetries + 1 else 0
@@ -445,7 +467,7 @@ private suspend fun LocalCapture.recognizeWithAndroid(
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 25_000L)
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceDurationMs)
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceDurationMs)
-        listen(stop = { if (hasPartial) recognizer.stopListening() }) {
+        listen(stop = { if (!isTurnSettled(singleTurn)) recognizer.stopListening() }) {
             collectAndroidResults(engine, singleTurn, silenceDurationMs) { partial ->
                 recognizer.listenOnce(intent, partial, ::level)
             }

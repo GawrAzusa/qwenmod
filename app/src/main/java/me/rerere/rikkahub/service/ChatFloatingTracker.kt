@@ -36,6 +36,7 @@ data class FloatingChatWindow(
  * 决定后台悬浮窗显示哪个会话、是否展开，不涉及窗口本身。
  *
  * 只在开关打开、应用在后台时工作：切到后台时正在生成的会话，以及之后开始生成的会话成为目标；
+ * 助手自己的回合和在助手里批准的任务，等助手离开后才算开始；
  * 生成结束后继续显示，方便直接回复推进，用户关掉后等下一个开始生成的会话。
  * 用了 Phone Use 的一轮结束时自动展开成面板。
  * 回到前台时全部重置，在应用里看着生成完的会话，切到后台不会再弹出来。
@@ -48,7 +49,7 @@ class ChatFloatingTracker(
     // 只在后台用到，进程启动时不急着创建 ChatService
     private val chatService by lazyChatService
 
-    // 启动时当作在前台：没有界面时启动的进程也没有用户在等的生成
+    // 启动时当作在前台，不为后台启动的进程创建 ChatService；助手移交回合时由 [syncForeground] 校准
     private val isForeground = MutableStateFlow(true)
     private val actions = MutableSharedFlow<Action>(extraBufferCapacity = 8)
 
@@ -108,6 +109,11 @@ class ChatFloatingTracker(
                 }
             }
         }
+    }
+
+    /** 助手窗口不是 Activity，进程没开过界面时等不到 ON_STOP，移交回合时按实际状态校准一次 */
+    fun syncForeground() {
+        isForeground.value = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     }
 
     /** r18.6: 主动弹出手动小窗，直接展开到指定会话；r18.7: 展开后自动拉起输入法 */

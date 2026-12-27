@@ -22,6 +22,7 @@ class ToolRouter371Test {
         userMessageId = "m1",
         userText = text,
         availableSpecs = available,
+        usedToolNames = emptySet(),
         mcpServerNames = setOf("pix", "wiki", "so"),
     )
 

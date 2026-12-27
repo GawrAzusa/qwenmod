@@ -21,7 +21,15 @@ data class AgentRequest(
     val provider: Provider<ProviderSetting>,
     val providerSetting: ProviderSetting,
     val messages: List<UIMessage>,
-    val tools: List<Tool> = emptyList(),
+    /**
+     * 当前能用的工具，声明给模型、审批判断和执行都只看它，运行中途可以增减
+     *
+     * 运行开始时和每次请求模型之前各取一次，取到的这份用到下一次请求为止：
+     * 同一批工具执行中途补入的，要等下一步声明给模型之后才能调用，不会绕过审批
+     *
+     * 防死胡同保护停用工具之后不再取，当作一个工具都没有
+     */
+    val tools: () -> List<Tool> = { emptyList() },
     val stream: Boolean = true,
     /** 最多请求模型的次数 */
     val maxSteps: Int = 256,
@@ -34,7 +42,8 @@ interface AgentHooks {
      * 每次请求模型之前调用，返回这一步实际发出的消息和参数，系统提示词、上下文裁剪、输入转换都在这里做。
      *
      * [messages] 是历史加上本轮的助手消息；第一步还没有内容时不包含它。
-     * 返回的 [StepRequest.params] 里的 tools 会被换成 [AgentRequest.tools]，声明给模型的工具和能执行的工具始终是同一份。
+     * 返回的 [StepRequest.params] 里的 tools 不会被使用，总是换成 [AgentRequest.tools] 这时的结果（防死胡同保护停用工具之后是空的），
+     * 要增减工具只能改那里
      */
     suspend fun prepareStep(messages: List<UIMessage>): StepRequest
 
@@ -52,17 +61,19 @@ interface AgentHooks {
     suspend fun finishStep(message: UIMessage, newPartsFrom: Int): UIMessage = message
 
     /**
-     * MOD r38: 工具路由自愈。返回非空时撤回刚生成的这一步（保留更早步骤），换用 [StepRecovery.tools] 重试一次。
+     * MOD r38: 工具路由自愈。返回 true 时撤回刚生成的这一步（保留更早步骤）并重试一次；
+     * 要换用别的工具，在返回之前改好 [AgentRequest.tools]；[activeTools] 是这一步声明给模型的工具
+     *
      * 默认不介入；只在非最终回答步骤调用，调用方需自行保证每轮最多一次。
      */
     suspend fun recoverStep(
         message: UIMessage,
         base: UIMessage,
         activeTools: List<Tool>,
-    ): StepRecovery? = null
+    ): Boolean = false
 
-    /** MOD r40: 模型调用了当前步骤未注入/不存在的工具，执行前留一条可观测记录。 */
-    suspend fun onToolCallDropped(toolName: String) {}
+    /** MOD r40: 模型调用了当前步骤用不了的工具，返回错误结果前留一条可观测记录；[activeTools] 是判断时用的那份工具 */
+    suspend fun onToolCallDropped(toolName: String, activeTools: List<Tool>, reason: ToolCallDropReason) {}
 
     /**
      * 请求模型之前、[prepareStep] 之前调用，返回要追加到本轮助手消息末尾的 part，通常是 [UIMessagePart.Notice]。
@@ -104,10 +115,13 @@ data class StepRequest(
     val params: TextGenerationParams,
 )
 
-data class StepRecovery(
-    val tools: List<Tool>,
-    val reason: String,
-)
+enum class ToolCallDropReason {
+    /** 这一步没有声明过它，包括同一批里刚补入、还没来得及声明的 */
+    NOT_DECLARED,
+
+    /** 防死胡同保护已经停用全部工具，模型仍然发起调用 */
+    TOOLS_DISABLED,
+}
 
 sealed interface AgentEvent {
     /** 本轮助手消息的最新内容，整次运行 id 不变 */

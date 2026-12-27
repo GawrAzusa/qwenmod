@@ -169,6 +169,7 @@ private val SAMPLE = Settings(
     webServerLocalhostOnly = true,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
+    toolRouterRecordUserText = true,
 )
 
 private val STORED_KEYS = setOf(
@@ -224,4 +225,5 @@ private val STORED_KEYS = setOf(
     "quick_messages",
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
+    "tool_router_record_user_text",
 )

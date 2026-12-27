@@ -16,7 +16,6 @@ import me.rerere.rikkahub.data.ai.tools.selector.McpToolRouting
 import me.rerere.rikkahub.data.ai.tools.selector.SkillToolMapping
 import me.rerere.rikkahub.data.ai.tools.selector.ToolFallbackCost
 import me.rerere.rikkahub.data.ai.tools.selector.ToolInjectionMode
-import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifestBuilder
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterCost
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
@@ -55,13 +54,11 @@ class InvalidMcpServerNamesException(val names: List<String>) :
 
 /** R38：一次工具创建的完整结果，供请求上下文与自愈重试使用。 */
 data class ToolCreationResult(
-    val selectedTools: List<Tool>,
     val allAvailableTools: List<Tool>,
     val availableSpecs: List<ToolRoutingSpec>,
     val unavailableNames: Set<String>,
     val selection: ToolSelectionResult,
     val snapshot: ConversationRoutingSnapshot,
-    val manifest: ToolManifest = ToolManifest.EMPTY,
 )
 
 /** Creates the complete tool set for one generation run, including approval resumption. */
@@ -84,7 +81,6 @@ class ChatToolFactory(
 
     /**
      * R38：先盘点当前真正可用的全部工具，再交给 ToolSelector 选择本轮注入子集。
-     * 旧调用方仍可用 [createTools]；正常对话走 [createToolsWithRouting]。
      */
     suspend fun createToolsWithRouting(
         settings: Settings,
@@ -125,6 +121,8 @@ class ChatToolFactory(
             physical += PhysicalTool(tool, spec)
         }
 
+        // 断开的 MCP 服务器在后台重连，这里最多短暂等待，没连上就先不带它的工具
+        mcpManager.recoverDisconnectedServers(assistant)
         val unavailableNames = mutableSetOf<String>()
         // R38.2 #5：已连接的 server 只返回当前运行时发现且启用的工具；
         // 断连 server 的已知工具名只进入 unavailable 集合，不进入候选池。
@@ -178,6 +176,7 @@ class ChatToolFactory(
             userText = "",
             attachments = emptySet(),
             stickyToolNames = emptyList(),
+            usedToolNames = emptySet(),
             forcedToolNames = emptySet(),
             enabledSkillNames = assistant.enabledSkills,
         )
@@ -200,6 +199,7 @@ class ChatToolFactory(
                 availableSpecs = finalPhysical.map { it.spec },
                 skillToolNames = skillMapping.resolvedToolNames,
                 stickyToolNames = routeSnapshot.stickyToolNames,
+                usedToolNames = routeSnapshot.usedToolNames,
                 forcedToolNames = routeSnapshot.forcedToolNames,
                 mcpServerNames = connectedMcpServers,
                 enabledSkillNames = routeSnapshot.enabledSkillNames,
@@ -207,8 +207,6 @@ class ChatToolFactory(
             k = ToolSelectionEngine.DEFAULT_K,
             domainQuota = ToolSelectionEngine.DEFAULT_DOMAIN_QUOTA,
         )
-        val byName = finalPhysical.associateBy { it.spec.name }
-        val selected = selection.selectedNames.mapNotNull { byName[it]?.tool }
         // R38.6 ①：普通路由轮注入可用未注入工具名清单；成本单独记账，不计入 schema 注入成本。
         val manifest = ToolManifestBuilder.build(
             mode = selection.mode,
@@ -253,35 +251,18 @@ class ChatToolFactory(
         Log.i(
             TAG,
             "R38 select: mode=${selection.mode} reason=${selection.fullEscapeReason} " +
-                "selected=${selected.size}/${finalPhysical.size} truncatedK=${selection.truncatedByK.size} " +
+                "selected=${selection.selectedNames.size}/${finalPhysical.size} " +
+                "truncatedK=${selection.truncatedByK.size} " +
                 "truncatedDomain=${selection.truncatedByDomain.size}",
         )
         return ToolCreationResult(
-            selectedTools = selected,
             allAvailableTools = finalPhysical.map { it.tool },
             availableSpecs = finalPhysical.map { it.spec },
             unavailableNames = unavailableNames,
             selection = selection,
             snapshot = routeSnapshot,
-            manifest = manifest,
         )
     }
-
-    /** 兼容旧签名；不走会话上下文的调用只返回 core。 */
-    suspend fun createTools(
-        settings: Settings,
-        assistant: Assistant,
-        model: Model,
-        conversationId: Uuid,
-        workspaceCwd: String? = null,
-    ): List<Tool> = createToolsWithRouting(
-        settings = settings,
-        assistant = assistant,
-        model = model,
-        conversationId = conversationId,
-        workspaceCwd = workspaceCwd,
-        snapshot = null,
-    ).selectedTools
 
     private fun fallbackSpec(tool: Tool) = ToolRoutingSpec(
         name = tool.name,

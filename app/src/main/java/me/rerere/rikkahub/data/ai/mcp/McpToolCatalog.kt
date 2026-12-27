@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,6 +10,8 @@ import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import java.io.File
 import kotlin.uuid.Uuid
+
+private const val TAG = "McpToolCatalog"
 
 /**
  * R38.2 #5：MCP 工具声明与用户偏好的独立存储层。
@@ -62,7 +65,7 @@ data class McpRecoveredEvent(
 class McpToolCatalog(
     private val directory: File,
 ) {
-    private val file = File(directory, "tool_catalog.json")
+    private val file = File(directory, FILE_NAME)
     private val lock = Any()
 
     private val _activeTools = MutableStateFlow<Map<Uuid, List<McpTool>>>(emptyMap())
@@ -165,6 +168,14 @@ class McpToolCatalog(
         true
     }
 
+    /** 当前全部偏好，用于备份 */
+    fun snapshot(): McpToolCatalogFile = synchronized(lock) {
+        McpToolCatalogFile(
+            preferences = preferences.mapValues { (_, tools) -> tools.toMap() },
+            legacyMigratedServers = legacyMigratedServers.toSet(),
+        )
+    }
+
     fun isLegacyMigrated(serverId: Uuid): Boolean = synchronized(lock) {
         serverId.toString() in legacyMigratedServers
     }
@@ -177,9 +188,16 @@ class McpToolCatalog(
     }
 
     private fun loadLocked() {
-        val loaded = runCatching {
-            if (file.isFile) JsonInstant.decodeFromString<McpToolCatalogFile>(file.readText()) else null
-        }.getOrNull() ?: return
+        if (!file.isFile) return
+        val loaded = try {
+            JsonInstant.decodeFromString<McpToolCatalogFile>(file.readText())
+        } catch (e: Exception) {
+            // 只能从默认值开始；原文件要挪开，否则下一次保存就把它覆盖了
+            val preserved = File(directory, "$FILE_NAME.corrupt-${System.currentTimeMillis()}")
+            val outcome = if (file.renameTo(preserved)) "kept as ${preserved.name}" else "could not be set aside"
+            Log.e(TAG, "MCP tool preferences are unreadable and fall back to defaults, original $outcome", e)
+            return
+        }
         loaded.preferences.forEach { (serverId, tools) ->
             preferences[serverId] = tools.toMutableMap()
         }
@@ -187,21 +205,49 @@ class McpToolCatalog(
     }
 
     private fun persistLocked() {
-        runCatching {
+        try {
             directory.mkdirs()
-            val payload = McpToolCatalogFile(
-                preferences = preferences.mapValues { (_, tools) -> tools.toMap() },
-                legacyMigratedServers = legacyMigratedServers.toSet(),
-            )
-            val text = JsonInstantPretty.encodeToString(payload)
-            val tmp = File(directory, "tool_catalog.json.tmp")
+            val text = JsonInstantPretty.encodeToString(snapshot())
+            val tmp = File(directory, "$FILE_NAME.tmp")
             tmp.writeText(text)
             if (!tmp.renameTo(file)) {
                 file.writeText(text)
                 tmp.delete()
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save MCP tool preferences, changes are lost after restart", e)
         }
     }
+
+    companion object {
+        /** 所在目录，位于应用的 files 目录下 */
+        const val DIRECTORY = "mcp"
+        const val FILE_NAME = "tool_catalog.json"
+    }
+}
+
+/**
+ * 恢复备份后应使用的工具偏好；返回 null 表示备份里没有任何偏好，保留本机现有的
+ *
+ * 偏好移到独立文件之前的备份把它写在 [servers] 的 tools 里。本机可能已有同一服务器的偏好或迁移标记，
+ * 留给启动时的 [McpLegacyConfigMigration] 会跳过备份里的值，所以在这里直接以备份为准
+ */
+internal fun resolveRestoredPreferences(
+    archived: McpToolCatalogFile?,
+    local: McpToolCatalogFile,
+    servers: List<McpServerConfig>,
+): McpToolCatalogFile? {
+    if (archived != null) return archived
+    val embedded = servers.filter { it.commonOptions.tools.isNotEmpty() }.associate { server ->
+        server.id.toString() to server.commonOptions.tools.associate { tool ->
+            tool.name to McpToolPreference(enable = tool.enable, needsApproval = tool.needsApproval)
+        }
+    }
+    if (embedded.isEmpty()) return null
+    return local.copy(
+        preferences = local.preferences + embedded,
+        legacyMigratedServers = local.legacyMigratedServers + embedded.keys,
+    )
 }
 
 /** 旧版 Settings.mcpServers[].commonOptions.tools 迁移到独立声明层，并从主配置中清空。 */

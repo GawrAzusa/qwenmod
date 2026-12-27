@@ -5,7 +5,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.buildPhoneUseTool
@@ -20,6 +24,7 @@ import me.rerere.rikkahub.phoneuse.PhoneElement
 import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
 import me.rerere.rikkahub.phoneuse.PhoneKey
 import me.rerere.rikkahub.phoneuse.PhoneNodeAction
+import me.rerere.rikkahub.phoneuse.PhonePoint
 import me.rerere.rikkahub.phoneuse.PhoneRangeInfo
 import me.rerere.rikkahub.phoneuse.PhoneLayerPolicy
 import me.rerere.rikkahub.phoneuse.PhoneScreen
@@ -30,6 +35,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class PhoneUseToolTest {
     private val manager = PhoneUseManager()
@@ -148,6 +154,79 @@ class PhoneUseToolTest {
         }.exceptionOrNull()
         assertTrue(error!!.message!!.contains("Observe the screen again"))
         assertTrue(controller.gestures.isEmpty())
+    }
+
+    private val coveredText = PhoneElement(
+        index = 3, className = "TextView", label = "标题", resourceId = null,
+        left = 40, top = 220, right = 900, bottom = 290,
+        clickable = false, editable = false, scrollable = false, checked = null, focused = false, covered = true,
+    )
+
+    /** 工具声明给模型的全部动作 */
+    private val declaredActions = (tool.parameters() as InputSchema.Obj)
+        .properties.getValue("action").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content }
+
+    // 不收 'element' 的动作。新增动作不在这里就必须拒绝被盖住的元素，漏了判断时下面的用例会失败
+    private val actionsWithoutElement =
+        setOf("observe", "screenshot", "press", "open_app", "list_apps", "wait", "gesture")
+
+    /** 带齐各动作的其他必填参数，免得还没用到落点就因为缺参数报错 */
+    private suspend fun act(action: String, target: JsonObjectBuilder.() -> Unit) = runCatching {
+        call {
+            put("action", action)
+            put("text", "hi")
+            put("key", "home")
+            put("app", "Demo App")
+            put("to_x", 500)
+            put("to_y", 900)
+            put("segments", """[{"strokes":[[[500,800],[500,400]]]}]""")
+            target()
+        }
+    }
+
+    @Test
+    fun `every action that takes an element refuses a covered one`() = runTest {
+        manager.attach(controller)
+        controller.extraElements = listOf(coveredText)
+        assertTrue(call { put("action", "observe") }.contains("[3] TextView \"标题\" covered @(435,106)"))
+
+        for (action in declaredActions - actionsWithoutElement) {
+            val error = act(action) { put("element", 3) }.exceptionOrNull()
+            assertTrue("$action: $error", error?.message.orEmpty().contains("Element 3 is covered"))
+        }
+        assertTrue(controller.gestures.isEmpty())
+        assertTrue(controller.strokeGestures.isEmpty())
+        assertTrue(controller.nodeActions.isEmpty())
+        assertTrue(controller.texts.isEmpty())
+
+        for (action in actionsWithoutElement) {
+            act(action) { put("element", 3) }.getOrThrow()
+        }
+    }
+
+    @Test
+    fun `the refusal offers coordinates only for actions that use them`() = runTest {
+        manager.attach(controller)
+        controller.extraElements = listOf(coveredText)
+        call { put("action", "observe") }
+        val advice = act("click") { put("element", 3) }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(advice, advice.contains("omit 'element' and pass x=435, y=106"))
+        val named = advice.split(Regex("[^a-z_]+")).toSet()
+
+        for (action in declaredActions - actionsWithoutElement) {
+            controller.gestures.clear()
+            controller.strokeGestures.clear()
+            act(action) {
+                put("x", 435)
+                put("y", 106)
+            }
+            // 双指手势取起点的中心
+            val starts = controller.gestures.map { (x, y) -> PhonePoint(x, y) } +
+                controller.strokeGestures.flatMap { it.first().strokes }.map { it.points.first() }
+            val landed = starts.isNotEmpty() &&
+                abs(starts.map { it.x }.average() - 470) < 2 && abs(starts.map { it.y }.average() - 255) < 2
+            assertEquals(action, landed, action in named)
+        }
     }
 
     @Test
@@ -348,8 +427,35 @@ class PhoneUseToolTest {
         val out = describe(screen)
         assertTrue(out.contains("Windows (top to bottom): [0] tv.danmaku.bili application layer=20 focused active touch_outside"))
         assertTrue(out.contains("[1] tv.danmaku.bili application layer=10 active COVERED(by 0)"))
-        assertTrue(out.contains("Overlay(touch_outside): covered lower-layer/view-level elements are omitted and not clickable; z= is paint order inside the window."))
+        assertTrue(
+            out.contains(
+                "Overlay(touch_outside): covered elements are omitted, except plain text covered inside its own window, " +
+                    "which is marked covered; z= is paint order inside the window."
+            )
+        )
         assertTrue(out.contains("[0] w=0 z=42 TextView \"搜索建议\" clickable"))
+    }
+
+    @Test
+    fun `elements omitted as covered are counted with a way to tap them`() {
+        val screen = PhoneScreen(
+            packageName = "com.example",
+            appLabel = null,
+            packages = setOf("com.example"),
+            width = 1080,
+            height = 2400,
+            keyboardVisible = false,
+            elements = emptyList(),
+            truncated = false,
+            overlay = true,
+            overlayReason = "view_overlap",
+            omittedCoveredCount = 3,
+        )
+        val out = describe(screen)
+        assertTrue(out, "3 element(s) were omitted because they look covered" in out)
+        assertTrue(out, "action=tap with 'x','y'" in out)
+
+        assertFalse("omitted because" in describe(screen.copy(omittedCoveredCount = 0)))
     }
 
     @Test

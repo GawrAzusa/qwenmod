@@ -72,5 +72,10 @@ data class GeminiAssistantUiState(
     val continuousVoiceLabel get() = if (continuousVoiceEnabled) R.string.assistant_overlay_continuous_voice_on else R.string.assistant_overlay_continuous_voice_off
     val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
     val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
+
+    /** 助手在听、在生成或在朗读时保持亮屏，等用户操作时不保持；[readingAloud] 是用户手动点的朗读 */
+    fun keepScreenOn(readingAloud: Boolean) = readingAloud || !awaitingToolApproval && !awaitingScreenDecision &&
+        (generating || listening || voiceBusy || phase == AssistantPhase.SPEAKING)
+
     val generating get() = phase == AssistantPhase.THINKING || phase == AssistantPhase.STREAMING
 }

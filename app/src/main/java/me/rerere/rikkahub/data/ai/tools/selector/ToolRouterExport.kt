@@ -22,6 +22,7 @@ import java.util.zip.ZipOutputStream
  *
  * - 3.6.4 以前没有 app_version 的旧记录统一归入 `legacy` 桶，不丢弃；
  * - 每次导出生成 `events-export-manifest.json`，记录版本→文件、行数、时间范围与筛选条件；
+ * - 事件里的用户消息默认清空，只有明确要求时才保留；
  * - 纯 JVM 逻辑，便于单测；Android 侧只负责把 ZIP 保存到下载目录或分享。
  */
 object ToolRouterExport {
@@ -86,6 +87,7 @@ object ToolRouterExport {
         selectedVersions: Set<String>? = null,
         includeLegacy: Boolean = true,
         exportedAt: Long = System.currentTimeMillis(),
+        includeUserText: Boolean = false,
     ): ExportResult {
         outputDir.mkdirs()
         val scan = scan(files)
@@ -114,7 +116,7 @@ object ToolRouterExport {
                         ?: return@forEachLine
                     val version = appVersionOf(obj)
                     val writer = writers[version] ?: return@forEachLine
-                    writer.write(raw)
+                    writer.write(if (includeUserText) raw else withoutUserText(raw, obj))
                     writer.newLine()
                     counts.getValue(version).add(tsOf(obj))
                     exportedLines++
@@ -136,6 +138,7 @@ object ToolRouterExport {
             includeLegacy = includeLegacy,
             exportedLines = exportedLines,
             exportedAt = exportedAt,
+            includeUserText = includeUserText,
         )
         val manifestText = Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), manifest)
         val manifestFile = File(outputDir, MANIFEST_FILE_NAME)
@@ -176,6 +179,13 @@ object ToolRouterExport {
             "events-${appVersion.replace('/', '_').replace(' ', '_')}.jsonl"
         }
 
+    // 没有内容可清的行原样写出
+    private fun withoutUserText(raw: String, obj: JsonObject): String {
+        val text = (obj[USER_TEXT_FIELD] as? JsonPrimitive)?.contentOrNull
+        if (text.isNullOrEmpty()) return raw
+        return JsonObject(obj + (USER_TEXT_FIELD to JsonPrimitive(""))).toString()
+    }
+
     private fun buildManifest(
         files: List<File>,
         scan: ScanResult,
@@ -184,6 +194,7 @@ object ToolRouterExport {
         includeLegacy: Boolean,
         exportedLines: Int,
         exportedAt: Long,
+        includeUserText: Boolean,
     ): JsonObject {
         val versionsObj = buildJsonObject {
             exported.forEach { info ->
@@ -212,6 +223,7 @@ object ToolRouterExport {
             put("source_files", JsonArray(files.map { JsonPrimitive(it.name) }))
             put("selected_versions", JsonArray((selectedVersions?.toList() ?: nonLegacy).map { JsonPrimitive(it) }))
             put("include_legacy", includeLegacy)
+            put("include_user_text", includeUserText)
             put("total_source_lines", scan.totalLines)
             put("exported_lines", exportedLines)
             put("skipped_lines", scan.skippedLines)

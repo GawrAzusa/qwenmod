@@ -23,9 +23,9 @@ data class QueuedMessage(
     val parts: List<UIMessagePart>,
     val answer: Boolean = true,
     val isEditing: Boolean = false,
-    // Optional in-memory observer; null result means the queued message was withdrawn.
+    // 等结果的一方，只在内存里；撤回或移交给对话时得到 null
     val reply: CompletableDeferred<String?>? = null,
-    // Only a wake session owns a cancellable handle across tool approvals.
+    // 助手窗口发出的回合，跨审批都归它，离开时移交给对话
     val assistantOwned: Boolean = false,
     /** MOD r18: 排队原因，面板显式展示；不会再静默降级成普通队列。 */
     val queueHint: QueueHint = QueueHint.NONE,
@@ -281,14 +281,22 @@ class ConversationInbox {
         return notices.map { it.notice }
     }
 
+    /** 助手窗口离开时，它排队的输入变成对话里的普通消息 */
     @Synchronized
-    internal fun handoffVoiceTurn(id: Uuid) {
+    internal fun handoffVoiceTurns() {
         val current = state.value
-        val message = current.messages.find { it.id == id && it.assistantOwned } ?: return
+        val owned = current.messages.filter { it.assistantOwned }
+        if (owned.isEmpty()) return
         mutableState.value = current.copy(items = current.items.map {
-            if (it === message) message.forFullChat() else it
+            if (it is QueuedMessage && it.assistantOwned) it.forFullChat() else it
         })
+        owned.forEach { it.reply?.complete(null) }
     }
+
+    /** 助手窗口结束时撤回它排队的输入 */
+    @Synchronized
+    internal fun removeAssistantMessages(): List<QueuedMessage> =
+        state.value.messages.filter { it.assistantOwned }.onEach { remove(it.id) }
 
     @Synchronized
     fun remove(id: Uuid): InboxItem? {

@@ -138,6 +138,36 @@ class ToolRouterExportTest {
     }
 
     @Test
+    fun `export removes user text recorded by earlier versions unless asked to keep it`() {
+        val dir = Files.createTempDirectory("tool-router-export-text").toFile()
+        val withText = """{"ts":1,"type":"selection","app_version":"1/1","user_text":"我的秘密","mode":"router"}"""
+        val emptyText = """{"ts":2,"type":"selection","app_version":"1/1","user_text":"","mode":"router"}"""
+        val noField = """{"ts":3,"type":"mcp_degraded","app_version":"1/1","reason":"timeout"}"""
+        val source = File(dir, "events.jsonl").apply {
+            writeText(listOf(withText, emptyText, noField).joinToString("\n"))
+        }
+
+        val stripped = ToolRouterExport.export(listOf(source), File(dir, "stripped"))
+        val kept = ToolRouterExport.export(listOf(source), File(dir, "kept"), includeUserText = true)
+
+        val strippedLines = File(dir, "stripped/events-1_1.jsonl").readLines()
+        assertEquals(listOf(withText.replace("我的秘密", ""), emptyText, noField), strippedLines)
+        assertEquals("false", stripped.manifest["include_user_text"]!!.jsonPrimitive.content)
+        assertEquals(listOf(withText, emptyText, noField), File(dir, "kept/events-1_1.jsonl").readLines())
+        assertEquals("true", kept.manifest["include_user_text"]!!.jsonPrimitive.content)
+        // 清空或缺失用户消息不影响统计
+        assertEquals(2, ToolRouterStats.summarize(strippedLines.asSequence()).totalSelections)
+    }
+
+    @Test
+    fun `user text is recorded only when the switch is on`() {
+        assertEquals("", eventUserText("我的秘密", record = false))
+        assertEquals("我的秘密", eventUserText("我的秘密", record = true))
+        assertEquals("", eventUserText(null, record = true))
+        assertEquals(500, eventUserText("长".repeat(600), record = true).length)
+    }
+
+    @Test
     fun `export selected version without legacy omits legacy slice`() {
         val (dir, files) = setup()
         val out = File(dir, "out2")

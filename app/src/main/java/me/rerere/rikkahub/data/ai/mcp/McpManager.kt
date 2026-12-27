@@ -7,7 +7,6 @@ import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.serialization.kotlinx.json.json
-import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
@@ -121,12 +120,18 @@ class McpManager(
         toolCatalog.updatePreference(serverId, tool)
     }
 
-    fun getClient(config: McpServerConfig): Client? = sessionRegistry.getClient(config.id)
-
     /** R38：只有连接且首次工具同步成功后才对外可见，用于可用性过滤和 unavailable_tool 分类。 */
-    fun isServerConnected(serverId: Uuid): Boolean = sessionRegistry.getClient(serverId) != null
+    fun isServerConnected(serverId: Uuid): Boolean = sessionRegistry.isConnected(serverId)
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
+
+    /** 每轮对话盘点工具前调用，让助手启用但已断开的服务器重连，见 [McpSessionRegistry.recoverDisconnected] */
+    suspend fun recoverDisconnectedServers(assistant: Assistant) {
+        val serverIds = settingsStore.settingsFlow.value.mcpServers
+            .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
+            .map { it.id }
+        sessionRegistry.recoverDisconnected(serverIds)
+    }
 
     fun getAllAvailableTools(assistant: Assistant): List<Triple<Uuid, String, McpTool>> {
         val settings = settingsStore.settingsFlow.value

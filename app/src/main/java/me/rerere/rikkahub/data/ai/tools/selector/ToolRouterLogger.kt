@@ -13,8 +13,13 @@ import kotlin.uuid.Uuid
 /**
  * R38 本地 JSONL 埋点：`filesDir/tool_router/events.jsonl`。
  * 记录每次注入模式、候选分数、截断标记、router_miss 与自愈分类；文件超过 2MB 轮转一份 `.1`。
+ *
+ * [recordUserText] 为 false 时事件里不写用户消息，导出时也去掉旧事件里已有的
  */
-class ToolRouterLogger(context: Context) {
+class ToolRouterLogger(
+    context: Context,
+    private val recordUserText: () -> Boolean,
+) {
     private val directory = File(context.filesDir, "tool_router")
     private val file = File(directory, "events.jsonl")
     private val eventsFiles: List<File>
@@ -44,6 +49,7 @@ class ToolRouterLogger(context: Context) {
             put("named_servers", JSONArray(result.namedServers.toList()))
             put("available_count", availableCount)
             put("injected", JSONArray(result.selectedNames))
+            put("tools_changed", result.toolListChanged ?: JSONObject.NULL)
             put("matched_keywords", mapToJson(result.matchedKeywords.mapValues { it.value }))
             put("scores", mapToJson(result.scores))
             put("truncated_by_domain", JSONArray(result.truncatedByDomain))
@@ -105,6 +111,7 @@ class ToolRouterLogger(context: Context) {
         snapshot: ConversationRoutingSnapshot?,
         result: ToolSelectionResult,
         classification: ToolSelectionSessionState.MissClassification,
+        activeToolNames: List<String>,
         selfHealAttempted: Boolean,
         attemptedTools: List<String> = emptyList(),
     ) {
@@ -112,7 +119,7 @@ class ToolRouterLogger(context: Context) {
         val json = baseEvent("router_miss", conversationId, snapshot).apply {
             put("mode", result.mode.name.lowercase())
             put("full_escape_reason", result.fullEscapeReason?.wireName ?: JSONObject.NULL)
-            put("injected", JSONArray(result.selectedNames))
+            put("injected", JSONArray(activeToolNames))
             put("matched_keywords", mapToJson(result.matchedKeywords))
             put("candidate_scores", mapToJson(result.scores))
             put("truncated_by_domain", JSONArray(result.truncatedByDomain))
@@ -152,6 +159,7 @@ class ToolRouterLogger(context: Context) {
             selectedVersions = selectedVersions,
             includeLegacy = includeLegacy,
             exportedAt = exportedAt,
+            includeUserText = recordUserText(),
         )
 
     fun logSelfHeal(
@@ -174,7 +182,7 @@ class ToolRouterLogger(context: Context) {
         append(json)
     }
 
-    /** MOD r40: 模型调用了一个本轮未注入或根本不存在的工具，最终落地为工具错误时记录。 */
+    /** MOD r40: 模型调用了未注入、不存在或已被停用的工具，最终落地为工具错误时记录 */
     fun logToolCallDropped(
         conversationId: String,
         snapshot: ConversationRoutingSnapshot?,
@@ -239,7 +247,7 @@ class ToolRouterLogger(context: Context) {
         put("app_version", appVersion)
         put("conversation_id", conversationId)
         put("user_message_id", snapshot?.userMessageId ?: JSONObject.NULL)
-        put("user_text", snapshot?.userText?.take(MAX_USER_TEXT_CHARS) ?: "")
+        put(USER_TEXT_FIELD, eventUserText(snapshot?.userText, recordUserText()))
         put("attachments", JSONArray(snapshot?.attachments?.map { it.name.lowercase() }.orEmpty()))
         put("sticky", JSONArray(snapshot?.stickyToolNames.orEmpty()))
         put("forced", JSONArray(snapshot?.forcedToolNames?.toList().orEmpty()))
@@ -269,6 +277,13 @@ class ToolRouterLogger(context: Context) {
     companion object {
         private const val TAG = "ToolRouterLogger"
         private const val MAX_LOG_BYTES = 2L * 1024 * 1024
-        private const val MAX_USER_TEXT_CHARS = 500
     }
 }
+
+private const val MAX_USER_TEXT_CHARS = 500
+
+/** 事件里用户消息的字段名；不记录时写空串，读取方也要能处理字段缺失 */
+internal const val USER_TEXT_FIELD = "user_text"
+
+internal fun eventUserText(userText: String?, record: Boolean): String =
+    if (record) userText.orEmpty().take(MAX_USER_TEXT_CHARS) else ""

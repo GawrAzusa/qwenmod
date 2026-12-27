@@ -196,7 +196,6 @@ class AssistantVoiceCoordinator internal constructor(
     internal var failedReplyTurnId: Uuid? = null
         private set
     private var turn: Job? = null
-    private var inFlightTurn: VoiceTurnHandle? = null
     private val submitted = MutableStateFlow<Uuid?>(null)
     val submittedTurnId = submitted.asStateFlow()
     private var finish = MutableStateFlow<Endpoint?>(null)
@@ -240,19 +239,14 @@ class AssistantVoiceCoordinator internal constructor(
 
     fun interruptResponse() = reset()
 
-    // Dismissing the voice UI must not cancel unrelated work in a retained chat.
-    fun close(handoffInFlightTurn: Boolean = false) {
-        reset(handoffInFlightTurn)
+    /** 收起窗口：停止录音、等待和朗读；已经发出的回合归会话管，这里不碰 */
+    fun close() {
+        reset()
         last.value = ""
     }
 
-    private fun reset(handoffInFlightTurn: Boolean = false) {
-        val owned = inFlightTurn
-        // Disarm the waiter's cancellation hook before detaching or stopping it.
-        inFlightTurn = null
-        if (handoffInFlightTurn) owned?.handoffToApp()
+    private fun reset() {
         turn?.cancel()
-        if (!handoffInFlightTurn) owned?.cancel()
         partial.value = ""
         failedReplyTurnId = null
         failure.value = null
@@ -287,7 +281,6 @@ class AssistantVoiceCoordinator internal constructor(
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
                     last.value = text
                     val handle = enqueue(text) ?: break
-                    inFlightTurn = handle
                     submitted.value = handle.turnId
                     onSent()
                     val reply = try {
@@ -301,10 +294,6 @@ class AssistantVoiceCoordinator internal constructor(
                         failure.value = localizeGenerationFailure(e)
                         phase.value = AssistantVoicePhase.ERROR
                         return@launch
-                    } finally {
-                        // The host may cancel the wake scope directly, without an explicit interrupt.
-                        if (!isActive && inFlightTurn === handle) handle.cancel()
-                        inFlightTurn = null
                     }
                     currentCoroutineContext().ensureActive()
                     if (reply == null) break // Withdrawn or handed off; a blank reply is still a completed turn.
@@ -434,10 +423,11 @@ class AssistantVoiceCoordinator internal constructor(
         serverVad: Boolean,
         endpoint: MutableStateFlow<Endpoint?>,
     ): Endpoint = coroutineScope {
-        val idle = launch {
+        fun armIdle() = launch {
             delay(noSpeechTimeoutMs)
             endpoint.compareAndSet(null, Endpoint.EMPTY)
         }
+        var idle: Job? = armIdle()
         var silence: Job? = null
         var heard = false
         try {
@@ -450,7 +440,11 @@ class AssistantVoiceCoordinator internal constructor(
                 level.value = rms
                 if (state.voiceTurn.itemId != null || state.transcript.isNotBlank() || (!serverVad && rms > 0.32f)) {
                     heard = true
-                    idle.cancel()
+                    idle?.cancel()
+                    idle = null
+                } else if (serverVad && idle == null) {
+                    // 识别器发现刚才的“说话”是噪声并撤销了，重新等用户开口
+                    idle = armIdle()
                 }
                 if (!serverVad && heard) {
                     if (rms > 0.32f) {
@@ -466,7 +460,7 @@ class AssistantVoiceCoordinator internal constructor(
                 if (serverVad && state.voiceTurn.speechEnded) Endpoint.SERVER else request
             }.first { it != null }!!
         } finally {
-            idle.cancel()
+            idle?.cancel()
             silence?.cancel()
         }
     }

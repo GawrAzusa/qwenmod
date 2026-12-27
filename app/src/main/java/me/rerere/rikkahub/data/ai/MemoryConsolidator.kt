@@ -207,7 +207,7 @@ class MemoryConsolidator(
                         )
                     )
                 ),
-                tools = tools,
+                tools = { tools },
                 stream = false,
                 maxSteps = MAX_STEPS,
                 retry = settings.retryPolicy(),

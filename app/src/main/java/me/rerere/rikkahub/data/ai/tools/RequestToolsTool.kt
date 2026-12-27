@@ -10,7 +10,8 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolRequest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
 
 /**
- * R38.6 ① 最小点菜入口：清单里只有名字，模型需要时调用本工具补入 schema（仅本轮生效）。
+ * R38.6 ① 最小点菜入口：清单里只有名字，模型需要时调用本工具补入 schema，从下一次请求开始可用
+ * 补入的工具整轮有效，下一轮由路由决定要不要沿用
  */
 fun createRequestToolsTool(
     availableSpecs: List<ToolRoutingSpec>,

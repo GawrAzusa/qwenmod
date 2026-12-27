@@ -339,11 +339,16 @@ class AndroidOnDeviceASRControllerTest {
     @Test fun mlKitDictationReportsEachSegmentButVoiceCompletesWithBoth() = runTest {
         for (singleTurn in listOf(false, true)) {
             val updates = mutableListOf<String>()
+            val stopped = CompletableDeferred<Unit>()
             val asr = controller {
-                listen(stop = {}) {
+                listen(stop = { stopped.complete(Unit) }) {
                     var first = true
                     collectResponses(flow {
-                        if (!first) awaitCancellation()
+                        if (!first) {
+                            stopped.await()
+                            emit(SpeechRecognizerResponse.CompletedResponse)
+                            return@flow
+                        }
                         first = false
                         emit(SpeechRecognizerResponse.AudioLevelResponse(50))
                         emit(SpeechRecognizerResponse.PartialTextResponse("Hel"))
@@ -361,7 +366,10 @@ class AndroidOnDeviceASRControllerTest {
             assertEquals(expected, updates)
             assertEquals(expected.last(), asr.state.value.transcript)
             assertEquals(listOf(0.5f), asr.state.value.amplitudes)
-            if (singleTurn) advanceTimeBy(1_800) else asr.stop()
+            if (singleTurn) advanceTimeBy(1_800) else {
+                advanceTimeBy(101) // 下一个流已经打开，没有声音
+                asr.stop()
+            }
             runCurrent()
             assertTrue(asr.state.value.voiceTurn.isComplete)
             assertEquals(if (singleTurn) "Hello world" else "world", asr.state.value.voiceTurn.finalText)
@@ -371,12 +379,14 @@ class AndroidOnDeviceASRControllerTest {
     }
 
     @Test fun blankFinalAndAudioAloneDoNotStartOrEndSpeech() = runTest {
+        val stopped = CompletableDeferred<Unit>()
         val asr = controller {
-            listen(stop = {}) {
+            listen(stop = { stopped.complete(Unit) }) {
                 collectResponses(flow {
                     emit(SpeechRecognizerResponse.AudioLevelResponse(90))
                     emit(SpeechRecognizerResponse.FinalTextResponse(" ", emptyList()))
-                    awaitCancellation()
+                    stopped.await()
+                    emit(SpeechRecognizerResponse.CompletedResponse)
                 }, singleTurn = true)
             }
         }
@@ -450,7 +460,7 @@ class AndroidOnDeviceASRControllerTest {
         asr.start {}
         runCurrent()
         asr.pauseCapture()
-        runCurrent()
+        advanceTimeBy(101) // 重新监听的间隔过去了，但没有再打开新的流
         assertEquals(ASRStatus.Idle, asr.state.value.status)
         advanceUntilIdle()
         assertEquals(2, starts)
@@ -552,6 +562,198 @@ class AndroidOnDeviceASRControllerTest {
         }
     }
 
+    @Test fun manualStopKeepsTheSentenceStillBeingSpoken() = runTest {
+        for (mlKit in listOf(true, false)) {
+            val stopped = CompletableDeferred<Unit>()
+            var starts = 0
+            val asr = controller {
+                listen(stop = { stopped.complete(Unit) }) {
+                    if (mlKit) {
+                        collectResponses(flow {
+                            emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                            emit(SpeechRecognizerResponse.PartialTextResponse("wo"))
+                            stopped.await()
+                            delay(400)
+                            emit(SpeechRecognizerResponse.FinalTextResponse("world", emptyList()))
+                            emit(SpeechRecognizerResponse.CompletedResponse)
+                        }, singleTurn = true)
+                    } else {
+                        collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) { partial ->
+                            if (++starts == 1) "Hello" else {
+                                partial("wo")
+                                stopped.await()
+                                delay(400)
+                                "world"
+                            }
+                        }
+                    }
+                }
+            }
+            asr.start {}
+            runCurrent()
+            assertEquals("Hello wo", asr.state.value.transcript)
+            asr.stop()
+            advanceTimeBy(401)
+            assertEquals("mlKit=$mlKit", "Hello world", asr.state.value.voiceTurn.finalText)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            asr.dispose()
+        }
+    }
+
+    @Test fun stopBeforeTheFirstPartialWaitsForTheRecognizer() = runTest {
+        for (singleTurn in listOf(false, true)) for (mlKit in listOf(true, false)) {
+            val stopped = CompletableDeferred<Unit>()
+            val updates = mutableListOf<String>()
+            val asr = controller {
+                listen(stop = { stopped.complete(Unit) }) {
+                    if (mlKit) {
+                        collectResponses(flow {
+                            stopped.await()
+                            delay(400)
+                            emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                            emit(SpeechRecognizerResponse.CompletedResponse)
+                        }, singleTurn)
+                    } else {
+                        collectAndroidResults(LocalEngine.System, singleTurn, silenceDurationMs = 1_800) {
+                            stopped.await()
+                            delay(400)
+                            "Hello"
+                        }
+                    }
+                }
+            }
+            asr.start { updates.add(it) }
+            runCurrent()
+            asr.stop()
+            advanceTimeBy(401)
+            assertEquals("singleTurn=$singleTurn mlKit=$mlKit", listOf("Hello"), updates)
+            assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            asr.dispose()
+        }
+    }
+
+    @Test fun recognizerThatNeverAnswersAStopKeepsWhatWasConfirmed() = runTest {
+        for (spoken in listOf(true, false)) {
+            var starts = 0
+            val asr = controller {
+                listen(stop = {}) {
+                    collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) { partial ->
+                        if (spoken && ++starts == 1) return@collectAndroidResults "Hello"
+                        if (spoken) partial("wo")
+                        awaitCancellation()
+                    }
+                }
+            }
+            asr.start {}
+            runCurrent()
+            asr.stop()
+            advanceTimeBy(6_000)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            assertEquals(null, asr.state.value.errorMessage)
+            assertEquals(if (spoken) "Hello" else "", asr.state.value.transcript)
+            assertEquals(if (spoken) "Hello" else null, asr.state.value.voiceTurn.finalText)
+            asr.dispose()
+        }
+    }
+
+    @Test fun recognizerErrorAfterStopKeepsWhatWasConfirmed() = runTest {
+        val stopped = CompletableDeferred<Unit>()
+        var starts = 0
+        val asr = controller {
+            listen(stop = { stopped.complete(Unit) }) {
+                collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) { partial ->
+                    if (++starts == 1) "Hello" else {
+                        partial("wo")
+                        stopped.await()
+                        error("Android speech recognition error: 5")
+                    }
+                }
+            }
+        }
+        asr.start {}
+        runCurrent()
+        asr.stop()
+        runCurrent()
+        assertEquals("Hello", asr.state.value.voiceTurn.finalText)
+        assertEquals(ASRStatus.Idle, asr.state.value.status)
+        asr.dispose()
+    }
+
+    @Test fun stopKeepsAnUnconfirmedPartialAndReportsTheFailure() = runTest {
+        // 收尾时识别器报错，或者说没认出来，都不能把已经显示的文字静默删掉
+        for (committed in listOf(false, true)) for (singleTurn in listOf(false, true)) {
+            if (singleTurn && committed) continue // 有确认的句子可以交差，见上一条用例
+            for (mlKit in listOf(false, true)) for (failure in listOf(false, true)) {
+                val case = "committed=$committed singleTurn=$singleTurn mlKit=$mlKit failure=$failure"
+                val stopped = CompletableDeferred<Unit>()
+                val updates = mutableListOf<String>()
+                var starts = 0
+                val asr = controller {
+                    listen(stop = { stopped.complete(Unit) }) {
+                        if (mlKit) {
+                            collectResponses(flow {
+                                if (committed) emit(SpeechRecognizerResponse.FinalTextResponse("Hello", emptyList()))
+                                emit(SpeechRecognizerResponse.PartialTextResponse("wo"))
+                                stopped.await()
+                                if (failure) error("recognizer failed")
+                                emit(SpeechRecognizerResponse.CompletedResponse)
+                            }, singleTurn)
+                        } else {
+                            collectAndroidResults(LocalEngine.OnDevice, singleTurn, silenceDurationMs = 1_800) { partial ->
+                                if (committed && ++starts == 1) return@collectAndroidResults "Hello"
+                                partial("wo")
+                                stopped.await()
+                                if (failure) error("recognizer failed")
+                                ""
+                            }
+                        }
+                    }
+                }
+                asr.start { updates.add(it) }
+                runCurrent()
+                val shown = if (committed) "Hello wo" else "wo"
+                assertEquals(case, shown, asr.state.value.transcript)
+                asr.stop()
+                runCurrent()
+                assertEquals(case, ASRStatus.Error, asr.state.value.status)
+                // 识别器给了原因就要原样报出来
+                val reason = if (failure) "recognizer failed" else "Speech recognition ended without a final result"
+                assertEquals(case, reason, asr.state.value.errorMessage)
+                assertEquals(case, shown, asr.state.value.transcript)
+                assertEquals(case, shown, updates.last())
+                asr.dispose()
+            }
+        }
+    }
+
+    @Test fun unconfirmedPartialWaitsForASlowFinalUntilTheDeadline() = runTest {
+        for (singleTurn in listOf(false, true)) for (answers in listOf(true, false)) {
+            val case = "singleTurn=$singleTurn answers=$answers"
+            val stopped = CompletableDeferred<Unit>()
+            val asr = controller {
+                listen(stop = { stopped.complete(Unit) }) {
+                    collectAndroidResults(LocalEngine.OnDevice, singleTurn, silenceDurationMs = 1_800) { partial ->
+                        partial("wo")
+                        stopped.await()
+                        if (!answers) awaitCancellation()
+                        delay(10_000)
+                        "world"
+                    }
+                }
+            }
+            asr.start {}
+            runCurrent()
+            asr.stop()
+            advanceTimeBy(9_000)
+            assertEquals(case, ASRStatus.Stopping, asr.state.value.status)
+            advanceTimeBy(5_001)
+            assertEquals(case, if (answers) ASRStatus.Idle else ASRStatus.Error, asr.state.value.status)
+            assertEquals(case, if (answers) "world" else "wo", asr.state.value.transcript)
+            asr.dispose()
+        }
+    }
+
     @Test fun androidRetriesEmptyResultsButOnlyOnDeviceRearmsAfterSpeech() = runTest {
         for (engine in listOf(LocalEngine.OnDevice, LocalEngine.System)) {
             var starts = 0
@@ -585,33 +787,37 @@ class AndroidOnDeviceASRControllerTest {
         }
     }
 
-    @Test fun androidStopCancelsSilentListenWithoutWaitingForFinal() = runTest {
-        var cancelled = false
-        val asr = controller {
-            listen(stop = {}) {
-                collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) {
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        cancelled = true
+    @Test fun androidSilentStopEndsWithoutAnErrorWhateverTheRecognizerReports() = runTest {
+        for (failure in listOf(false, true)) {
+            val stopped = CompletableDeferred<Unit>()
+            var starts = 0
+            val asr = controller {
+                listen(stop = { stopped.complete(Unit) }) {
+                    collectAndroidResults(LocalEngine.OnDevice, singleTurn = true, silenceDurationMs = 1_800) {
+                        starts++
+                        stopped.await()
+                        if (failure) error("Android speech recognition error: 5")
+                        ""
                     }
                 }
             }
+            asr.start {}
+            runCurrent()
+            asr.stop()
+            runCurrent()
+            assertEquals(1, starts)
+            assertEquals(ASRStatus.Idle, asr.state.value.status)
+            assertEquals(null, asr.state.value.errorMessage)
+            assertEquals(null, asr.state.value.voiceTurn.itemId)
+            asr.dispose()
         }
-        asr.start {}
-        runCurrent()
-        asr.stop()
-        runCurrent()
-        assertTrue(cancelled)
-        assertEquals(ASRStatus.Idle, asr.state.value.status)
-        assertEquals(null, asr.state.value.voiceTurn.itemId)
-        asr.dispose()
     }
 
     @Test fun androidDictationDiscardsUnmatchedPartialAndContinues() = runTest {
         var starts = 0
+        val stopped = CompletableDeferred<Unit>()
         val asr = controller {
-            listen(stop = {}) {
+            listen(stop = { stopped.complete(Unit) }) {
                 collectAndroidResults(LocalEngine.System, singleTurn = false, silenceDurationMs = 1_800) { partial ->
                     when (++starts) {
                         1 -> "Hello"
@@ -619,7 +825,10 @@ class AndroidOnDeviceASRControllerTest {
                             partial("noise")
                             ""
                         }
-                        else -> awaitCancellation()
+                        else -> {
+                            stopped.await()
+                            ""
+                        }
                     }
                 }
             }

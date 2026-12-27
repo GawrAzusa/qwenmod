@@ -32,6 +32,7 @@ class ToolRouterReplayTest {
             userText = text,
             availableSpecs = specs,
             stickyToolNames = sticky,
+            usedToolNames = sticky.toSet(),
             mcpServerNames = servers,
         )
     )
