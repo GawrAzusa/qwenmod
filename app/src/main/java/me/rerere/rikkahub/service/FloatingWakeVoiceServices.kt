@@ -86,10 +86,16 @@ internal fun shouldReuseOpenWakeSession(
     hasActiveScope: Boolean,
     hasActiveDriver: Boolean,
     openingFullChat: Boolean,
+    pickingAttachment: Boolean,
     resumeStash: Boolean,
     fromKeyguard: Boolean,
     deviceLocked: Boolean,
-): Boolean = hasActiveScope && hasActiveDriver && !openingFullChat && !resumeStash && !fromKeyguard && !deviceLocked
+): Boolean = hasActiveScope && hasActiveDriver && !openingFullChat && !pickingAttachment &&
+    !resumeStash && !fromKeyguard && !deviceLocked
+
+// A hidden capture keeps its live session, but must not start the microphone.
+internal fun shouldWakeVoiceOnReuse(captureHidden: Boolean, pickingAttachment: Boolean): Boolean =
+    !captureHidden && !pickingAttachment
 
 internal fun shouldAwaitWakeScreenshot(
     resume: Boolean,
@@ -457,12 +463,13 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                             wakePulseId = wakePulseId,
                             maximizing = openingFullChat,
                             captureHidden = hidden,
-                        ) { pulse, flowTurns ->
+                        ) { pulse, flowTurns, glow ->
                             WakeScreenZoomEffect(
                                 wakePulseId = pulse,
                                 wakeScreenshot = currentScreen.screenshot,
                                 awaitingWakeScreenshot = expectingWakeScreenshot && !wakeScreenshotDelivered,
                                 flowTurns = flowTurns,
+                                glow = glow,
                             )
                         }
                         WakeAssistantContent()
@@ -495,6 +502,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         hasActiveScope = scope != null,
         hasActiveDriver = driver != null,
         openingFullChat = openingFullChat,
+        pickingAttachment = AssistantAttachmentBridge.isPicking.value,
         resumeStash = resume,
         fromKeyguard = keyguard,
         deviceLocked = context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true,
@@ -524,6 +532,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         if (reusingOpenSession) {
             reusingOpenSession = false
             if (canReuseOpenSession(resume, fromKeyguard)) {
+                if (!shouldWakeVoiceOnReuse(hidden, AssistantAttachmentBridge.isPicking.value)) return
                 voiceReinvokeId++
                 sessionMinimized = false
                 enforceHostWindowFlags()

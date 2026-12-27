@@ -775,6 +775,46 @@ class WakeSessionDriverTest {
     }
 
     @Test
+    fun enablingContinuousVoiceWaitsForApprovalAndScreenDecisions() {
+        val idle = GeminiAssistantUiState()
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        assertTrue(idle.canListenOnContinuousEnable(playing = false, draft = ""))
+        assertFalse(idle.copy(pendingTools = listOf(tool)).canListenOnContinuousEnable(playing = false, draft = ""))
+        assertFalse(idle.copy(awaitingScreenDecision = true).canListenOnContinuousEnable(playing = false, draft = ""))
+    }
+
+    @Test
+    fun pendingApprovalBlocksAutoListenIncludingContinuousWake() = runTest {
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        for (continuous in listOf(false, true)) {
+            val rig = Rig(backgroundScope, prefs = VoicePrefs().apply { this.continuous = continuous })
+            rig.chat.value = GeminiAssistantUiState(pendingTools = listOf(tool))
+            rig.driver.onShow(false)
+            runCurrent()
+            val state = rig.driver.state.value
+            assertEquals(continuous, state.continuousVoiceEnabled)
+            assertEquals(listOf(tool), state.pendingTools)
+            assertEquals(0, rig.recordings)
+            assertEquals(AssistantVoicePhase.IDLE, state.voicePhase)
+            assertFalse(rig.driver.requestInitialTypingFocus.value)
+        }
+    }
+
+    @Test
+    fun approvalArrivingWhileWakePreferenceLoadsBlocksAutoListen() = runTest {
+        val decision = CompletableDeferred<Boolean>()
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { decision.await() })
+        rig.driver.onShow(false)
+        runCurrent()
+        val tool = UIMessagePart.Tool("tool", "lookup", "{}", approvalState = ToolApprovalState.Pending)
+        rig.chat.value = GeminiAssistantUiState(pendingTools = listOf(tool))
+        decision.complete(true)
+        runCurrent()
+        assertEquals(listOf(tool), rig.driver.state.value.pendingTools)
+        assertEquals(0, rig.recordings)
+    }
+
+    @Test
     fun voiceWakeStartsListeningWithoutRequestingTypingFocus() = runTest {
         val rig = Rig(backgroundScope, shouldAutoListenOnWake = { true })
         rig.driver.onShow(false)

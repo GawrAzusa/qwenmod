@@ -18,6 +18,7 @@ import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
 import me.rerere.rikkahub.service.shouldReuseOpenWakeSession
+import me.rerere.rikkahub.service.shouldWakeVoiceOnReuse
 import me.rerere.rikkahub.service.wakeWindowTakesKeys
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,16 +30,34 @@ class PowerAssistantOverlayTest {
     fun onlyAnOpenUnlockedSessionCanHandlePowerWithoutAnotherEntrance() {
         fun reuse(
             scope: Boolean = true, driver: Boolean = true, maximizing: Boolean = false,
-            stash: Boolean = false, keyguard: Boolean = false, locked: Boolean = false,
-        ) = shouldReuseOpenWakeSession(scope, driver, maximizing, stash, keyguard, locked)
+            pickingAttachment: Boolean = false, stash: Boolean = false, keyguard: Boolean = false, locked: Boolean = false,
+        ) = shouldReuseOpenWakeSession(scope, driver, maximizing, pickingAttachment, stash, keyguard, locked)
 
         assertTrue(reuse())
         assertFalse(reuse(scope = false))
         assertFalse(reuse(driver = false))
         assertFalse(reuse(maximizing = true))
+        assertFalse(reuse(pickingAttachment = true))
         assertFalse(reuse(stash = true))
         assertFalse(reuse(keyguard = true))
         assertFalse(reuse(locked = true))
+    }
+
+    @Test
+    fun onlyVisibleReusedWindowsCanWakeTheMicrophone() {
+        assertTrue(shouldWakeVoiceOnReuse(captureHidden = false, pickingAttachment = false))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = true, pickingAttachment = false))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = false, pickingAttachment = true))
+        assertFalse(shouldWakeVoiceOnReuse(captureHidden = true, pickingAttachment = true))
+    }
+
+    @Test
+    fun screenshotRimStopsAtReboundOrEndOfSurgeEvenForLateScreenshots() {
+        assertEquals(0.78f, wakeZoomRimIntensity(WakeZoomSqueezeScale, glow = 1f), 0f)
+        assertEquals(0f, wakeZoomRimIntensity(1f, glow = 1f), 0f)
+        assertEquals(0f, wakeZoomRimIntensity(1.01f, glow = 1f), 0f)
+        val finished = edgeAuroraIntensity(WakeSurgeMs.toFloat())
+        assertEquals(0f, wakeZoomRimIntensity(WakeZoomSqueezeScale, glow = finished), 0f)
     }
 
     @Test

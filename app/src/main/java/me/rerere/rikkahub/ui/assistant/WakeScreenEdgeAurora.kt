@@ -61,7 +61,7 @@ internal fun WakeScreenEdgeAurora(
     wakePulseId: Int,
     maximizing: Boolean,
     captureHidden: Boolean,
-    zoom: @Composable (pulse: Int, flowTurns: () -> Float) -> Unit,
+    zoom: @Composable (pulse: Int, flowTurns: () -> Float, glow: () -> Float) -> Unit,
 ) {
     var pulse by remember(wakePulseId) { mutableIntStateOf(wakePulseId) }
     if (pulse <= 0) return
@@ -78,8 +78,8 @@ internal fun WakeScreenEdgeAurora(
         val ms = elapsed.value
         ms / FlowPeriodMs + 0.65f * Spin.transform(ms / WakeSurgeMs)
     }
-    zoom(pulse, flowTurns)
     val intensity by remember(elapsed) { derivedStateOf { edgeAuroraIntensity(elapsed.value) } }
+    zoom(pulse, flowTurns) { intensity }
     val visible by remember(elapsed) { derivedStateOf { intensity > 0f } }
     if (!visible) return
 

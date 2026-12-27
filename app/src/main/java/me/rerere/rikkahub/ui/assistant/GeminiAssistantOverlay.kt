@@ -103,6 +103,10 @@ internal val WakeCardEntranceSpring = spring<Float>(dampingRatio = 0.76f, stiffn
 
 internal fun wakeCardEntranceDelayMs(wakePulseId: Int) = if (wakePulseId > 0) WakeCardEntranceLeadInMs else 0L
 
+internal fun GeminiAssistantUiState.canListenOnContinuousEnable(playing: Boolean, draft: String): Boolean =
+    voicePhase == AssistantVoicePhase.IDLE && !generating && pendingTools.isEmpty() &&
+        !awaitingScreenDecision && !playing && draft.isBlank()
+
 @Composable
 internal fun GeminiAssistantOverlay(
     state: GeminiAssistantUiState,
@@ -355,7 +359,7 @@ internal fun GeminiAssistantOverlay(
             OverlayActionItem(stringResource(state.continuousVoiceLabel), HugeIcons.Voice, selected = state.continuousVoiceEnabled) {
                 val enable = !state.continuousVoiceEnabled
                 driver.setContinuousVoiceEnabled(enable)
-                if (enable && state.voicePhase == AssistantVoicePhase.IDLE && !state.generating && !playing && draft.isBlank()) {
+                if (enable && state.canListenOnContinuousEnable(playing, draft)) {
                     driver.listen()
                 }
             },
@@ -561,12 +565,18 @@ internal val WakeZoomRebound = spring(
     visibilityThreshold = 0.0005f,
 )
 
+internal fun wakeZoomRimIntensity(scale: Float, glow: Float): Float {
+    val squeeze = ((1f - scale) / (1f - WakeZoomSqueezeScale)).coerceIn(0f, 1f)
+    return minOf(glow, 0.78f * squeeze)
+}
+
 @Composable
 internal fun WakeScreenZoomEffect(
     wakePulseId: Int,
     wakeScreenshot: Bitmap?,
     awaitingWakeScreenshot: Boolean,
     flowTurns: () -> Float,
+    glow: () -> Float,
 ) {
     if (wakePulseId <= 0) return
     val latestScreenshot = rememberUpdatedState(wakeScreenshot)
@@ -627,8 +637,8 @@ internal fun WakeScreenZoomEffect(
             Spacer(Modifier.fillMaxSize().drawWithCache {
                 val rim = WakeSweepRim(size, density, 32.dp.toPx())
                 onDrawBehind {
-                    val strength = ((1f - zoom.value) / (1f - WakeZoomSqueezeScale)).coerceIn(0f, 1f)
-                    rim.draw(this, flowTurns(), 0.24f + 0.54f * strength)
+                    val intensity = wakeZoomRimIntensity(zoom.value, glow())
+                    if (intensity > 0f) rim.draw(this, flowTurns(), intensity)
                 }
             })
         }

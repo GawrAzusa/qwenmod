@@ -255,9 +255,14 @@ internal class WakeSessionDriver(
         cancelInitialInput()
         if (state.value.generating) return
         initialInput = scope.launch {
-            if (liveChat.filterNotNull().first().generating) return@launch
+            val snapshot = liveChat.filterNotNull().first()
+            if (snapshot.generating || snapshot.pendingTools.isNotEmpty()) return@launch
             val autoListen = shouldAutoListenOnWake()
-            if (liveChat.value?.generating == true || state.value.generating) return@launch
+            val latest = liveChat.value
+            val current = state.value
+            if (latest?.generating == true || latest?.pendingTools?.isNotEmpty() == true ||
+                current.generating || current.pendingTools.isNotEmpty()
+            ) return@launch
             if (autoListen) {
                 startOrFinishListening()
             } else if (!fromKeyguard) {
