@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -80,6 +81,15 @@ internal fun shouldDismissWakeOnSystemClose(minimized: Boolean, pickingAttachmen
 
 /** 窗口最小化、隐形或正在展开成聊天页时系统仍会把焦点给它，返回键和键盘要留给下面的应用 */
 internal fun wakeWindowTakesKeys(minimized: Boolean, passThrough: Boolean): Boolean = !minimized && !passThrough
+
+internal fun shouldReuseOpenWakeSession(
+    hasActiveScope: Boolean,
+    hasActiveDriver: Boolean,
+    openingFullChat: Boolean,
+    resumeStash: Boolean,
+    fromKeyguard: Boolean,
+    deviceLocked: Boolean,
+): Boolean = hasActiveScope && hasActiveDriver && !openingFullChat && !resumeStash && !fromKeyguard && !deviceLocked
 
 internal fun shouldAwaitWakeScreenshot(
     resume: Boolean,
@@ -244,8 +254,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private val openingFullChat get() = sessionToken?.openingFullChat == true
     // 隐形或正在展开成聊天页时，触摸和按键都不归助手
     private val passThrough get() = hidden || openingFullChat
-    private var sessionMinimized by mutableStateOf(false)
+    private var sessionMinimized = false
     private var wakePulseId by mutableStateOf(0)
+    private var reusingOpenSession = false
+    private var voiceReinvokeId by mutableIntStateOf(0)
 
     private var acceptingContext = true
     private var wakeScreenshotDelivered by mutableStateOf(false)
@@ -391,6 +403,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             draft = draft,
             onDraftChange = { draft = it },
             wakePulseId = wakePulseId,
+            voiceReinvokeId = voiceReinvokeId,
             onRetry = startup::retry,
             onPickAttachment = ::pickAttachment,
             onNewChat = { startup.begin(newChat = true) },
@@ -442,10 +455,6 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         val currentScreen by screen.collectAsState()
                         WakeScreenEdgeAurora(
                             wakePulseId = wakePulseId,
-                            phase = ui.phase,
-                            listening = ui.listening || ui.voiceBusy,
-                            audioLevel = ui.audioLevel,
-                            minimized = sessionMinimized,
                             maximizing = openingFullChat,
                             captureHidden = hidden,
                         ) { pulse, flowTurns ->
@@ -482,12 +491,22 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         host.decorView.requestApplyInsets()
     }
 
+    private fun canReuseOpenSession(resume: Boolean, keyguard: Boolean) = shouldReuseOpenWakeSession(
+        hasActiveScope = scope != null,
+        hasActiveDriver = driver != null,
+        openingFullChat = openingFullChat,
+        resumeStash = resume,
+        fromKeyguard = keyguard,
+        deviceLocked = context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true,
+    )
+
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
         enforceHostWindowFlags()
-        if (scope != null) {
-            val incoming = if (args?.getBoolean(RESUME_STASH) == true) args.getString(STASH_REQUEST) else null
-            endWake(incomingResume = incoming)
+        val resume = args?.getBoolean(RESUME_STASH) == true
+        reusingOpenSession = canReuseOpenSession(resume, args?.getBoolean("from_keyguard") == true)
+        if (!reusingOpenSession && scope != null) {
+            endWake(incomingResume = if (resume) args.getString(STASH_REQUEST) else null)
         }
         // A screenshot (including a null result) may already have arrived before the first show.
         expectingWakeScreenshot = false
@@ -502,6 +521,19 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         fromKeyguard = args?.getBoolean("from_keyguard") == true
         val resume = args?.getBoolean(RESUME_STASH) == true
         val request = if (resume) args.getString(STASH_REQUEST) else null
+        if (reusingOpenSession) {
+            reusingOpenSession = false
+            if (canReuseOpenSession(resume, fromKeyguard)) {
+                voiceReinvokeId++
+                sessionMinimized = false
+                enforceHostWindowFlags()
+                driver?.wakeVoiceFromHardware()
+                return
+            }
+            // The device may have locked or the card started maximizing since onPrepareShow.
+            endWake(incomingResume = request)
+            acceptingContext = true
+        }
         if (resume && request == null) {
             hide()
             return
@@ -531,6 +563,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     private fun startWake(request: String?, newChat: Boolean) {
+        voiceReinvokeId = 0
         val stash = request?.let { AssistantAttachmentBridge.peek(it) }
         if (request != null && stash == null) {
             hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
@@ -679,6 +712,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     private fun endWake(incomingResume: String? = null) {
+        reusingOpenSession = false
         sessionToken?.openingFullChat = false
         driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }

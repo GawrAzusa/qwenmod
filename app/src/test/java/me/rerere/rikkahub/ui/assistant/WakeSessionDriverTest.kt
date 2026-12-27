@@ -68,6 +68,101 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class WakeSessionDriverTest {
+    @Test
+    fun hardwareWakeDoesNotFlushAnActiveRecording() = runTest {
+        val rig = Rig(backgroundScope)
+        rig.startStatus = ASRStatus.Connecting
+        val driver = rig.driver
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.CONNECTING, driver.state.value.voicePhase)
+        rig.state.value = ASRState(status = ASRStatus.Listening, transcript = "partial")
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, driver.state.value.voicePhase)
+        assertEquals("partial", driver.state.value.partialTranscript)
+        driver.listen()
+        runCurrent()
+        driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.FINALIZING_ASR, driver.state.value.voicePhase)
+        assertEquals(1, rig.recordings)
+        assertEquals(0, rig.disposed)
+        assertTrue(rig.sent.isEmpty())
+        rig.finish("final")
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("final")), rig.sent.single())
+    }
+
+    @Test
+    fun hardwareWakeReplacesTypingFocusChecksPermissionAndKeepsFiles() = runTest {
+        val rig = Rig(backgroundScope, shouldAutoListenOnWake = { false })
+        val file = UIMessagePart.Image("file:///preview")
+        rig.driver.addUserAttachments(listOf(file))
+        rig.driver.onShow(false)
+        runCurrent()
+        assertTrue(rig.driver.requestInitialTypingFocus.value)
+        rig.permission = false
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertFalse(rig.driver.requestInitialTypingFocus.value)
+        assertTrue(rig.driver.state.value.microphoneRequired)
+        assertEquals(0, rig.recordings)
+        rig.permission = true
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertFalse(rig.driver.state.value.microphoneRequired)
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+        assertEquals(listOf(file), rig.driver.state.value.userAttachments)
+    }
+
+    @Test
+    fun hardwareWakePreservesApprovalAndItsWaiter() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertTrue(turn.driver.state.value.awaitingToolApproval)
+        assertEquals(1, turn.rig.recordings)
+        assertTrue(turn.handle.completion.isActive)
+        assertEquals(0, turn.rig.cancels)
+    }
+
+    @Test
+    fun hardwareWakeOnlyDetachesTheWaiterWhenTheNextTurnCanQueue() = runTest {
+        var paused = false
+        val rig = Rig(backgroundScope, checkAdmission = { check(!paused) { "resume queue" } })
+        val first = CompletableDeferred<String?>()
+        rig.completion = first
+        rig.driver.send("first") {}
+        runCurrent()
+        paused = true
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(0, rig.recordings)
+        assertEquals("resume queue", rig.driver.state.value.error)
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, rig.driver.state.value.voicePhase)
+        paused = false
+        rig.driver.wakeVoiceFromHardware()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, rig.driver.state.value.voicePhase)
+        assertNull(rig.driver.state.value.error)
+        rig.completion = CompletableDeferred()
+        rig.finish("second")
+        runCurrent()
+        assertEquals(2, rig.sent.size)
+        assertTrue(first.complete("old reply"))
+        runCurrent()
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, rig.driver.state.value.voicePhase)
+        assertEquals(0, rig.cancels)
+        assertEquals(0, rig.conversationStops)
+        rig.completion!!.complete("new reply")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+    }
+
     private class VoicePrefs {
         var speaker = false
         var continuous = false

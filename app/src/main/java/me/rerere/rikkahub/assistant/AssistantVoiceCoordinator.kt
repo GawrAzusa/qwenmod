@@ -209,6 +209,29 @@ class AssistantVoiceCoordinator internal constructor(
         runTurn(null)
     }
 
+    /** A hardware wake requests capture, never the mic button's stop-and-send action. */
+    fun wakeListening() {
+        suppressedAutoListenForTyping = false
+        when (phase.value) {
+            AssistantVoicePhase.CONNECTING, AssistantVoicePhase.LISTENING, AssistantVoicePhase.FINALIZING_ASR -> return
+            AssistantVoicePhase.THINKING_STREAMING -> {
+                // Don't discard an input still waiting for a screenshot or a user decision.
+                if (submitted.value == null) return
+                try {
+                    checkAdmission()
+                } catch (e: IllegalStateException) {
+                    failure.value = e.message ?: strings(R.string.assistant_wake_voice_failed)
+                    return
+                }
+                // Detach only our waiter. The session keeps generating and queues the next turn.
+                interruptResponse()
+            }
+            AssistantVoicePhase.SPEAKING_TTS -> interruptResponse()
+            AssistantVoicePhase.IDLE, AssistantVoicePhase.ERROR -> Unit
+        }
+        startListening()
+    }
+
     fun retry() = startListening()
 
     fun stopListeningAndSendNow() {

@@ -57,6 +57,7 @@ interface GeminiAssistantSessionDriver {
     /** 结束：撤回排队的输入，取消自己的回合并撤销待审批的工具；用户主动关闭时在 [onHide] 之前调用 */
     fun onClose()
     fun listen()
+    fun wakeVoiceFromHardware()
     fun setTtsEnabled(enabled: Boolean)
     fun setContinuousVoiceEnabled(enabled: Boolean)
     fun cancelListening()
@@ -268,6 +269,15 @@ internal class WakeSessionDriver(
     override fun listen() {
         cancelInitialInput()
         startOrFinishListening()
+    }
+
+    override fun wakeVoiceFromHardware() {
+        cancelInitialInput()
+        microphoneRequired.value = !voice.microphoneGranted()
+        if (microphoneRequired.value) return
+        val current = state.value
+        if (current.pendingTools.isNotEmpty() || current.awaitingScreenDecision) return
+        voice.wakeListening()
     }
 
     private fun startOrFinishListening() {

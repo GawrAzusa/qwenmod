@@ -30,12 +30,16 @@ internal data class AuroraUniforms(val angle: Float, val amplitude: Float, val i
 
 /** One periodic cycle drives both renderers. Never pass non-finite audio samples to the GPU. */
 internal fun auroraUniforms(phase: AssistantPhase, audioLevel: Float, progress: Float): AuroraUniforms {
-    val level = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
+    val level = when {
+        phase == AssistantPhase.LISTENING -> speechVisualLevel(audioLevel)
+        audioLevel.isFinite() -> audioLevel.coerceIn(0f, 1f)
+        else -> 0f
+    }
     val angle = (progress * 2.0 * PI).toFloat()
     val breath = 0.88f + 0.12f * sin(angle * 2f)
     val strength = when (phase) {
         AssistantPhase.IDLE -> 0f
-        AssistantPhase.LISTENING -> 0.50f + 0.46f * level
+        AssistantPhase.LISTENING -> 0.28f + 0.72f * level
         AssistantPhase.THINKING -> 0.56f
         AssistantPhase.STREAMING -> 0.68f
         AssistantPhase.SPEAKING -> 0.70f + 0.18f * level
@@ -56,7 +60,7 @@ private const val AURORA = """
         float corners = smoothstep(0.68, 1.0, edge);
         float wave = 0.50 + 0.26 * sin(x * 14.0 + 2.0 * angle)
                           + 0.24 * sin(x * 21.0 - 3.0 * angle);
-        float rise = 0.18 + 0.45 * corners + wave * (0.22 + 0.35 * amplitude);
+        float rise = 0.14 + 0.38 * corners + wave * (0.14 + 0.62 * amplitude);
         float y = (resolution.y - p.y) / band;
         float light = 1.0 - smoothstep(0.0, rise, y);
         float rim = 1.0 - smoothstep(0.0, 0.10 + corners * 0.3, y);
@@ -87,13 +91,14 @@ private val auroraColors = listOf(Color(0xFF21BCFF), Color(0xFF7452FF), Color(0x
 
 private fun DrawScope.brushGlow(u: AuroraUniforms, band: Float) {
     val wash = Brush.verticalGradient(
-        listOf(Color.Transparent, auroraColors[1]), startY = size.height - band * 0.5f, endY = size.height,
+        listOf(Color.Transparent, auroraColors[1]),
+        startY = size.height - band * (0.32f + 0.52f * u.amplitude), endY = size.height,
     )
-    drawRect(wash, alpha = 0.24f * u.intensity)
+    drawRect(wash, alpha = (0.16f + 0.18f * u.amplitude) * u.intensity)
     auroraColors.forEachIndexed { index, color ->
         val drift = sin(u.angle + 2f * index)
         val center = Offset(size.width * (0.08f + 0.42f * index + 0.09f * drift), size.height + band * 0.2f)
-        val radius = band * (0.84f + 0.22f * u.amplitude + 0.12f * drift)
+        val radius = band * (0.68f + 0.52f * u.amplitude + 0.12f * drift)
         drawRect(Brush.radialGradient(listOf(color, Color.Transparent), center, radius), alpha = 0.62f * u.intensity)
     }
 }
@@ -117,7 +122,7 @@ internal fun Modifier.geminiGlow(phase: AssistantPhase, audioLevel: Float): Modi
     return drawBehind {
         if (size.isEmpty()) return@drawBehind
         val u = auroraUniforms(phase, level, progress)
-        val band = minOf(94.dp.toPx(), size.height * 0.68f)
+        val band = minOf(112.dp.toPx(), size.height * 0.78f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && renderer != null && drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
             renderer.draw(this, u, band)
         } else {

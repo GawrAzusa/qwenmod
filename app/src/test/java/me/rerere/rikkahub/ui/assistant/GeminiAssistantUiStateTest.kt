@@ -14,6 +14,45 @@ import org.junit.Test
 
 class GeminiAssistantUiStateTest {
     @Test
+    fun speechVisualsGateNoiseAndExpandConversationalLevels() {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f)) {
+            assertEquals(0f, speechVisualLevel(raw), 0f)
+        }
+        assertTrue(speechVisualLevel(0.45f) in 0.55f..0.70f)
+        assertTrue(speechVisualLevel(0.78f) in 0.95f..1f)
+        assertEquals(1f, speechVisualLevel(1.5f), 0f)
+        val levels = (0..100).map { speechVisualLevel(it / 100f) }
+        assertTrue(levels.zipWithNext().all { (a, b) -> a <= b })
+    }
+
+    @Test
+    fun cardAndOrbHaveQuietIdleBarsAndStrongCenterPeaks() {
+        for (bars in listOf(5, 9)) {
+            fun peak(raw: Float, index: Int) = (0..360).maxOf { step ->
+                waveformBarHeight(speechVisualLevel(raw), (step * Math.PI / 180).toFloat(), index, bars)
+            }
+            val quiet = peak(0.20f, bars / 2)
+            val loud = peak(0.72f, bars / 2)
+            assertTrue(quiet in 0.12f..0.181f)
+            assertTrue(loud >= 4f * quiet)
+            assertTrue(loud in 0.86f..0.921f)
+            assertTrue(loud > peak(0.72f, 0))
+            assertTrue(loud > peak(0.72f, bars - 1))
+        }
+    }
+
+    @Test
+    fun listeningGlowIsQuietUntilSpeechAndSurgesOnLoudSyllables() {
+        fun sample(raw: Float) = auroraUniforms(AssistantPhase.LISTENING, raw, 0.125f)
+        val quiet = sample(0.20f)
+        val loud = sample(0.72f)
+        assertEquals(0f, quiet.amplitude, 0f)
+        assertEquals(0.28f, quiet.intensity, 0.0001f)
+        assertTrue(loud.intensity >= quiet.intensity * 3.5f)
+        assertEquals(1f, sample(0.80f).intensity, 0.0001f)
+    }
+
+    @Test
     fun voiceSettingUsesDistinctLocalizedLabels() {
         val state = GeminiAssistantUiState()
         assertEquals(R.string.assistant_overlay_voice_off, state.voiceReplyLabel)

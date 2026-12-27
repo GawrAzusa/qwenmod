@@ -17,6 +17,7 @@ import me.rerere.rikkahub.service.isLightLuminanceSample
 import me.rerere.rikkahub.service.sampleBarLuminance
 import me.rerere.rikkahub.service.shouldAwaitWakeScreenshot
 import me.rerere.rikkahub.service.shouldDismissWakeOnSystemClose
+import me.rerere.rikkahub.service.shouldReuseOpenWakeSession
 import me.rerere.rikkahub.service.wakeWindowTakesKeys
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +25,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PowerAssistantOverlayTest {
+    @Test
+    fun onlyAnOpenUnlockedSessionCanHandlePowerWithoutAnotherEntrance() {
+        fun reuse(
+            scope: Boolean = true, driver: Boolean = true, maximizing: Boolean = false,
+            stash: Boolean = false, keyguard: Boolean = false, locked: Boolean = false,
+        ) = shouldReuseOpenWakeSession(scope, driver, maximizing, stash, keyguard, locked)
+
+        assertTrue(reuse())
+        assertFalse(reuse(scope = false))
+        assertFalse(reuse(driver = false))
+        assertFalse(reuse(maximizing = true))
+        assertFalse(reuse(stash = true))
+        assertFalse(reuse(keyguard = true))
+        assertFalse(reuse(locked = true))
+    }
+
     @Test
     fun wakeZoomReboundsFromRestOvershootsAndSettlesBeforeHandoff() {
         assertEquals(0.935f, WakeZoomSqueezeScale, 0f)

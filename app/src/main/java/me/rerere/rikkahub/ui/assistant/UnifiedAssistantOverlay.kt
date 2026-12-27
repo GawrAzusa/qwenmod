@@ -618,7 +618,7 @@ private fun OverlayInput(
                     Modifier.weight(1f), style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
                     color = if (partialTranscript.isBlank()) colors.onSurfaceVariant else colors.onSurface,
                 )
-                GeminiWaveform(activity.audioLevel, Modifier.size(42.dp, 22.dp))
+                GeminiWaveform(activity.audioLevel, Modifier.size(46.dp, 26.dp))
             }
         }
     }

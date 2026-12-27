@@ -118,6 +118,7 @@ internal fun GeminiAssistantOverlay(
     onNewChat: () -> Unit,
     onPickAttachment: (Mode) -> Unit,
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
+    voiceReinvokeId: Int = 0,
     onMinimizedChanged: (Boolean) -> Unit = {},
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
@@ -138,6 +139,14 @@ internal fun GeminiAssistantOverlay(
         error = state.error != null || ttsError != null, pendingTools = state.pendingTools.isNotEmpty(),
         hasReply = state.reply.isNotEmpty(),
     )
+    LaunchedEffect(voiceReinvokeId) {
+        if (voiceReinvokeId <= 0) return@LaunchedEffect
+        tts.stop()
+        minimized = false
+        menuOpen = false
+        focus.clearFocus()
+        keyboard?.hide()
+    }
     LaunchedEffect(state.awaitingScreenDecision) {
         if (state.awaitingScreenDecision) {
             minimized = false

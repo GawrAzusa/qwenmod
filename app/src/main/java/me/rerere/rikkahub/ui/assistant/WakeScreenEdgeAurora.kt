@@ -9,10 +9,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,86 +32,57 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
-import kotlinx.coroutines.launch
 
-internal const val WakeRiseMs = 280
-internal const val WakeCrestMs = 680
-internal const val WakeFadeMs = 760
+internal const val WakeRiseMs = 260
+internal const val WakeCrestMs = 460
+internal const val WakeFadeMs = 560
 internal const val WakeSurgeMs = WakeRiseMs + WakeCrestMs + WakeFadeMs
 private const val FlowPeriodMs = 4800
 private const val Tau = (2.0 * PI).toFloat()
+private val Rise = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+private val Fade = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+private val Spin = CubicBezierEasing(0.18f, 0.9f, 0.32f, 1f)
 
-internal data class EdgeAuroraEnvelope(val amplitude: Float, val ambientTarget: Float)
-
-internal fun edgeAuroraEnvelope(
-    phase: AssistantPhase,
-    listening: Boolean,
-    audioLevel: Float,
-    minimized: Boolean,
-): EdgeAuroraEnvelope {
-    val level = if (listening && audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
-    val target = when {
-        minimized -> 0f
-        listening -> 0.36f + 0.28f * level
-        phase == AssistantPhase.THINKING -> 0.30f
-        else -> 0f
+internal fun edgeAuroraIntensity(elapsedMs: Float): Float {
+    val crest = elapsedMs - WakeRiseMs
+    val fade = crest - WakeCrestMs
+    val intensity = when {
+        elapsedMs <= 0f || elapsedMs >= WakeSurgeMs -> 0f
+        crest < 0f -> Rise.transform(elapsedMs / WakeRiseMs)
+        fade < 0f -> 1f - 0.18f * FastOutSlowInEasing.transform(crest / WakeCrestMs)
+        else -> 0.82f * (1f - Fade.transform(fade / WakeFadeMs))
     }
-    return EdgeAuroraEnvelope(level, target)
+    return if (intensity > 0.002f) intensity else 0f
 }
 
-internal fun edgeAuroraIntensity(wakeSurge: Float, ambient: Float, captureHidden: Boolean, maximizing: Boolean): Float =
-    if (captureHidden || maximizing) 0f else maxOf(wakeSurge, ambient).coerceIn(0f, 1f)
-
-/** Both rims sample one clock at draw time. The zoom slot stays mounted even before the first lit frame. */
+/** Both rims sample one finite clock. Conversation state never drives the screen edges. */
 @Composable
 internal fun WakeScreenEdgeAurora(
     wakePulseId: Int,
-    phase: AssistantPhase,
-    listening: Boolean,
-    audioLevel: Float,
-    minimized: Boolean,
     maximizing: Boolean,
     captureHidden: Boolean,
     zoom: @Composable (pulse: Int, flowTurns: () -> Float) -> Unit,
 ) {
     var pulse by remember(wakePulseId) { mutableIntStateOf(wakePulseId) }
+    if (pulse <= 0) return
     if (captureHidden || maximizing) {
         // Removing the layers cancels both animations. Do not replay the wake after capture.
         SideEffect { pulse = 0 }
         return
     }
-    val wakeSurge = remember(pulse) { Animatable(0f) }
-    val wakeSpin = remember(pulse) { Animatable(0f) }
+    val elapsed = remember(pulse) { Animatable(0f) }
     LaunchedEffect(pulse) {
-        if (pulse <= 0) return@LaunchedEffect
-        launch {
-            wakeSpin.animateTo(0.65f, tween(WakeSurgeMs, easing = CubicBezierEasing(0.18f, 0.9f, 0.32f, 1f)))
-        }
-        wakeSurge.animateTo(1f, tween(WakeRiseMs, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)))
-        wakeSurge.animateTo(0.82f, tween(WakeCrestMs, easing = FastOutSlowInEasing))
-        wakeSurge.animateTo(0f, tween(WakeFadeMs, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)))
+        elapsed.animateTo(WakeSurgeMs.toFloat(), tween(WakeSurgeMs, easing = LinearEasing))
     }
-    val envelope = edgeAuroraEnvelope(phase, listening, audioLevel, minimized)
-    val ambient = animateFloatAsState(
-        envelope.ambientTarget, tween(if (envelope.ambientTarget == 0f) 520 else 120), label = "edge light",
-    )
-    val intensity = remember(wakeSurge, ambient, captureHidden, maximizing) {
-        derivedStateOf { edgeAuroraIntensity(wakeSurge.value, ambient.value, captureHidden, maximizing) }
+    val flowTurns = {
+        val ms = elapsed.value
+        ms / FlowPeriodMs + 0.65f * Spin.transform(ms / WakeSurgeMs)
     }
-    val visible by remember(intensity) { derivedStateOf { intensity.value > 0.002f } }
-    val transition = if (visible) rememberInfiniteTransition(label = "wake rim") else null
-    val turns = transition?.animateFloat(
-        0f, 1f, infiniteRepeatable(tween(FlowPeriodMs, easing = LinearEasing)), label = "edge flow",
-    )
-    val flowTurns = { (turns?.value ?: 0f) + wakeSpin.value }
     zoom(pulse, flowTurns)
-    if (transition == null) return
+    val intensity by remember(elapsed) { derivedStateOf { edgeAuroraIntensity(elapsed.value) } }
+    val visible by remember(elapsed) { derivedStateOf { intensity > 0f } }
+    if (!visible) return
 
-    // The 1.4x counter-wave closes after seven cycles in five turns, not after one turn.
-    val counter = transition.animateFloat(
-        0f, 7f, infiniteRepeatable(tween(5 * FlowPeriodMs, easing = LinearEasing)), label = "edge counterflow",
-    )
-    val amplitude by animateFloatAsState(envelope.amplitude, tween(100), label = "edge voice")
     val renderer = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) EdgeShader() else null
     }
@@ -125,10 +92,9 @@ internal fun WakeScreenEdgeAurora(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && renderer != null &&
                 drawContext.canvas.nativeCanvas.isHardwareAccelerated
             ) {
-                val counterAngle = (counter.value + 1.4f * wakeSpin.value) * Tau
-                renderer.draw(this, flowTurns() * Tau, counterAngle, amplitude, intensity.value)
+                renderer.draw(this, flowTurns() * Tau, intensity)
             } else {
-                rim.draw(this, flowTurns(), intensity.value)
+                rim.draw(this, flowTurns(), intensity)
             }
         }
     })
@@ -165,12 +131,10 @@ private class EdgeShader {
     private val shader = RuntimeShader(EdgeLight)
     private val brush = ShaderBrush(shader)
 
-    fun draw(scope: DrawScope, angle: Float, counterAngle: Float, amplitude: Float, intensity: Float) = with(scope) {
+    fun draw(scope: DrawScope, angle: Float, intensity: Float) = with(scope) {
         shader.setFloatUniform("resolution", size.width, size.height)
         shader.setFloatUniform("density", density)
         shader.setFloatUniform("flowAngle", angle)
-        shader.setFloatUniform("counterAngle", counterAngle)
-        shader.setFloatUniform("amplitude", amplitude)
         shader.setFloatUniform("intensity", intensity)
         drawRect(brush)
     }
@@ -180,8 +144,6 @@ private const val EdgeLight = """
     uniform float2 resolution;
     uniform float density;
     uniform float flowAngle;
-    uniform float counterAngle;
-    uniform float amplitude;
     uniform float intensity;
 
     float sdRoundBox(float2 p, float2 extent, float radius) {
@@ -208,8 +170,8 @@ private const val EdgeLight = """
         float theta = atan(v.y, v.x);
         float2 relative = abs(v) / extent;
         float corners = smoothstep(0.55, 0.94, min(relative.x, relative.y));
-        float wave = 0.55 * sin(3.0 * theta - 2.0 * flowAngle) + 0.45 * sin(5.0 * theta + counterAngle);
-        float band = 26.0 * (1.0 + 0.28 * corners + 0.18 * wave + 0.22 * amplitude);
+        float wave = 0.55 * sin(3.0 * theta - 2.0 * flowAngle) + 0.45 * sin(5.0 * theta + 1.4 * flowAngle);
+        float band = 26.0 * (1.0 + 0.28 * corners + 0.18 * wave);
         float rim = 1.0 - smoothstep(0.0, 4.5, d);
         float bloom = 1.0 - smoothstep(0.0, band, d);
         float hue = fract((theta - flowAngle + 0.18 * wave) / 6.2831853);

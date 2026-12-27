@@ -23,6 +23,34 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class AssistantVoiceCoordinatorTest {
+    @Test fun hardwareWakeRetriesErrorsAndInterruptsPlaybackWithoutDisablingContinuousVoice() = runTest {
+        val r = Rig(backgroundScope)
+        r.voice.setContinuousVoiceEnabled(true)
+        r.voice.wakeListening()
+        runCurrent()
+        r.recorder.state.value = ASRState(status = ASRStatus.Error, errorMessage = "failed")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.ERROR, r.voice.voicePhase.value)
+        r.voice.wakeListening()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+        assertNull(r.voice.errorMessage.value)
+        r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "question"))
+        r.reply.complete("answer")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.SPEAKING_TTS, r.voice.voicePhase.value)
+        r.voice.cancelListeningForTyping()
+        r.voice.wakeListening()
+        runCurrent()
+        assertTrue(r.playbackStopped)
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+        r.voice.setTtsEnabled(false)
+        r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("b", true, "next"))
+        runCurrent()
+        assertEquals(2, r.sent.size)
+        assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
+    }
+
     private class Recorder : ASRController {
         override val state = MutableStateFlow(ASRState())
         var disposed = false
