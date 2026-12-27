@@ -15,6 +15,8 @@ import {
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
 import { ChatMessage } from "~/components/message/chat-message";
+import { ChatMessageAvatarRow } from "~/components/message/chat-message-avatar-row";
+import { MessageParts } from "~/components/message/message-part";
 import { Button } from "~/components/ui/button";
 import { Drawer, DrawerContent } from "~/components/ui/drawer";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "~/components/ui/resizable";
@@ -48,7 +50,8 @@ import {
   type UIMessagePart,
   isNoticeOnly,
 } from "~/types";
-import { MessageSquare } from "lucide-react";
+import { LoaderCircle, MessageSquare } from "lucide-react";
+import { useStickToBottom, type StickToBottomInstance } from "use-stick-to-bottom";
 import Logo from "~/components/logo";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
@@ -81,6 +84,15 @@ interface EditDraft {
   attachments: UIMessagePart[];
   sourceParts: UIMessagePart[];
   textPartIndex: number | null;
+}
+
+interface PendingUserMessage {
+  id: string;
+  conversationId: string;
+  parts: UIMessagePart[];
+  createdAt: string;
+  /** 发送前该会话已有消息数，用于在服务端消息到达后替换本地待发送气泡 */
+  baselineNodeCount: number;
 }
 
 interface EditingSession {
@@ -316,15 +328,56 @@ function applyNodeUpdate(
   };
 }
 
+const PendingUserMessageView = React.memo(({ pending }: { pending: PendingUserMessage }) => {
+  const { t } = useTranslation("page");
+  const message = React.useMemo<MessageDto>(
+    () => ({
+      id: pending.id,
+      role: "USER",
+      parts: pending.parts,
+      createdAt: pending.createdAt,
+    }),
+    [pending.createdAt, pending.id, pending.parts],
+  );
+
+  return (
+    <div className="min-w-0" data-message-pending="true">
+      <div className="flex flex-col gap-4">
+        <div className="flex w-full flex-col gap-2">
+          <ChatMessageAvatarRow message={message} hasMessageContent loading={false} />
+          <div className="flex w-full justify-end">
+            <div
+              data-message-bubble
+              className="flex max-w-[85%] flex-col gap-2 rounded-lg bg-muted px-4 py-3 text-sm opacity-80"
+            >
+              <MessageParts parts={pending.parts} loading={false} />
+              <div className="flex items-center justify-end gap-1 text-[11px] text-muted-foreground">
+                <LoaderCircle className="size-3 animate-spin" />
+                <span>{t("conversations.pending.sending")}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 function useConversationDetail(activeId: string | null, updateSummary: ConversationSummaryUpdater) {
   const { t } = useTranslation("page");
-  const [detail, setDetail] = React.useState<ConversationDto | null>(null);
-  const [detailLoading, setDetailLoading] = React.useState(false);
-  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [detailState, setDetailState] = React.useState<{
+    conversationId: string;
+    conversation: ConversationDto;
+  } | null>(null);
+  const [detailLoadingState, setDetailLoading] = React.useState(false);
+  const [detailErrorState, setDetailErrorState] = React.useState<{
+    conversationId: string;
+    message: string;
+  } | null>(null);
 
   const resetDetail = React.useCallback(() => {
-    setDetail(null);
-    setDetailError(null);
+    setDetailState(null);
+    setDetailErrorState(null);
     setDetailLoading(false);
   }, []);
 
@@ -335,8 +388,9 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     }
 
     let mounted = true;
+    setDetailState(null);
+    setDetailErrorState(null);
     setDetailLoading(true);
-    setDetailError(null);
 
     const abortController = new AbortController();
 
@@ -344,13 +398,16 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
       .get<ConversationDto>(`conversations/${activeId}`)
       .then((data) => {
         if (!mounted) return;
-        setDetail(data);
+        setDetailState({ conversationId: activeId, conversation: data });
         updateSummary(toConversationSummaryUpdate(data));
       })
       .catch((err: Error) => {
         if (!mounted) return;
-        setDetailError(err.message || t("conversations.errors.load_detail_failed"));
-        setDetail(null);
+        setDetailErrorState({
+          conversationId: activeId,
+          message: err.message || t("conversations.errors.load_detail_failed"),
+        });
+        setDetailState(null);
       })
       .finally(() => {
         if (!mounted) return;
@@ -370,9 +427,9 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
 
           if (event === "snapshot" && data.type === "snapshot") {
             useAppStore.getState().setClockOffset(data.serverTime);
-            setDetail(data.conversation);
+            setDetailState({ conversationId: activeId, conversation: data.conversation });
             updateSummary(toConversationSummaryUpdate(data.conversation));
-            setDetailError(null);
+            setDetailErrorState(null);
             setDetailLoading(false);
             return;
           }
@@ -380,16 +437,16 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
           if (event !== "node_update" || data.type !== "node_update") return;
 
           useAppStore.getState().setClockOffset(data.serverTime);
-          setDetail((prev) => {
-            if (!prev) return prev;
-            const next = applyNodeUpdate(prev, data);
-            if (next === prev) return prev;
-            if (prev.isGenerating !== next.isGenerating) {
+          setDetailState((prev) => {
+            if (!prev || prev.conversationId !== activeId) return prev;
+            const next = applyNodeUpdate(prev.conversation, data);
+            if (next === prev.conversation) return prev;
+            if (prev.conversation.isGenerating !== next.isGenerating) {
               updateSummary(toConversationSummaryUpdate(next));
             }
-            return next;
+            return { conversationId: prev.conversationId, conversation: next };
           });
-          setDetailError(null);
+          setDetailErrorState(null);
           setDetailLoading(false);
         },
         onError: (streamError) => {
@@ -405,6 +462,12 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
       abortController.abort();
     };
   }, [activeId, resetDetail, t, updateSummary]);
+
+  const detail =
+    activeId && detailState?.conversationId === activeId ? detailState.conversation : null;
+  const detailError =
+    activeId && detailErrorState?.conversationId === activeId ? detailErrorState.message : null;
+  const detailLoading = Boolean(activeId) && !detailError && (detailLoadingState || !detail);
 
   const selectedNodeMessages = React.useMemo<SelectedNodeMessage[]>(() => {
     if (!detail) return [];
@@ -425,6 +488,8 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
 
 function useDraftInputController({
   activeId,
+  setActiveId,
+  activeNodeCount,
   isHomeRoute,
   homeDraftId,
   setHomeDraftId,
@@ -433,6 +498,8 @@ function useDraftInputController({
   refreshList,
 }: {
   activeId: string | null;
+  setActiveId: React.Dispatch<React.SetStateAction<string | null>>;
+  activeNodeCount: number;
   isHomeRoute: boolean;
   homeDraftId: string;
   folderId: string | null;
@@ -453,6 +520,38 @@ function useDraftInputController({
 
   const inputText = draft?.text ?? "";
   const inputAttachments = draft?.parts ?? EMPTY_INPUT_ATTACHMENTS;
+
+  const [pendingMessages, setPendingMessages] = React.useState<PendingUserMessage[]>([]);
+  const pendingTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const removePendingMessage = React.useCallback((id: string) => {
+    const timer = pendingTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      pendingTimersRef.current.delete(id);
+    }
+    setPendingMessages((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const schedulePendingCleanup = React.useCallback(
+    (id: string) => {
+      if (pendingTimersRef.current.has(id)) return;
+      const timer = setTimeout(() => {
+        pendingTimersRef.current.delete(id);
+        setPendingMessages((prev) => prev.filter((item) => item.id !== id));
+      }, 5000);
+      pendingTimersRef.current.set(id, timer);
+    },
+    [],
+  );
+
+  React.useEffect(() => {
+    const timers = pendingTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const handleInputTextChange = React.useCallback(
     (text: string) => {
@@ -484,31 +583,90 @@ function useDraftInputController({
     const parts = getSubmitParts(draftKey);
     if (parts.length === 0) return;
 
+    const originalText = inputText;
+    const originalParts = inputAttachments;
+    const pendingId = `pending-${uuidv4()}`;
+    const createdAt = new Date().toISOString();
+
+    const restoreDraft = () => {
+      const currentDraft = useChatInputStore.getState().drafts[draftKey];
+      const currentText = currentDraft?.text ?? "";
+      const currentParts = currentDraft?.parts ?? [];
+      if (currentText.length === 0 && currentParts.length === 0) {
+        clearDraft(draftKey);
+        setDraftText(draftKey, originalText);
+        addDraftParts(draftKey, originalParts);
+        return;
+      }
+      // 发送失败时用户可能又输入了新内容，保留新内容并把原草稿接回前面
+      setDraftText(
+        draftKey,
+        originalText && currentText ? `${originalText}\n${currentText}` : originalText || currentText,
+      );
+      addDraftParts(draftKey, originalParts);
+    };
+
+    const addPending = (conversationId: string) => {
+      setPendingMessages((prev) => [
+        ...prev,
+        {
+          id: pendingId,
+          conversationId,
+          parts,
+          createdAt,
+          baselineNodeCount: activeNodeCount,
+        },
+      ]);
+    };
+
     if (activeId) {
-      await api.post<{ status: string }>(`conversations/${activeId}/messages`, { parts });
       clearDraft(draftKey);
+      addPending(activeId);
+      try {
+        await api.post<{ status: string }>(`conversations/${activeId}/messages`, { parts });
+      } catch (error) {
+        removePendingMessage(pendingId);
+        restoreDraft();
+        throw error;
+      }
+      schedulePendingCleanup(pendingId);
       return;
     }
 
     const conversationId = uuidv4();
-    setHomeDraftId(createHomeDraftId());
-
-    await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
-      parts,
-      folderId,
-    });
     clearDraft(draftKey);
-
+    addPending(conversationId);
+    try {
+      await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
+        parts,
+        folderId,
+      });
+    } catch (error) {
+      removePendingMessage(pendingId);
+      restoreDraft();
+      throw error;
+    }
+    schedulePendingCleanup(pendingId);
+    setHomeDraftId(createHomeDraftId());
+    setActiveId(conversationId);
     navigate(`/c/${conversationId}`);
     refreshList();
   }, [
     activeId,
+    activeNodeCount,
+    addDraftParts,
     clearDraft,
     draftKey,
     folderId,
     getSubmitParts,
+    inputAttachments,
+    inputText,
     navigate,
     refreshList,
+    removePendingMessage,
+    schedulePendingCleanup,
+    setActiveId,
+    setDraftText,
     setHomeDraftId,
   ]);
 
@@ -540,6 +698,8 @@ function useDraftInputController({
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
+    pendingMessages,
+    removePendingMessage,
     replaceDraft,
     clearCurrentDraft,
     getCurrentSubmitParts,
@@ -556,6 +716,9 @@ const ConversationTimeline = React.memo(
     isGenerating,
     settings,
     conversationAssistantId,
+    scrollInstance,
+    pendingMessages,
+    isAtBottom,
     contentClassName,
     onEdit,
     onDelete,
@@ -572,6 +735,9 @@ const ConversationTimeline = React.memo(
     isGenerating: boolean;
     settings: Settings | null;
     conversationAssistantId: string | null;
+    scrollInstance: StickToBottomInstance;
+    pendingMessages: PendingUserMessage[];
+    isAtBottom: boolean;
     contentClassName?: string;
     onEdit: (message: MessageDto) => void | Promise<void>;
     onDelete: (messageId: string) => Promise<void>;
@@ -590,11 +756,97 @@ const ConversationTimeline = React.memo(
       Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 1;
     const [visibleCount, setVisibleCount] = React.useState(INITIAL_VISIBLE_MESSAGES);
     const [pendingJumpId, setPendingJumpId] = React.useState<string | null>(null);
+    const [hasNewContent, setHasNewContent] = React.useState(false);
+    const initializedConversationRef = React.useRef<string | null>(null);
+    const previousPendingCountRef = React.useRef(0);
+    const isAtBottomRef = React.useRef(isAtBottom);
+    isAtBottomRef.current = isAtBottom;
+
+    const activePendingMessages = React.useMemo(
+      () => pendingMessages.filter((pending) => pending.conversationId === activeId),
+      [activeId, pendingMessages],
+    );
+    const visiblePendingMessages = React.useMemo(
+      () =>
+        activePendingMessages.filter(
+          (pending) => selectedNodeMessages.length <= pending.baselineNodeCount,
+        ),
+      [activePendingMessages, selectedNodeMessages.length],
+    );
+
+    const lastMessage = selectedNodeMessages[selectedNodeMessages.length - 1]?.message;
+    const lastMessagePartSignature = lastMessage
+      ? lastMessage.parts
+          .map((part) => {
+            if (part.type === "text") return `t${part.text.length}`;
+            if (part.type === "reasoning") return `r${part.reasoning.length}`;
+            return part.type;
+          })
+          .join(",")
+      : "";
+    const contentKey = `${selectedNodeMessages.length}:${lastMessage?.id ?? ""}:${lastMessagePartSignature}:${isGenerating ? 1 : 0}`;
+    const lastContentKeyRef = React.useRef(contentKey);
 
     React.useEffect(() => {
       setVisibleCount(INITIAL_VISIBLE_MESSAGES);
       setPendingJumpId(null);
-    }, [activeId]);
+      setHasNewContent(false);
+      initializedConversationRef.current = null;
+      const scrollElement = scrollInstance.scrollRef.current;
+      if (scrollElement) {
+        scrollElement.scrollTop = 0;
+      }
+    }, [activeId, scrollInstance]);
+
+    React.useEffect(() => {
+      if (!activeId || detailLoading || detailError) return;
+      if (initializedConversationRef.current === activeId) return;
+      if (selectedNodeMessages.length === 0 && visiblePendingMessages.length === 0) return;
+      initializedConversationRef.current = activeId;
+      let secondFrame = 0;
+      const firstFrame = requestAnimationFrame(() => {
+        secondFrame = requestAnimationFrame(() => {
+          void scrollInstance.scrollToBottom({ animation: "instant", ignoreEscapes: true });
+        });
+      });
+      return () => {
+        cancelAnimationFrame(firstFrame);
+        if (secondFrame) cancelAnimationFrame(secondFrame);
+      };
+    }, [
+      activeId,
+      detailError,
+      detailLoading,
+      scrollInstance,
+      selectedNodeMessages.length,
+      visiblePendingMessages.length,
+    ]);
+
+    React.useEffect(() => {
+      const previousCount = previousPendingCountRef.current;
+      previousPendingCountRef.current = activePendingMessages.length;
+      if (!activeId || activePendingMessages.length <= previousCount) return;
+      const frame = requestAnimationFrame(() => {
+        void scrollInstance.scrollToBottom({ animation: "instant", ignoreEscapes: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [activeId, activePendingMessages.length, scrollInstance]);
+
+    React.useEffect(() => {
+      if (lastContentKeyRef.current === contentKey) return;
+      lastContentKeyRef.current = contentKey;
+      if (!activeId || detailLoading || detailError) return;
+      if (isAtBottomRef.current) return;
+      if (isGenerating || selectedNodeMessages.length > 0) {
+        setHasNewContent(true);
+      }
+    }, [activeId, contentKey, detailError, detailLoading, isGenerating, selectedNodeMessages.length]);
+
+    React.useEffect(() => {
+      if (isAtBottom) {
+        setHasNewContent(false);
+      }
+    }, [isAtBottom]);
 
     const hiddenMessageCount = Math.max(0, selectedNodeMessages.length - visibleCount);
     const visibleStartIndex = hiddenMessageCount;
@@ -607,6 +859,24 @@ const ConversationTimeline = React.memo(
       anchor.scrollIntoView({ behavior: "smooth", block: "start" });
       setPendingJumpId(null);
     }, [pendingJumpId, visibleCount, selectedNodeMessages]);
+
+    const handleLoadEarlier = React.useCallback(() => {
+      const scrollElement = scrollInstance.scrollRef.current;
+      const previousHeight = scrollElement?.scrollHeight ?? 0;
+      const previousTop = scrollElement?.scrollTop ?? 0;
+      setVisibleCount((count) =>
+        Math.min(selectedNodeMessages.length, count + LOAD_MORE_STEP),
+      );
+      // 在下一帧内容渲染完成后，用高度差把原阅读位置接回来，避免被新插入的历史消息顶走
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const nextScrollElement = scrollInstance.scrollRef.current;
+          if (!nextScrollElement) return;
+          const addedHeight = nextScrollElement.scrollHeight - previousHeight;
+          nextScrollElement.scrollTop = previousTop + addedHeight;
+        });
+      });
+    }, [scrollInstance, selectedNodeMessages.length]);
 
     const handleQuickJump = React.useCallback(
       (messageId: string) => {
@@ -641,7 +911,7 @@ const ConversationTimeline = React.memo(
     }, [settings]);
 
     return (
-      <Conversation className="flex-1 min-h-0">
+      <Conversation className="flex-1 min-h-0" instance={scrollInstance}>
         <ConversationContent
           className={cn("mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
         >
@@ -652,7 +922,7 @@ const ConversationTimeline = React.memo(
               description={t("conversations.empty_state.select_description")}
             />
           )}
-          {activeId && detailLoading && (
+          {activeId && detailLoading && visiblePendingMessages.length === 0 && (
             <ConversationEmptyState
               title={t("conversations.empty_state.loading_title")}
               description={t("conversations.empty_state.loading_description")}
@@ -664,25 +934,20 @@ const ConversationTimeline = React.memo(
               description={detailError}
             />
           )}
-          {!detailLoading && !detailError && activeId && selectedNodeMessages.length === 0 && (
-            <ConversationEmptyState
-              icon={<MessageSquare className="size-10" />}
-              title={t("conversations.empty_state.no_message_title")}
-              description={t("conversations.empty_state.no_message_description")}
-            />
-          )}
+          {!detailLoading &&
+            !detailError &&
+            activeId &&
+            selectedNodeMessages.length === 0 &&
+            visiblePendingMessages.length === 0 && (
+              <ConversationEmptyState
+                icon={<MessageSquare className="size-10" />}
+                title={t("conversations.empty_state.no_message_title")}
+                description={t("conversations.empty_state.no_message_description")}
+              />
+            )}
           {!detailLoading && !detailError && activeId && hiddenMessageCount > 0 && (
             <div className="flex justify-center">
-              <Button
-                onClick={() =>
-                  setVisibleCount((count) =>
-                    Math.min(selectedNodeMessages.length, count + LOAD_MORE_STEP),
-                  )
-                }
-                size="sm"
-                type="button"
-                variant="outline"
-              >
+              <Button onClick={handleLoadEarlier} size="sm" type="button" variant="outline">
                 {t("conversations.load_earlier", {
                   count: Math.min(hiddenMessageCount, LOAD_MORE_STEP),
                 })}
@@ -700,7 +965,7 @@ const ConversationTimeline = React.memo(
                 <div
                   key={message.id}
                   id={getConversationMessageAnchorId(message.id)}
-                  className="min-w-0 scroll-mt-24 [contain-intrinsic-size:auto_240px] [content-visibility:auto]"
+                  className="min-w-0 scroll-mt-24"
                 >
                   <ChatMessage
                     node={node}
@@ -719,6 +984,10 @@ const ConversationTimeline = React.memo(
                 </div>
               );
             })}
+          {activeId &&
+            visiblePendingMessages.map((pending) => (
+              <PendingUserMessageView key={pending.id} pending={pending} />
+            ))}
           {!detailLoading && !detailError && activeId && isGenerating && (
             <div className="flex items-start py-2">
               <TypingIndicator className="px-1 py-2" />
@@ -739,7 +1008,12 @@ const ConversationTimeline = React.memo(
           />
         ) : null}
 
-        <ConversationScrollButton />
+        <ConversationScrollButton
+          hasNewContent={hasNewContent}
+          visible={
+            Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 0
+          }
+        />
       </Conversation>
     );
   },
@@ -806,6 +1080,7 @@ function ConversationsPageInner() {
   const { detail, detailLoading, detailError, selectedNodeMessages, resetDetail } =
     useConversationDetail(activeId, updateConversationSummary);
   const { currentModel, currentProvider } = useCurrentModel(detail);
+  const conversationScroll = useStickToBottom({ initial: "instant", resize: "instant" });
 
   const {
     draftKey,
@@ -815,11 +1090,15 @@ function ConversationsPageInner() {
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
+    pendingMessages,
+    removePendingMessage,
     replaceDraft,
     clearCurrentDraft,
     getCurrentSubmitParts,
   } = useDraftInputController({
     activeId,
+    setActiveId,
+    activeNodeCount: selectedNodeMessages.length,
     isHomeRoute,
     homeDraftId,
     setHomeDraftId,
@@ -827,6 +1106,18 @@ function ConversationsPageInner() {
     navigate,
     refreshList,
   });
+
+  React.useEffect(() => {
+    if (!activeId) return;
+    for (const pending of pendingMessages) {
+      if (
+        pending.conversationId === activeId &&
+        selectedNodeMessages.length > pending.baselineNodeCount
+      ) {
+        removePendingMessage(pending.id);
+      }
+    }
+  }, [activeId, pendingMessages, removePendingMessage, selectedNodeMessages.length]);
 
   const activeConversation = conversations.find((item) => item.id === activeId);
   const chatSuggestions = detail?.chatSuggestions ?? EMPTY_SUGGESTIONS;
@@ -1123,6 +1414,9 @@ function ConversationsPageInner() {
             isGenerating={detail?.isGenerating ?? false}
             settings={settings}
             conversationAssistantId={detail?.assistantId ?? null}
+            scrollInstance={conversationScroll}
+            pendingMessages={pendingMessages}
+            isAtBottom={conversationScroll.isAtBottom}
             onEdit={handleStartEdit}
             onDelete={handleDeleteMessage}
             onFork={handleForkMessage}

@@ -29,6 +29,11 @@
     },
     "welcome_prompt": "How can I help you?",
     "load_earlier": "Show earlier {{count}} messages",
+    "scroll_to_bottom": "Scroll to bottom",
+    "scroll_new_content": "New messages · Scroll to bottom",
+    "pending": {
+      "sending": "Sending"
+    },
     "user": {
       "default_name": "User"
     },

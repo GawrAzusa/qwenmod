@@ -6,6 +6,7 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
 import { useCallback } from "react";
+import { useTranslation } from "react-i18next";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 
 export type ConversationProps = ComponentProps<typeof StickToBottom>;
@@ -14,7 +15,7 @@ export const Conversation = ({ className, ...props }: ConversationProps) => (
   <StickToBottom
     className={cn("relative flex-1 overflow-y-hidden", className)}
     initial="instant"
-    resize="smooth"
+    resize="instant"
     role="log"
     {...props}
   />
@@ -59,32 +60,45 @@ export const ConversationEmptyState = ({
   </div>
 );
 
-export type ConversationScrollButtonProps = ComponentProps<typeof Button>;
+export type ConversationScrollButtonProps = ComponentProps<typeof Button> & {
+  hasNewContent?: boolean;
+  visible?: boolean;
+};
 
 export const ConversationScrollButton = ({
   className,
+  hasNewContent = false,
+  visible = true,
   ...props
 }: ConversationScrollButtonProps) => {
+  const { t } = useTranslation("page");
   const { isAtBottom, scrollToBottom } = useStickToBottomContext();
 
   const handleScrollToBottom = useCallback(() => {
-    scrollToBottom();
+    void scrollToBottom({ animation: "smooth" });
   }, [scrollToBottom]);
 
+  const label = hasNewContent
+    ? t("conversations.scroll_new_content")
+    : t("conversations.scroll_to_bottom");
+
   return (
+    visible &&
     !isAtBottom && (
       <Button
         className={cn(
-          "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full dark:bg-background dark:hover:bg-muted",
+          "absolute bottom-4 left-[50%] translate-x-[-50%] gap-1.5 rounded-full px-3 shadow-md dark:bg-background dark:hover:bg-muted",
           className,
         )}
         onClick={handleScrollToBottom}
-        size="icon"
+        size="sm"
         type="button"
         variant="outline"
+        aria-label={label}
         {...props}
       >
         <ArrowDownIcon className="size-4" />
+        <span>{label}</span>
       </Button>
     )
   );

@@ -29,6 +29,11 @@
     },
     "welcome_prompt": "有什么可以帮助你的？",
     "load_earlier": "显示更早的 {{count}} 条消息",
+    "scroll_to_bottom": "回到底部",
+    "scroll_new_content": "有新内容 · 回到底部",
+    "pending": {
+      "sending": "发送中"
+    },
     "user": {
       "default_name": "用户"
     },
