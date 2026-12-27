@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/qianqian-logo.jpg" alt="千问大小姐 Logo" width="120" />
   <h1>千问大小姐</h1>
-  <p><strong>把 RikkaHub 变成真正住在手机里的 AI 助手</strong></p>
+  <p><strong>把手机AI变成真正住在帮助您的 AI 助手</strong></p>
   <p>基于 <a href="https://github.com/rikkahub/rikkahub">RikkaHub</a> 的独立增强分支<br/>保留上游多模型聊天、MCP、Skills 等完整能力，重点增加手机操控、主动陪伴、本地工具与运行稳定性。</p>
   <p>
     <a href="https://github.com/yunran521/rikkahub-mod/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/yunran521/rikkahub-mod?label=Release&style=flat-square" /></a>
