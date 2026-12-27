@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.ai.mcp.McpToolCatalog
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
@@ -48,7 +49,13 @@ class BackupManagerTest {
         liveDatabase = AppDatabaseFactory.create(context)
         liveDatabase.openHelper.writableDatabase.execSQL("CREATE TABLE backup_probe (text TEXT)")
         liveDatabase.openHelper.writableDatabase.execSQL("INSERT INTO backup_probe VALUES ('live')")
-        manager = BackupManager(context, liveDatabase, GlobalContext.get().get<SettingsStore>(), JsonInstant)
+        manager = BackupManager(
+            context = context,
+            database = liveDatabase,
+            settingsStore = GlobalContext.get().get<SettingsStore>(),
+            json = JsonInstant,
+            mcpToolCatalog = McpToolCatalog(File(context.filesDir, McpToolCatalog.DIRECTORY)),
+        )
     }
 
     @After fun tearDown() {

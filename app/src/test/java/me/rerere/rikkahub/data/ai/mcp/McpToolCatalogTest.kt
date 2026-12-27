@@ -160,6 +160,22 @@ class McpToolCatalogTest {
     }
 
     @Test
+    fun `unreadable preferences file is set aside instead of overwritten`() {
+        val (dir, _) = newCatalog()
+        val damaged = """{"preferences": {"$serverId": {"delete_all": {"needsApproval": tr"""
+        File(dir, "tool_catalog.json").writeText(damaged)
+
+        val catalog = McpToolCatalog(dir)
+        catalog.updatePreference(serverId, tool("search_illust", approval = true))
+
+        val preserved = dir.listFiles().orEmpty().filter { it.name.startsWith("tool_catalog.json.corrupt-") }
+        assertEquals(listOf(damaged), preserved.map { it.readText() })
+        // 新的设置照常保存，不受损坏的旧文件影响
+        val reloaded = McpToolCatalog(dir).replaceServerTools(serverId, listOf(tool("search_illust")))
+        assertTrue(reloaded.single().needsApproval)
+    }
+
+    @Test
     fun `removed family names classify as unavailable tool instead of hallucinated`() {
         val (_, catalog) = newCatalog()
         catalog.replaceServerTools(serverId, listOf(tool("search_illust"), tool("download_illust")))

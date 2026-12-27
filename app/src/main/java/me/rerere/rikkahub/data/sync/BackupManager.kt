@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,6 +17,9 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.ai.mcp.McpToolCatalog
+import me.rerere.rikkahub.data.ai.mcp.McpToolCatalogFile
+import me.rerere.rikkahub.data.ai.mcp.resolveRestoredPreferences
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.migration.SettingsJsonMigrator
@@ -39,6 +43,7 @@ class BackupManager(
     private val database: AppDatabase,
     private val settingsStore: SettingsStore,
     private val json: Json,
+    private val mcpToolCatalog: McpToolCatalog,
 ) {
     private val restoreMutex = Mutex()
 
@@ -52,6 +57,10 @@ class BackupManager(
                 zip.putNextEntry(ZipEntry("settings.json"))
                 val settingsJson = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
                 zip.write(settingsJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                // 偏好要在设置之后读：旧配置迁移先写偏好再清掉设置里的旧字段，反过来读可能两边都没有
+                zip.putNextEntry(ZipEntry(MCP_PREFERENCES_ENTRY))
+                zip.write(json.encodeToString(mcpToolCatalog.snapshot()).toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
@@ -99,6 +108,7 @@ class BackupManager(
                     val payload = File(staging, "payload")
                     val stagedDatabase = File(payload, "database/${SQLiteConfiguration.DATABASE_NAME}")
                     val stagedWal = File(stagedDatabase.path + "-wal")
+                    val archivedPreferences = File(staging, "mcp-preferences.json")
                     val seen = mutableSetOf<String>()
                     var restoredEntries = 0
                     ZipFile(archive).use { zip ->
@@ -107,6 +117,7 @@ class BackupManager(
                             if (entry.isDirectory) continue
                             val target = when (entry.name) {
                                 "settings.json" -> File(staging, "settings.json")
+                                MCP_PREFERENCES_ENTRY -> archivedPreferences
                                 DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
                                 DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
                                 DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
@@ -153,6 +164,7 @@ class BackupManager(
                             settingsFile,
                             json.encodeSettings(settings, json.launchCountOf(migrated))
                         )
+                        stageMcpPreferences(archivedPreferences, settings, payload)
                     }
                     currentCoroutineContext().ensureActive()
                     restore.publish(staging)
@@ -161,6 +173,27 @@ class BackupManager(
                 }
             }
         }
+
+    // 作为普通文件放进 payload，和数据库、附件一起安装，设置写入失败时一起回滚
+    private fun stageMcpPreferences(archived: File, settings: Settings, payload: File) {
+        val preferences = resolveRestoredPreferences(
+            archived = if (archived.exists()) decodeMcpPreferences(archived) else null,
+            local = mcpToolCatalog.snapshot(),
+            servers = settings.mcpServers,
+        ) ?: return
+        val target = File(payload, "files/${McpToolCatalog.DIRECTORY}/${McpToolCatalog.FILE_NAME}")
+        check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
+            "Cannot create backup staging directory"
+        }
+        PendingRestore.writeDurably(target, json.encodeToString(preferences))
+    }
+
+    // 读不出来就拒绝整次恢复：按默认值继续会让需要审批的工具变成直接执行
+    private fun decodeMcpPreferences(file: File): McpToolCatalogFile = try {
+        json.decodeFromString<McpToolCatalogFile>(file.readText())
+    } catch (e: SerializationException) {
+        throw IllegalArgumentException("Backup contains invalid MCP tool preferences", e)
+    }
 
     private fun createDatabaseSnapshot(destination: File) {
         try {
@@ -200,6 +233,8 @@ class BackupManager(
 
     companion object {
         private const val TAG = "BackupManager"
+
+        private const val MCP_PREFERENCES_ENTRY = "${McpToolCatalog.DIRECTORY}/${McpToolCatalog.FILE_NAME}"
 
         private val ATTACHMENT_FOLDERS =
             listOf(FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION)

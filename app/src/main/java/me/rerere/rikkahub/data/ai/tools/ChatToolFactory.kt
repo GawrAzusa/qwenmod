@@ -121,6 +121,8 @@ class ChatToolFactory(
             physical += PhysicalTool(tool, spec)
         }
 
+        // 断开的 MCP 服务器在后台重连，这里最多短暂等待，没连上就先不带它的工具
+        mcpManager.recoverDisconnectedServers(assistant)
         val unavailableNames = mutableSetOf<String>()
         // R38.2 #5：已连接的 server 只返回当前运行时发现且启用的工具；
         // 断连 server 的已知工具名只进入 unavailable 集合，不进入候选池。
