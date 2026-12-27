@@ -47,10 +47,8 @@ internal class AgentLoop(
     private var lastToolFingerprint: String? = null
     private var sameToolStreak = 0
 
-    // MOD r38: 路由自愈后整次运行改用全量工具（声明、审批、执行统一走这一份）
-    private var toolsOverride: List<Tool>? = null
-
-    private fun activeTools(): List<Tool> = toolsOverride ?: request.tools
+    // 声明、审批、执行共用的这一份工具，每次请求模型前更新；初始值用来处理恢复运行时还没执行的调用
+    private var stepTools: List<Tool> = request.tools()
 
     init {
         val last = request.messages.lastOrNull()
@@ -114,7 +112,7 @@ internal class AgentLoop(
             val current = message
             val historyForStep = if (current == null || current.parts.isEmpty()) history else history + current
             val step = hooks.prepareStep(historyForStep)
-            val stepTools = if (forceFinalAnswer) emptyList() else activeTools()
+            stepTools = if (forceFinalAnswer) emptyList() else request.tools()
             val params = step.params.copy(tools = stepTools)
             // 只带着追加内容创建的消息还没有模型 id
             val base = current?.let { it.copy(modelId = it.modelId ?: params.model.id) } ?: UIMessage(
@@ -140,14 +138,8 @@ internal class AgentLoop(
                 return true
             }
             val finished = hooks.finishStep(generated, newPartsFrom = base.parts.size).copy(finishedAt = now())
-            val recovery = if (recoveryAttempts == 0 && !forceFinalAnswer) {
-                hooks.recoverStep(finished, base, stepTools)
-            } else {
-                null
-            }
-            if (recovery != null && recoveryAttempts == 0) {
-                // MOD r38: 撤回刚流出的文本/工具卡片，保留之前步骤，换全量工具重试这一次生成。
-                toolsOverride = recovery.tools
+            if (recoveryAttempts == 0 && !forceFinalAnswer && hooks.recoverStep(finished, base, stepTools)) {
+                // MOD r38: 撤回刚流出的文本/工具卡片，保留之前步骤，按调用方更新后的工具重试这一次生成
                 recoveryAttempts++
                 update(base.copy(finishedAt = null))
                 continue
@@ -364,7 +356,13 @@ internal class AgentLoop(
         val definition = findTool(tool.toolName)
         if (definition == null) {
             // MOD r40: 缺失工具不再静默变成一般错误，先交给上层落路由事件便于追踪模型尝试调用的名字
-            hooks.onToolCallDropped(tool.toolName)
+            // 保护触发的那一批用的还是停用之前的工具，只有下一步起才是空的
+            val disabled = forceFinalAnswer && stepTools.isEmpty()
+            hooks.onToolCallDropped(
+                toolName = tool.toolName,
+                activeTools = stepTools,
+                reason = if (disabled) ToolCallDropReason.TOOLS_DISABLED else ToolCallDropReason.NOT_DECLARED,
+            )
             error("Tool ${tool.toolName} not found")
         }
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
@@ -377,7 +375,7 @@ internal class AgentLoop(
         errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
     }
 
-    private fun findTool(name: String) = activeTools().find { it.name == name }
+    private fun findTool(name: String) = stepTools.find { it.name == name }
 
     private suspend fun update(updated: UIMessage) {
         message = updated

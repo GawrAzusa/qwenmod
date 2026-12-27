@@ -10,7 +10,7 @@ import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
 import me.rerere.ai.agent.RetryPolicy
 import me.rerere.ai.agent.StepRequest
-import me.rerere.ai.agent.StepRecovery
+import me.rerere.ai.agent.ToolCallDropReason
 import me.rerere.ai.agent.expandNotices
 import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.MessageRole
@@ -42,11 +42,9 @@ import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
-import me.rerere.rikkahub.data.ai.tools.createRequestToolsTool
+import me.rerere.rikkahub.data.ai.tools.TurnToolSet
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationRoutingSnapshot
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
-import me.rerere.rikkahub.data.ai.tools.selector.FullEscapeReason
-import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
 import me.rerere.rikkahub.data.ai.prompts.EnvironmentPrompt
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
@@ -83,14 +81,15 @@ class ChatTurnContext(
     val conversationSystemPrompt: String?,
     val workspaceCwd: String?,
     val memories: List<MemoryFile>,
-    var tools: List<Tool>,
+    val toolSet: TurnToolSet,
     val allTools: List<Tool>,
     val unavailableToolNames: Set<String>,
     val toolSelection: ToolSelectionResult,
     val routingSnapshot: ConversationRoutingSnapshot,
-    val manifest: ToolManifest = ToolManifest.EMPTY,
     var selfHealUsed: Boolean = false,
-)
+) {
+    val tools: List<Tool> get() = toolSet.tools
+}
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
 class ChatRequestFactory(
@@ -139,34 +138,29 @@ class ChatRequestFactory(
             workspaceCwd = conversation.workspaceCwd,
             snapshot = snapshot,
         )
-        val turnRef = arrayOfNulls<ChatTurnContext>(1)
-        val requestToolRef = arrayOfNulls<Tool>(1)
-        val selectedTools = creation.selectedTools.toMutableList()
-        // R38.6 ①：清单注入时同时挂上 request_tools；模型点菜后把对应 schema 加进本轮后续 step。
-        val requestToolsTool: Tool? = if (creation.manifest.injected) {
-            createRequestToolsTool(
-                availableSpecs = creation.availableSpecs,
-                allToolsByName = creation.allAvailableTools.associateBy { it.name },
-                activeToolNames = { selectedTools.map { it.name }.toSet() },
-                onAdded = { added ->
-                    selectedTools += added
-                    turnRef[0]?.tools = selectedTools + listOfNotNull(requestToolRef[0])
-                },
-                onRequested = { request, added, skipped ->
-                    toolRouterLogger.logToolRequest(
-                        conversationId = conversation.id.toString(),
-                        snapshot = snapshot,
-                        request = request,
-                        added = added,
-                        skipped = skipped,
-                    )
-                },
-            )
-        } else {
-            null
-        }
-        requestToolRef[0] = requestToolsTool
-        val turn = ChatTurnContext(
+        val toolSet = TurnToolSet(
+            selection = creation.selection,
+            allTools = creation.allAvailableTools,
+            availableSpecs = creation.availableSpecs,
+            onInjected = { injectedNames, declaredNames ->
+                toolSelectionState.recordInjected(
+                    conversationId = conversation.id.toString(),
+                    userMessageId = creation.snapshot.userMessageId,
+                    toolNames = injectedNames,
+                    declaredNames = declaredNames,
+                )
+            },
+            onRequested = { request, added, skipped ->
+                toolRouterLogger.logToolRequest(
+                    conversationId = conversation.id.toString(),
+                    snapshot = snapshot,
+                    request = request,
+                    added = added,
+                    skipped = skipped,
+                )
+            },
+        )
+        return ChatTurnContext(
             settings = settings,
             assistant = assistant,
             model = model,
@@ -175,15 +169,12 @@ class ChatRequestFactory(
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
             memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
-            tools = selectedTools + listOfNotNull(requestToolsTool),
+            toolSet = toolSet,
             allTools = creation.allAvailableTools,
             unavailableToolNames = creation.unavailableNames,
             toolSelection = creation.selection,
             routingSnapshot = creation.snapshot,
-            manifest = creation.manifest,
         )
-        turnRef[0] = turn
-        return turn
     }
 
     /**
@@ -209,7 +200,7 @@ class ChatRequestFactory(
             ),
             providerSetting = turn.providerSetting,
             messages = messages,
-            tools = turn.tools,
+            tools = { turn.tools },
             stream = turn.assistant.streamOutput,
             retry = turn.settings.retryPolicy(),
         )
@@ -237,7 +228,7 @@ class ChatRequestFactory(
                 message: UIMessage,
                 base: UIMessage,
                 activeTools: List<Tool>,
-            ): StepRecovery? {
+            ): Boolean {
                 val newParts = if (base.parts.size <= message.parts.size) {
                     message.parts.drop(base.parts.size)
                 } else {
@@ -255,7 +246,7 @@ class ChatRequestFactory(
                     availableNames = turn.allTools.map { it.name }.toSet(),
                     unavailableNames = turn.unavailableToolNames,
                 )
-                if (classification.kinds.isEmpty()) return null
+                if (classification.kinds.isEmpty()) return false
 
                 val conversationKey = turn.conversationId.toString()
                 toolSelectionState.markTurnMiss(
@@ -269,15 +260,16 @@ class ChatRequestFactory(
                     snapshot = turn.routingSnapshot,
                     result = turn.toolSelection,
                     classification = classification,
+                    activeToolNames = activeTools.map { it.name },
                     selfHealAttempted = canSelfHeal,
                     attemptedTools = calls.map { it.first },
                 )
                 if (!canSelfHeal) {
                     Log.w(TAG, "R38 step miss without self-heal: ${classification.kinds}")
-                    return null
+                    return false
                 }
                 turn.selfHealUsed = true
-                turn.tools = turn.allTools
+                turn.toolSet.injectAll()
                 val supersededParts = if (base.parts.size <= message.parts.size) message.parts.drop(base.parts.size) else message.parts
                 val supersededTextChars = supersededParts.filterIsInstance<UIMessagePart.Text>().sumOf { it.text.length }
                 val supersededCalls = supersededParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName }
@@ -294,19 +286,24 @@ class ChatRequestFactory(
                     "R38 self-heal: kinds=${classification.kinds} missing=${classification.missingTools} " +
                         "full=${turn.allTools.size} supersededChars=$supersededTextChars supersededCalls=$supersededCalls",
                 )
-                return StepRecovery(
-                    tools = turn.allTools,
-                    reason = FullEscapeReason.SELF_HEAL.wireName,
-                )
+                return true
             }
 
-            override suspend fun onToolCallDropped(toolName: String) {
+            override suspend fun onToolCallDropped(
+                toolName: String,
+                activeTools: List<Tool>,
+                reason: ToolCallDropReason,
+            ) {
                 toolRouterLogger.logToolCallDropped(
                     conversationId = turn.conversationId.toString(),
                     snapshot = turn.routingSnapshot,
                     toolName = toolName,
-                    reason = if (toolName in turn.allTools.map { it.name }) "not_injected" else "unknown_tool",
-                    activeToolNames = turn.tools.map { it.name },
+                    reason = when {
+                        reason == ToolCallDropReason.TOOLS_DISABLED -> "tools_disabled"
+                        toolName in turn.allTools.map { it.name } -> "not_injected"
+                        else -> "unknown_tool"
+                    },
+                    activeToolNames = activeTools.map { it.name },
                 )
             }
 
@@ -411,9 +408,9 @@ class ChatRequestFactory(
                     append(tool.systemPrompt(turn.model, messages))
                 }
                 // R38.6 ①：可用未注入工具名清单（无 schema），只在普通路由轮实际注入时拼接
-                if (turn.manifest.injected) {
+                if (turn.toolSet.manifest.injected) {
                     appendLine()
-                    append(turn.manifest.text)
+                    append(turn.toolSet.manifest.text)
                 }
             }
             if (system.isNotBlank()) {

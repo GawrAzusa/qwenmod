@@ -29,6 +29,7 @@ class ToolSelectionEngineTest {
         availableSpecs = available,
         skillToolNames = skill,
         stickyToolNames = sticky,
+        usedToolNames = sticky.toSet(),
         mcpServerNames = mcpServers,
     )
 
@@ -112,6 +113,7 @@ class ToolSelectionEngineTest {
                 userText = "测试",
                 availableSpecs = tools,
                 stickyToolNames = sticky,
+                usedToolNames = sticky.toSet(),
                 forcedToolNames = setOf("forced_a"),
                 skillToolNames = setOf("skill_a"),
                 mcpServerNames = emptySet(),
@@ -248,6 +250,35 @@ class ToolSelectionEngineTest {
         assertEquals(1, summary.noKeywordTools["mcp__x__ping"])
         assertEquals(1, summary.countMissTurns)
         assertEquals(1, summary.selfHealEvents)
+    }
+
+    @Test
+    fun `router stats separate dropped calls by reason`() {
+        val summary = ToolRouterStats.summarize(
+            sequenceOf(
+                """{"type":"tool_call_dropped","tool":"weather","reason":"not_injected"}""",
+                """{"type":"tool_call_dropped","tool":"weather","reason":"tools_disabled"}""",
+                """{"type":"tool_call_dropped","tool":"weather","reason":"tools_disabled"}""",
+            )
+        )
+        assertEquals(3, summary.toolCallDroppedEvents)
+        assertEquals(mapOf("not_injected" to 1, "tools_disabled" to 2), summary.toolCallDroppedByReason)
+    }
+
+    @Test
+    fun `router stats count turns whose tool list changed`() {
+        val summary = ToolRouterStats.summarize(
+            sequenceOf(
+                """{"type":"selection","mode":"router","tools_changed":null}""",
+                """{"type":"selection","mode":"router","tools_changed":true}""",
+                """{"type":"selection","mode":"router","tools_changed":false}""",
+                """{"type":"selection","mode":"router"}""",
+            )
+        )
+        assertEquals(2, summary.toolListComparedTurns)
+        assertEquals(1, summary.toolListChangedTurns)
+        assertTrue(summary.format().contains("工具列表较上一轮变化：1 / 2 轮"))
+        assertTrue(summary.format().contains("没有计入工具列表变化造成的提示词缓存失效"))
     }
 
     @Test

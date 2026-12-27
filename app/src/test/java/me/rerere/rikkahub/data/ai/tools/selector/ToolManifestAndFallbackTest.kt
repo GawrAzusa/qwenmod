@@ -28,6 +28,7 @@ class ToolManifestAndFallbackTest {
         userText = text,
         attachments = attachments,
         availableSpecs = available,
+        usedToolNames = emptySet(),
         mcpServerNames = setOf("pix"),
     )
 
@@ -105,6 +106,7 @@ class ToolManifestAndFallbackTest {
                 userMessageId = "m3",
                 userText = "帮我整理一下",
                 availableSpecs = allSpecs,
+                usedToolNames = emptySet(),
                 fullEscapeReason = FullEscapeReason.SELF_HEAL,
                 mcpServerNames = setOf("pix"),
             )

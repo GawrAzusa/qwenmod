@@ -182,7 +182,13 @@ val appModule = module {
 
     single { ToolSelectionSessionState() }
 
-    single { ToolRouterLogger(get()) }
+    single {
+        val settingsStore: SettingsStore = get()
+        ToolRouterLogger(
+            context = get(),
+            recordUserText = { settingsStore.settingsFlow.value.toolRouterRecordUserText },
+        )
+    }
 
     single {
         ChatToolFactory(

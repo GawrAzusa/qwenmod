@@ -28,6 +28,9 @@ object ToolRouterStats {
         val truncatedByDomainTurns: Int = 0,
         val truncatedByKTurns: Int = 0,
         val totalSelections: Int = 0,
+        // 有上一轮可比的轮次，以及其中工具列表和上一轮不同的
+        val toolListComparedTurns: Int = 0,
+        val toolListChangedTurns: Int = 0,
         val mcpDegradedEvents: Int = 0,
         val mcpDegradedByReason: Map<String, Int> = emptyMap(),
         val mcpRecoveredEvents: Int = 0,
@@ -50,6 +53,7 @@ object ToolRouterStats {
         val notInjectedTools: Map<String, Int> = emptyMap(),
         val toolCallDroppedEvents: Int = 0,
         val toolCallDroppedTools: Map<String, Int> = emptyMap(),
+        val toolCallDroppedByReason: Map<String, Int> = emptyMap(),
         val skillUnmappedSelections: Int = 0,
         val skillInvalidToolSelections: Int = 0,
         val skillUnmappedSkills: Map<String, Int> = emptyMap(),
@@ -93,7 +97,8 @@ object ToolRouterStats {
             }
             appendLine("清单注入轮次：$manifestInjectedTurns（空清单轮：$manifestEmptyTurns）　清单工具名合计：$manifestToolCountTotal　字符：$manifestCharsTotal　估算：$manifestTokenEstTotal tokens")
             appendLine("成本总账（router 轮）：全量基线 ${routerFullBaselineTokenEst} tokens　router 注入 ${routerInjectedTokenEst} tokens　清单 ${manifestTokenEstTotal} tokens　fallback 增量 ${taskFallbackExtraTokenEst} tokens（${taskFallbackTurns} 轮）")
-            appendLine("扣除清单成本后的 router 净节省：$routerNetSavingTokenEst tokens")
+            appendLine("扣除清单成本后的 router 净节省：$routerNetSavingTokenEst tokens（没有计入工具列表变化造成的提示词缓存失效）")
+            appendLine("工具列表较上一轮变化：$toolListChangedTurns / $toolListComparedTurns 轮")
             if (toolRequestEvents > 0) {
                 appendLine("request_tools 点菜事件：$toolRequestEvents")
             }
@@ -104,7 +109,9 @@ object ToolRouterStats {
             if (toolCallDroppedEvents > 0) {
                 appendLine(
                     "工具调用丢弃事件：$toolCallDroppedEvents（" +
-                        toolCallDroppedTools.entries.sortedByDescending { it.value }.joinToString("，") { "${it.key}=${it.value}" } + "）"
+                        toolCallDroppedTools.entries.sortedByDescending { it.value }
+                            .joinToString("，") { "${it.key}=${it.value}" } + "）" +
+                        "　原因：" + toolCallDroppedByReason.entries.joinToString("  ") { "${it.key}=${it.value}" }
                 )
             }
             appendLine(
@@ -145,6 +152,8 @@ object ToolRouterStats {
         val noKeyTools = linkedMapOf<String, Int>()
         var truncDomain = 0
         var truncK = 0
+        var toolListCompared = 0
+        var toolListChanged = 0
         var mcpDegraded = 0
         val mcpDegradedReasons = linkedMapOf<String, Int>()
         var mcpRecovered = 0
@@ -163,6 +172,7 @@ object ToolRouterStats {
         var toolRequestEvents = 0
         var toolCallDroppedEvents = 0
         val toolCallDroppedTools = linkedMapOf<String, Int>()
+        val toolCallDroppedReasons = linkedMapOf<String, Int>()
         var notInjectedEvents = 0
         val notInjectedTools = linkedMapOf<String, Int>()
         var skillUnmappedSelections = 0
@@ -195,6 +205,11 @@ object ToolRouterStats {
                     }
                     if (obj.stringList("truncated_by_domain").isNotEmpty()) truncDomain++
                     if (obj.stringList("truncated_by_k").isNotEmpty()) truncK++
+                    // 旧事件没有这个字段，第一轮和同一轮内的重新选择是 null，都不计入
+                    if (obj.str("tools_changed") != null) {
+                        toolListCompared++
+                        if (obj.boolean("tools_changed")) toolListChanged++
+                    }
                     val unmappedSkills = obj.stringList("skill_unmapped")
                     if (unmappedSkills.isNotEmpty()) {
                         skillUnmappedSelections++
@@ -245,6 +260,7 @@ object ToolRouterStats {
                 "tool_call_dropped" -> {
                     toolCallDroppedEvents++
                     obj.str("tool")?.let { toolCallDroppedTools[it] = (toolCallDroppedTools[it] ?: 0) + 1 }
+                    obj.str("reason")?.let { toolCallDroppedReasons[it] = (toolCallDroppedReasons[it] ?: 0) + 1 }
                 }
                 "tool_request" -> toolRequestEvents++
                 "mcp_degraded" -> {
@@ -276,6 +292,8 @@ object ToolRouterStats {
             truncatedByDomainTurns = truncDomain,
             truncatedByKTurns = truncK,
             totalSelections = total,
+            toolListComparedTurns = toolListCompared,
+            toolListChangedTurns = toolListChanged,
             mcpDegradedEvents = mcpDegraded,
             mcpDegradedByReason = mcpDegradedReasons,
             mcpRecoveredEvents = mcpRecovered,
@@ -296,6 +314,7 @@ object ToolRouterStats {
             notInjectedTools = notInjectedTools,
             toolCallDroppedEvents = toolCallDroppedEvents,
             toolCallDroppedTools = toolCallDroppedTools,
+            toolCallDroppedByReason = toolCallDroppedReasons,
             skillUnmappedSelections = skillUnmappedSelections,
             skillInvalidToolSelections = skillInvalidToolSelections,
             skillUnmappedSkills = skillUnmappedSkills,

@@ -19,12 +19,21 @@ enum class ToolSelectionSource {
     FORCED,
     SKILL,
     STICKY,
+
+    /** 本会话用过或命中过的记忆、日历这类工具族，只填当轮命中之后剩下的名额 */
+    STICKY_FAMILY,
     INTENT_PACKAGE,
     KEYWORD,
     FAMILY,
     MCP_FALLBACK,
     SERVER_OVERRIDE,
     FULL_ESCAPE,
+
+    /** 沿用上一轮清单时带过来的，当轮并不需要 */
+    CARRIED_OVER,
+
+    /** 首次选择之后本轮中途补入的，或恢复执行必须保留的 */
+    MID_TURN,
 }
 
 enum class RouterMissKind {
@@ -83,7 +92,11 @@ data class ToolSelectionInput(
     val skillToolNames: Set<String> = emptySet(),
     /** 最近一次实际调用工具的集合，按最近使用倒序；最多取 8 个。 */
     val stickyToolNames: List<String> = emptyList(),
-    /** 审批恢复时必须保留的工具名（当前助手消息里的工具调用）。 */
+    /** 这条消息之前用过的全部工具，用来恢复用过的工具族；会话状态在应用重启后会丢 */
+    val usedToolNames: Set<String>,
+    /** 本会话用过或命中过的工具族域，由会话状态维护 */
+    val stickyFamilyDomains: Set<String> = emptySet(),
+    /** 审批恢复时必须保留的工具名（当前助手消息里的工具调用），不受 K 限制 */
     val forcedToolNames: Set<String> = emptySet(),
     /** `/tools all` 或 `/tools <server>` 的本地命令。 */
     val explicitCommand: ExplicitToolCommand? = null,
@@ -115,11 +128,30 @@ data class ToolSelectionResult(
     val noKeywordTools: List<String> = emptyList(),
     /** 命中工作流工具族并整族注入的域（workspace / memory / calendar）。 */
     val expandedFamilies: Set<String> = emptySet(),
+    /** 当轮消息直接命中的工具族域。全量注入的轮次照样按消息判断，不会因为全都注入了就算命中 */
+    val familyHits: Set<String> = emptySet(),
+    /**
+     * 保留的工具族里不能缺的：最近用过的，加上每族按注册顺序的前两个非常驻工具（一读一写）
+     *
+     * 名额不够时不一定都注入了，只用来判断上一轮的清单能不能沿用
+     */
+    val familyEssentials: Set<String> = emptySet(),
+    /** 同一轮重建上下文之前声明过的工具，后来断开的也在；没有中途补入过时不含 request_tools */
+    val declaredNames: Set<String> = emptySet(),
+    /** 注入清单（名字和顺序）相对上一轮是否变化；没有可比的上一轮、同一轮内重新选择时为空 */
+    val toolListChanged: Boolean? = null,
     /** R38.6 ④：task_fallback 的触发来源（task_verb / attachment / url）。 */
     val fallbackSources: List<String> = emptyList(),
     /** R38.7.1 ③：本轮命中的意图工具包（file_organize / schedule / research）。 */
     val matchedIntentPackages: List<String> = emptyList(),
-)
+) {
+    /** 实际注入的换成 [names]：来源里去掉没有注入的，多出来的记到 [extra] */
+    internal fun withInjected(names: List<String>, extra: ToolSelectionSource): ToolSelectionResult {
+        val sources = selectedBySource.mapValues { (_, tools) -> tools.filter { it in names } } +
+            (extra to names - selectedNames.toSet())
+        return copy(selectedNames = names, selectedBySource = sources.filterValues { it.isNotEmpty() })
+    }
+}
 
 sealed interface ExplicitToolCommand {
     data object All : ExplicitToolCommand

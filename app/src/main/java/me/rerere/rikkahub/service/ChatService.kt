@@ -1447,7 +1447,7 @@ class ChatService(
             val classification = ToolRouterMissClassifier.classify(
                 assistantText = text,
                 toolCalls = calls,
-                selectedNames = turn.tools.map { it.name }.toSet(),
+                selectedNames = turn.toolSet.declaredNames,
                 availableNames = turn.allTools.map { it.name }.toSet(),
                 unavailableNames = turn.unavailableToolNames,
             )
