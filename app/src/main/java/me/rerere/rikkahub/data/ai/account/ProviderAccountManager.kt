@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.data.ai.account
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,7 +18,8 @@ import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.provider.AccountCredentialProvider
 import me.rerere.ai.provider.OAuthCredential
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.common.http.await
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
@@ -85,7 +85,7 @@ class ProviderAccountManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Login failed for ${provider.name}", e)
+                RedactedLog.e(TAG, "Login failed for ${provider.name}", e)
                 setStatus(
                     providerId,
                     AccountLoginStatus.Failed(e.message ?: e.javaClass.simpleName)
@@ -230,11 +230,14 @@ class ProviderAccountManager(
             .header("Authorization", "Bearer ${credential.accessToken}")
             .header("Accept", "application/json")
             .build()
-        client.newCall(request).await().use { response ->
-            if (!response.isSuccessful) return@use null
+        client.newCall(request).awaitUse { response ->
+            if (!response.isSuccessful) return@awaitUse null
             JsonInstant.parseToJsonElement(response.body.string()).jsonObject.claimString("email")
         }
-    }.onFailure { Log.w(TAG, "Failed to fetch Grok userinfo", it) }.getOrNull()
+    }.onFailure {
+        if (it is CancellationException) throw it
+        RedactedLog.w(TAG, "Failed to fetch Grok userinfo", it)
+    }.getOrNull()
 
     private suspend fun persistCredential(providerId: Uuid, credential: OAuthCredential?) {
         settingsStore.update { old ->

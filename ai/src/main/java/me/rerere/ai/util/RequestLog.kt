@@ -1,7 +1,10 @@
 package me.rerere.ai.util
 
-import android.util.Log
 import me.rerere.ai.BuildConfig
+import me.rerere.common.android.RedactedLog
+
+// 调试日志只看开头：以前单条 logcat 本来就会在约 4 KB 处截断，分段输出后不截会把几十 MB 的 base64 全刷出来
+internal const val MAX_DEBUG_LOG_CHARS = 4_000
 
 /**
  * 打印请求体，只在调试构建里执行。
@@ -10,7 +13,7 @@ import me.rerere.ai.BuildConfig
  * 免得为了一行日志把整个请求再序列化一遍。
  */
 internal inline fun logRequestBody(tag: String, name: String, body: () -> String) {
-    if (BuildConfig.DEBUG) Log.i(tag, "$name: ${body()}")
+    if (BuildConfig.DEBUG) RedactedLog.i(tag, "$name: ${body().take(MAX_DEBUG_LOG_CHARS)}")
 }
 
 /**
@@ -20,5 +23,5 @@ internal inline fun logRequestBody(tag: String, name: String, body: () -> String
  * 又会按帧刷屏把环形缓冲区里别的日志挤掉 (#2415)。
  */
 internal inline fun logResponseContent(tag: String, message: () -> String) {
-    if (BuildConfig.DEBUG) Log.d(tag, message())
+    if (BuildConfig.DEBUG) RedactedLog.d(tag, message().take(MAX_DEBUG_LOG_CHARS))
 }

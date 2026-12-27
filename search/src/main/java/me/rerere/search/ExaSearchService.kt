@@ -20,6 +20,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -27,6 +29,8 @@ import me.rerere.search.SearchService.Companion.keyRoulette
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+private const val TAG = "ExaSearchService"
 
 object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
     private const val MAX_EVIDENCE_TEXT_CHARACTERS = 8_000
@@ -56,7 +60,10 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 })
                 put("type", buildJsonObject {
                     put("type", "string")
-                    put("description", "Search type: fast (quick results), auto (default, balanced), deep (synthesized answer with citations)")
+                    put(
+                        "description",
+                        "Search type: fast (quick results), auto (default, balanced), deep (synthesized answer with citations)"
+                    )
                     put("enum", buildJsonArray {
                         add("fast")
                         add("auto")
@@ -65,17 +72,26 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 })
                 put("startPublishedDate", buildJsonObject {
                     put("type", "string")
-                    put("description", "Optional ISO-8601 publication date lower bound; results are published after this date")
+                    put(
+                        "description",
+                        "Optional ISO-8601 publication date lower bound; results are published after this date"
+                    )
                 })
                 put("endPublishedDate", buildJsonObject {
                     put("type", "string")
-                    put("description", "Optional ISO-8601 publication date upper bound; results are published before this date")
+                    put(
+                        "description",
+                        "Optional ISO-8601 publication date upper bound; results are published before this date"
+                    )
                 })
                 put("includeDomains", domainArraySchema("Optional domains to include"))
                 put("excludeDomains", domainArraySchema("Optional domains to exclude"))
                 put("maxAgeHours", buildJsonObject {
                     put("type", "integer")
-                    put("description", "Optional maximum age in hours for fetched page content; use only when content freshness matters")
+                    put(
+                        "description",
+                        "Optional maximum age in hours for fetched page content; use only when content freshness matters"
+                    )
                     put("minimum", MIN_MAX_AGE_HOURS)
                     put("maximum", MAX_MAX_AGE_HOURS)
                 })
@@ -115,21 +131,21 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body.string()
-                val response = runCatching {
-                    json.decodeFromString<ExaData>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println(bodyRaw)
-                    error("Failed to decode response: $bodyRaw")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body.string()
+                    val response = runCatching {
+                        json.decodeFromString<ExaData>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "Failed to decode response: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode response: $bodyRaw")
+                    }.getOrThrow()
 
-                return@withContext Result.success(mapSearchResult(response))
-            } else {
-                println(response.body.string())
-                error("response failed #${response.code}")
+                    return@withContext Result.success(mapSearchResult(response))
+                } else {
+                    RedactedLog.w(TAG, "response failed #${response.code}: ${response.body.string()}")
+                    error("response failed #${response.code}")
+                }
             }
         }
     }
@@ -149,21 +165,21 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body.string()
-                val data = runCatching {
-                    json.decodeFromString<ExaData>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println(bodyRaw)
-                    error("Failed to decode response: $bodyRaw")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body.string()
+                    val data = runCatching {
+                        json.decodeFromString<ExaData>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "Failed to decode response: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode response: $bodyRaw")
+                    }.getOrThrow()
 
-                return@withContext Result.success(mapScrapedResult(data))
-            } else {
-                println(response.body.string())
-                error("response failed #${response.code}")
+                    return@withContext Result.success(mapScrapedResult(data))
+                } else {
+                    RedactedLog.w(TAG, "response failed #${response.code}: ${response.body.string()}")
+                    error("response failed #${response.code}")
+                }
             }
         }
     }

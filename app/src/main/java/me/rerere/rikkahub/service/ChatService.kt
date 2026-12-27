@@ -3,6 +3,7 @@ package me.rerere.rikkahub.service
 import android.app.Application
 import android.util.Log
 import androidx.annotation.StringRes
+import androidx.core.net.toFile
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -47,6 +48,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.common.android.Logging
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
@@ -100,6 +102,7 @@ import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.tts.provider.TTSManager
+import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -112,6 +115,49 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
+
+internal const val NO_REGENERATION_INPUT = "这条消息前面没有用户消息，无法重新生成"
+
+/** 重新生成第 [nodeIndex] 个节点的助手回复时发给模型的历史 */
+private fun Conversation.regenerationHistory(nodeIndex: Int): List<UIMessage> =
+    currentMessages.take(nodeIndex).dropLastWhile { it.role == MessageRole.ASSISTANT }
+
+/**
+ * 能否重新生成这条消息：前面只有开场白这类助手消息时没有可以回复的内容，请求里一条消息都没有，
+ * 服务商会拒绝或乱答。用户消息总是可以；找不到这条消息时交给调用方原有的处理
+ */
+internal fun Conversation.canRegenerate(messageId: Uuid): Boolean {
+    val index = messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+    if (index == -1 || messageNodes[index].role == MessageRole.USER) return true
+    return regenerationHistory(index).isNotEmpty()
+}
+
+/** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
+internal class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
+    /** 接着已有的助手消息写时是它的 id，新开回复时为空 */
+    val continuedMessageId: Uuid? get() = history.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
+}
+
+/**
+ * 默认接着当前分支的末尾回复，末尾是助手消息时接着它写（审批之后、中途压缩失败之后）。
+ * 重新生成是对前面的输入重新回复，回复一定是 [regenerateNodeId] 节点的新分支。紧挨在它前面的助手消息
+ * （比如暂停卡片前面那条被停止的回复）不能当成要续写的消息，也不发给模型：
+ * 否则请求以助手消息结尾，不支持预填充的模型会直接报错
+ */
+internal fun replyTargetOf(conversation: Conversation, regenerateNodeId: Uuid?): ReplyTarget {
+    val nodes = conversation.messageNodes
+    if (regenerateNodeId != null) {
+        val index = nodes.indexOfFirst { it.id == regenerateNodeId }
+        check(index != -1) { "Message node $regenerateNodeId not found" }
+        val history = conversation.regenerationHistory(index)
+        // 发起前已经用 canRegenerate 拒绝过；会话在那之后又被改动时仍不能发出一条消息都没有的请求
+        check(history.isNotEmpty()) { NO_REGENERATION_INPUT }
+        return ReplyTarget(history, regenerateNodeId)
+    }
+    val history = conversation.currentMessages
+    val nodeId = if (history.lastOrNull()?.role == MessageRole.ASSISTANT) nodes[history.lastIndex].id else Uuid.random()
+    return ReplyTarget(history, nodeId)
+}
 
 // 一轮回复里连续调用工具可以跑很久，每隔这么久把已经执行完的步骤落一次库
 private val TurnCheckpointInterval = 30.seconds
@@ -277,29 +323,6 @@ class ChatService(
     private val providerManager: ProviderManager,
     private val toolSelectionState: ToolSelectionSessionState,
 ) {
-    /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
-    private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
-        /** 接着已有的助手消息写时是它的 id，新开回复时为空 */
-        val continuedMessageId: Uuid? get() = history.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
-    }
-
-    private fun replyTargetOf(conversation: Conversation, regenerateNodeId: Uuid?): ReplyTarget {
-        val nodes = conversation.messageNodes
-        val history = if (regenerateNodeId != null) {
-            val index = nodes.indexOfFirst { it.id == regenerateNodeId }
-            check(index != -1) { "Message node $regenerateNodeId not found" }
-            conversation.currentMessages.take(index)
-        } else {
-            conversation.currentMessages
-        }
-        val nodeId = when {
-            history.lastOrNull()?.role == MessageRole.ASSISTANT -> nodes[history.lastIndex].id
-            regenerateNodeId != null -> regenerateNodeId
-            else -> Uuid.random()
-        }
-        return ReplyTarget(history, nodeId)
-    }
-
     private val conversationStore = object : ConversationStore {
         override suspend fun prepareWrite(): (Conversation) -> Conversation {
             // 会话落库即视为开始，此时把助手的配置固定到会话上
@@ -307,19 +330,26 @@ class ChatService(
             return { it.bindConfig(settings).fillModelSnapshots(settings) }
         }
 
-        override suspend fun write(previous: Conversation?, current: Conversation) {
-            if (previous == null && !conversationRepo.existsConversationById(current.id)) {
+        override suspend fun write(previous: Conversation?, current: Conversation): Conversation {
+            val stored = if (previous == null && !conversationRepo.existsConversationById(current.id)) {
                 conversationRepo.insertConversation(current)
             } else {
                 // r13: 传入上一次落库的快照，只重写新增/改动的节点和对应全文索引
                 conversationRepo.updateConversation(current, previous)
             }
-            if (previous != null && previous.messageNodes !== current.messageNodes) {
-                withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, current) }
-                val currentNodeIds = current.messageNodes.mapTo(HashSet()) { it.id }
-                val removedNodeIds = previous.messageNodes.map { it.id }.filterNot { it in currentNodeIds }
-                if (removedNodeIds.isNotEmpty()) conversationRepo.deleteNodeFavorites(current.id, removedNodeIds)
+            if (previous != null && previous.messageNodes !== stored.messageNodes) {
+                // 已经提交了，回收旧文件和收藏失败只留下垃圾，不能让会话当成没写入
+                try {
+                    withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, stored) }
+                    val currentNodeIds = stored.messageNodes.mapTo(HashSet()) { it.id }
+                    val removedNodeIds = previous.messageNodes.map { it.id }.filterNot { it in currentNodeIds }
+                    if (removedNodeIds.isNotEmpty()) conversationRepo.deleteNodeFavorites(stored.id, removedNodeIds)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    RedactedLog.w(TAG, "write: cleanup after saving ${stored.id} failed", e)
+                }
             }
+            return stored
         }
     }
 
@@ -541,6 +571,21 @@ class ChatService(
         }
     }
 
+    /**
+     * 用户打开会话（聊天页、网页端打开会话）：加载会话并把当前助手切成会话所属的助手。
+     */
+    suspend fun openConversation(conversationId: Uuid, assistantId: Uuid? = null) {
+        initializeConversation(conversationId, assistantId, syncGlobalAssistantSelection = true)
+    }
+
+    /**
+     * 只加载会话，不存在时按当前助手新建，不改当前助手。
+     * 后台入口和对会话的写操作用它：用户没有打开这个会话，当前助手不能跟着变
+     */
+    suspend fun ensureConversationLoaded(conversationId: Uuid) {
+        withLoadedSession(conversationId) {}
+    }
+
     private suspend fun ensureInitialized(session: ConversationSession) {
         session.initialize(
             load = { loadConversation(session.id) },
@@ -658,7 +703,7 @@ class ChatService(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 // 无法确认引用时保留文件，避免误删。
-                Log.w(TAG, "Failed to clean queued attachments", e)
+                RedactedLog.w(TAG, "Failed to clean queued attachments", e)
             }
         }
     }
@@ -968,7 +1013,7 @@ class ChatService(
                 }
             } catch (e: Exception) {
                 queued.reply?.completeExceptionally(e)
-                e.printStackTrace()
+                RedactedLog.w(TAG, "Send message failed", e)
                 reportFailure(session, e, R.string.error_title_send_message)
             }
         }
@@ -1072,8 +1117,20 @@ class ChatService(
 
     // ---- 重新生成消息 ----
 
-    /** 重新生成用户消息时去掉它之后的节点再回复；重新生成助手消息时在它的节点上新开一个分支 */
+    /**
+     * 重新生成用户消息时去掉它之后的节点再回复；重新生成助手消息时在它的节点上新开一个分支。
+     * 会话已加载且没法重新生成时只报告错误，不取消正在进行的生成，也不改会话和收件箱
+     */
     fun regenerateAtMessage(conversationId: Uuid, messageId: Uuid) {
+        val loaded = sessionManager.get(conversationId)?.takeIf { it.isInitialized }?.state?.value
+        if (loaded != null && !loaded.canRegenerate(messageId)) {
+            addError(
+                IllegalStateException(NO_REGENERATION_INPUT),
+                conversationId,
+                title = context.getString(R.string.error_title_regenerate_message),
+            )
+            return
+        }
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
             val previousJob = session.getJob()
@@ -1307,7 +1364,7 @@ class ChatService(
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.w(TAG, "attachVoiceBubble failed", e)
+                            RedactedLog.w(TAG, "attachVoiceBubble failed", e)
                         } finally {
                             session.processingStatus.value = null
                         }
@@ -1330,7 +1387,7 @@ class ChatService(
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.w(TAG, "attachMorningVoice failed", e)
+                            RedactedLog.w(TAG, "attachMorningVoice failed", e)
                         }
                         session.processingStatus.value = "正在记录今天的日常…"
                         try {
@@ -1344,7 +1401,7 @@ class ChatService(
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.w(TAG, "maybeAppendDailyPhoto failed", e)
+                            RedactedLog.w(TAG, "maybeAppendDailyPhoto failed", e)
                         }
                         session.processingStatus.value = null
                     }
@@ -1399,7 +1456,7 @@ class ChatService(
             // 兜底取消 Live Update 通知（生成开始前失败时上面的 finally 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             session.inbox.pause()
-            e.printStackTrace()
+            RedactedLog.w(TAG, "Generation failed", e)
             addError(e, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "runTurn: $e")
             Logging.log(TAG, e.stackTraceToString())
@@ -1410,7 +1467,7 @@ class ChatService(
             // 抛出后那块大分配已随栈展开释放，可以继续运行
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             session.inbox.pause()
-            Log.e(TAG, "runTurn: out of memory", e)
+            RedactedLog.e(TAG, "runTurn: out of memory", e)
             Logging.log(TAG, "runTurn: $e")
             val failure = IllegalStateException(
                 "Out of memory while building the request. The conversation likely contains too many " +
@@ -1429,7 +1486,7 @@ class ChatService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to save turn checkpoint for ${session.id}", e)
+            RedactedLog.w(TAG, "Failed to save turn checkpoint for ${session.id}", e)
         }
     }
 
@@ -1478,7 +1535,7 @@ class ChatService(
     }
 
     private fun logRetry(attempt: RetryAttempt) {
-        Log.w(
+        RedactedLog.w(
             TAG,
             "Provider connection failed, retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})",
             attempt.cause,
@@ -1530,7 +1587,7 @@ class ChatService(
                     expectedIncarnation = incarnation,
                 )
             }.onFailure {
-                it.printStackTrace()
+                RedactedLog.w(TAG, "Generate title failed", it)
                 addError(
                     error = it,
                     conversationId = conversationId,
@@ -1562,7 +1619,7 @@ class ChatService(
                     expectedIncarnation = incarnation,
                 )
             }.onFailure {
-                it.printStackTrace()
+                RedactedLog.w(TAG, "Generate suggestions failed", it)
             }
         }
     }
@@ -1628,7 +1685,7 @@ class ChatService(
                 clearSuggestions = false,
             ) { result ->
                 result.onFailure { e ->
-                    Log.w(TAG, "Auto compression failed", e)
+                    RedactedLog.w(TAG, "Auto compression failed", e)
                     // 这一轮的回复已经完成，压缩失败不暂停队列；取消时 addError 会忽略
                     addError(e, session.id, title = context.getString(R.string.error_title_auto_compress))
                 }
@@ -1701,7 +1758,7 @@ class ChatService(
             true
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            Log.w(TAG, "Mid-turn compression failed", e)
+            RedactedLog.w(TAG, "Mid-turn compression failed", e)
             addError(e, session.id, title = context.getString(R.string.error_title_auto_compress))
             false
         } finally {
@@ -2087,17 +2144,34 @@ class ChatService(
     ): Conversation {
         val source = withLoadedSession(conversationId) { it.state.value }
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)
-        val fork = source.fork(messageId, existingTitles, copyFile = ::copyChatFile)
-            ?: throw NotFoundException("Message not found")
-        // 新会话直接落库，打开时再从数据库加载
-        val forkConversation = conversationStore.prepareWrite()(fork)
-        conversationRepo.insertConversation(forkConversation)
-        memoryConsolidationScheduler.onConversationForked(forkConversation)
-        return forkConversation
+        val prepare = conversationStore.prepareWrite()
+        // 要复制截至这条消息所有分支的附件，可能很多很大，不能占着调用方的线程（聊天页是主线程）
+        return withContext(Dispatchers.IO) {
+            // 新会话直接落库，打开时再从数据库加载
+            persistFork(
+                buildFork = { copyFile -> source.fork(messageId, existingTitles, copyFile)?.let(prepare) },
+                copyFile = ::copyChatFile,
+                insert = { conversationRepo.insertConversation(it) },
+                deleteCopies = { urls -> filesManager.deleteChatFiles(urls.map { it.toUri() }) },
+                afterInsert = { memoryConsolidationScheduler.onConversationForked(it) },
+                onAfterInsertFailure = {
+                    RedactedLog.w(
+                        TAG,
+                        "forkConversationAtMessage: marking memory progress failed",
+                        it
+                    )
+                },
+            ) ?: throw NotFoundException("Message not found")
+        }
     }
 
-    private fun copyChatFile(url: String): String =
-        filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()?.toString() ?: url
+    // 源文件已经不在时没有可复制的，保留原引用，和源会话里一样显示为丢失，不因此无法创建分支
+    private fun copyChatFile(url: String): String {
+        val uri = url.toUri()
+        if (!uri.toFile().exists()) return url
+        return filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()?.toString()
+            ?: throw IOException("Failed to copy attachment $url")
+    }
 
     suspend fun selectMessageNode(
         conversationId: Uuid,
@@ -2173,7 +2247,7 @@ class ChatService(
             runCatching {
                 withContext(kotlinx.coroutines.NonCancellable) { appendPausedCheckpoint(session) }
             }
-                .onFailure { Log.w(TAG, "appendPausedCheckpoint failed", it) }
+                .onFailure { RedactedLog.w(TAG, "appendPausedCheckpoint failed", it) }
         }
     }
 }

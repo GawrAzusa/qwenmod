@@ -8,7 +8,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Base64
-import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +27,7 @@ import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.appendAmplitude
 import me.rerere.asr.calculateRmsAmplitude
+import me.rerere.common.android.RedactedLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -106,7 +106,7 @@ class DashScopeASRController(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val handshakeResult = response?.let { " (HTTP ${it.code} ${it.message})" }.orEmpty()
-                Log.e(TAG, "DashScope ASR websocket failed$handshakeResult", t)
+                RedactedLog.e(TAG, "DashScope ASR websocket failed$handshakeResult", t)
                 if (this@DashScopeASRController.webSocket !== webSocket) return
 
                 finishTimeoutJob?.cancel()
@@ -117,7 +117,7 @@ class DashScopeASRController(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.d(TAG, "DashScope ASR websocket closed: code=$code, reason=$reason")
+                RedactedLog.d(TAG, "DashScope ASR websocket closed: code=$code, reason=$reason")
                 if (this@DashScopeASRController.webSocket !== webSocket) return
 
                 finishTimeoutJob?.cancel()
@@ -175,7 +175,7 @@ class DashScopeASRController(
 
             val finishSent = socket.send(sessionFinishEvent().toString())
             if (!finishSent) {
-                Log.w(TAG, "Failed to finish DashScope ASR session; closing websocket")
+                RedactedLog.w(TAG, "Failed to finish DashScope ASR session; closing websocket")
                 socket.cancel()
                 webSocket = null
                 _state.update { it.copy(status = ASRStatus.Idle) }
@@ -184,7 +184,7 @@ class DashScopeASRController(
 
             delay(SESSION_FINISH_TIMEOUT_MS)
             if (webSocket === socket) {
-                Log.w(TAG, "Timed out waiting for session.finished; closing websocket")
+                RedactedLog.w(TAG, "Timed out waiting for session.finished; closing websocket")
                 socket.close(1000, "session finish timeout")
                 webSocket = null
                 _state.update { it.copy(status = ASRStatus.Idle) }
@@ -240,7 +240,7 @@ class DashScopeASRController(
                                 .put("audio", encoded)
                             socket.send(event.toString())
                         } else {
-                            Log.w(TAG, "WebSocket queue full, dropping audio frame")
+                            RedactedLog.w(TAG, "WebSocket queue full, dropping audio frame")
                         }
                     } else if (read < 0) {
                         throw IllegalStateException("AudioRecord read error: $read")
@@ -248,7 +248,7 @@ class DashScopeASRController(
                 }
             } catch (e: Exception) {
                 if (isActive) {
-                    Log.e(TAG, "Audio recording failed", e)
+                    RedactedLog.e(TAG, "Audio recording failed", e)
                     setError(e.message ?: "Audio recording failed")
                 }
             } finally {
@@ -259,7 +259,7 @@ class DashScopeASRController(
 
     private fun handleServerEvent(socket: WebSocket, text: String) {
         val event = runCatching { JSONObject(text) }.getOrElse {
-            Log.w(TAG, "Invalid realtime event: $text", it)
+            RedactedLog.w(TAG, "Invalid realtime event: $text", it)
             return
         }
 
@@ -307,7 +307,7 @@ class DashScopeASRController(
                 val itemId = event.optString("item_id", "default")
                 val error = event.optJSONObject("error")
                 val message = error?.optString("message") ?: "ASR transcription failed"
-                Log.e(TAG, "DashScope ASR transcription failed: $message")
+                RedactedLog.e(TAG, "DashScope ASR transcription failed: $message")
                 partialTranscripts.remove(itemId)
                 publishTranscript()
                 _state.update { it.copy(errorMessage = message) }
@@ -316,7 +316,7 @@ class DashScopeASRController(
             "error" -> {
                 val error = event.optJSONObject("error")
                 val message = error?.optString("message") ?: "ASR realtime error"
-                Log.e(TAG, "DashScope ASR server error: $message")
+                RedactedLog.e(TAG, "DashScope ASR server error: $message")
                 setError(message)
             }
 
@@ -327,7 +327,7 @@ class DashScopeASRController(
             }
 
             else -> {
-                Log.v(TAG, "Ignored realtime event: $type")
+                RedactedLog.v(TAG, "Ignored realtime event: $type")
             }
         }
     }
@@ -371,8 +371,11 @@ private fun ASRProviderSetting.DashScope.websocketEndpoint(): String {
         .trimEnd('/')
         .replace("/api-ws/v1/inference", "/api-ws/v1/realtime")
     val separator = if (endpoint.contains("?")) "&" else "?"
-    return if (endpoint.contains("model=")) endpoint
-    else "${endpoint}${separator}model=${model}"
+    return if (endpoint.contains("model=")) {
+        endpoint
+    } else {
+        "${endpoint}${separator}model=$model"
+    }
 }
 
 private fun ASRProviderSetting.DashScope.sessionUpdateEvent(): JSONObject {

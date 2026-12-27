@@ -10,7 +10,6 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -24,7 +23,8 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
-
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.CredentialRedactor
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -69,9 +69,10 @@ fun Context.writeClipboardText(text: String) {
         getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
     runCatching {
         clipboardManager.setPrimaryClip(android.content.ClipData.newPlainText("text", text))
-        Log.i(TAG, "writeClipboardText: $text")
+        // MOD: 复制的可能是 API Key、Web 密码等，只记长度
+        Log.i(TAG, "writeClipboardText: ${text.length} chars")
     }.onFailure {
-        Log.e(TAG, "writeClipboardText: $text", it)
+        Log.e(TAG, "writeClipboardText: ${text.length} chars", it)
         Toast.makeText(this, "Failed to write text into clipboard", Toast.LENGTH_SHORT).show()
     }
 }
@@ -125,14 +126,14 @@ fun Context.openAccessibilitySettings() {
  * Open a url
  */
 fun Context.openUrl(url: String) {
-    Log.i(TAG, "openUrl: $url")
+    Log.i(TAG, "openUrl: ${CredentialRedactor.redactUrl(url)}")
     runCatching {
         val intent = CustomTabsIntent.Builder()
             .setShowTitle(true)
             .build()
         intent.launchUrl(this, url.toUri())
     }.onFailure {
-        it.printStackTrace()
+        RedactedLog.w(TAG, "Failed to open URL", it)
         Toast.makeText(this, "Failed to open URL: $url", Toast.LENGTH_SHORT).show()
     }
 }

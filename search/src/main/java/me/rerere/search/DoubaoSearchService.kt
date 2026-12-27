@@ -13,6 +13,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -82,7 +83,7 @@ object DoubaoSearchService : SearchService<SearchServiceOptions.DoubaoOptions> {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .build()
 
-            httpClient.newCall(request).await().use { response ->
+            httpClient.newCall(request).awaitUse { response ->
                 val responseBody = response.body.string()
                 if (!response.isSuccessful) {
                     error("Doubao search failed #${response.code}: $responseBody")

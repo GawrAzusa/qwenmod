@@ -15,12 +15,16 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+private const val TAG = "BochaSearchService"
 
 object BochaSearchService : SearchService<SearchServiceOptions.BochaOptions> {
     override val name: String = "Bocha"
@@ -71,35 +75,35 @@ object BochaSearchService : SearchService<SearchServiceOptions.BochaOptions> {
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body.string()
-                val bochaResponse = runCatching {
-                    json.decodeFromString<BochaResponse>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println(bodyRaw)
-                    error("Failed to decode response: $bodyRaw")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body.string()
+                    val bochaResponse = runCatching {
+                        json.decodeFromString<BochaResponse>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "Failed to decode response: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode response: $bodyRaw")
+                    }.getOrThrow()
 
-                if (bochaResponse.code != 200) {
-                    error("Bocha API error: ${bochaResponse.msg ?: "Unknown error"}")
-                }
+                    if (bochaResponse.code != 200) {
+                        error("Bocha API error: ${bochaResponse.msg ?: "Unknown error"}")
+                    }
 
-                return@withContext Result.success(
-                    SearchResult(
-                        items = bochaResponse.data?.webPages?.value?.map {
-                            SearchResultItem(
-                                title = it.name,
-                                url = it.url,
-                                text = it.summary ?: it.snippet,
-                            )
-                        } ?: emptyList()
+                    return@withContext Result.success(
+                        SearchResult(
+                            items = bochaResponse.data?.webPages?.value?.map {
+                                SearchResultItem(
+                                    title = it.name,
+                                    url = it.url,
+                                    text = it.summary ?: it.snippet,
+                                )
+                            } ?: emptyList()
+                        )
                     )
-                )
-            } else {
-                println(response.body.string())
-                error("response failed #${response.code}")
+                } else {
+                    RedactedLog.w(TAG, "response failed #${response.code}: ${response.body.string()}")
+                    error("response failed #${response.code}")
+                }
             }
         }
     }

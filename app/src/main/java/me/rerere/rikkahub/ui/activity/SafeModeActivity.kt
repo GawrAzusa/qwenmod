@@ -60,19 +60,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.ui.pages.backup.components.BackupDialog
+import me.rerere.rikkahub.ui.pages.backup.withTempCopy
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.deleteExportTarget
+import me.rerere.rikkahub.utils.exportViaTempFile
+import me.rerere.rikkahub.utils.openOutputStreamForOverwrite
 import org.koin.android.ext.android.inject
-import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.uuid.Uuid
@@ -127,16 +129,15 @@ class SafeModeActivity : ComponentActivity() {
                     exporting = true
                     scope.launch {
                         try {
-                            val archive = backupManager.createBackup(includeDatabase = true, includeFiles = true)
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    val output = contentResolver.openOutputStream(uri)
-                                        ?: error("Cannot open the selected file")
-                                    output.use { archive.inputStream().use { input -> input.copyTo(it) } }
-                                }
-                            } finally {
-                                archive.delete()
-                            }
+                            // MOD: 与备份页共用导出流程：临时包先有主再打包，目标按覆盖语义截断后写入
+                            exportViaTempFile(
+                                newTempFile = backupManager::newArchiveFile,
+                                fillTempFile = { archive ->
+                                    backupManager.createBackup(archive, includeDatabase = true, includeFiles = true)
+                                },
+                                openTarget = { contentResolver.openOutputStreamForOverwrite(uri) },
+                                deleteTarget = { contentResolver.deleteExportTarget(uri) },
+                            )
                             Toast.makeText(
                                 context,
                                 getString(R.string.backup_page_backup_success),
@@ -161,22 +162,14 @@ class SafeModeActivity : ComponentActivity() {
                     importing = true
                     scope.launch {
                         try {
-                            val archive = withContext(Dispatchers.IO) {
-                                File.createTempFile("safe_mode_restore_", ".zip", cacheDir).also { file ->
-                                    try {
-                                        val input = contentResolver.openInputStream(uri)
-                                            ?: error("Cannot open the selected file")
-                                        input.use { file.outputStream().use { output -> it.copyTo(output) } }
-                                    } catch (e: Throwable) {
-                                        file.delete()
-                                        throw e
-                                    }
-                                }
-                            }
-                            try {
+                            // MOD: 复制期间取消时 withContext 会丢掉返回值，共用 withTempCopy 保证临时包被删
+                            withTempCopy(
+                                cacheDir = cacheDir,
+                                prefix = "safe_mode_restore_",
+                                openSource = { contentResolver.openInputStream(uri) },
+                                ioDispatcher = Dispatchers.IO,
+                            ) { archive ->
                                 backupManager.stageRestore(archive, includeDatabase = true, includeFiles = true)
-                            } finally {
-                                archive.delete()
                             }
                             restoreStaged = true
                         } catch (e: CancellationException) {

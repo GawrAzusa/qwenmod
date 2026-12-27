@@ -9,8 +9,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
 import android.util.Base64
-import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,13 +29,15 @@ import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.appendAmplitude
 import me.rerere.asr.calculateRmsAmplitude
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
-import okio.BufferedSource
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Collections
@@ -124,8 +126,10 @@ class StepASRController(
                 // 等当前正在跑的 flushJob 完成, 避免并发 flush 导致缓冲区竞争
                 flushJob?.join()
                 flushSegment()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Final flush failed", e)
+                RedactedLog.e(TAG, "Final flush failed", e)
                 setError(e.message ?: "Step ASR final flush failed")
             } finally {
                 _state.update { it.copy(status = ASRStatus.Idle) }
@@ -192,7 +196,7 @@ class StepASRController(
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Audio recording failed", e)
+                RedactedLog.e(TAG, "Audio recording failed", e)
                 setError(e.message ?: "Audio recording failed")
             } finally {
                 releaseRecorder()
@@ -205,7 +209,10 @@ class StepASRController(
         if (flushJob?.isActive == true) return
         flushJob = scope.launch(Dispatchers.IO) {
             runCatching { flushSegment() }
-                .onFailure { Log.e(TAG, "Segment flush failed", it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    RedactedLog.e(TAG, "Segment flush failed", it)
+                }
         }
     }
 
@@ -227,7 +234,7 @@ class StepASRController(
         // 太短的段直接丢弃, 避免服务端因音频过短返回 400
         // (16kHz/16bit/mono 下 6400 字节 = 200ms, 短于这个长度服务端通常无法识别)
         if (pcmBytes.size < MIN_SEGMENT_BYTES) {
-            Log.d(TAG, "Skip flush: PCM too short (${pcmBytes.size} bytes)")
+            RedactedLog.d(TAG, "Skip flush: PCM too short (${pcmBytes.size} bytes)")
             return
         }
 
@@ -284,7 +291,7 @@ class StepASRController(
         for (attempt in 1..MAX_RETRY) {
             try {
                 return withContext(Dispatchers.IO) {
-                    httpClient.newCall(request).execute().use { resp ->
+                    httpClient.newCall(request).awaitUse { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("Step ASR HTTP ${resp.code}: ${resp.body.string()}")
                         }
@@ -293,7 +300,7 @@ class StepASRController(
                 }
             } catch (e: IOException) {
                 lastError = e
-                Log.w(TAG, "flushSegment attempt $attempt/$MAX_RETRY failed: ${e.message}")
+                RedactedLog.w(TAG, "flushSegment attempt $attempt/$MAX_RETRY failed: ${e.message}")
                 if (attempt < MAX_RETRY) {
                     kotlinx.coroutines.delay(300L * attempt) // 指数退避: 300ms, 600ms
                 }

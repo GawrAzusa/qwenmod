@@ -23,18 +23,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.ui.components.ai.importChatFiles
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
 
 @Composable
@@ -45,6 +51,9 @@ fun BackgroundPicker(
     onUpdate: (String?) -> Unit
 ) {
     val filesManager: FilesManager = koinInject()
+    val toaster = LocalToaster.current
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
     var showPickOption by remember { mutableStateOf(false) }
     var showUrlInput by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("") }
@@ -52,9 +61,12 @@ fun BackgroundPicker(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        uri?.let {
-            val localUris = filesManager.createChatFilesByContents(listOf(it))
-            localUris.firstOrNull()?.let { localUri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val localUri = filesManager.importChatFiles(listOf(uri)).firstOrNull()
+            if (localUri == null) {
+                toaster.show(resources.getString(R.string.chat_input_attachment_read_failed), type = ToastType.Error)
+            } else {
                 onUpdate(localUri.toString())
             }
         }

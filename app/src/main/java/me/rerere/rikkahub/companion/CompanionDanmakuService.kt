@@ -58,6 +58,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantShareConsent
@@ -156,26 +157,32 @@ class CompanionDanmakuService : Service() {
     private var recognizer: TextRecognizer? = null
     private var overlay: CompanionDanmakuOverlay? = null
     private var projection: MediaProjection? = null
+
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
     @Volatile
     private var imageReader: ImageReader? = null
     private var captureJob: Job? = null
     private var summaryJob: Job? = null
     private var foregroundStarted = false
-    private var shareSession: AssistantScreenShareController.Session? = null
+private var shareSession: AssistantScreenShareController.Session? = null
     private var shareId: String? = null
     @Volatile
     private var running = false
+
     @Volatile
     private var paused = false
+
     @Volatile
     private var stopping = false
     private var sessionToken = 0
 
     private var config = CompanionDanmakuConfig()
+
     @Volatile
     private var lastAttemptAt = 0L
+
     // MOD r18.4: 复用缩略图采样缓冲，避免每帧 createScaledBitmap + 两次 IntArray 分配
     @Volatile
     private var previousThumb: IntArray? = null
@@ -194,6 +201,7 @@ class CompanionDanmakuService : Service() {
     private val recentComments = ArrayDeque<String>()
     private val recentOcr = ArrayDeque<String>()
     private val watchEntries = ArrayDeque<CompanionWatchEntry>()
+
     // MOD r18.3: 每次会话创建独立回调并校验 projection 身份，避免旧 projection 的迟到 onStop 误停新会话
     private var projectionCallback: MediaProjection.Callback? = null
 
@@ -388,8 +396,11 @@ class CompanionDanmakuService : Service() {
         val model = settings?.getCurrentChatModel()
         if (settings != null && (model == null || !model.inputModalities.contains(Modality.IMAGE))) {
             failStart(
-                if (model == null) getString(R.string.companion_danmaku_need_model)
-                else getString(R.string.companion_danmaku_need_vision_model)
+                if (model == null) {
+                    getString(R.string.companion_danmaku_need_model)
+                } else {
+                    getString(R.string.companion_danmaku_need_vision_model)
+                }
             )
             return
         }
@@ -746,7 +757,7 @@ class CompanionDanmakuService : Service() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "ocr failed", e)
+            RedactedLog.w(TAG, "ocr failed", e)
             ""
         }
         if (!running || token != sessionToken) return
@@ -766,7 +777,7 @@ class CompanionDanmakuService : Service() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "request observation failed", e)
+            RedactedLog.w(TAG, "request observation failed", e)
             null
         }
         if (!running || token != sessionToken) return
@@ -1052,7 +1063,7 @@ class CompanionDanmakuService : Service() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "llm request failed", e)
+            RedactedLog.w(TAG, "llm request failed", e)
             null
         }
         val raw = result?.message?.toText()?.trim().orEmpty()
@@ -1110,7 +1121,7 @@ class CompanionDanmakuService : Service() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "summary request failed", e)
+            RedactedLog.w(TAG, "summary request failed", e)
             null
         }
         val raw = result?.message?.toText()?.trim().orEmpty()
@@ -1207,7 +1218,7 @@ class CompanionDanmakuService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "summary generation failed", e)
+                    RedactedLog.w(TAG, "summary generation failed", e)
                     null
                 }
                 val finalText = generated?.takeIf { it.isNotBlank() }
@@ -1295,8 +1306,11 @@ class CompanionDanmakuService : Service() {
                 }
             )
             .setContentText(
-                if (stopping) "马上写入「AI 陪看」对话"
-                else "${config.style.label} · ${config.density.label}"
+                if (stopping) {
+                    "马上写入「AI 陪看」对话"
+                } else {
+                    "${config.style.label} · ${config.density.label}"
+                }
             )
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setSilent(true)

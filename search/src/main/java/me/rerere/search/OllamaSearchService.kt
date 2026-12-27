@@ -13,6 +13,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -74,24 +75,25 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
                 .addHeader("Authorization", "Bearer ${serviceOptions.apiKey}")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val responseBody = response.body.string()
-                val searchResponse = json.decodeFromString<OllamaSearchResponse>(responseBody)
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val responseBody = response.body.string()
+                    val searchResponse = json.decodeFromString<OllamaSearchResponse>(responseBody)
 
-                return@withContext Result.success(
-                    SearchResult(
-                        items = searchResponse.results.map {
-                            SearchResultItem(
-                                title = it.title,
-                                url = it.url,
-                                text = it.content
-                            )
-                        }
+                    return@withContext Result.success(
+                        SearchResult(
+                            items = searchResponse.results.map {
+                                SearchResultItem(
+                                    title = it.title,
+                                    url = it.url,
+                                    text = it.content
+                                )
+                            }
+                        )
                     )
-                )
-            } else {
-                error("Ollama search failed with code ${response.code}: ${response.message}")
+                } else {
+                    error("Ollama search failed with code ${response.code}: ${response.message}")
+                }
             }
         }
     }
@@ -114,25 +116,26 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
                 .addHeader("Authorization", "Bearer ${serviceOptions.apiKey}")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (!response.isSuccessful) {
-                error("response failed for url $url #${response.code}")
-            }
-            val responseData = response.body.string().let {
-                json.decodeFromString<OllamaScrapeResponse>(it)
-            }
+            httpClient.newCall(request).awaitUse { response ->
+                if (!response.isSuccessful) {
+                    error("response failed for url $url #${response.code}")
+                }
+                val responseData = response.body.string().let {
+                    json.decodeFromString<OllamaScrapeResponse>(it)
+                }
 
-            ScrapedResult(
-                urls = listOf(
-                    ScrapedResultUrl(
-                        url = url,
-                        content = responseData.content,
-                        metadata = ScrapedResultMetadata(
-                            title = responseData.title
+                ScrapedResult(
+                    urls = listOf(
+                        ScrapedResultUrl(
+                            url = url,
+                            content = responseData.content,
+                            metadata = ScrapedResultMetadata(
+                                title = responseData.title
+                            )
                         )
                     )
                 )
-            )
+            }
         }
     }
 

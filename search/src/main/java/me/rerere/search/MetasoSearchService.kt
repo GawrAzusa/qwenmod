@@ -15,12 +15,16 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.android.RedactedLog
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+private const val TAG = "MetasoSearchService"
 
 object MetasoSearchService : SearchService<SearchServiceOptions.MetasoOptions> {
     override val name: String = "Metaso"
@@ -71,32 +75,32 @@ object MetasoSearchService : SearchService<SearchServiceOptions.MetasoOptions> {
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val bodyRaw = response.body?.string() ?: error("Failed to get response body")
-                val searchResponse = runCatching {
-                    json.decodeFromString<MetasoSearchResponse>(bodyRaw)
-                }.onFailure {
-                    it.printStackTrace()
-                    println("Failed to decode Metaso response: $bodyRaw")
-                    error("Failed to decode response: $bodyRaw")
-                }.getOrThrow()
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val bodyRaw = response.body?.string() ?: error("Failed to get response body")
+                    val searchResponse = runCatching {
+                        json.decodeFromString<MetasoSearchResponse>(bodyRaw)
+                    }.onFailure {
+                        RedactedLog.w(TAG, "Failed to decode Metaso response: ${bodyRaw.truncatedForLog()}", it)
+                        error("Failed to decode response: $bodyRaw")
+                    }.getOrThrow()
 
-                return@withContext Result.success(
-                    SearchResult(
-                        items = searchResponse.webpages.map { webpage ->
-                            SearchResultItem(
-                                title = webpage.title,
-                                url = webpage.link,
-                                text = webpage.snippet ?: ""
-                            )
-                        }
+                    return@withContext Result.success(
+                        SearchResult(
+                            items = searchResponse.webpages.map { webpage ->
+                                SearchResultItem(
+                                    title = webpage.title,
+                                    url = webpage.link,
+                                    text = webpage.snippet ?: ""
+                                )
+                            }
+                        )
                     )
-                )
-            } else {
-                val errorBody = response.body?.string()
-                println("Metaso search failed with code ${response.code}: $errorBody")
-                error("Search request failed with code ${response.code}: $errorBody")
+                } else {
+                    val errorBody = response.body?.string()
+                    RedactedLog.w(TAG, "Metaso search failed with code ${response.code}: $errorBody")
+                    error("Search request failed with code ${response.code}: $errorBody")
+                }
             }
         }
     }

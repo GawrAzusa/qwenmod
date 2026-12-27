@@ -8,7 +8,8 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.common.http.await
+import me.rerere.common.http.addChecked
+import me.rerere.common.http.awaitUse
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -21,7 +22,7 @@ fun List<CustomHeader>.toHeaders(): Headers {
         this@toHeaders
             .filter { it.name.isNotBlank() }
             .forEach {
-                add(it.name, it.value)
+                addChecked(it.name, it.value)
             }
     }.build()
 }
@@ -62,7 +63,7 @@ fun Request.Builder.configureSessionHeaders(url: String, sessionId: String?): Re
 
 /** 执行请求并读出响应体；不是 2xx 时报错，带上路径、状态码和响应体（不带 query，里面可能有 key） */
 internal suspend fun OkHttpClient.fetchBody(request: Request): String = withContext(Dispatchers.IO) {
-    newCall(request).await().use { response ->
+    newCall(request).awaitUse { response ->
         val body = response.body.string()
         if (!response.isSuccessful) {
             error("Request to ${request.url.encodedPath} failed: ${response.code} $body")

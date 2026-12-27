@@ -9,6 +9,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.common.http.SseEvent
+import me.rerere.common.http.addCheckedHeader
 import me.rerere.common.http.sseFlow
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.AudioFormat
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit
 // MiMo 流式音频按文档示例使用 24kHz PCM16LE
 private const val MIMO_SAMPLE_RATE = 24000
 private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+
 // 只关心 delta.audio.data 其余字段忽略
 private val mimoJson = Json { ignoreUnknownKeys = true }
 
@@ -66,6 +68,7 @@ internal class MiMoSseProcessor(
     private val voice: String
 ) {
     private var hasAudio = false
+
     // metadata 只构造一次 贯穿整个流
     private val metadata = mapOf(
         "provider" to "mimo",
@@ -170,7 +173,7 @@ class MiMoTTSProvider : TTSProvider<TTSProviderSetting.MiMo> {
         val httpRequest = Request.Builder()
             .url("${providerSetting.baseUrl}/chat/completions")
             // MiMo 使用 api-key 头传 token
-            .addHeader("api-key", providerSetting.apiKey)
+            .addCheckedHeader("api-key", providerSetting.apiKey)
             .addHeader("Content-Type", "application/json")
             // JsonObject 的 toString 会输出 JSON 字符串
             .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))

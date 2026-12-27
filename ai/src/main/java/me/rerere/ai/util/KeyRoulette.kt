@@ -19,7 +19,7 @@ interface KeyRoulette {
     }
 }
 
-private val SPLIT_KEY_REGEX = "[\\s,]+".toRegex() // 空格换行和逗号
+private val SPLIT_KEY_REGEX = "[\\s,，]+".toRegex() // 空格换行、半角和全角逗号
 
 private fun splitKey(key: String): List<String> {
     return key

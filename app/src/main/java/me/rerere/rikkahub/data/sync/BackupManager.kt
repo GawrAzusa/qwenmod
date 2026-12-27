@@ -47,9 +47,21 @@ class BackupManager(
 ) {
     private val restoreMutex = Mutex()
 
-    suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File = withContext(Dispatchers.IO) {
+    /**
+     * MOD: 新建一个空的备份包文件，调用方拿到后自己负责删除。WebDAV/S3 直接用文件名作远端名，列表按 `backup_` 前缀识别。
+     * 由调用方先建好再交给 [createBackup]，打包中途取消时调用方手里已经有这个文件，能在 finally 里删掉
+     */
+    fun newArchiveFile(): File {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
+        return File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
+    }
+
+    /** 把备份写进 [archive]；失败或取消时删掉它，不留半截的包 */
+    suspend fun createBackup(
+        archive: File,
+        includeDatabase: Boolean,
+        includeFiles: Boolean
+    ) = withContext(Dispatchers.IO) {
         val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
         try {
             val settings = settingsStore.awaitLoaded()
@@ -90,7 +102,6 @@ class BackupManager(
                     }
                 }
             }
-            archive
         } catch (e: Throwable) {
             archive.delete()
             throw e

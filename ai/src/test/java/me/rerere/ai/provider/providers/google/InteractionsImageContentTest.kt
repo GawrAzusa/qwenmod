@@ -41,4 +41,46 @@ class InteractionsImageContentTest {
         assertEquals("image", remoteImage["type"]!!.jsonPrimitive.content)
         assertEquals("https://example.com/pic.png", remoteImage["uri"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun `image that cannot be encoded is sent as placeholder text instead of being dropped`() {
+        val body = api.buildRequestBody(
+            messages = listOf(
+                UIMessage(
+                    role = MessageRole.USER,
+                    parts = listOf(UIMessagePart.Image("data:text/plain;base64,QUJD")),
+                )
+            ),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = true,
+        )
+
+        val content = body["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
+        assertEquals(1, content.size)
+        assertEquals("text", content[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("Error: Failed to encode image to base64", content[0].jsonObject["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `video and audio that cannot be encoded are sent as placeholder text`() {
+        val body = api.buildRequestBody(
+            messages = listOf(
+                UIMessage(
+                    role = MessageRole.USER,
+                    parts = listOf(
+                        UIMessagePart.Video("content://media/video/1"),
+                        UIMessagePart.Audio("content://media/audio/1"),
+                    ),
+                )
+            ),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = true,
+        )
+
+        val content = body["input"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
+        assertEquals(
+            listOf("Error: Failed to encode video to base64", "Error: Failed to encode audio to base64"),
+            content.map { it.jsonObject["text"]!!.jsonPrimitive.content },
+        )
+    }
 }

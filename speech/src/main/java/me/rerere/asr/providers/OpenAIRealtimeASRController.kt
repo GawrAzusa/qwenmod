@@ -8,7 +8,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Base64
-import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +28,7 @@ import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
 import me.rerere.asr.appendAmplitude
 import me.rerere.asr.calculateRmsAmplitude
+import me.rerere.common.android.RedactedLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -136,7 +136,7 @@ class OpenAIRealtimeASRController(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (this@OpenAIRealtimeASRController.webSocket !== webSocket) return
-                Log.e(TAG, "Realtime ASR websocket failed", t)
+                RedactedLog.e(TAG, "Realtime ASR websocket failed", t)
                 pending.value = PendingTranscription()
                 releaseRecorder()
                 setError(t.message ?: "ASR websocket failed")
@@ -178,7 +178,7 @@ class OpenAIRealtimeASRController(
                 val settled = withTimeoutOrNull(FINAL_TRANSCRIPT_TIMEOUT_MS) {
                     pending.first { it.isSettled }
                 }
-                if (settled == null) Log.w(TAG, "Timed out waiting for the final transcript")
+                if (settled == null) RedactedLog.w(TAG, "Timed out waiting for the final transcript")
                 socket.close(1000, "stop")
                 if (webSocket === socket) {
                     webSocket = null
@@ -239,7 +239,7 @@ class OpenAIRealtimeASRController(
                                 .put("audio", encoded)
                             socket.send(event.toString())
                         } else {
-                            Log.w(TAG, "WebSocket queue full, dropping audio frame")
+                            RedactedLog.w(TAG, "WebSocket queue full, dropping audio frame")
                         }
                     } else if (read < 0) {
                         throw IllegalStateException("AudioRecord read error: $read")
@@ -247,7 +247,7 @@ class OpenAIRealtimeASRController(
                 }
             } catch (e: Exception) {
                 if (isActive) {
-                    Log.e(TAG, "Audio recording failed", e)
+                    RedactedLog.e(TAG, "Audio recording failed", e)
                     setError(e.message ?: "Audio recording failed")
                 }
             } finally {
@@ -258,7 +258,7 @@ class OpenAIRealtimeASRController(
 
     private fun handleServerEvent(text: String) {
         val event = runCatching { JSONObject(text) }.getOrElse {
-            Log.w(TAG, "Invalid realtime event: $text", it)
+            RedactedLog.w(TAG, "Invalid realtime event: $text", it)
             return
         }
 
@@ -315,7 +315,7 @@ class OpenAIRealtimeASRController(
                     // The final commit was rejected, e.g. server VAD already committed everything.
                     // Whatever was transcribed so far is kept; there is nothing more to wait for.
                     if (error?.optString("code") != COMMIT_EMPTY_ERROR) {
-                        Log.w(TAG, "Realtime error while stopping: $message")
+                        RedactedLog.w(TAG, "Realtime error while stopping: $message")
                     }
                     pending.update { it.copy(awaitingCommit = false) }
                 } else {
@@ -324,7 +324,7 @@ class OpenAIRealtimeASRController(
             }
 
             else -> {
-                Log.v(TAG, "Ignored realtime event: $type")
+                RedactedLog.v(TAG, "Ignored realtime event: $type")
             }
         }
     }

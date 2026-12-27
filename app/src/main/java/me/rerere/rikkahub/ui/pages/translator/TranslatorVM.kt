@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -132,7 +133,7 @@ class TranslatorVM(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                e.printStackTrace()
+                RedactedLog.w(TAG, "Translate failed", e)
                 errorFlow.emit(e)
             } finally {
                 // 被新任务替换掉时不能把新任务的状态改掉

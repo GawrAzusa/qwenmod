@@ -61,9 +61,11 @@ import me.rerere.hugeicons.stroke.Download04
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.rikkahub.utils.exportToUri
 import me.rerere.bettertext.latex.LatexInline
 import me.rerere.bettertext.markdown.InlineDecoration
 import me.rerere.bettertext.markdown.MarkdownBlock
@@ -341,6 +343,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
     val clipboardManager = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val toaster = LocalToaster.current
 
     val tableCsv = remember(table) { buildTableCsv(table) }
     // HTML 写出的表格没有 Markdown 源码，复制时退回到 CSV
@@ -351,12 +354,8 @@ private fun TableCard(table: MarkdownBlock.Table) {
     ) { uri ->
         uri?.let {
             scope.launch {
-                try {
-                    context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(tableCsv.toByteArray())
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                context.exportToUri(it, toaster) { outputStream ->
+                    outputStream.write(tableCsv.toByteArray())
                 }
             }
         }

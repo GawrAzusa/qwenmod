@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.serializer
@@ -15,6 +16,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.cache.LruCache
 import me.rerere.common.cache.SingleFileCacheStore
+import me.rerere.common.http.CredentialRedactor
 import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.UsageSource
 import me.rerere.rikkahub.data.ai.UsageTag
@@ -85,7 +87,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
     suspend fun performOcr(part: UIMessagePart.Image): String = runCatching {
         // Check cache first
         cache.get(part.url)?.let { cachedResult ->
-            Log.i(TAG, "performOcr: Using cached result for ${part.url}")
+            Log.i(TAG, "performOcr: Using cached result for ${CredentialRedactor.redactUrl(part.url)}")
             return cachedResult
         }
 
@@ -124,6 +126,9 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
         cache.put(part.url, ocrResult)
         return ocrResult
     }.getOrElse {
-        "[ERROR, OCR failed: $it]"
+        // 停止生成时不能把取消当成 OCR 失败继续拼请求
+        if (it is CancellationException) throw it
+        // 失败文本会拼进发给聊天模型的消息，OCR 提供商的 key 不能跟着出去
+        "[ERROR, OCR failed: ${CredentialRedactor.redactText(it.toString())}]"
     }
 }

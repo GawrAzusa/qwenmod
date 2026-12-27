@@ -3,10 +3,12 @@ package me.rerere.rikkahub.ui.pages.assistant
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -70,7 +72,8 @@ class AssistantVM(
     }
 
     fun copyAssistant(assistant: Assistant, copyMemories: Boolean = false) {
-        viewModelScope.launch {
+        // MOD: 复制背景图在 IO 线程做；放到应用级作用域，离开页面时不会只复制了文件却没加上副本
+        appScope.launch {
             // MOD r25 (F-RUISET-21): 背景图必须物理复制一份。老实现副本直接沿用同一个文件，
             // 删除副本或给副本换背景时会把原助手的背景一起删掉。复制失败就留空，不共用文件。
             val copiedBackground = assistant.background?.let { background ->
@@ -78,9 +81,10 @@ class AssistantVM(
                 if (uri == null || uri.scheme != "file") {
                     null
                 } else {
-                    runCatching {
+                    // 复制失败时 createChatFilesByContents 自己记日志并返回空列表
+                    withContext(Dispatchers.IO) {
                         filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()?.toString()
-                    }.getOrNull()
+                    }
                 }
             }
             val copiedAssistant = assistant.copy(

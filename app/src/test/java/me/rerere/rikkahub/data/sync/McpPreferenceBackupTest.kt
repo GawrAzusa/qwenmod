@@ -176,7 +176,11 @@ class McpPreferenceBackupTest {
             }
         }
 
-        suspend fun backup(): File = manager().createBackup(includeDatabase = false, includeFiles = false)
+        suspend fun backup(): File {
+            val archive = File(temporary.root, "backup-${System.nanoTime()}.zip")
+            manager().createBackup(archive, includeDatabase = false, includeFiles = false)
+            return archive
+        }
 
         suspend fun stage(archive: File) =
             manager().stageRestore(archive, includeDatabase = false, includeFiles = false)

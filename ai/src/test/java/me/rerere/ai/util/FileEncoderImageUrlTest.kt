@@ -38,6 +38,23 @@ class FileEncoderImageUrlTest {
     }
 
     @Test
+    fun `mime type comes only from a short image header`() {
+        assertEquals("image/svg+xml", imageMimeTypeOfDataUrl("data:IMAGE/SVG+XML;utf8,<svg/>"))
+        assertEquals(null, imageMimeTypeOfDataUrl("data:" + "A".repeat(100_000)))
+        assertEquals(null, imageMimeTypeOfDataUrl("data:text/plain;base64,QUJD"))
+        assertEquals(null, imageMimeTypeOfDataUrl("data:image/png" + "A".repeat(200) + ";base64,QUJD"))
+        assertEquals(null, imageMimeTypeOfDataUrl("https://example.com/a.png"))
+    }
+
+    @Test
+    fun `a data url without separators is not taken as its own mime type`() {
+        val raw = "data:" + "A".repeat(10_000)
+        val encoded = UIMessagePart.Image(raw).encodeBase64(withPrefix = true).getOrThrow()
+
+        assertEquals("image/png", encoded.mimeType)
+    }
+
+    @Test
     fun `non base64 or non image data url fails cleanly`() {
         assertTrue(
             UIMessagePart.Image("data:image/png,raw-text")

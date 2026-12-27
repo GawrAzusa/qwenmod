@@ -13,6 +13,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.common.http.addCheckedHeader
+import me.rerere.common.http.awaitUse
 import me.rerere.search.SearchResult.SearchResultItem
 import me.rerere.search.SearchService.Companion.httpClient
 import me.rerere.search.SearchService.Companion.json
@@ -67,34 +69,35 @@ object SerperSearchService : SearchService<SearchServiceOptions.SerperOptions> {
             val request = Request.Builder()
                 .url("https://google.serper.dev/search")
                 .post(body.toString().toRequestBody())
-                .addHeader("X-API-KEY", apiKey)
+                .addCheckedHeader("X-API-KEY", apiKey)
                 .addHeader("Content-Type", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).await()
-            if (response.isSuccessful) {
-                val responseBody = response.body.string()
-                val searchResponse = json.decodeFromString<SerperSearchResponse>(responseBody)
+            httpClient.newCall(request).awaitUse { response ->
+                if (response.isSuccessful) {
+                    val responseBody = response.body.string()
+                    val searchResponse = json.decodeFromString<SerperSearchResponse>(responseBody)
 
-                val answer = searchResponse.answerBox?.let { it.answer ?: it.snippet }
-                    ?: searchResponse.knowledgeGraph?.description
+                    val answer = searchResponse.answerBox?.let { it.answer ?: it.snippet }
+                        ?: searchResponse.knowledgeGraph?.description
 
-                val items = searchResponse.organic.map { result ->
-                    SearchResultItem(
-                        title = result.title,
-                        url = result.link,
-                        text = result.snippet ?: ""
+                    val items = searchResponse.organic.map { result ->
+                        SearchResultItem(
+                            title = result.title,
+                            url = result.link,
+                            text = result.snippet ?: ""
+                        )
+                    }
+
+                    return@withContext Result.success(
+                        SearchResult(
+                            answer = answer,
+                            items = items
+                        )
                     )
+                } else {
+                    error("Serper search failed with code ${response.code}: ${response.message}")
                 }
-
-                return@withContext Result.success(
-                    SearchResult(
-                        answer = answer,
-                        items = items
-                    )
-                )
-            } else {
-                error("Serper search failed with code ${response.code}: ${response.message}")
             }
         }
     }

@@ -49,8 +49,8 @@ import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.context.LocalNavController
-import me.rerere.rikkahub.utils.SharedFileIntentPolicy
 import me.rerere.rikkahub.utils.base64Encode
+import me.rerere.rikkahub.utils.isAllowedSharedFileUri
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -204,9 +204,7 @@ fun ShareHandlerPage(text: String, files: List<String> = emptyList()) {
     // MOD r27 (F-CXG2-2): 页面侧再做一次防御过滤，不把 file:// 或本应用自身 provider 当附件传给会话
     val allowedFileUris = remember(files, context.packageName) {
         files.mapNotNull { raw ->
-            runCatching { raw.toUri() }.getOrNull()?.takeIf { uri ->
-                SharedFileIntentPolicy.isAllowed(uri.scheme, uri.authority, context.packageName)
-            }
+            runCatching { raw.toUri() }.getOrNull()?.takeIf { uri -> context.isAllowedSharedFileUri(uri) }
         }
     }
     val sharedFiles = remember(allowedFileUris) {

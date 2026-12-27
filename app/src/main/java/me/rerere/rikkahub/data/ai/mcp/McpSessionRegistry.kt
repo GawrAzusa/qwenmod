@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -361,7 +362,7 @@ internal class McpSessionRegistry(
                 throw e
             } catch (e: Exception) {
                 closeClient(sdkClient, config.commonOptions.name)
-                Log.e(TAG, "Failed to connect MCP server ${config.id}", e)
+RedactedLog.e(TAG, "Failed to connect MCP server ${config.id}", e)
                 val needsAuthorization = oauthCoordinator.needsAuthorization(config, e)
                 if (isStale(session, config)) return@withLock ConnectResult.Stale
                 if (needsAuthorization) {
@@ -440,7 +441,7 @@ internal class McpSessionRegistry(
             requestReconnect(config.id, sdkClient, reason = "transport_closed")
         }
         transport.onError { error ->
-            Log.e(TAG, "Transport error for ${config.id}: ${error.message}")
+RedactedLog.e(TAG, "Transport error for ${config.id}: ${error.message}")
             if (!isSseStreamGiveUpError(error)) {
                 requestReconnect(config.id, sdkClient, reason = "transport_error")
             }
@@ -572,7 +573,7 @@ internal class McpSessionRegistry(
 
     private suspend fun closeClient(client: Client, serverName: String) {
         runCatching { client.close() }
-            .onFailure { Log.w(TAG, "Failed to close MCP client $serverName", it) }
+            .onFailure { RedactedLog.w(TAG, "Failed to close MCP client $serverName", it) }
     }
 
     private fun createSdkClient(config: McpServerConfig): Client = Client(

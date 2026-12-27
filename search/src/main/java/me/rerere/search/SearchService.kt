@@ -2,23 +2,22 @@ package me.rerere.search
 
 import android.content.Context
 import androidx.compose.runtime.Composable
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.util.KeyRoulette
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.OkHttpClient
-import okhttp3.Response
-import okhttp3.internal.closeQuietly
-import okio.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resumeWithException
 import kotlin.reflect.KClass
 import kotlin.uuid.Uuid
+
+private const val MAX_LOGGED_BODY_CHARS = 2_000
+
+// 解析失败时写进日志的响应体只留开头，整段输出会刷屏
+internal fun String.truncatedForLog(): String =
+    if (length <= MAX_LOGGED_BODY_CHARS) this else take(MAX_LOGGED_BODY_CHARS) + "…(${length - MAX_LOGGED_BODY_CHARS} more chars)"
 
 internal const val SEARCH_QUERY_DESCRIPTION =
     "Concise search keywords, not a full sentence. Write them in the language the best sources on the topic " +
@@ -418,22 +417,4 @@ enum class DoubaoSearchMode {
 
     @SerialName("custom")
     CUSTOM,
-}
-
-internal suspend fun Call.await(): Response {
-    return suspendCancellableCoroutine { continuation ->
-        enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) {
-                    continuation.resumeWithException(e)
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                continuation.resume(response) { cause, _, _ ->
-                    response.closeQuietly()
-                }
-            }
-        })
-    }
 }
