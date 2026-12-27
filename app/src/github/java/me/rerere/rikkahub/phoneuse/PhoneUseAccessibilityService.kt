@@ -176,13 +176,9 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
 
     private data class RawCandidate(
         val node: AccessibilityNodeInfo,
-        /** targetWindows 排序后的下标，与 computeLayers 返回的 z 对应 */
-        val windowIndex: Int,
         val element: PhoneElement,
-        val bounds: PhoneBounds,
-        /** 同窗口 DFS 序号：exit 在整棵子树访问完后填 */
-        val enter: Int,
-        val exit: Int,
+        /** 判断遮挡用的位置信息，windowIndex 是 targetWindows 排序后的下标，与 computeLayers 返回的 z 对应 */
+        val area: PhonePaintNode,
     )
 
     /**
@@ -270,7 +266,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         val candidates = mutableListOf<RawCandidate>()
         val candidateNodes = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
         val paintNodes = mutableListOf<PhonePaintNode>()
-        val enterToExit = HashMap<Int, Int>()
+        val treeNodes = mutableListOf<PhoneTreeNode>()
         var visitSeq = 0
         var truncated = false
 
@@ -278,8 +274,8 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             node: AccessibilityNodeInfo,
             absorbed: Boolean,
             windowIndex: Int,
-            depth: Int,
             parentEnter: Int,
+            childIndex: Int,
         ) {
             if (candidates.size >= MAX_ELEMENTS) {
                 truncated = true
@@ -287,17 +283,19 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             }
             val enter = visitSeq++
             val cls = node.className?.toString().orEmpty()
+            treeNodes += PhoneTreeNode(enter, parentEnter, childIndex, node.drawingOrder, cls)
             val viewId = node.viewIdResourceName
             val visible = node.isVisibleToUser
             val nodeBounds = if (visible) Rect().also(node::getBoundsInScreen) else null
             val touch = visible && PhoneLayerPolicy.isTouchOutside(cls, viewId)
             if (touch) touchOutside[windowIndex] = true
             var childrenAbsorbed = absorbed
-            var candidateIndex = -1
+            val interactive = node.isClickable || node.isLongClickable || node.isEditable ||
+                node.isScrollable || node.isCheckable
+            // r41 #11: 只有可交互控件/遮罩才算表面；普通布局容器（childCount>0）不再当作遮罩，避免误判下方节点被盖
+            val surface = interactive || touch
             if (nodeBounds != null) {
                 val bounds = Rect(nodeBounds)
-                val interactive = node.isClickable || node.isLongClickable || node.isEditable ||
-                    node.isScrollable || node.isCheckable
                 var label = node.ownLabel()
                 if (label.isEmpty() && node.isClickable) {
                     label = node.descendantLabels().joinToString(" ")
@@ -349,81 +347,62 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                         },
                         actions = node.actionList.mapNotNull { actionName(it.id) },
                     )
-                    candidateIndex = candidates.size
                     candidates += RawCandidate(
                         node = node,
-                        windowIndex = windowIndex,
                         element = element,
-                        bounds = PhoneBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                        enter = enter,
-                        exit = -1,
+                        area = PhonePaintNode(
+                            windowIndex = windowIndex,
+                            enter = enter,
+                            bounds = PhoneBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                            surface = surface,
+                        ),
                     )
                     candidateNodes += node
                 }
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { child ->
-                    visit(child, childrenAbsorbed, windowIndex, depth + 1, enter)
+                    visit(child, childrenAbsorbed, windowIndex, enter, i)
                     if (child !in candidateNodes) recycleQuietly(child)
                 }
             }
-            val exit = visitSeq++
-            enterToExit[enter] = exit
-            if (candidateIndex >= 0) {
-                candidates[candidateIndex] = candidates[candidateIndex].copy(exit = exit)
-            }
             if (nodeBounds != null && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
-                // r41 #11: 只有可交互控件/遮罩才算表面；普通布局容器（childCount>0）不再当作遮罩，避免误判下方节点被盖
-                val surface = node.isClickable || node.isScrollable ||
-                    node.isLongClickable || node.isCheckable || node.isEditable || touch
                 paintNodes += PhonePaintNode(
                     windowIndex = windowIndex,
                     enter = enter,
-                    exit = exit,
                     bounds = PhoneBounds(nodeBounds.left, nodeBounds.top, nodeBounds.right, nodeBounds.bottom),
                     surface = surface,
-                    touchOutside = touch,
-                    depth = depth,
-                    parentEnter = parentEnter,
                 )
             }
         }
         targets.forEachIndexed { index, target ->
-            visit(target.root, absorbed = false, windowIndex = index, depth = 0, parentEnter = -1)
-        }
-        val resolvedPaintNodes = paintNodes.map { n ->
-            if (n.parentEnter >= 0) n.copy(parentExit = enterToExit[n.parentEnter] ?: -1) else n
+            visit(target.root, absorbed = false, windowIndex = index, parentEnter = -1, childIndex = 0)
         }
 
-        // r37 A11Y-4: 先按窗口层级/遮罩判据过滤被压住的元素，再按同窗口绘制顺序过滤视图级浮层下的元素，
-        // 最后重新连续编号（nodes 与 elements 一一对应）
+        // r37 A11Y-4: 按 PhoneLayerPolicy.listingOf 过滤或标注被压住的元素，再重新连续编号（nodes 与 elements 一一对应）
         val snapshots = targets.mapIndexed { idx, w -> w.snapshot(touchOutside[idx]) }
         val layers = PhoneLayerPolicy.computeLayers(snapshots)
+        val paintOrder = PhonePaintOrder(treeNodes)
         val elements = mutableListOf<PhoneElement>()
         val collected = mutableListOf<AccessibilityNodeInfo>()
         val kept = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
-        var sameWindowCovered = 0
+        var hasViewOverlap = false
+        var omittedCovered = 0
         for (c in candidates) {
-            val layer = layers.getOrNull(c.windowIndex)
-            val windowCovered = layer == null || layer.covered ||
-                PhoneLayerPolicy.coverageOf(c.bounds, c.windowIndex, layers) != PhoneCoverage.NONE
-            val viewCovered = !windowCovered && PhoneLayerPolicy.sameWindowCovered(
-                windowIndex = c.windowIndex,
-                bounds = c.bounds,
-                enter = c.enter,
-                exit = c.exit,
-                paintNodes = resolvedPaintNodes,
-            )
-            if (windowCovered || viewCovered) {
-                if (viewCovered) sameWindowCovered++
+            val listing = PhoneLayerPolicy.listingOf(c.area, layers, paintNodes, paintOrder)
+            if (listing == PhoneListing.COVERED_TEXT || listing == PhoneListing.HIDDEN_BY_VIEW) hasViewOverlap = true
+            if (listing == PhoneListing.HIDDEN_BY_VIEW || listing == PhoneListing.HIDDEN_BY_WINDOW) {
+                omittedCovered++
                 recycleQuietly(c.node)
                 continue
             }
+            val layer = layers[c.area.windowIndex]
             elements += c.element.copy(
                 index = elements.size,
-                window = layer!!.z,
+                window = layer.z,
                 layer = layer.window.layer,
-                paintOrder = c.enter,
+                paintOrder = paintOrder.rankOf(c.area.enter),
+                covered = listing == PhoneListing.COVERED_TEXT,
             )
             collected += c.node
             kept += c.node
@@ -439,7 +418,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         val hasTouchOutside = layers.any { it.window.touchOutside }
         val overlayReason = buildList {
             if (hasTouchOutside) add("touch_outside")
-            if (sameWindowCovered > 0) add("view_overlap")
+            if (hasViewOverlap) add("view_overlap")
         }.joinToString("+").takeIf { it.isNotEmpty() }
         PhoneScreen(
             packageName = topPackage,
@@ -453,6 +432,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             windows = layers,
             overlay = overlayReason != null,
             overlayReason = overlayReason,
+            omittedCoveredCount = omittedCovered,
         )
     }
 

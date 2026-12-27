@@ -68,7 +68,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
@@ -77,12 +79,11 @@ import me.rerere.hugeicons.stroke.FileAudio
 import me.rerere.hugeicons.stroke.FileVideo
 import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
-import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.pathsReferencedBy
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -116,19 +117,6 @@ fun SettingFilesPage(
     var showCleanSheet by remember { mutableStateOf(false) }
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
     val files by filesManager.observe(selectedFolder).collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = Settings.dummy())
-    // 头像图片也保存在 upload 目录；清理时不能只看时间，仍在被用户/角色卡引用的文件必须跳过
-    // r41 #13: 用户头像与全部助手头像都要保护；换头像后旧路径不在保护集合内，恢复可清理
-    val protectedAvatarPaths = remember(settings.assistants, settings.displaySetting.userAvatar) {
-        buildSet {
-            (settings.displaySetting.userAvatar as? Avatar.Image)?.url
-                ?.let(filesManager::managedRelativePath)?.let(::add)
-            settings.assistants.forEach { assistant ->
-                (assistant.avatar as? Avatar.Image)?.url
-                    ?.let(filesManager::managedRelativePath)?.let(::add)
-            }
-        }
-    }
 
     if (pendingDelete != null) {
         val target = pendingDelete!!
@@ -176,15 +164,19 @@ fun SettingFilesPage(
                 onClean = {
                     showCleanSheet = false
                     scope.launch {
+                        // 头像、聊天背景等也保存在 upload 目录，仍被设置引用的文件必须跳过；会话附件按设计可以清理
+                        val protectedPaths = withContext(Dispatchers.IO) {
+                            filesManager.pathsReferencedBy(settingsStore.awaitLoaded())
+                        }
                         val ok = selectedCleanRange.days?.let { days ->
                             filesManager.deleteOlderThan(
                                 folder = selectedFolder,
                                 cutoffMillis = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days.toLong()),
-                                protectedPaths = protectedAvatarPaths,
+                                protectedPaths = protectedPaths,
                             )
                         } ?: filesManager.deleteAll(
                             folder = selectedFolder,
-                            protectedPaths = protectedAvatarPaths,
+                            protectedPaths = protectedPaths,
                         )
                         toaster.show(if (ok) cleanedToast else cleanFailedToast)
                     }

@@ -101,8 +101,11 @@ internal fun buildPhoneUseTool(
             Each element line shows flags: clickable, editable, scrollable, selected, disabled, password, state, error,
             range, items/cols/row/col and extra node actions. Multiple windows are listed top-to-bottom with their
             layer; when more than one window is present each element carries w=<window>. Elements covered by a
-            higher window or a touch_outside modal mask are omitted and are NOT clickable. Single-window view-level
-            overlays are also detected; in that case Overlay(...) and per-element z=<paint order> are shown. Prefer node actions (click, long_click, scroll_forward,
+            higher window are omitted. Single-window view-level overlays are also detected; in that case Overlay(...)
+            and per-element z=<paint order> are shown, covered controls are omitted, and covered plain text stays
+            marked 'covered': read it, but act on the element on top of it instead.
+            The number of omitted covered elements is reported. That check can be wrong: if a screenshot shows a missing
+            target on top, tap it at 'x','y'. Prefer node actions (click, long_click, scroll_forward,
             scroll_backward, expand, collapse, select, dismiss) on 'element'; they are more reliable than coordinates.
             Touch gestures: tap, long_press, swipe, scroll, drag (press-hold then drag for drag and drop),
             zoom_in / zoom_out (two-finger pinch) and gesture (custom multi-finger, multi-step paths).
@@ -438,8 +441,25 @@ private class PhoneUseSession(
 
 private fun text(text: String) = listOf(UIMessagePart.Text(text))
 
-private fun PhoneScreen.element(index: Int): PhoneElement =
-    elements.getOrNull(index) ?: error("Element $index is not in the latest element list. Observe the screen again.")
+/**
+ * 动作按下标取元素都走这里。被盖住的文字不接受：手势会落到盖在上面的视图，
+ * 节点动作会转给它的可点击祖先，那个祖先可能正压在弹层背后，而系统执行节点动作时不检查遮挡
+ */
+private fun PhoneScreen.element(index: Int): PhoneElement {
+    val element = elements.getOrNull(index)
+        ?: error("Element $index is not in the latest element list. Observe the screen again.")
+    if (!element.covered) return element
+    val (x, y) = gridCenter(element)
+    error(
+        "Element $index is covered by another view in the same window, so nothing was done. " +
+            "Use the element on top of it. Only tap, long_press, swipe, drag, zoom_in and zoom_out can also " +
+            "act on that spot directly: omit 'element' and pass x=$x, y=$y."
+    )
+}
+
+private fun PhoneScreen.gridCenter(element: PhoneElement): Pair<Int, Int> =
+    (element.left + element.right) / 2 * GRID / width.coerceAtLeast(1) to
+        (element.top + element.bottom) / 2 * GRID / height.coerceAtLeast(1)
 
 /** 缩放等手势的落点：'element' 的中心，或网格 'x','y'，都没给时用屏幕中心 */
 private fun PhoneScreen.focusPoint(params: JsonObject): Pair<Float, Float> {
@@ -534,7 +554,16 @@ internal fun describe(screen: PhoneScreen): String = buildString {
     }
     if (screen.overlay) {
         val reason = screen.overlayReason ?: "mask"
-        appendLine("Overlay($reason): covered lower-layer/view-level elements are omitted and not clickable; z= is paint order inside the window.")
+        appendLine(
+            "Overlay($reason): covered elements are omitted, except plain text covered inside its own window, " +
+                "which is marked covered; z= is paint order inside the window."
+        )
+    }
+    if (screen.omittedCoveredCount > 0) {
+        appendLine(
+            "${screen.omittedCoveredCount} element(s) were omitted because they look covered. This check can be wrong: " +
+                "if a screenshot shows a missing target on top, use action=tap with 'x','y'."
+        )
     }
     if (screen.elements.isEmpty()) {
         append("No elements found. The screen may still be loading (wait), or needs a screenshot.")
@@ -552,6 +581,7 @@ internal fun describe(screen: PhoneScreen): String = buildString {
             // 没有文字的图标按钮只剩资源 ID 能说明用途；有文字时不带，省些篇幅
             element.resourceId?.let { append(" #$it") }
         }
+        if (element.covered) append(" covered")
         if (element.clickable) append(" clickable")
         if (element.editable) append(" editable")
         if (element.password) append(" password")
@@ -580,8 +610,7 @@ internal fun describe(screen: PhoneScreen): String = buildString {
         }
         val extraActions = element.actions.filter { it in EXTRA_NODE_ACTIONS }
         if (extraActions.isNotEmpty()) append(" actions=${extraActions.joinToString(",")}")
-        val x = (element.left + element.right) / 2 * GRID / screen.width.coerceAtLeast(1)
-        val y = (element.top + element.bottom) / 2 * GRID / screen.height.coerceAtLeast(1)
+        val (x, y) = screen.gridCenter(element)
         appendLine(" @($x,$y)")
     }
     if (screen.truncated) append("More elements were omitted; scroll or take a screenshot to see the rest.")

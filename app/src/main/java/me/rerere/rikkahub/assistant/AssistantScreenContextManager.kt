@@ -246,7 +246,8 @@ private suspend fun <T> attempt(block: suspend () -> T): T? = try {
 }
 
 internal fun PhoneScreen.assistantText(): String {
-    val labels = elements.asSequence().filterNot { it.password || it.inputType == "password" }
+    // 条数有上限，弹层背后的文字排到后面，免得挤掉弹层自己的文字
+    val labels = elements.sortedBy { it.covered }.asSequence().filterNot { it.password || it.inputType == "password" }
         .map { it.label.trim().take(240) }.filter { it.isNotEmpty() }.distinct().take(80).joinToString("\n")
     if (labels.isEmpty()) return ""
     return listOfNotNull(appLabel ?: packageName, labels).joinToString("\n").take(4000)

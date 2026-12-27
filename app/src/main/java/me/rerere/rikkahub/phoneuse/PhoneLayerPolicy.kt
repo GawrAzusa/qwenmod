@@ -43,26 +43,33 @@ data class PhoneWindowLayer(
 )
 
 /**
- * r37.1 A11Y-4: 同一窗口内的绘制节点（DFS 进入/离开序号）。
+ * r37.1 A11Y-4: 同一窗口内的绘制节点。
  * Android 同窗口浮层（B 站搜索结果页上的联想下拉）不会产生第二个 window，只能按树内绘制顺序
- * 判断"后绘制的兄弟子树盖住先绘制的元素"。enter/exit 是单调递增的 DFS 序号：若节点 B 的
- * enter > 元素 E 的 exit，说明 B 整棵子树在 E 之后绘制（位于上层）；反向（B 是祖先或更早）不算遮挡。
+ * 判断"后绘制的兄弟子树盖住先绘制的元素"。[enter] 是遍历序号，对应 [PhoneTreeNode.id]，谁在上层由 [PhonePaintOrder] 判断
  */
 data class PhonePaintNode(
     val windowIndex: Int,
     val enter: Int,
-    val exit: Int,
     val bounds: PhoneBounds,
-    /** 有实体表面语义的容器/可交互节点/遮罩（纯文字叶节点不算遮罩） */
+    /** 可交互控件或 touch_outside 遮罩，普通布局容器和纯文字不算 */
     val surface: Boolean,
-    val touchOutside: Boolean = false,
-    /** 深度（window root = 0）与父节点 DFS 区间，用来区分 touch_outside 遮罩是否位于独立浮层容器内 */
-    val depth: Int = 0,
-    val parentEnter: Int = -1,
-    val parentExit: Int = -1,
 )
 
 enum class PhoneCoverage { NONE, TOUCH_OUTSIDE, OVERLAP }
+
+/** 采集到的元素怎么列给模型 */
+enum class PhoneListing {
+    VISIBLE,
+
+    /** 被同窗口视图盖住的纯文字，照常列出并标 covered */
+    COVERED_TEXT,
+
+    /** 被同窗口视图盖住的可交互元素，不列 */
+    HIDDEN_BY_VIEW,
+
+    /** 被更高窗口盖住，不列 */
+    HIDDEN_BY_WINDOW,
+}
 
 object PhoneLayerPolicy {
     // 对应 AccessibilityWindowInfo.TYPE_*，这里写成常量避免单测加载 Android 类。
@@ -117,34 +124,49 @@ object PhoneLayerPolicy {
     }
 
     /**
-     * r37.1 A11Y-4: 同窗口视图级遮挡。元素 E 的子树结束后（enter > E.exit）若还有 surface 节点
-     * （容器/可交互控件/touch_outside 遮罩）且其 bounds 盖住 E 的中心，则 E 被上层同窗口视图盖住，
-     * 不再作为可点击元素输出。分屏/普通纵向布局中后绘制的兄弟节点与前面元素不重叠，不会误伤。
+     * r37.1 A11Y-4: 同窗口视图级遮挡。确定画在元素 E 上面的 surface 节点（可交互控件/touch_outside 遮罩）
+     * 若 bounds 盖住 E 的中心，则 E 被上层同窗口视图盖住，不再作为可点击元素输出。
+     * 绘制先后无法确定时按没有遮挡处理
      */
     fun sameWindowCovered(
         windowIndex: Int,
         bounds: PhoneBounds,
         enter: Int,
-        exit: Int,
         paintNodes: List<PhonePaintNode>,
+        paintOrder: PhonePaintOrder,
     ): Boolean {
         if (bounds.area <= 0) return false
         for (n in paintNodes) {
             if (n.windowIndex != windowIndex) continue
-            // 只有整棵子树在 E 之后绘制的节点才在 E 上层；祖先/后代/更早节点不算
-            if (n.enter <= exit) continue
             if (!n.surface || n.bounds.area <= 0) continue
             if (bounds.centerX !in n.bounds.left..n.bounds.right ||
                 bounds.centerY !in n.bounds.top..n.bounds.bottom
             ) continue
-            // 遮罩处在独立的浮层容器内（depth>=2）时，容器内部的浮层内容（如下拉列表本身）
-            // 即使绘制在遮罩之前，也属于浮层 UI，不应被自身遮罩误杀
-            if (n.touchOutside && n.depth >= 2 && n.parentEnter >= 0 &&
-                enter >= n.parentEnter && exit <= n.parentExit
-            ) continue
-            return true
+            if (paintOrder.isAbove(upper = n.enter, lower = enter)) return true
         }
         return false
+    }
+
+    /**
+     * 决定 [element] 怎么列。被同窗口视图盖住时，可交互元素点下去会落到上层，不列；
+     * 纯文字往往只是压在透明点击层下面，屏幕上照样看得见，留着才知道上层控件是什么
+     */
+    fun listingOf(
+        element: PhonePaintNode,
+        layers: List<PhoneWindowLayer>,
+        paintNodes: List<PhonePaintNode>,
+        paintOrder: PhonePaintOrder,
+    ): PhoneListing {
+        val layer = layers.getOrNull(element.windowIndex)
+        val hiddenByWindow = layer == null || layer.covered ||
+            coverageOf(element.bounds, element.windowIndex, layers) != PhoneCoverage.NONE
+        return when {
+            hiddenByWindow -> PhoneListing.HIDDEN_BY_WINDOW
+            !sameWindowCovered(element.windowIndex, element.bounds, element.enter, paintNodes, paintOrder) ->
+                PhoneListing.VISIBLE
+            element.surface -> PhoneListing.HIDDEN_BY_VIEW
+            else -> PhoneListing.COVERED_TEXT
+        }
     }
 
     /**
