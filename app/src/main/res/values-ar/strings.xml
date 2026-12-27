@@ -36,6 +36,8 @@
   <string name="assistant_importer_unsupported_spec">المواصفات غير مدعومة: %s</string>
   <string name="assistant_page_actions">إجراءات</string>
   <string name="assistant_page_add">إضافة</string>
+  <string name="assistant_page_restore_default">استعادة المساعد الافتراضي (千问大小姐)</string>
+  <string name="assistant_page_restore_default_exists">المساعد الافتراضي موجود بالفعل</string>
   <string name="assistant_page_add_body">إضافة جسم</string>
   <string name="assistant_page_add_header">إضافة ترويسة</string>
   <string name="assistant_page_allow_conversation_system_prompt">مطالبة النظام لكل محادثة</string>
