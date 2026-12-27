@@ -33,6 +33,8 @@ object ShizukuShellToolUI : ToolUIRenderer {
 
     override val toolName: String = "shizuku_shell"
 
+    override val rendersApprovalStatus: Boolean = true
+
     override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
 
     @Composable
@@ -40,11 +42,36 @@ object ShizukuShellToolUI : ToolUIRenderer {
         val request = remember(context.arguments) { parseShizukuShellRequest(context.arguments) }
         val commands = request.commands
         if (commands.isEmpty()) return stringResource(R.string.tool_ui_shizuku_shell_default)
+        val firstConfirm = commands.firstOrNull {
+            shizukuShellDecision(it) == ShizukuShellDecision.NEEDS_CONFIRMATION
+        }
+        val overallStatus = firstConfirm?.let { command ->
+            resolveShizukuShellCommandStatus(
+                decision = shizukuShellDecision(command),
+                approvalState = context.tool.approvalState,
+                isExecuted = context.tool.isExecuted,
+                outputCancelled = isCancelledOutput(context),
+            )
+        }
         if (request.isBatch) {
             val needsConfirm = commands.count {
                 shizukuShellDecision(it) == ShizukuShellDecision.NEEDS_CONFIRMATION
             }
-            return stringResource(R.string.tool_ui_shizuku_shell_batch, commands.size, needsConfirm)
+            return when (val status = overallStatus) {
+                ShizukuShellCommandStatus.APPROVED,
+                ShizukuShellCommandStatus.CANCELLED,
+                ShizukuShellCommandStatus.DENIED,
+                ShizukuShellCommandStatus.EXECUTED -> {
+                    val label = commandStatusLabel(status)
+                    stringResource(R.string.tool_ui_shizuku_shell_batch_state, commands.size, label)
+                }
+
+                else -> if (needsConfirm == 0) {
+                    stringResource(R.string.tool_ui_shizuku_shell_batch_plain, commands.size)
+                } else {
+                    stringResource(R.string.tool_ui_shizuku_shell_batch, commands.size, needsConfirm)
+                }
+            }
         }
         val preview = commands[0].replace("\n", " ").trim()
             .let { if (it.length > TITLE_MAX_CHARS) it.take(TITLE_MAX_CHARS) + "…" else it }
@@ -60,27 +87,35 @@ object ShizukuShellToolUI : ToolUIRenderer {
     override fun Summary(context: ToolUIContext) {
         val request = remember(context.arguments) { parseShizukuShellRequest(context.arguments) }
         if (request.commands.isEmpty()) return
+        val cancelledOutput = isCancelledOutput(context)
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             request.commands.forEach { command ->
-                // 标签与工具返回值共用 shizukuShellDecision 这一个策略源，避免两处映射漂移
+                // 只读/禁止来自策略；需确认命令的标签再叠加实际审批/取消状态，避免已结束卡片仍显示“需确认”
                 val decision = shizukuShellDecision(command)
-                val blocked = decision == ShizukuShellDecision.BLOCKED
-                val readOnly = decision == ShizukuShellDecision.READONLY
+                val status = resolveShizukuShellCommandStatus(
+                    decision = decision,
+                    approvalState = context.tool.approvalState,
+                    isExecuted = context.tool.isExecuted,
+                    outputCancelled = cancelledOutput,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     Text(
-                        text = when (decision) {
-                            ShizukuShellDecision.BLOCKED -> stringResource(R.string.tool_ui_shizuku_shell_blocked)
-                            ShizukuShellDecision.READONLY -> stringResource(R.string.tool_ui_shizuku_shell_readonly)
-                            ShizukuShellDecision.NEEDS_CONFIRMATION -> stringResource(R.string.tool_ui_shizuku_shell_confirm)
-                        },
+                        text = commandStatusLabel(status),
                         style = MaterialTheme.typography.labelSmall,
-                        color = when {
-                            blocked || !readOnly -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.primary
+                        color = when (status) {
+                            ShizukuShellCommandStatus.BLOCKED,
+                            ShizukuShellCommandStatus.PENDING,
+                            ShizukuShellCommandStatus.DENIED -> MaterialTheme.colorScheme.error
+
+                            ShizukuShellCommandStatus.READONLY,
+                            ShizukuShellCommandStatus.APPROVED -> MaterialTheme.colorScheme.primary
+
+                            ShizukuShellCommandStatus.CANCELLED,
+                            ShizukuShellCommandStatus.EXECUTED -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         modifier = Modifier.padding(top = 1.dp),
                     )
@@ -97,5 +132,19 @@ object ShizukuShellToolUI : ToolUIRenderer {
                 }
             }
         }
+    }
+
+    private fun isCancelledOutput(context: ToolUIContext): Boolean =
+        context.content?.getStringContent("status") == "cancelled"
+
+    @Composable
+    private fun commandStatusLabel(status: ShizukuShellCommandStatus): String = when (status) {
+        ShizukuShellCommandStatus.BLOCKED -> stringResource(R.string.tool_ui_shizuku_shell_blocked)
+        ShizukuShellCommandStatus.READONLY -> stringResource(R.string.tool_ui_shizuku_shell_readonly)
+        ShizukuShellCommandStatus.PENDING -> stringResource(R.string.tool_ui_shizuku_shell_confirm)
+        ShizukuShellCommandStatus.APPROVED -> stringResource(R.string.tool_ui_shizuku_shell_approved)
+        ShizukuShellCommandStatus.CANCELLED -> stringResource(R.string.tool_ui_shizuku_shell_cancelled)
+        ShizukuShellCommandStatus.DENIED -> stringResource(R.string.tool_ui_shizuku_shell_denied)
+        ShizukuShellCommandStatus.EXECUTED -> stringResource(R.string.tool_ui_shizuku_shell_executed)
     }
 }

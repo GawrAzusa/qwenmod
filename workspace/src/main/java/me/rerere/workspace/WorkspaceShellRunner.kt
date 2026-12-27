@@ -3,6 +3,7 @@ package me.rerere.workspace
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 interface WorkspaceShellRunner {
@@ -47,16 +48,85 @@ data class WorkspaceShellContext(
 )
 
 class HostShellRunner : WorkspaceShellRunner {
+    private val shell: String by lazy { defaultShell() }
+    private val isWindows: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
+
     override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult {
-        val process = ProcessBuilder(defaultShell(), "-c", context.command)
+        // Java 在 Windows 上给 MSYS/Git Bash 的 -c 参数转义引号时会被二次解析，改用临时脚本文件传命令
+        if (isWindows) {
+            val script = Files.createTempFile("rikkahub-command-", ".sh")
+            try {
+                script.toFile().writeText(context.command)
+                val process = ProcessBuilder(shell, script.toFile().absolutePath.replace('\\', '/'))
+                    .directory(context.workingDir)
+                    .redirectErrorStream(false)
+                    .start()
+                return process.readResult(context.timeoutMillis, context.stdin)
+            } finally {
+                runCatching { Files.deleteIfExists(script) }
+            }
+        }
+        val process = ProcessBuilder(shell, "-c", context.command)
             .directory(context.workingDir)
             .redirectErrorStream(false)
             .start()
         return process.readResult(context.timeoutMillis, context.stdin)
     }
 
-    private fun defaultShell(): String =
-        if (File("/system/bin/sh").exists()) "/system/bin/sh" else "/bin/sh"
+    private fun defaultShell(): String {
+        if (File("/system/bin/sh").exists()) return "/system/bin/sh"
+        if (File("/bin/sh").exists()) return "/bin/sh"
+        if (!System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) return "/bin/sh"
+        return findWindowsShell() ?: "sh"
+    }
+
+    // Windows 本地测试/桌面环境没有 /bin/sh, 优先复用 PATH 里的 Git Bash
+    private fun findWindowsShell(): String? {
+        val pathEntries = System.getenv("PATH").orEmpty()
+            .split(File.pathSeparatorChar)
+            .map { it.trim().trim('"') }
+            .filter { it.isNotEmpty() }
+            // Git 安装目录的 cmd/bin 入口指向配套的 bin/sh.exe, 它负责初始化 MSYS 根目录和 PATH
+        val fromGitEntry = pathEntries.asSequence()
+            .mapNotNull { entry ->
+                val dir = File(entry)
+                if (dir.name.equals("cmd", ignoreCase = true) || dir.name.equals("bin", ignoreCase = true)) {
+                    dir.parentFile?.let { File(it, "bin/sh.exe") }
+                } else {
+                    null
+                }
+            }
+            .firstOrNull { it.isFile }
+        if (fromGitEntry != null) return fromGitEntry.absolutePath
+        val direct = pathEntries.asSequence()
+            .filterNot { it.replace('\\', '/').endsWith("/usr/bin", ignoreCase = true) }
+            .flatMap { dir -> sequenceOf("sh.exe", "bash.exe").map { File(dir, it) } }
+            .firstOrNull { it.isFile }
+        if (direct != null) return direct.absolutePath
+        val fromGitCmd = pathEntries.asSequence()
+            .mapNotNull { File(it).parentFile }
+            .flatMap { gitRoot ->
+                sequenceOf("bin/sh.exe", "usr/bin/sh.exe", "bin/bash.exe")
+                    .map { relative -> File(gitRoot, relative) }
+            }
+            .firstOrNull { it.isFile }
+        if (fromGitCmd != null) return fromGitCmd.absolutePath
+        val common = listOf(
+            System.getenv("ProgramFiles").orEmpty(),
+            System.getenv("ProgramFiles(x86)").orEmpty(),
+            System.getenv("LOCALAPPDATA").orEmpty(),
+        ).filter { it.isNotBlank() }
+            .flatMap { base ->
+                listOf(
+                    File(base, "Git/bin/sh.exe"),
+                    File(base, "Git/usr/bin/sh.exe"),
+                    File(base, "Programs/Git/bin/sh.exe"),
+                    File(base, "Programs/Git/usr/bin/sh.exe"),
+                )
+            }
+            .firstOrNull { it.isFile }
+        return common?.absolutePath
+    }
 }
 
 // 单个流保留的最大字符数, 防止命令疯狂输出导致 OOM 或撑爆 LLM 上下文

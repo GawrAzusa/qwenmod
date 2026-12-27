@@ -186,16 +186,22 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     var expanded by remember { mutableStateOf(style == ChainOfThoughtStyle.CARD) }
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
-    // 执行出错（含被拒绝）时输出是带 error 字段的 JSON，见 AgentLoop 的 errorOutput
-    val failed = isDenied || outputJson?.jsonObjectOrNull?.get("error").let { it != null && it !is JsonNull }
+    // 暂停/停止/插话作废后 Pending 可能仍保留，但输出已标记 cancelled；已批准后又被取消也按已取消显示
+    val outputCancelled = outputJson?.jsonObjectOrNull?.get("status")?.jsonPrimitive?.contentOrNull == "cancelled"
+    val isCancelled = !isDenied && tool.isExecuted &&
+        (outputCancelled || tool.approvalState is ToolApprovalState.Pending)
+    val isApproved = tool.approvalState is ToolApprovalState.Approved && !isCancelled
+    // 执行出错（含被拒绝）时输出是带 error 字段的 JSON，见 AgentLoop 的 errorOutput；
+    // 用户主动取消/暂停带入的 cancelled error 不算执行失败，避免卡片仍呈现红色错误态
+    val failed = isDenied || (!isCancelled && outputJson?.jsonObjectOrNull?.get("error").let { it != null && it !is JsonNull })
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
     val duration = rememberToolDuration(tool, loading)
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用
-    val hasExtraContent = renderer.hasSummary(context) || isDenied || images.isNotEmpty()
+    val hasExtraContent = renderer.hasSummary(context) || isDenied || isApproved || isCancelled || images.isNotEmpty()
     // 行点击固定用来打开详情，没有地方切换展开，文本样式下普通摘要就一直收起；
-    // 但等待审批（要看清批准的是什么）、被拒绝（拒绝原因）、有图片输出时必须直接显示
-    val alwaysShowContent = isPending || isDenied || images.isNotEmpty()
+    // 但等待审批（要看清批准的是什么）、已批准/已取消/被拒绝（状态标识）、有图片输出时必须直接显示
+    val alwaysShowContent = isPending || isDenied || isApproved || isCancelled || images.isNotEmpty()
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
@@ -297,6 +303,20 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error,
                         )
+                    } else if (!renderer.rendersApprovalStatus) {
+                        if (isCancelled) {
+                            Text(
+                                text = stringResource(R.string.chat_message_tool_cancelled),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (isApproved) {
+                            Text(
+                                text = stringResource(R.string.chat_message_tool_approved),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                 }
             }

@@ -59,6 +59,8 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
     private val mainForegroundAtCreate = java.util.concurrent.ConcurrentHashMap<Int, String>()
     // r32 VR-3: startApp 之前主屏 recents 里已存在的包名（用户在用的 App，保留现场）
     private val preExistingPackages = java.util.concurrent.ConcurrentHashMap<Int, MutableSet<String>>()
+    // #31: 新屏按 create 宽高起步，记录每块屏的自然横竖（正方形不记录）
+    private val displayLandscape = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
     // r15: 方向同步（Mika DisplayOrientationWatch 移植）
     @Volatile private var orientationWatch: DisplayOrientationWatch? = null
     private val requestedOrientations = java.util.concurrent.ConcurrentHashMap<Int, Int>()
@@ -114,6 +116,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         synchronized(displays) { displays[id] = vd }
         pauseSignals[id] = pauseSignal
         ownDisplayGroup[id] = isInOwnDisplayGroup(vd.display, grantedFlags)
+        VirtualScreenLaunchPolicy.expectedLandscape(width, height)?.let { displayLandscape[id] = it }
         Log.i(TAG, "display $id created: flags=0x${grantedFlags.toString(16)} ownGroup=${ownDisplayGroup[id]}")
         mainForegroundAtCreate[id] = mainForegroundPackage()
         setFullscreenWindowingMode(id)
@@ -142,6 +145,7 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
 
     override fun releaseDisplay(displayId: Int) {
         ownDisplayGroup.remove(displayId)
+        displayLandscape.remove(displayId)
         pauseSignals.remove(displayId)
         synchronized(displays) { displays.remove(displayId) }?.release()
         mainForegroundAtCreate.remove(displayId)
@@ -231,16 +235,22 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
                 requestedOrientations[taskId] ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
             ) ?: return@runCatching
             if (!ownDisplay(id)) return@runCatching
-            val ok = runCatching {
-                val wm = Class.forName("android.view.WindowManagerGlobal")
-                    .getMethod("getWindowManagerService").invoke(null)!!
-                val method = wm.javaClass.methods.first { it.name == "freezeDisplayRotation" }
-                if (method.parameterTypes.size == 3) method.invoke(wm, id, rotation, "qianwen")
-                else method.invoke(wm, id, rotation)
-            }.isSuccess
-            if (!ok) exec(arrayOf("wm", "user-rotation", "-d", "$id", "lock", "$rotation"))
-            Log.i(TAG, "display $id orientation synced -> $rotation (task=$taskId ${width}x$height)")
+            val ok = applyDisplayRotation(id, rotation)
+            Log.i(TAG, "display $id orientation synced -> $rotation (task=$taskId ${width}x$height) ok=$ok")
         }.onFailure { Log.w(TAG, "orientation sync failed on display $id", it) }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun applyDisplayRotation(displayId: Int, rotation: Int): Boolean {
+        val ok = runCatching {
+            val wm = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)!!
+            val method = wm.javaClass.methods.first { it.name == "freezeDisplayRotation" }
+            if (method.parameterTypes.size == 3) method.invoke(wm, displayId, rotation, "qianwen")
+            else method.invoke(wm, displayId, rotation)
+        }.isSuccess
+        if (!ok) exec(arrayOf("wm", "user-rotation", "-d", "$displayId", "lock", "$rotation"))
+        return ok
     }
 
     /** r41 #12: 绑定到虚拟屏 displayId 的 PowerManager（公开 userActivity 会按 context 的 displayId 上报）。 */
@@ -626,12 +636,130 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
         }
     }
 
+    private fun taskLandscape(row: Any): Boolean? {
+        // 先看应用窗口实际 letterbox 比例（横屏显示里竖排内容也能识别出来），再退回 task 配置朝向
+        val compatLandscape = runCatching {
+            val compat = taskInfo.getField("appCompatTaskInfo").get(row) ?: return@runCatching null
+            val cls = compat.javaClass
+            val letterboxed = cls.getField("topActivityBoundsLetterboxed").getBoolean(compat)
+            if (!letterboxed) return@runCatching null
+            val width = cls.getField("topActivityLetterboxWidth").getInt(compat)
+            val height = cls.getField("topActivityLetterboxHeight").getInt(compat)
+            if (width > 0 && height > 0 && width != height) width > height else null
+        }.getOrNull()
+        if (compatLandscape != null) return compatLandscape
+        val configOrientation = runCatching {
+            val config = taskInfo.getField("configuration").get(row)
+            config.javaClass.getField("orientation").getInt(config)
+        }.getOrNull()
+        return VirtualScreenLaunchPolicy.orientationLandscape(configOrientation ?: -1)
+    }
+
+    private fun manifestLandscape(row: Any): Boolean? {
+        val info = runCatching { taskInfo.getField("topActivityInfo").get(row) as? ActivityInfo }.getOrNull()
+            ?: return null
+        return VirtualScreenLaunchPolicy.fixedManifestLandscape(info.screenOrientation)
+    }
+
+    private fun shouldResetTaskForDisplay(row: Any, expectedLandscape: Boolean?): Boolean =
+        VirtualScreenLaunchPolicy.shouldResetStaleOrientation(
+            taskLandscape = taskLandscape(row),
+            expectedLandscape = expectedLandscape,
+            manifestLandscape = manifestLandscape(row),
+        )
+
+    private fun removeTaskForReset(row: Any, reason: String): Boolean {
+        val id = runCatching { taskInfo.getField("taskId").getInt(row) }.getOrNull() ?: return false
+        val ok = removeTaskById(id)
+        requestedOrientations.remove(id)
+        Log.i(TAG, "reset stale task $id ($reason): removed=$ok")
+        return ok
+    }
+
+    private fun startOnDisplay(displayId: Int, component: ComponentName): String = exec(
+        arrayOf(
+            "am", "start", "--display", "$displayId",
+            "-n", component.flattenToString(),
+            "-f", "0x10000000",
+            "--windowingMode", "1",
+        )
+    )
+
+    private fun waitForTask(displayId: Int, packageName: String, timeoutMs: Long): Any? {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val row = tasksOn(displayId).firstOrNull { packageName in packagesOf(it) }
+            if (row != null) return row
+            if (SystemClock.uptimeMillis() >= deadline) return null
+            SystemClock.sleep(40)
+        }
+    }
+
+    /**
+     * #31: launch 复用旧 task 后，如果旧任务仍把上一次屏幕的朝向带进新屏，就移除它、
+     * 把屏旋回 create 朝向，再用干净 task 重开一次；应用自己固定为另一朝向时不动。
+     */
+    private fun resetStaleLaunchIfNeeded(
+        displayId: Int,
+        packageName: String,
+        expectedLandscape: Boolean?,
+    ): Boolean {
+        if (expectedLandscape == null) return false
+        var row = waitForTask(displayId, packageName, 350)
+        var mismatch = row != null && shouldResetTaskForDisplay(row, expectedLandscape)
+        if (!mismatch) {
+            // 任务配置更新/转屏可能稍晚一拍；再看一次系统实际 rotation，横竖翻转也算残留
+            SystemClock.sleep(140)
+            row = tasksOn(displayId).firstOrNull { packageName in packagesOf(it) } ?: row
+            if (row != null) {
+                mismatch = shouldResetTaskForDisplay(row, expectedLandscape)
+                if (!mismatch) {
+                    val displayedLandscape = runCatching {
+                        val display = displayManager.getDisplay(displayId)
+                        val rotation = display?.rotation ?: 0
+                        if (rotation % 2 == 0) expectedLandscape else !expectedLandscape
+                    }.getOrNull()
+                    mismatch = VirtualScreenLaunchPolicy.shouldResetStaleOrientation(
+                        taskLandscape = displayedLandscape,
+                        expectedLandscape = expectedLandscape,
+                        manifestLandscape = manifestLandscape(row),
+                    )
+                }
+            }
+        }
+        if (!mismatch || row == null) return false
+        val target = if (expectedLandscape) "landscape" else "portrait"
+        if (!removeTaskForReset(row, "orientation!=$target display=$displayId")) return false
+        applyDisplayRotation(displayId, 0)
+        val goneDeadline = SystemClock.uptimeMillis() + 400
+        while (SystemClock.uptimeMillis() < goneDeadline) {
+            if (tasksOn(displayId).none { packageName in packagesOf(it) }) break
+            SystemClock.sleep(40)
+        }
+        SystemClock.sleep(80)
+        return true
+    }
+
     override fun startApp(displayId: Int, packageName: String): Int {
         if (!ownDisplay(displayId)) return 3
         return try {
             if (inUseOnMainScreen(packageName)) return 1
+            val expectedLandscape = displayLandscape[displayId]
+            val existingOnMain = tasksOn(0).filter { packageName in packagesOf(it) }
             // r32 VR-3: 记录该包在 Agent 启动前是否已在主屏 recents/后台存在（用户本来就在用）
-            val existedBeforeLaunch = tasksOn(0).any { packageName in packagesOf(it) }
+            val existedBeforeLaunch = existingOnMain.isNotEmpty()
+            // #31: 旧任务方向与新屏 create 几何冲突时先丢掉，避免把上次屏幕朝向带进来
+            if (expectedLandscape != null) {
+                for (row in existingOnMain) {
+                    if (shouldResetTaskForDisplay(row, expectedLandscape)) {
+                        removeTaskForReset(
+                            row,
+                            "pre-launch orientation!=${if (expectedLandscape) "landscape" else "portrait"} display=$displayId",
+                        )
+                    }
+                }
+            }
+            val reusedExisting = tasksOn(0).any { packageName in packagesOf(it) }
             // unhide tasks a previous finish left hidden on main (Mika resumeKept equivalent)
             for (row in tasksOn(0)) {
                 if (packageName in packagesOf(row)) {
@@ -641,14 +769,12 @@ class VirtualScreenUserService @androidx.annotation.Keep constructor(
             val component = context.packageManager.getLaunchIntentForPackage(packageName)?.component ?: return 2
             // NEW_TASK only (no MULTIPLE_TASK): an existing background task reparents to this display,
             // so there is exactly one task and finishDisplay can hand it back to the main screen.
-            val out = exec(
-                arrayOf(
-                    "am", "start", "--display", "$displayId",
-                    "-n", component.flattenToString(),
-                    "-f", "0x10000000",
-                    "--windowingMode", "1",
-                )
-            )
+            var out = startOnDisplay(displayId, component)
+            if (out.startsWith("exit=0") && reusedExisting) {
+                if (resetStaleLaunchIfNeeded(displayId, packageName, expectedLandscape)) {
+                    out = startOnDisplay(displayId, component)
+                }
+            }
             if (out.startsWith("exit=0")) {
                 if (existedBeforeLaunch) {
                     val set = preExistingPackages.computeIfAbsent(displayId) {

@@ -60,6 +60,11 @@ data class AlarmEntry(
     val eventId: Long? = null,
     /** 日历伴生提醒：建闹钟时的事件内容快照，回查失败时兜底 */
     val eventSnapshot: String? = null,
+    // ---- MOD #23: AI 自主唤醒未来自己 ----
+    /** 是否为 AI 自己排期的 self-wake（旧数据反序列化默认 false） */
+    val selfWake: Boolean = false,
+    /** 排期该 self-wake 的助手 id，关闭助手开关时按它取消 */
+    val assistantId: String? = null,
 )
 
 /** 已排期的闹钟/提醒，存 SharedPreferences；到点由 AlarmReceiver 移除（重复提醒会重新写入下一条） */

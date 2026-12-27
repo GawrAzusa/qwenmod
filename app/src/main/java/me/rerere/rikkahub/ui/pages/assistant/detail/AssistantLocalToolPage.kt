@@ -17,8 +17,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +59,11 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.WakePrefs
+import me.rerere.rikkahub.data.ai.tools.local.AlarmRegistry
+import me.rerere.rikkahub.data.ai.tools.local.FileSearchIndex
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.ai.tools.local.SelfWakeRegistry
+import me.rerere.rikkahub.data.ai.tools.local.cancelAlarmEntry
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
@@ -137,6 +143,7 @@ private fun AssistantLocalToolContent(
     // r11: 到点让 AI 在原会话发言（用户独占总闸）、天气默认城市
     var wakeAiMessage by remember { mutableStateOf(WakePrefs.aiMessageEnabled(context)) }
     var weatherCity by remember { mutableStateOf(WakePrefs.weatherCity(context)) }
+    var selfWakeTick by remember { mutableStateOf(0) }
     val phoneUseServiceOn = phoneUseManager.controller.collectAsStateWithLifecycle().value != null
     // 系统设置里勾选着但服务没连上：被系统停掉了，要关掉重开。从系统设置回来时重新读
     var phoneUseCheckedInSystem by remember { mutableStateOf(isPhoneUseCheckedInSystem(context)) }
@@ -214,6 +221,18 @@ private fun AssistantLocalToolContent(
     }
     val fileSearchPermissionState = rememberPermissionState(permissions = fileSearchPermissions)
     PermissionManager(permissionState = fileSearchPermissionState)
+    LaunchedEffect(Unit) {
+        FileSearchIndex.init(context)
+        FileSearchIndex.startObserving(context)
+    }
+    val fileIndexStatus by FileSearchIndex.status.collectAsStateWithLifecycle()
+    val pendingSelfWakes = remember(selfWakeTick, assistant.localTools, assistant.id) {
+        if (LocalToolOption.SelfWake in assistant.localTools) {
+            AlarmRegistry.load(context)
+                .filter { it.selfWake && it.assistantId == assistant.id.toString() }
+                .sortedBy { it.triggerAt }
+        } else emptyList()
+    }
 
     fun toggleLocalTool(option: LocalToolOption, enabled: Boolean) {
         // 没有悬浮窗就看不到 AI 在做什么、也不方便随时停下，先去把它打开，这次不开启工具
@@ -258,8 +277,20 @@ private fun AssistantLocalToolContent(
             toaster.show(message = mediaControlPermissionText, type = ToastType.Warning)
             context.openNotificationListenerSettings()
         }
-        if (enabled && option == LocalToolOption.FileSearch && !fileSearchPermissionState.allPermissionsGranted) {
-            fileSearchPermissionState.requestPermissions()
+        if (enabled && option == LocalToolOption.FileSearch) {
+            if (!fileSearchPermissionState.allPermissionsGranted) {
+                fileSearchPermissionState.requestPermissions()
+            }
+            // #21: 开启文件检索时自动建立本地索引（后台 WorkManager，可取消）
+            FileSearchIndex.startBuild(context)
+        }
+        // #23: 用户关闭 AI 自主唤醒开关时，取消该助手已排期的 self-wake
+        if (!enabled && option == LocalToolOption.SelfWake) {
+            val cancelled = SelfWakeRegistry.cancelForAssistant(context, assistant.id.toString())
+            if (cancelled > 0) {
+                toaster.show(message = "已取消 $cancelled 条 AI 自主排期", type = ToastType.Info)
+            }
+            selfWakeTick++
         }
         val newLocalTools = if (enabled) {
             assistant.localTools + option
@@ -379,6 +410,53 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_file_search_title,
                 description = R.string.assistant_page_local_tools_file_search_desc,
             )
+            // #21: 本地文件索引状态与管理（Everything 风格元数据索引）
+            if (LocalToolOption.FileSearch in assistant.localTools) {
+                item(
+                    headlineContent = { Text("本地文件索引") },
+                    supportingContent = {
+                        val lastUpdated = if (fileIndexStatus.lastIndexedAt > 0L) {
+                            java.time.Instant.ofEpochMilli(fileIndexStatus.lastIndexedAt)
+                                .atZone(java.time.ZoneId.systemDefault())
+                                .format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                        } else "尚未建立"
+                        Text(
+                            when {
+                                fileIndexStatus.running ->
+                                    "正在建立索引：${fileIndexStatus.processed}/${fileIndexStatus.total.coerceAtLeast(fileIndexStatus.processed)}（后台进行，可取消）"
+                                fileIndexStatus.ready ->
+                                    "已索引 ${fileIndexStatus.count} 条 · 更新于 $lastUpdated" +
+                                        if (fileIndexStatus.allFilesAccess) "" else " · 无所有文件访问权限，仅索引 MediaStore 可见项" +
+                                        (fileIndexStatus.error?.let { " · 上次错误：$it" } ?: "")
+                                else -> "索引未建立；search_files 会回退直接查询 MediaStore" +
+                                    (fileIndexStatus.error?.let { " · $it" } ?: "")
+                            }
+                        )
+                    },
+                    trailingContent = {
+                        TextButton(onClick = {
+                            if (fileIndexStatus.running) {
+                                FileSearchIndex.cancelBuild(context)
+                            } else {
+                                FileSearchIndex.startBuild(context, force = true)
+                            }
+                        }) {
+                            Text(if (fileIndexStatus.running) "取消" else "建立/重建")
+                        }
+                    },
+                )
+                if (!fileIndexStatus.running && fileIndexStatus.ready) {
+                    item(
+                        headlineContent = { Text("删除本地文件索引") },
+                        supportingContent = { Text("只删除应用内索引数据库，不删除任何手机文件") },
+                        trailingContent = {
+                            TextButton(onClick = { FileSearchIndex.deleteIndex(context) }) {
+                                Text("删除")
+                            }
+                        },
+                    )
+                }
+            }
             toolItem(
                 option = LocalToolOption.ImageGeneration,
                 icon = HugeIcons.Image02,
@@ -426,6 +504,39 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_alarms_title,
                 description = R.string.assistant_page_local_tools_alarms_desc,
             )
+            // #23: AI 自主唤醒未来自己（默认关闭，仅用户可开启）
+            toolItem(
+                option = LocalToolOption.SelfWake,
+                icon = HugeIcons.Time02,
+                title = R.string.assistant_page_local_tools_self_wake_title,
+                description = R.string.assistant_page_local_tools_self_wake_desc,
+            )
+            if (LocalToolOption.SelfWake in assistant.localTools) {
+                pendingSelfWakes.forEach { entry ->
+                    item(
+                        headlineContent = {
+                            Text("AI 自主 · ${entry.label}")
+                        },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    java.time.Instant.ofEpochMilli(entry.triggerAt)
+                                        .atZone(java.time.ZoneId.systemDefault())
+                                        .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                                )
+                                Text(entry.note.orEmpty().take(80))
+                            }
+                        },
+                        trailingContent = {
+                            TextButton(onClick = {
+                                cancelAlarmEntry(context, entry)
+                                AlarmRegistry.remove(context, entry.id)
+                                selfWakeTick++
+                            }) { Text("取消") }
+                        },
+                    )
+                }
+            }
             // r11: 到点让 AI 在原会话发言的总闸（用户独占，AI 无法修改；关掉后只剩普通提醒通知）
             switchItem(
                 checked = wakeAiMessage,

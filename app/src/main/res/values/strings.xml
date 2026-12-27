@@ -101,6 +101,8 @@
   <string name="assistant_page_local_tools_weather_city_label">Default city</string>
   <string name="assistant_page_local_tools_weather_city_desc">Used when no city is given, e.g. 郑州. Leave empty to always specify a city</string>
   <string name="assistant_page_local_tools_wake_ai_message_title">Let AI speak when a reminder fires</string>
+  <string name="assistant_page_local_tools_self_wake_title">AI self-wake for future follow-ups</string>
+  <string name="assistant_page_local_tools_self_wake_desc">Allow the assistant to schedule its own future self to speak when something is worth following up (off by default; turning it off cancels pending self-wakes of this assistant; still gated by the AI-speak switch above)</string>
   <string name="assistant_page_local_tools_wake_ai_message_desc">When an alarm/reminder or calendar event is due, the AI also sends a message in the original conversation in its persona, reading the note/event details; off = plain notification only</string>
   <string name="assistant_page_local_tools_notifications_permission_required">Grant "Notification access" to use this tool</string>
   <string name="notification_channel_alarm_reminder">Reminders</string>
@@ -260,6 +262,8 @@
   <string name="chat_message_tool_call_label">Called tool %1$s</string>
   <string name="chat_message_tool_call_result">Call result</string>
   <string name="chat_message_tool_call_title">Tool Call</string>
+  <string name="chat_message_tool_approved">Approved</string>
+  <string name="chat_message_tool_cancelled">Cancelled</string>
   <string name="chat_message_tool_clipboard_read">Read clipboard</string>
   <string name="chat_message_tool_clipboard_write">Write clipboard</string>
   <string name="chat_message_tool_create_memory">Created memory</string>
@@ -1286,8 +1290,14 @@
   <string name="tool_ui_shizuku_shell">Shizuku Shell: %s</string>
   <string name="tool_ui_shizuku_shell_default">Shizuku Shell</string>
   <string name="tool_ui_shizuku_shell_batch">Shizuku Shell · %1$d commands (%2$d need confirmation)</string>
+  <string name="tool_ui_shizuku_shell_batch_plain">Shizuku Shell · %1$d commands</string>
+  <string name="tool_ui_shizuku_shell_batch_state">Shizuku Shell · %1$d commands (%2$s)</string>
   <string name="tool_ui_shizuku_shell_readonly">Read-only</string>
   <string name="tool_ui_shizuku_shell_confirm">Confirm</string>
+  <string name="tool_ui_shizuku_shell_approved">Approved</string>
+  <string name="tool_ui_shizuku_shell_cancelled">Cancelled</string>
+  <string name="tool_ui_shizuku_shell_denied">Denied</string>
+  <string name="tool_ui_shizuku_shell_executed">Executed</string>
   <string name="tool_ui_shizuku_shell_blocked">Blocked</string>
   <string name="tool_ui_speaking">Speaking: %s</string>
   <string name="tool_ui_voice_message">Send voice message</string>

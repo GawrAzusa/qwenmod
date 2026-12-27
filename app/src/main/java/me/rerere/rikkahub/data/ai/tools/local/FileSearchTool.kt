@@ -34,7 +34,7 @@ import java.time.format.DateTimeFormatter
  * photos/videos/media 走 MediaStore 图片/视频集合（受照片和视频权限、Android 14 部分授权限制）；
  * files 走 MediaStore.Files 检索已入库的文档等非图片视频文件（Android 11+ 想搜全盘需要「所有文件访问权限」）。
  */
-private data class SearchFileItem(
+internal data class SearchFileItem(
     val uri: String,
     val name: String,
     val mime: String,
@@ -43,6 +43,8 @@ private data class SearchFileItem(
     val album: String,
     val relativePath: String,
     val durationMs: Long,
+    val fullPath: String = "",
+    val indexed: Boolean = false,
 )
 
 private const val ACTION_PHOTOS = "photos"
@@ -62,8 +64,11 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
         - since / until: time range (ISO-8601 date like 2026-12-01, date-time, or epoch milliseconds);
           date-only 'until' includes that whole day.
         - mime: MIME type or substring for action=files (e.g. application/pdf or pdf).
+        - sort: relevance (default when query is given), name, or date (newest modified first).
         - limit: max items to return, default 30, max 100.
-        Returns matching items newest first with content uri, file name, MIME type, size, date, album / relative path
+        Uses the local Everything-style metadata index when ready (fast substring search over file name and path, multi-keyword
+        AND with spaces); if the index has not been built yet, falls back to a direct MediaStore query and reports indexed=false.
+        Returns matching items with content uri, file name, MIME type, size, date, path, album / relative path
         and (for videos) duration. Photos/videos require the Photos and videos permission; on Android 14 partial
         access only selected items are searchable. Searching all files on Android 11+ additionally needs the
         "All files access" special permission for complete results; without it only indexed/cached files may appear.
@@ -102,6 +107,11 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
                     put("type", "string")
                     put("description", "Optional MIME type filter for action=files, e.g. application/pdf or pdf.")
                 })
+                put("sort", buildJsonObject {
+                    put("type", "string")
+                    put("enum", JsonArray(listOf("relevance", "name", "date").map { JsonPrimitive(it) }))
+                    put("description", "Optional sort: relevance (default with query), name, or date (newest modified first).")
+                })
                 put("limit", buildJsonObject {
                     put("type", "integer")
                     put("description", "Maximum number of items to return. Default 30, max 100.")
@@ -117,6 +127,8 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
             return@Tool listOf(UIMessagePart.Text(errorJson("unknown action: $action").toString()))
         }
         val limit = (params["limit"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 30).coerceIn(1, 100)
+        val sort = params["sort"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?.takeIf { it in listOf("relevance", "name", "date") }
         val query = params["query"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val album = params["album"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val mime = params["mime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -155,8 +167,24 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
         val allFilesAccess = Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
             runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
 
+        val indexedItems = try {
+            FileSearchIndex.query(
+                context = context,
+                action = action,
+                query = query,
+                album = album,
+                sinceMs = sinceMs,
+                untilMs = untilMs,
+                mimeFilter = mime,
+                limit = limit,
+                sort = sort,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        val indexUsed = indexedItems != null
         val items = try {
-            when (action) {
+            indexedItems ?: when (action) {
                 ACTION_PHOTOS -> queryMediaCollection(
                     context = context,
                     collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -241,6 +269,20 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
         val payload = buildJsonObject {
             put("action", action)
             put("count", items.size)
+            put("indexed", indexUsed)
+            val indexStatus = FileSearchIndex.snapshot(context)
+            if (indexUsed) {
+                put("index_count", indexStatus.count)
+                put("index_last_updated_ms", indexStatus.lastIndexedAt)
+                put("index_sort", sort ?: if (query != null) "relevance" else "date")
+                if (indexStatus.running) put("index_rebuilding", true)
+            } else {
+                put(
+                    "index_note",
+                    "Local file index is not ready; used direct MediaStore query. " +
+                        "The user can build it in Assistant → Local tools → File search."
+                )
+            }
             put("items", JsonArray(items.map { item ->
                 buildJsonObject {
                     put("uri", item.uri)
@@ -254,6 +296,8 @@ internal fun buildFileSearchTool(context: Context): Tool = Tool(
                     )
                     put("album", item.album)
                     put("relative_path", item.relativePath)
+                    if (item.fullPath.isNotBlank()) put("path", item.fullPath)
+                    put("indexed", item.indexed)
                     if (item.durationMs > 0) put("duration_ms", item.durationMs)
                 }
             }))

@@ -22,6 +22,7 @@ object BuiltInToolRouting {
         "memory_search",
         "search_web",
         "alarm_reminder",
+        "schedule_self_wake",
         "get_device_info",
         "workspace_read_file",
         "workspace_write_file",
@@ -70,6 +71,7 @@ object BuiltInToolRouting {
         "chart_display" to listOf("line chart", "bar chart", "pie chart", "data chart", "visualize data"),
         "system_settings" to listOf("system settings", "open settings", "adjust brightness", "turn on wifi", "airplane mode", "bluetooth switch"),
         "alarm_reminder" to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock"),
+        "schedule_self_wake" to listOf("reach out later", "check in later", "wake myself", "follow up later", "proactive follow up"),
         "notifications" to listOf("notification bar", "read notifications", "check notifications", "what notifications"),
         "media_control" to listOf("play music", "pause music", "next song", "previous song", "skip song", "resume music"),
         "search_files" to listOf("find file", "find files", "search files", "find photos", "search photos", "find pictures", "search album"),
@@ -181,6 +183,16 @@ object BuiltInToolRouting {
             primary = listOf("提醒我", "设闹钟", "定闹钟", "叫我起床", "定时提醒", "到点提醒", "闹钟"),
             secondary = listOf("提醒", "叫我"),
             negative = listOf("提醒过了", "重新提醒", "取消提醒"),
+        ),
+        // #23: AI 自主唤醒未来自己（仅助手开启时可用；注册为 core 保证开关开启时不会因关键词漏注入）
+        spec(
+            "schedule_self_wake", "self_wake",
+            primary = listOf(
+                "主动找我", "主动来找我", "稍后主动找我", "主动联系我", "主动开口",
+                "明天再问我", "明天再问", "再问问我", "晚点再问我", "以后再说",
+                "未来提醒我", "自主唤醒", "未来自己", "主动关心", "再来找我",
+            ),
+            secondary = listOf("回头聊", "再联系", "跟进一下", "问问进展"),
         ),
         spec(
             "notifications", "notification",

@@ -55,11 +55,17 @@ class RootfsInstallerTest {
     fun `extract handles alpine style rootfs`() {
         // Alpine minirootfs 以根目录条目 "./" 开头, 且 /bin/sh 是指向 /bin/busybox 的绝对路径软链
         val archive = tmp.newFile("rootfs.tar.gz")
+        val canSymlink = supportsSymbolicLinks()
         GZIPOutputStream(archive.outputStream()).use { out ->
             out.writeTarEntry("./", '5', ByteArray(0))
             out.writeTarEntry("./bin/", '5', ByteArray(0))
             out.writeTarEntry("./bin/busybox", '0', "busybox".toByteArray())
-            out.writeTarEntry("./bin/sh", '2', ByteArray(0), linkName = "/bin/busybox")
+            if (canSymlink) {
+                out.writeTarEntry("./bin/sh", '2', ByteArray(0), linkName = "/bin/busybox")
+            } else {
+                // Windows 无符号链接特权时用普通文件覆盖 /bin/sh 入口, 其余断言照常验证
+                out.writeTarEntry("./bin/sh", '0', "busybox".toByteArray())
+            }
             out.write(ByteArray(TAR_BLOCK * 2))
         }
 
@@ -67,7 +73,11 @@ class RootfsInstallerTest {
         createInstaller().extractTar(archive, target) {}
 
         assertEquals("busybox", File(target, "bin/busybox").readText())
-        assertEquals("/bin/busybox", Files.readSymbolicLink(File(target, "bin/sh").toPath()).toString())
+        if (canSymlink) {
+            assertEquals("/bin/busybox", Files.readSymbolicLink(File(target, "bin/sh").toPath()).toString())
+        } else {
+            assertEquals("busybox", File(target, "bin/sh").readText())
+        }
         assertTrue(WorkspaceManager.isUsableRootfs(target))
         assertEquals("/bin/sh", WorkspaceManager.rootfsShell(target))
 

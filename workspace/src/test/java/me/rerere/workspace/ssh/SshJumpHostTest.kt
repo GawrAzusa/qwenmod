@@ -1,5 +1,7 @@
 package me.rerere.workspace.ssh
 
+import me.rerere.workspace.findTestShell
+import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.command.CommandFactory
@@ -9,6 +11,7 @@ import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider
 import org.apache.sshd.server.shell.ProcessShellFactory
 import org.apache.sshd.sftp.server.SftpSubsystemFactory
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -33,9 +36,13 @@ class SshJumpHostTest {
     private lateinit var jump: SshServer
     private lateinit var target: SshServer
     private lateinit var remoteDir: File
+    private lateinit var shell: String
 
     @Before
     fun setUp() {
+        val found = findTestShell()
+        assumeTrue("需要 POSIX shell 或 Windows Git Bash 才能运行 SSH 单测", found != null)
+        shell = found!!
         remoteDir = tempFolder.newFolder("remote").canonicalFile
         jump = startServer("jump", JUMP_USER, JUMP_PASSWORD)
         target = startServer("target", USER, PASSWORD)
@@ -52,14 +59,12 @@ class SshJumpHostTest {
         return SshServer.setUpDefaultServer().apply {
             host = "127.0.0.1"
             port = 0
+            fileSystemFactory = VirtualFileSystemFactory(tempFolder.root.toPath())
             keyPairProvider = SimpleGeneratorHostKeyProvider(File(tempFolder.root, "host_key_$name").toPath())
             passwordAuthenticator = PasswordAuthenticator { u, p, _ -> u == user && p == password }
             forwardingFilter = AcceptAllForwardingFilter.INSTANCE
             subsystemFactories = listOf(SftpSubsystemFactory())
-            commandFactory = CommandFactory { channel, command ->
-                ProcessShellFactory(command, "/usr/bin/env", "HOME=${home.path}", "/bin/sh", "-c", command)
-                    .createShell(channel)
-            }
+            commandFactory = sshTestCommandFactory(shell, home, remoteDir)
             start()
         }
     }
@@ -83,7 +88,7 @@ class SshJumpHostTest {
         username = USER,
         authType = SshAuthType.PASSWORD,
         password = PASSWORD,
-        remoteDir = remoteDir.path,
+        remoteDir = TEST_REMOTE_DIR,
         hostKey = hostKey,
         jumpHost = jumpHost,
     )
@@ -130,7 +135,7 @@ class SshJumpHostTest {
 
             // 大于隧道窗口的数据, 验证双向流控不会卡住
             val payload = ByteArray(4 * 1024 * 1024) { index -> (index % 251).toByte() }
-            it.sftp { sftp -> sftp.put(payload.inputStream(), "${remoteDir.path}/big.bin") }
+            it.sftp { sftp -> sftp.put(payload.inputStream(), "$TEST_REMOTE_DIR/big.bin") }
             assertTrue(payload.contentEquals(File(remoteDir, "big.bin").readBytes()))
             val counted = it.exec("wc -c", timeoutMillis = 30_000, stdin = payload)
             assertEquals(payload.size.toString(), counted.stdout.trim())

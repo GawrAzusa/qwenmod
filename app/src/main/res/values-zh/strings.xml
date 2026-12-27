@@ -101,6 +101,8 @@
   <string name="assistant_page_local_tools_weather_city_label">默认城市</string>
   <string name="assistant_page_local_tools_weather_city_desc">不传城市时使用，例如：郑州。留空则每次都要指定城市</string>
   <string name="assistant_page_local_tools_wake_ai_message_title">到点让 AI 发消息</string>
+  <string name="assistant_page_local_tools_self_wake_title">AI 自主唤醒未来自己</string>
+  <string name="assistant_page_local_tools_self_wake_desc">允许 AI 在有值得跟进的事时主动安排未来的自己再开口（默认关闭；关闭会取消该助手已排的自主唤醒，且仍受上方“到点让 AI 发消息”总闸限制）</string>
   <string name="assistant_page_local_tools_wake_ai_message_desc">闹钟/提醒或日历事件到点时，AI 按原备注/事件内容在原会话里用自己的人格发一条消息；关闭则只发普通提醒通知</string>
   <string name="assistant_page_local_tools_notifications_permission_required">授予"通知使用权"后才能使用此工具</string>
   <string name="notification_channel_alarm_reminder">提醒</string>
@@ -260,6 +262,8 @@
   <string name="chat_message_tool_call_label">调用工具 %1$s</string>
   <string name="chat_message_tool_call_result">调用结果</string>
   <string name="chat_message_tool_call_title">工具调用</string>
+  <string name="chat_message_tool_approved">已批准</string>
+  <string name="chat_message_tool_cancelled">已取消</string>
   <string name="chat_message_tool_clipboard_read">读取剪贴板</string>
   <string name="chat_message_tool_clipboard_write">写入剪贴板</string>
   <string name="chat_message_tool_create_memory">创建了记忆</string>
@@ -1261,8 +1265,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_ui_shizuku_shell">Shizuku Shell: %s</string>
   <string name="tool_ui_shizuku_shell_default">Shizuku Shell</string>
   <string name="tool_ui_shizuku_shell_batch">Shizuku Shell · %1$d 条命令（%2$d 条需确认）</string>
+  <string name="tool_ui_shizuku_shell_batch_plain">Shizuku Shell · %1$d 条命令</string>
+  <string name="tool_ui_shizuku_shell_batch_state">Shizuku Shell · %1$d 条命令（%2$s）</string>
   <string name="tool_ui_shizuku_shell_readonly">只读</string>
   <string name="tool_ui_shizuku_shell_confirm">需确认</string>
+  <string name="tool_ui_shizuku_shell_approved">已批准</string>
+  <string name="tool_ui_shizuku_shell_cancelled">已取消</string>
+  <string name="tool_ui_shizuku_shell_denied">已拒绝</string>
+  <string name="tool_ui_shizuku_shell_executed">已执行</string>
   <string name="tool_ui_shizuku_shell_blocked">禁止</string>
   <string name="tool_ui_speaking">朗读: %s</string>
   <string name="tool_ui_voice_message">发送语音消息</string>

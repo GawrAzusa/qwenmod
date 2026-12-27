@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -21,6 +24,8 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.phoneuse.OnDeviceOcr
+import me.rerere.rikkahub.phoneuse.OnDeviceOcrResult
 import me.rerere.rikkahub.phoneuse.PhoneController
 import me.rerere.rikkahub.phoneuse.PhoneElement
 import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
@@ -54,6 +59,8 @@ private const val ZOOM_MS = 400L
 private const val DRAG_HOLD_MS = 600L
 private const val DRAG_MOVE_MS = 450L
 private const val SCREENSHOT_MAX_SIDE = 1568
+private const val SCREENSHOT_OCR_TIMEOUT_MS = 1200L
+private const val SCREENSHOT_OCR_MAX_CHARS = 1000
 
 // 应用刚被拉起时系统还在绑定无障碍服务，稍等一下再判定服务没在运行
 private const val SERVICE_CONNECT_WAIT_MS = 2000L
@@ -114,6 +121,9 @@ internal fun buildPhoneUseTool(
             Coordinates are on a $GRID x $GRID grid: (0,0) is the top-left of the screen and ($GRID,$GRID) the bottom-right,
             in both the element list and screenshots.
             Use screenshot only when the element list is not enough (images, canvas, games, custom views).
+            screenshot also runs on-device Chinese OCR and returns a <screen_ocr> text block alongside the image
+            (default ocr=auto; set ocr=off to skip OCR); the block is marked ocr_empty when no text was found,
+            truncated when longer than $SCREENSHOT_OCR_MAX_CHARS chars, or status=unavailable on timeout/init failure.
             Stop and ask the user before irreversible steps such as paying, sending messages or deleting data,
             unless they already told you to do exactly that.
         """.trimIndent().replace("\n", " "),
@@ -170,6 +180,11 @@ internal fun buildPhoneUseTool(
                         put("type", "number")
                         put("description", "For drag: how long to hold before dragging, default $DRAG_HOLD_MS, 100-3000")
                     })
+                    put("ocr", buildJsonObject {
+                        put("type", "string")
+                        put("enum", buildJsonArray { listOf("auto", "off").forEach { add(it) } })
+                        put("description", "For screenshot: auto (default) runs local on-device Chinese OCR and appends a <screen_ocr> text block; off returns the image only.")
+                    })
                     put("segments", buildJsonObject {
                         put("type", "array")
                         put(
@@ -203,6 +218,24 @@ internal fun buildPhoneUseTool(
         },
         execute = { session.execute(it.jsonObject) },
     )
+}
+
+/** 把本地 OCR 结果整理成附加的文本 part；不写日志、不落盘。 */
+internal fun formatScreenshotOcrPart(mode: String, result: OnDeviceOcrResult?): String {
+    if (mode == "off") return "<screen_ocr status=\"off\" />"
+    if (result == null || result.status == OnDeviceOcrResult.STATUS_UNAVAILABLE) {
+        return "<screen_ocr status=\"unavailable\" />"
+    }
+    if (result.empty || result.status == OnDeviceOcrResult.STATUS_EMPTY) {
+        return "<screen_ocr ocr_empty=\"true\" />"
+    }
+    return buildString {
+        append("<screen_ocr truncated=\"")
+        append(result.truncated)
+        append("\">\n")
+        append(result.text)
+        append("\n</screen_ocr>")
+    }
 }
 
 private class PhoneUseSession(
@@ -269,13 +302,34 @@ private class PhoneUseSession(
             "screenshot" -> {
                 val screen = capture(controller)
                 val bytes = hidingOverlays { controller.screenshot(SCREENSHOT_MAX_SIDE) }
-                listOf(
-                    UIMessagePart.Image(url = saveScreenshot(bytes)),
-                    UIMessagePart.Text(
-                        "Screenshot of ${screen.appName()}. Locate points on a $GRID x $GRID grid: " +
-                            "x = horizontal position / image width * $GRID, y = vertical position / image height * $GRID."
-                    ),
-                )
+                val ocrMode = params.string("ocr")?.trim()?.lowercase() ?: "auto"
+                coroutineScope {
+                    // 截图保存与本地 OCR 并行，OCR 失败/超时只降级为纯图片
+                    val savedUrl = async(Dispatchers.IO) { saveScreenshot(bytes) }
+                    val ocrResult = if (ocrMode == "off") {
+                        null
+                    } else {
+                        async(Dispatchers.Default) {
+                            runCatching {
+                                OnDeviceOcr.recognizeJpeg(
+                                    bytes = bytes,
+                                    maxChars = SCREENSHOT_OCR_MAX_CHARS,
+                                    timeoutMs = SCREENSHOT_OCR_TIMEOUT_MS,
+                                )
+                            }.getOrNull()
+                        }
+                    }
+                    val parts = mutableListOf<UIMessagePart>(
+                        UIMessagePart.Image(url = savedUrl.await()),
+                        UIMessagePart.Text(
+                            "Screenshot of ${screen.appName()}. Locate points on a $GRID x $GRID grid: " +
+                                "x = horizontal position / image width * $GRID, y = vertical position / image height * $GRID."
+                        ),
+                    )
+                    val ocr = ocrResult?.await()
+                    parts += UIMessagePart.Text(formatScreenshotOcrPart(ocrMode, ocr))
+                    parts
+                }
             }
 
             "tap", "long_press" -> {

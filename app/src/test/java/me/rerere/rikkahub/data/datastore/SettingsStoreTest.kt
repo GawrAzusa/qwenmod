@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.data.datastore
 
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.preferencesOf
@@ -417,7 +416,7 @@ private class OpenedStore(
     logError: (String, Throwable) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + backgroundErrors)
-    val disk = GatedDataStore(PreferenceDataStoreFactory.create(scope = scope) { file }, loadGate)
+    val disk = GatedDataStore(SharedFileDataStore(file), loadGate)
     val store = SettingsStore(disk, scope, logError)
 
     suspend fun close() = scope.coroutineContext.job.cancelAndJoin()
