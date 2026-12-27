@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.datastore.migration
 import android.util.Log
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkahub.utils.JsonInstant
 
@@ -74,6 +75,23 @@ object SettingsJsonMigrator {
             // V5: 提供商的余额查询 balanceOption 改成自定义额度查询 quotaQuery
             (root["providers"] as? JsonArray)?.let { providers ->
                 root["providers"] = JsonArray(providers.map(::migrateProviderQuotaQuery))
+            }
+
+            // V6: 默认开启显示用户头像、助手消息气泡、按段落拆分气泡、模型图标与名称，以及渐变背景和助手头像
+            (root["displaySetting"] as? JsonObject)?.let { displaySetting ->
+                root["displaySetting"] = JsonObject(
+                    displaySetting.toMutableMap().apply {
+                        put("showUserAvatar", JsonPrimitive(true))
+                        put("showAssistantBubble", JsonPrimitive(true))
+                        put("splitAssistantBubbleByParagraph", JsonPrimitive(true))
+                        put("showModelIcon", JsonPrimitive(true))
+                        put("showModelName", JsonPrimitive(true))
+                    }
+                )
+            }
+            root["assistants"]?.let { element ->
+                val migrated = migrateAssistantDisplayDefaults(JsonInstant.encodeToString(element))
+                root["assistants"] = JsonInstant.parseToJsonElement(migrated)
             }
 
             JsonInstant.encodeToString(JsonObject(root))
