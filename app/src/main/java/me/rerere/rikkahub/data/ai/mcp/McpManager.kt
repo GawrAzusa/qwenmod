@@ -78,14 +78,15 @@ class McpManager(
         appScope = appScope,
         oauthClient = OAuthHttpClient(okHttpClient),
         discoveryClient = McpOAuthDiscoveryClient(okHttpClient),
-        callbackServer = oauthCallbackServer,
+        openCallbackSession = oauthCallbackServer::openSession,
         authorizationLauncher = CustomTabsOAuthAuthorizationLauncher,
-        updateStatus = statusStore::update,
+        statusStore = statusStore,
+        onAuthorized = { sessionRegistry.connectAfterAuthorization(it) },
     )
-    private val sessionRegistry = McpSessionRegistry(
+    private val sessionRegistry: McpSessionRegistry = McpSessionRegistry(
         settingsStore = settingsStore,
         appScope = appScope,
-        httpClient = httpClient,
+        transportFactory = HttpMcpTransportFactory(httpClient),
         oauthCoordinator = oauthCoordinator,
         statusStore = statusStore,
         toolCatalog = toolCatalog,

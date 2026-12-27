@@ -1,10 +1,16 @@
 package me.rerere.oauth
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -19,9 +25,16 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.BufferedSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class OAuthHttpClientTest {
     private val client = OAuthHttpClient(OkHttpClient())
@@ -256,5 +269,105 @@ class OAuthHttpClientTest {
         }
 
         assertNotEquals("fake-main", readThread?.name)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `cancelling while the token response body is stalled returns promptly`() = runBlocking {
+        ServerSocket(0).use { server ->
+            val headersSent = CountDownLatch(1)
+            thread(isDaemon = true) {
+                val socket = server.accept()
+                socket.getOutputStream().apply {
+                    write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".toByteArray())
+                    flush()
+                }
+                headersSent.countDown()
+                // 收到 EOF 说明客户端断开了连接
+                runCatching { while (socket.getInputStream().read() >= 0) Unit }
+            }
+            val oauth = OAuthHttpClient(OkHttpClient.Builder().readTimeout(30, TimeUnit.SECONDS).build())
+            val refresh = async(Dispatchers.IO) {
+                oauth.refreshToken(
+                    OAuthHttpClient.RefreshTokenRequest(
+                        tokenEndpoint = "http://127.0.0.1:${server.localPort}/token",
+                        clientId = "client",
+                        refreshToken = "refresh",
+                    )
+                )
+            }
+            assertTrue(headersSent.await(10, TimeUnit.SECONDS))
+            // 等客户端越过响应头，进入响应体的读取
+            delay(300)
+
+            refresh.cancel()
+
+            withTimeout(10_000) { refresh.join() }
+            val error = refresh.getCompletionExceptionOrNull()
+            assertTrue("$error", error is CancellationException)
+        }
+    }
+
+    // 依次走换令牌、刷新、动态注册、设备码各条解析路径
+    private fun failuresFor(code: Int, body: String): List<String> = runBlocking {
+        fun client() = deviceTokenClient(code to body, requests = mutableListOf())
+        val endpoint = "https://auth.example.com/token"
+        listOf<suspend () -> Unit>(
+            {
+                client().exchangeAuthorizationCode(
+                    OAuthHttpClient.AuthorizationCodeTokenRequest(
+                        tokenEndpoint = endpoint,
+                        clientId = "client",
+                        code = "code",
+                        codeVerifier = "verifier",
+                        redirectUri = "http://localhost/callback",
+                    )
+                )
+            },
+            { client().refreshToken(OAuthHttpClient.RefreshTokenRequest(endpoint, "client", refreshToken = "r")) },
+            {
+                client().registerClient(
+                    endpoint,
+                    OAuthHttpClient.ClientRegistrationRequest("app", listOf("http://localhost/callback")),
+                )
+            },
+            { client().awaitDeviceToken(deviceTokenRequest, authorization.copy(interval = 1)) },
+        ).map { call ->
+            val error = runCatching { call() }.exceptionOrNull()
+            assertNotNull(error)
+            error!!.stackTraceToString()
+        }
+    }
+
+    @Test
+    fun `malformed responses do not leak tokens through exceptions`() {
+        listOf(
+            """{"access_token":"SECRET-AT","client_id":["c"],"expires_in":3599.5,"refresh_token":"SECRET-RT"}""",
+            """{"access_token":["SECRET-AT"],"client_id":["SECRET-ID"],"client_secret":"SECRET-CS"}""",
+            "access_token=SECRET-AT&token_type=bearer",
+            "\"SECRET-AT\"",
+            "SECRET-AT",
+            """{"access_token":"SECRET-AT""",
+        ).forEach { body ->
+            failuresFor(200, body).forEach { assertFalse("$body\n$it", "SECRET" in it) }
+        }
+    }
+
+    @Test
+    fun `http errors keep the status and standard fields but not the raw body`() {
+        failuresFor(400, """{"error":"invalid_grant","error_description":"expired","access_token":"SECRET-AT"}""")
+            .forEach {
+                assertTrue(it, "HTTP 400" in it && "invalid_grant" in it && "expired" in it)
+                assertFalse(it, "SECRET" in it)
+            }
+        failuresFor(401, """{"error":{"code":"refresh_token_reused","message":"SECRET"}}""")
+            .forEach {
+                assertTrue(it, "HTTP 401" in it && "refresh_token_reused" in it)
+                assertFalse(it, "SECRET" in it)
+            }
+        failuresFor(500, "access_token=SECRET-AT").forEach {
+            assertTrue(it, "HTTP 500" in it)
+            assertFalse(it, "SECRET" in it)
+        }
     }
 }

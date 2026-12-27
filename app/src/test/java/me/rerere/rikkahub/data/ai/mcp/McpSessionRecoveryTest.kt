@@ -39,7 +39,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.oauth.OAuthHttpClient
-import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -828,7 +827,7 @@ class McpSessionRecoveryTest {
     }
 
     @Test
-    fun `refresh cancelled while the token is renewed keeps the previous status`() = runBlocking {
+    fun `cancelling caller while sync renews token keeps operation owned by session`() = runBlocking {
         val server = start(FakeMcpServer("demo", FakeMcpServer.Mode.REFUSE, oauth = expiredOAuth)).single()
         awaitFailure(server)
         val renewal = StuckAuthorization()
@@ -837,7 +836,8 @@ class McpSessionRecoveryTest {
 
         sync.cancelAndJoin()
 
-        assertTrue(status(server) is McpStatus.Error)
+        // 调用方取消只停止等待，令牌刷新仍归会话所有，状态保持为连接中直到操作结束
+        assertTrue(status(server) is McpStatus.Connecting)
     }
 
     @Test
@@ -872,7 +872,7 @@ class McpSessionRecoveryTest {
         val configs = fakes.map { fake ->
             fake.config.clone(commonOptions = fake.config.commonOptions.copy(enable = enable))
         }
-        store = SettingsStore(InMemoryPreferences { onSettingsWritten() }, storeScope)
+        store = SettingsStore(RecoveryInMemoryPreferences { onSettingsWritten() }, storeScope)
         store.awaitLoaded()
         store.update { it.copy(mcpServers = configs) }
         catalog = McpToolCatalog(temporary.newFolder())
@@ -882,15 +882,16 @@ class McpSessionRecoveryTest {
         registry = McpSessionRegistry(
             settingsStore = store,
             appScope = appScope,
-            httpClient = httpClient,
+            transportFactory = HttpMcpTransportFactory(httpClient),
             oauthCoordinator = McpOAuthCoordinator(
                 settingsStore = store,
                 appScope = appScope,
                 oauthClient = OAuthHttpClient(oauthHttp),
                 discoveryClient = McpOAuthDiscoveryClient(oauthHttp),
-                callbackServer = OAuthLoopbackCallbackServer(MCP_OAUTH_CALLBACK_PORT, MCP_OAUTH_CALLBACK_PATH),
+                openCallbackSession = { _, _ -> error("not used") },
                 authorizationLauncher = { _, _ -> error("not used") },
-                updateStatus = statusStore::update,
+                statusStore = statusStore,
+                onAuthorized = { registry.connectAfterAuthorization(it) },
             ),
             statusStore = statusStore,
             toolCatalog = catalog,
@@ -1014,7 +1015,7 @@ class McpSessionRecoveryTest {
     private suspend fun disconnectUntilGivenUp(server: FakeMcpServer) {
         server.mode = FakeMcpServer.Mode.REFUSE
         runCatching { registry.callTool(server.id, "search", JsonObject(emptyMap())) }
-        awaitFailure(server) { it == McpStatus.Error("连接断开，已达最大重连次数") }
+        awaitFailure(server) { it == McpStatus.Error.from("连接断开，已达最大重连次数") }
     }
 
     private suspend fun awaitStatus(server: FakeMcpServer, predicate: (McpStatus) -> Boolean) {
@@ -1151,7 +1152,7 @@ private class FilesContext(private val directory: File) : ContextWrapper(null) {
     override fun getApplicationContext(): Context = this
 }
 
-private class InMemoryPreferences(private val onWrite: () -> Unit) : DataStore<Preferences> {
+private class RecoveryInMemoryPreferences(private val onWrite: () -> Unit) : DataStore<Preferences> {
     private val state = MutableStateFlow(emptyPreferences())
     override val data: Flow<Preferences> = state
 

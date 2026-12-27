@@ -5,18 +5,24 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.common.android.RedactedLog
 import me.rerere.oauth.OAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
-import me.rerere.oauth.OAuthLoopbackCallbackServer
+import me.rerere.oauth.OAuthLoopbackCallbackSession
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
 private const val TAG = "McpOAuthCoordinator"
@@ -30,19 +36,25 @@ internal const val MCP_OAUTH_REDIRECT_URI =
 internal const val MCP_OAUTH_CLIENT_METADATA_URL = "https://rikkahub.github.io/oauth/client.json"
 private val OAUTH_CALLBACK_TIMEOUT = 5.minutes
 
+// 刷新不随调用方取消，且全程持有刷新锁：端点不回应时，后面的调用和建连都在等它
+private val TOKEN_REFRESH_TIMEOUT = 30.seconds
+
 /**
  * 负责 MCP OAuth 的授权、令牌刷新与持久化。
  *
- * 连接生命周期由配置流的消费者管理；令牌持久化后，配置变化会自然触发连接替换。
+ * 连接生命周期由会话注册表管理；授权成功后通过 onAuthorized 要求它重新建连，并由它写下之后的状态。
  */
 internal class McpOAuthCoordinator(
     private val settingsStore: SettingsStore,
     private val appScope: AppScope,
     private val oauthClient: OAuthHttpClient,
     private val discoveryClient: McpOAuthDiscoveryClient,
-    private val callbackServer: OAuthLoopbackCallbackServer,
+    private val openCallbackSession: suspend (Context, state: String) -> OAuthLoopbackCallbackSession,
     private val authorizationLauncher: OAuthAuthorizationLauncher,
-    private val updateStatus: (Uuid, McpStatus) -> Unit,
+    private val statusStore: McpStatusStore,
+    private val onAuthorized: suspend (McpServerConfig) -> Unit,
+    private val expectedRedirectUri: String = MCP_OAUTH_REDIRECT_URI,
+    private val tokenRefreshTimeout: Duration = TOKEN_REFRESH_TIMEOUT,
 ) {
     private val authorizationJobs = ConcurrentHashMap<Uuid, Job>()
     private val refreshLocks = ConcurrentHashMap<Uuid, Mutex>()
@@ -50,14 +62,19 @@ internal class McpOAuthCoordinator(
     fun startAuthorization(config: McpServerConfig, context: Context) {
         authorizationJobs.remove(config.id)?.cancel()
         val job = appScope.launch {
-            updateStatus(config.id, McpStatus.Authorizing)
+            statusStore.update(config.id, McpStatus.Authorizing)
             try {
                 authorize(config, context.applicationContext)
-            } catch (e: CancellationException) {
-                throw e
+                onAuthorized(config)
             } catch (e: Exception) {
+                // 取消后才到的失败不能盖掉取消时写下的状态
+                currentCoroutineContext().ensureActive()
                 RedactedLog.e(TAG, "OAuth authorization failed for ${config.commonOptions.name}", e)
-                updateStatus(config.id, McpStatus.Error.from(e, fallbackMessage = "OAuth authorization failed"))
+                // 授权期间连接可能已经建好，授权失败不影响它
+                statusStore.updateIf(
+                    config.id,
+                    McpStatus.Error.from(e, fallbackMessage = "OAuth authorization failed"),
+                ) { it != McpStatus.Connected }
             }
         }
         authorizationJobs[config.id] = job
@@ -66,12 +83,11 @@ internal class McpOAuthCoordinator(
 
     fun cancelAuthorization(configId: Uuid) {
         authorizationJobs.remove(configId)?.cancel()
-        updateStatus(configId, McpStatus.NeedsAuthorization)
+        statusStore.update(configId, McpStatus.NeedsAuthorization)
     }
 
     fun forget(configId: Uuid) {
         authorizationJobs.remove(configId)?.cancel()
-        refreshLocks.remove(configId)
     }
 
     suspend fun clearAuthorization(config: McpServerConfig): McpServerConfig {
@@ -98,25 +114,30 @@ internal class McpOAuthCoordinator(
             val tokenEndpoint = oauth.tokenEndpoint ?: return@withLock config
             val clientId = oauth.clientId ?: return@withLock config
             runCatching {
-                val token = oauthClient.refreshToken(
-                    OAuthHttpClient.RefreshTokenRequest(
-                        tokenEndpoint = tokenEndpoint,
-                        clientId = clientId,
-                        clientSecret = oauth.clientSecret,
-                        refreshToken = oauth.refreshToken,
-                        resources = listOf(McpOAuthDiscoveryClient.canonicalResource(config.serverUrl)),
-                        scope = oauth.scope,
+                // 只限网络请求，不包住落盘；超时转成普通异常，按刷新失败处理
+                val token = withTimeoutOrNull(tokenRefreshTimeout) {
+                    oauthClient.refreshToken(
+                        OAuthHttpClient.RefreshTokenRequest(
+                            tokenEndpoint = tokenEndpoint,
+                            clientId = clientId,
+                            clientSecret = oauth.clientSecret,
+                            refreshToken = oauth.refreshToken,
+                            resources = listOf(McpOAuthDiscoveryClient.canonicalResource(config.serverUrl)),
+                            scope = oauth.scope,
+                        )
                     )
-                )
+                } ?: throw IOException("no response within $tokenRefreshTimeout")
                 val updated = oauth.copy(
                     accessToken = token.accessToken,
                     refreshToken = token.refreshToken ?: oauth.refreshToken,
                     expiresAt = computeExpiry(token.expiresIn),
                     scope = token.scope ?: oauth.scope,
                 )
-                persistOAuthState(config.id, updated)
-                config.clone(commonOptions = config.commonOptions.copy(oauth = updated))
+                persistRefreshedToken(config.id, previous = oauth, refreshed = updated)
+                settingsStore.settingsFlow.value.mcpServers.find { it.id == config.id }
+                    ?: config.clone(commonOptions = config.commonOptions.copy(oauth = updated))
             }.getOrElse {
+                if (it is CancellationException) throw it
                 RedactedLog.w(TAG, "Token refresh failed for ${config.commonOptions.name}: ${it.message}")
                 config
             }
@@ -130,6 +151,7 @@ internal class McpOAuthCoordinator(
         if (looksUnauthorized(error)) return true
         return runCatching { discoveryClient.discoverProtectedResource(config.serverUrl) }
             .onFailure {
+                if (it is CancellationException) throw it
                 RedactedLog.i(TAG, "OAuth probe failed for ${config.commonOptions.name}: ${it.message}")
             }
             .isSuccess
@@ -142,10 +164,8 @@ internal class McpOAuthCoordinator(
         // 部分服务器（如 Zomato）不提供 RFC 9728 元数据，按旧版规范退回到服务器 origin 作为授权服务器
         val protectedResource = runCatching { discoveryClient.discoverProtectedResource(serverUrl) }
             .onFailure {
-                RedactedLog.i(
-                    TAG,
-                    "Protected resource discovery failed, fallback to server origin: ${it.message}"
-                )
+                if (it is CancellationException) throw it
+                RedactedLog.i(TAG, "Protected resource discovery failed, fallback to server origin: ${it.message}")
             }
             .getOrNull()
         val issuer = protectedResource?.authorizationServers?.firstOrNull()
@@ -163,10 +183,10 @@ internal class McpOAuthCoordinator(
         val pkce = oauthClient.generatePkce()
         val state = oauthClient.generateState()
         val resource = McpOAuthDiscoveryClient.canonicalResource(serverUrl)
-        val callbackSession = callbackServer.openSession(context, state)
+        val callbackSession = openCallbackSession(context, state)
         try {
             val redirectUri = callbackSession.redirectUri
-            check(redirectUri == MCP_OAUTH_REDIRECT_URI) {
+            check(redirectUri == expectedRedirectUri) {
                 "OAuth 回调服务器地址不一致: $redirectUri"
             }
             val existing = config.commonOptions.oauth
@@ -265,6 +285,21 @@ internal class McpOAuthCoordinator(
 
     private fun buildAuthorizationError(error: String, description: String?): String =
         if (description.isNullOrBlank()) "授权失败: $error" else "授权失败: $error ($description)"
+
+    /** 刷新期间用户可能已重新授权或清除授权，此时丢弃刷新结果 */
+    private suspend fun persistRefreshedToken(configId: Uuid, previous: McpOAuthState, refreshed: McpOAuthState) {
+        settingsStore.update { old ->
+            old.copy(
+                mcpServers = old.mcpServers.map { server ->
+                    if (server.id == configId && server.commonOptions.oauth == previous) {
+                        server.clone(commonOptions = server.commonOptions.copy(oauth = refreshed))
+                    } else {
+                        server
+                    }
+                }
+            )
+        }
+    }
 
     private suspend fun persistOAuthState(configId: Uuid, oauth: McpOAuthState?) {
         settingsStore.update { old ->
