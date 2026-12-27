@@ -35,11 +35,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "OpenAITTSProvider"
 private const val PCM_RATE = 24000
+
+// 服务端或中间网络临时断开时的关闭码；其余的码（协议错误、策略拒绝、3000 以上的鉴权失败等）重试没有意义
+private val TRANSIENT_CLOSE_CODES = setOf(1000, 1001, 1005, 1011, 1012, 1013, 1014)
+
 private const val INSTRUCTIONS =
     "You are a text-to-speech reader. Read the user's text aloud verbatim, " +
         "naturally and expressively in its original language. Do not add, omit, translate, summarize, answer, " +
@@ -173,23 +178,22 @@ class OpenAITTSProvider internal constructor(
                             )
                         }
                     }
-                } catch (e: TTSProviderException) {
-                    completed = true
-                    webSocket.cancel()
-                    channel.close(e)
                 } catch (e: Exception) {
                     completed = true
                     webSocket.cancel()
-                    channel.close(TTSProviderException("Invalid OpenAI Realtime TTS event", 0, e))
+                    channel.close(
+                        if (e is TTSProviderException || e is IOException) e
+                        else TTSProviderException("Invalid OpenAI Realtime TTS event", 0, e)
+                    )
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
+                // 对端没带状态码时这里是 1005，原样回传会被 OkHttp 当成非法参数
+                webSocket.close(1000, null)
                 if (!completed) {
-                    channel.close(
-                        TTSProviderException("OpenAI Realtime TTS closed before response.done ($code)", 0)
-                    )
+                    val msg = "OpenAI Realtime TTS closed before response.done ($code)"
+                    channel.close(if (code in TRANSIENT_CLOSE_CODES) IOException(msg) else TTSProviderException(msg, 0))
                 }
             }
 
@@ -201,7 +205,11 @@ class OpenAITTSProvider internal constructor(
                     } else {
                         "OpenAI Realtime TTS connection failed"
                     }
-                    channel.close(TTSProviderException(msg, response?.code ?: 0, t))
+                    // 没有 HTTP 响应就是网络断开，和 HTTP 接口一样抛 IOException，由上层重试
+                    channel.close(
+                        if (response == null && t is IOException) IOException(msg, t)
+                        else TTSProviderException(msg, response?.code ?: 0, t)
+                    )
                 }
             }
         }
@@ -286,7 +294,7 @@ private val responseCreate = buildJsonObject {
 
 private fun WebSocket.sendEvent(event: JsonObject) {
     if (!send(event.toString())) {
-        throw TTSProviderException("OpenAI Realtime TTS send failed", 0)
+        throw IOException("OpenAI Realtime TTS send failed")
     }
 }
 

@@ -320,28 +320,40 @@ class TtsController(
         provider: TTSProviderSetting,
         chunk: TtsChunk
     ): TTSResponse {
-        var attempt = 1
-        while (true) {
-            try {
-                return synthesizer.synthesize(provider, chunk)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!e.isRetryableSynthesisError() || attempt >= MAX_SYNTHESIS_ATTEMPTS) throw e
-
-                val retryDelayMs = SYNTHESIS_RETRY_BASE_DELAY_MS * (1L shl (attempt - 1))
+        return retryingSynthesis(
+            onRetry = { attempt, retryDelayMs, e ->
                 Log.w(
                     TAG,
                     "Synthesis attempt $attempt/$MAX_SYNTHESIS_ATTEMPTS failed for chunk ${chunk.index}; " +
                         "retrying in ${retryDelayMs}ms",
                     e
                 )
-                delay(retryDelayMs)
-                attempt++
-            }
-        }
+            },
+        ) { synthesizer.synthesize(provider, chunk) }
     }
     // endregion
+}
+
+/** 一个分片合成完整后才会播放，失败的那次收到的音频直接丢弃，重试不会重复朗读 */
+internal suspend fun <T> retryingSynthesis(
+    onRetry: (attempt: Int, delayMs: Long, error: Exception) -> Unit,
+    synthesize: suspend () -> T,
+): T {
+    var attempt = 1
+    while (true) {
+        try {
+            return synthesize()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!e.isRetryableSynthesisError() || attempt >= MAX_SYNTHESIS_ATTEMPTS) throw e
+
+            val retryDelayMs = SYNTHESIS_RETRY_BASE_DELAY_MS * (1L shl (attempt - 1))
+            onRetry(attempt, retryDelayMs, e)
+            delay(retryDelayMs)
+            attempt++
+        }
+    }
 }
 
 private fun Exception.isRetryableSynthesisError(): Boolean {

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRStatus
@@ -131,7 +132,9 @@ class VoiceSessionController(
                         }
                     }
                 }
-                when (val event = events.receive()) {
+                val unfinished = asr?.takeIf { speak != null && replies.isNotEmpty() }
+                when (val event = if (unfinished == null) events.receive() else events.receiveUnlessSilent(unfinished)) {
+                    null -> Unit
                     is Event.Utterance -> {
                         capture?.join()
                         capture = null
@@ -156,6 +159,19 @@ class VoiceSessionController(
             capture?.cancel()
             // Submitted messages belong to the chat queue; leaving voice mode only detaches observers.
             submitted.close()
+        }
+    }
+
+    /** 有回复在等用户说完时，这句话也可能只是噪声；识别器撤销它时返回 null，不能只等下一个事件 */
+    private suspend fun Channel<Event>.receiveUnlessSilent(asr: ASRController): Event? = coroutineScope {
+        val silent = launch { asr.state.first { it.voiceTurn.itemId == null } }
+        try {
+            select {
+                onReceive { it }
+                silent.onJoin { null }
+            }
+        } finally {
+            silent.cancel()
         }
     }
 
