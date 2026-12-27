@@ -62,7 +62,7 @@ data class GeminiAssistantUiState(
     val needsCard get() = hasConversation || isSharing || hasAttachments || awaitingScreenDecision ||
         captureStatus != ScreenCaptureStatus.IDLE || microphoneRequired || error != null
     internal fun mode(draft: String, menuOpen: Boolean, minimized: Boolean): AssistantMode = when {
-        minimized -> AssistantMode.MINIMIZED_PILL
+        minimized && !awaitingScreenDecision -> AssistantMode.MINIMIZED_PILL
         needsCard || draft.isNotBlank() || menuOpen -> AssistantMode.EXPANDED_CARD
         else -> AssistantMode.LISTENING_CAPSULE
     }
@@ -70,6 +70,7 @@ data class GeminiAssistantUiState(
     fun canSend(draft: String) = !sending && !voiceBusy && (draft.isNotBlank() || hasAttachments)
     val voiceReplyLabel get() = if (ttsEnabled) R.string.assistant_overlay_voice_on else R.string.assistant_overlay_voice_off
     val continuousVoiceLabel get() = if (continuousVoiceEnabled) R.string.assistant_overlay_continuous_voice_on else R.string.assistant_overlay_continuous_voice_off
+    internal val pausedForUser get() = pendingTools.isNotEmpty() || awaitingScreenDecision
     val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
     val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
 

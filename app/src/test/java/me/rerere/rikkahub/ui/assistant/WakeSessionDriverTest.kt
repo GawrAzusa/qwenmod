@@ -70,6 +70,77 @@ import kotlin.uuid.Uuid
 
 class WakeSessionDriverTest {
     @Test
+    fun backPreventsLateAutoListenAndCancelsOnlyUncommittedMic() = runTest {
+        val preference = CompletableDeferred<Boolean>()
+        val starting = Rig(backgroundScope, shouldAutoListenOnWake = { preference.await() })
+        starting.driver.onShow(false)
+        runCurrent()
+        starting.driver.onMinimizeFromBack()
+        preference.complete(true)
+        runCurrent()
+        assertEquals(0, starting.recordings)
+        for (status in listOf(ASRStatus.Connecting, ASRStatus.Listening)) {
+            val rig = Rig(backgroundScope)
+            rig.startStatus = status
+            rig.driver.onShow(false)
+            runCurrent()
+            assertEquals(1, rig.recordings)
+            rig.driver.onMinimizeFromBack()
+            runCurrent()
+            rig.finish("late")
+            runCurrent()
+            assertEquals(1, rig.disposed)
+            assertEquals(AssistantVoicePhase.IDLE, rig.driver.state.value.voicePhase)
+            assertTrue(rig.sent.isEmpty())
+            assertEquals(0, rig.cancels)
+        }
+    }
+
+    @Test
+    fun backPreservesFinalizationAndGenerationThenStopsPlaybackWithoutLosingReply() = runTest {
+        val rig = Rig(backgroundScope)
+        val driver = rig.driver
+        val completion = CompletableDeferred<String?>()
+        rig.completion = completion
+        driver.setTtsEnabled(true)
+        driver.listen()
+        runCurrent()
+        driver.listen()
+        runCurrent()
+        driver.onMinimizeFromBack()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.FINALIZING_ASR, driver.state.value.voicePhase)
+        rig.finish("question")
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("question")), rig.sent.single())
+        driver.onMinimizeFromBack()
+        runCurrent()
+        assertEquals(AssistantVoicePhase.THINKING_STREAMING, driver.state.value.voicePhase)
+        val answer = listOf(UIMessagePart.Text("answer"))
+        rig.chat.value = GeminiAssistantUiState(userMessageId = rig.id, reply = answer)
+        completion.complete("answer")
+        runCurrent()
+        assertEquals(AssistantVoicePhase.SPEAKING_TTS, driver.state.value.voicePhase)
+        driver.onMinimizeFromBack()
+        runCurrent()
+        assertTrue(rig.stoppedTts)
+        assertEquals(AssistantVoicePhase.IDLE, driver.state.value.voicePhase)
+        assertEquals(answer, driver.state.value.reply)
+        assertEquals(0, rig.cancels)
+        assertEquals(0, rig.conversationStops)
+    }
+
+    @Test
+    fun backKeepsPendingToolApprovalAndItsWaiter() = runTest {
+        val turn = pauseForApproval()
+        turn.driver.onMinimizeFromBack()
+        runCurrent()
+        assertTrue(turn.driver.state.value.awaitingToolApproval)
+        assertTrue(turn.handle.completion.isActive)
+        assertEquals(0, turn.rig.cancels)
+    }
+
+    @Test
     fun hardwareWakeDoesNotFlushAnActiveRecording() = runTest {
         val rig = Rig(backgroundScope)
         rig.startStatus = ASRStatus.Connecting

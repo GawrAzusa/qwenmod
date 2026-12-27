@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import java.io.File
@@ -84,6 +85,36 @@ class PowerAssistantOverlayTest {
     }
 
     @Test
+    fun draggingMovesBothAxesButReleaseReturnsOnlyXAndKeepsHitAndChatBoundsTogether() {
+        val window = IntSize(1080, 1920)
+        val bars = IntRect(30, 72, 20, 90)
+        val space = AssistantDragPhysics.fromInsets(window, bars, imeBottom = 0, density = 3f)
+        val size = IntSize(880, 480)
+        val start = space.bottomCenter(size)
+        val drag = AssistantDragOrigin(start, Offset(540f, 1380f))
+        val moved = space.clamp(drag.position(Offset(600f, 1020f)), size)
+        assertEquals(start + IntOffset(60, -360), moved)
+        assertEquals(IntOffset(30, 72), space.clamp(IntOffset(-80, -50), size))
+        val bottom = space.clamp(IntOffset(2000, 2000), size)
+        assertEquals(180, bottom.x)
+        assertEquals(bars.bottom + 24 * 3, window.height - bottom.y - size.height)
+        for (point in listOf(moved, bottom, IntOffset(30, 300))) {
+            val target = space.release(point, size, minimized = false)
+            assertEquals(IntOffset(start.x, point.y), target)
+            val spring = TargetBasedAnimation(CardReturnSpring, Float.VectorConverter, (point.x - target.x).toFloat(), 0f)
+            val half = spring.getValueFromNanos(spring.durationNanos / 2)
+            assertTrue(kotlin.math.abs(half) < kotlin.math.abs(point.x - target.x))
+            assertEquals(0f, spring.getValueFromNanos(spring.durationNanos), 0f)
+            for (x in listOf(point.x, target.x + half.toInt(), target.x)) with(Density(3f)) {
+                val live = IntRect(IntOffset(x, point.y), size)
+                val origin = assistantCardSurfaceRect(live, AssistantHandleSpacerHeight.roundToPx())
+                assertEquals(origin, assistantCardTouchableRects(live).first())
+                assertEquals(point.y + size.height, origin.bottom)
+            }
+        }
+    }
+
+    @Test
     fun cardGlidesInAfterTheWakeOnlyLeadIn() {
         assertEquals(55L, WakeCardEntranceLeadInMs)
         assertEquals(55L, wakeCardEntranceDelayMs(1))
@@ -130,6 +161,33 @@ class PowerAssistantOverlayTest {
         assertFalse(shouldDismissWakeOnSystemClose(minimized = true, pickingAttachment = false))
         assertFalse(shouldDismissWakeOnSystemClose(minimized = false, pickingAttachment = true))
         assertFalse(shouldDismissWakeOnSystemClose(minimized = true, pickingAttachment = true))
+    }
+
+    @Test
+    fun backSupersedesPowerBeforeTheFirstExpandedFrameWithoutTakingKeys() {
+        val token = WakeSessionToken()
+        val state = GeminiAssistantUiState()
+        fun commitFrame(): Boolean {
+            val command = requireNotNull(token.displayCommand)
+            val pill = state.mode("", false, command.minimized) == AssistantMode.MINIMIZED_PILL
+            token.onMinimizedChanged(command, pill)
+            return pill
+        }
+        token.onMinimizedChanged(null, pill = true)
+        assertFalse(token.requestBack(passThrough = false))
+        token.reinvoke()
+        assertTrue(token.sessionMinimized)
+        assertFalse(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        assertFalse(token.requestBack(passThrough = true))
+        assertTrue(token.requestBack(passThrough = false))
+        assertTrue(commitFrame())
+        assertTrue(token.sessionMinimized)
+        assertFalse(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        token.reinvoke()
+        assertFalse(commitFrame())
+        assertTrue(wakeWindowTakesKeys(token.sessionMinimized, passThrough = false))
+        token.onMinimizedChanged(token.displayCommand, pill = true)
+        assertFalse(token.requestBack(passThrough = false))
     }
 
     @Test

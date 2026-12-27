@@ -31,7 +31,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -66,6 +65,7 @@ import me.rerere.rikkahub.ui.assistant.AssistantScreenSnapshot
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantOverlay
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantSessionDriver
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.WakeDisplayCommand
 import me.rerere.rikkahub.ui.assistant.WakeScreenEdgeAurora
 import me.rerere.rikkahub.ui.assistant.WakeScreenZoomEffect
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
@@ -228,6 +228,28 @@ internal class WakeStartup(private val start: (request: String?, newChat: Boolea
 // Only the first callback for this wake (animation or watchdog) may tear down its window.
 internal class WakeSessionToken {
     var openingFullChat by mutableStateOf(false)
+    var sessionMinimized = false
+        private set
+    var displayCommand by mutableStateOf<WakeDisplayCommand?>(null)
+        private set
+    private var appliedCommand: WakeDisplayCommand? = null
+
+    fun reinvoke() {
+        displayCommand = WakeDisplayCommand(minimized = false)
+    }
+
+    fun requestBack(passThrough: Boolean): Boolean {
+        // A delivered Back can supersede Power before the expanded frame commits.
+        val expanding = displayCommand !== appliedCommand && displayCommand?.minimized == false
+        if (passThrough || sessionMinimized && !expanding) return false
+        displayCommand = WakeDisplayCommand(minimized = true)
+        return true
+    }
+
+    fun onMinimizedChanged(command: WakeDisplayCommand?, pill: Boolean) {
+        appliedCommand = command
+        sessionMinimized = pill
+    }
 
     fun consumeOpenChat(expectedToken: Any?): Boolean {
         if (!openingFullChat || expectedToken !== this) return false
@@ -260,10 +282,9 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private val openingFullChat get() = sessionToken?.openingFullChat == true
     // 隐形或正在展开成聊天页时，触摸和按键都不归助手
     private val passThrough get() = hidden || openingFullChat
-    private var sessionMinimized = false
+    private val sessionMinimized get() = sessionToken?.sessionMinimized == true
     private var wakePulseId by mutableStateOf(0)
     private var reusingOpenSession = false
-    private var voiceReinvokeId by mutableIntStateOf(0)
 
     private var acceptingContext = true
     private var wakeScreenshotDelivered by mutableStateOf(false)
@@ -353,9 +374,11 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     override fun onBackPressed() {
-        if (!wakeWindowTakesKeys(sessionMinimized, passThrough)) return
-        driver?.onClose()
-        super.onBackPressed()
+        if (driver == null && ui.error != null) {
+            if (wakeWindowTakesKeys(sessionMinimized, passThrough)) super.onBackPressed()
+            return
+        }
+        if (sessionToken?.requestBack(passThrough) == true) driver?.onMinimizeFromBack()
     }
 
     private fun launchFullChat(sourceBounds: IntRect): Boolean {
@@ -402,14 +425,15 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     // Read the changing conversation, audio level and draft in a separate restart scope.
     @Composable
     private fun WakeAssistantContent() {
-        val wakeToken = sessionToken
+        val wakeToken = sessionToken ?: return
+        val command = wakeToken.displayCommand
         GeminiAssistantOverlay(
             state = ui,
             driver = driver,
             draft = draft,
             onDraftChange = { draft = it },
             wakePulseId = wakePulseId,
-            voiceReinvokeId = voiceReinvokeId,
+            displayCommand = command,
             onRetry = startup::retry,
             onPickAttachment = ::pickAttachment,
             onNewChat = { startup.begin(newChat = true) },
@@ -422,13 +446,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             onLaunchFullChat = ::launchFullChat,
             onFinishOpenChat = { finishOpenChat(wakeToken) },
             onMinimizedChanged = { minimized ->
-                if (sessionMinimized != minimized) {
-                    sessionMinimized = minimized
+                val changed = wakeToken.sessionMinimized != minimized
+                wakeToken.onMinimizedChanged(command, minimized)
+                if (changed && sessionToken === wakeToken) {
                     enforceHostWindowFlags()
-                }
-                sessionToken?.let { token ->
                     KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
-                        ?.onVoiceSessionMinimizedChanged(token, minimized)
+                        ?.onVoiceSessionMinimizedChanged(wakeToken, minimized)
                 }
             },
             onTouchableBoundsChanged = { bounds ->
@@ -533,9 +556,7 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
             reusingOpenSession = false
             if (canReuseOpenSession(resume, fromKeyguard)) {
                 if (!shouldWakeVoiceOnReuse(hidden, AssistantAttachmentBridge.isPicking.value)) return
-                voiceReinvokeId++
-                sessionMinimized = false
-                enforceHostWindowFlags()
+                sessionToken?.reinvoke()
                 driver?.wakeVoiceFromHardware()
                 return
             }
@@ -572,14 +593,12 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     }
 
     private fun startWake(request: String?, newChat: Boolean) {
-        voiceReinvokeId = 0
         val stash = request?.let { AssistantAttachmentBridge.peek(it) }
         if (request != null && stash == null) {
             hide() // Stale result from an earlier session: never auto-listen or bind it to another chat.
             return
         }
         if (stash == null) {
-            sessionMinimized = false
             AssistantAttachmentBridge.discard()
         }
         if (scope == null) {
@@ -642,7 +661,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         check(AssistantAttachmentBridge.take(requireNotNull(request)) === stash)
                         draft = stash.draft
                         active.restoreAttachments(stash)
-                    } else if (!newChat) {
+                    } else if (!newChat && token.displayCommand?.minimized != true) {
+                        // Back may have arrived while initializeConversation was suspended.
                         active.onShow(fromKeyguard)
                     }
                     startup.clear()
@@ -726,7 +746,6 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         driver?.onHide()
         sessionToken?.let { KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()?.onVoiceSessionHidden(it) }
         sessionToken = null
-        sessionMinimized = false
         acceptingContext = false
         wakeScreenshotDelivered = false
         expectingWakeScreenshot = false

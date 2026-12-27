@@ -145,6 +145,7 @@ val appModule = module {
             appScope = get(),
             eventBus = get(),
             settingsStore = get(),
+            overlayCoordinator = get(),
         )
     }
 

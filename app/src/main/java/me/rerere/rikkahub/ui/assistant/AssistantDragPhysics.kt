@@ -22,8 +22,6 @@ internal data class AssistantAnchor(
     // Presets use the fraction. A drag pins the top until rotation changes the display height.
     val releasedTop: Int = 0,
     val displayHeight: Int = 0,
-    // Cards keep the exact drop point; normalized travel survives changes in width.
-    val xFraction: Float? = null,
 )
 
 internal val WakeCardAnchor = AssistantAnchor()
@@ -79,26 +77,23 @@ internal data class AssistantDragPhysics(val window: IntSize, val bars: IntRect,
         val end = bars.left + travelX(size)
         val center = bottomCenter(size)
         val snap = when {
-            !minimized && p.x == center.x -> HorizontalSnap.CENTER
+            !minimized -> HorizontalSnap.CENTER
             p.x - bars.left < end - p.x -> HorizontalSnap.START
             else -> HorizontalSnap.END
         }
         return AssistantAnchor(
             snap, (center.y - p.y).toFloat() / travelY(size).coerceAtLeast(1),
             releasedTop = p.y, displayHeight = window.height,
-            xFraction = if (minimized || snap == HorizontalSnap.CENTER) null else (p.x - bars.left).toFloat() / travelX(size).coerceAtLeast(1),
         )
     }
 
     fun resolveAnchor(anchor: AssistantAnchor, size: IntSize, minimized: Boolean): IntOffset {
         val bottom = bottomCenter(size)
         if (anchor == AssistantAnchor()) return bottom
-        val x = if (!minimized && anchor.xFraction != null) {
-            bars.left + (travelX(size) * anchor.xFraction).roundToInt()
-        } else when (anchor.horizontal) {
-            HorizontalSnap.START -> bars.left
-            HorizontalSnap.END -> bars.left + travelX(size)
-            HorizontalSnap.CENTER -> if (minimized) bars.left + travelX(size) else bottom.x
+        val x = when {
+            !minimized -> bottom.x
+            anchor.horizontal == HorizontalSnap.START -> bars.left
+            else -> bars.left + travelX(size)
         }
         val y = if (anchor.displayHeight > 0 && anchor.displayHeight == window.height) {
             anchor.releasedTop

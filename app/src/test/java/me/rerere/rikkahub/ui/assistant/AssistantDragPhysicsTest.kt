@@ -101,13 +101,13 @@ class AssistantDragPhysicsTest {
                 assertEquals(right.y, center.y)
                 val nearLeft = left.copy(x = left.x + scale)
                 val nearRight = right.copy(x = right.x - scale)
-                assertEquals(if (pill) left else nearLeft, phone.release(nearLeft, size, pill))
-                assertEquals(if (pill) right else nearRight, phone.release(nearRight, size, pill))
+                assertEquals(if (pill) left else left.copy(x = center.x), phone.release(nearLeft, size, pill))
+                assertEquals(if (pill) right else center, phone.release(nearRight, size, pill))
                 val middle = center.copy(y = 250 * scale)
                 assertEquals(middle, phone.clamp(middle, size))
                 if (!pill) {
                     val offCenter = middle.copy(x = middle.x + scale)
-                    assertEquals(offCenter, phone.release(offCenter, size, false))
+                    assertEquals(middle, phone.release(offCenter, size, false))
                 }
             }
         }
@@ -162,7 +162,7 @@ class AssistantDragPhysicsTest {
                     assertEquals(resolved, area.clamp(resolved, size))
                     assertEquals(resolved, area.release(resolved, size, minimized))
                     anchor = area.captureAnchor(resolved, size, minimized)
-                    assertEquals(snap, anchor.horizontal)
+                    assertEquals(if (minimized) snap else HorizontalSnap.CENTER, anchor.horizontal)
                     assertEquals(initial.verticalBottomFraction, anchor.verticalBottomFraction, 0.003f)
                 }
             }
@@ -181,13 +181,13 @@ class AssistantDragPhysicsTest {
     }
 
     @Test
-    fun onlyTheOrbSnapsWhileCardsHangAtArbitraryReleasePoints() {
+    fun orbDocksToNearestEdgeButCardsAlwaysReturnToCenter() {
         val pill = IntSize(120, 80)
         assertEquals(IntOffset(30, 180), space.release(IntOffset(430, 180), pill, true))
         assertEquals(IntOffset(940, 1200), space.release(IntOffset(520, 1900), pill, true))
         for (x in 30..940 step 7) {
             val point = IntOffset(x, 260)
-            assertEquals(point, space.release(point, pill, false))
+            assertEquals(IntOffset(485, 260), space.release(point, pill, false))
         }
     }
 

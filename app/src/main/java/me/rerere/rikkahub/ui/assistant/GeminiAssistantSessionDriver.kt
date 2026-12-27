@@ -56,6 +56,7 @@ interface GeminiAssistantSessionDriver {
 
     /** 结束：撤回排队的输入，取消自己的回合并撤销待审批的工具；用户主动关闭时在 [onHide] 之前调用 */
     fun onClose()
+    fun onMinimizeFromBack()
     fun listen()
     fun wakeVoiceFromHardware()
     fun setTtsEnabled(enabled: Boolean)
@@ -409,6 +410,12 @@ internal class WakeSessionDriver(
         toolApproval(toolCallId, approved)
     }
 
+    override fun onMinimizeFromBack() {
+        cancelInitialInput()
+        voice.cancelListeningIfUncommitted()
+        if (voice.voicePhase.value == AssistantVoicePhase.SPEAKING_TTS) voice.interruptResponse()
+    }
+
     override fun onClose() {
         voice.close()
         cancelOwnTurns()
@@ -426,6 +433,14 @@ internal class WakeSessionDriver(
             clearUserAttachments()
             currentScreen.clear()
         }
+    }
+}
+
+// Back must not use cancelListening() unconditionally: it also discards FINALIZING_ASR.
+internal fun AssistantVoiceCoordinator.cancelListeningIfUncommitted() {
+    when (voicePhase.value) {
+        AssistantVoicePhase.CONNECTING, AssistantVoicePhase.LISTENING -> cancelListening()
+        else -> Unit
     }
 }
 

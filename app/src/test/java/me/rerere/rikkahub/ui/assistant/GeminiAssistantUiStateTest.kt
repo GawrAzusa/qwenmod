@@ -18,7 +18,10 @@ class GeminiAssistantUiStateTest {
         for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0.20f, 0.24f)) {
             assertEquals(0f, speechVisualLevel(raw), 0f)
         }
-        assertTrue(speechVisualLevel(0.45f) in 0.55f..0.70f)
+        assertEquals(0.4375f, speechVisualLevel(0.38f), 0.0001f)
+        assertEquals(0.75f, speechVisualLevel(0.52f), 0.0001f)
+        assertEquals(1f, speechVisualLevel(0.80f), 0f)
+        assertTrue(speechVisualLevel(0.74f) > 0.85f)
         assertTrue(speechVisualLevel(0.78f) in 0.95f..1f)
         assertEquals(1f, speechVisualLevel(1.5f), 0f)
         val levels = (0..100).map { speechVisualLevel(it / 100f) }
@@ -27,29 +30,102 @@ class GeminiAssistantUiStateTest {
 
     @Test
     fun cardAndOrbHaveQuietIdleBarsAndStrongCenterPeaks() {
+        assertEquals(0.524899f, waveformBarHeight(1f, 0.3f, 2, 5), 0.00001f)
+        assertEquals(0.376975f, waveformBarHeight(1f, 0.3f, 4, 9), 0.00001f)
         for (bars in listOf(5, 9)) {
             fun peak(raw: Float, index: Int) = (0..360).maxOf { step ->
                 waveformBarHeight(speechVisualLevel(raw), (step * Math.PI / 180).toFloat(), index, bars)
             }
             val quiet = peak(0.20f, bars / 2)
-            val loud = peak(0.72f, bars / 2)
+            for (i in 0 until bars) {
+                assertEquals(
+                    waveformBarHeight(0.75f, 0.3f, i, bars),
+                    waveformBarHeight(0.75f, (0.3 + 2 * Math.PI).toFloat(), i, bars), 0.00001f,
+                )
+            }
+            val loud = peak(0.78f, bars / 2)
             assertTrue(quiet in 0.12f..0.181f)
-            assertTrue(loud >= 4f * quiet)
+            assertTrue(loud >= 4.5f * quiet)
             assertTrue(loud in 0.86f..0.921f)
-            assertTrue(loud > peak(0.72f, 0))
-            assertTrue(loud > peak(0.72f, bars - 1))
+            assertTrue(loud > peak(0.78f, 0))
+            assertTrue(loud > peak(0.78f, bars - 1))
         }
     }
 
     @Test
-    fun listeningGlowIsQuietUntilSpeechAndSurgesOnLoudSyllables() {
-        fun sample(raw: Float) = auroraUniforms(AssistantPhase.LISTENING, raw, 0.125f)
-        val quiet = sample(0.20f)
-        val loud = sample(0.72f)
-        assertEquals(0f, quiet.amplitude, 0f)
-        assertEquals(0.28f, quiet.intensity, 0.0001f)
-        assertTrue(loud.intensity >= quiet.intensity * 3.5f)
-        assertEquals(1f, sample(0.80f).intensity, 0.0001f)
+    fun glowOnlyRequestsFramesForActiveWorkOrAudibleSpeech() {
+        assertFalse(speechCarrierActive(0f))
+        assertFalse(speechCarrierActive(0.005f))
+        assertTrue(speechCarrierActive(0.0051f))
+        assertFalse(shouldAnimateGlow(AssistantPhase.IDLE, 1f, pausedForUser = false))
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0f, pausedForUser = false))
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, 0.005f, pausedForUser = false))
+        assertTrue(shouldAnimateGlow(AssistantPhase.LISTENING, 0.01f, pausedForUser = false))
+        for (phase in listOf(AssistantPhase.THINKING, AssistantPhase.STREAMING, AssistantPhase.SPEAKING)) {
+            assertTrue(shouldAnimateGlow(phase, 0f, pausedForUser = false))
+        }
+        for (phase in AssistantPhase.entries) assertFalse(shouldAnimateGlow(phase, 1f, pausedForUser = true))
+        val thinking = GeminiAssistantUiState(phase = AssistantPhase.THINKING)
+        assertFalse(thinking.pausedForUser)
+        val pending = listOf(UIMessagePart.Tool("call", "lookup", "{}"))
+        for (waiting in listOf(thinking.copy(pendingTools = pending), thinking.copy(awaitingScreenDecision = true))) {
+            assertTrue(waiting.generating)
+            assertFalse(shouldAnimateGlow(waiting.phase, 1f, waiting.pausedForUser))
+        }
+        assertFalse(OverlayActivity(generating = true, pendingTools = true).animateOrb)
+        assertTrue(OverlayActivity(generating = true).animateOrb)
+        assertFalse(OverlayActivity(listening = true, audioLevel = 0.2f).animateOrb)
+        assertTrue(OverlayActivity(listening = true, audioLevel = 0.7f).animateOrb)
+    }
+
+    @Test
+    fun glowRejectsMicroNoiseButMapsQuietSpeechExactlyOnce() {
+        for (raw in listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -1f, 0f, 0.14f, 0.141f)) {
+            assertEquals(0f, glowSpeechVisualLevel(raw), 0f)
+        }
+        for (sample in 150..160) assertEquals(0f, glowSpeechVisualLevel(sample / 1000f), 0f)
+        assertEquals(0.074074f, glowSpeechVisualLevel(0.22f), 0.00001f)
+        assertEquals(0.376157f, glowSpeechVisualLevel(0.34f), 0.00001f)
+        assertEquals(0.794416f, glowSpeechVisualLevel(0.48f), 0.00001f)
+        assertEquals(1f, glowSpeechVisualLevel(0.62f), 0f)
+        for (level in listOf(0f, 0.08f, glowSpeechVisualLevel(0.28f), glowSpeechVisualLevel(0.40f), 1f)) {
+            val uniforms = auroraUniforms(AssistantPhase.LISTENING, level, 0.125f)
+            assertEquals(level, uniforms.amplitude, 0f)
+            assertEquals(0.28f + 0.72f * level, uniforms.intensity, 0.0001f)
+        }
+    }
+
+    @Test
+    fun glowRetargetsWithoutCrossingTheNewLevelAndSettlesToSilence() {
+        val loud = glowSpeechVisualLevel(0.55f)
+        val quiet = glowSpeechVisualLevel(0.30f)
+        var level = 0f
+        repeat(10) { level = stepGlowEnvelope(level, loud, 10f) }
+        // The 90 ms attack already puts us above the new target after 100 ms.
+        assertEquals(0.632169f, level, 0.00001f)
+        var rising = 0.224f // The interrupted spring's value in the original regression.
+        repeat(20) {
+            val previous = level
+            level = stepGlowEnvelope(level, quiet, 10f)
+            assertTrue(level in quiet..previous)
+            val lower = rising
+            rising = stepGlowEnvelope(rising, quiet, 10f)
+            assertTrue(rising in lower..quiet)
+        }
+        assertEquals(0.421325f, level, 0.00001f)
+        assertEquals(quiet, rising, 0f)
+        repeat(120) { level = stepGlowEnvelope(level, 0f, 10f) }
+        assertEquals(0f, level, 0f)
+        assertFalse(shouldAnimateGlow(AssistantPhase.LISTENING, level, pausedForUser = false))
+    }
+
+    @Test
+    fun auroraParksAtTheCurrentAngleAndLimitsResumeGaps() {
+        val phase = 0.43f
+        assertEquals(phase, advanceAuroraPhase(phase, 0f), 0f)
+        assertEquals(phase + 0.01f, advanceAuroraPhase(phase, 52f), 0.00001f)
+        assertEquals(phase + 64f / 5200f, advanceAuroraPhase(phase, 60000f), 0.00001f)
+        assertEquals(0.005f, advanceAuroraPhase(0.995f, 52f), 0.00001f)
     }
 
     @Test
@@ -91,9 +167,13 @@ class GeminiAssistantUiStateTest {
         assertEquals(AssistantMode.LISTENING_CAPSULE, wake.mode("  ", false, false))
         assertEquals(AssistantMode.EXPANDED_CARD, wake.mode("draft", false, false))
         assertEquals(AssistantMode.EXPANDED_CARD, wake.mode("", true, false))
+        assertEquals(AssistantMode.MINIMIZED_PILL, GeminiAssistantUiState().mode("", false, true))
+        assertEquals(AssistantMode.MINIMIZED_PILL, wake.mode("draft", true, true))
+        assertEquals(AssistantMode.EXPANDED_CARD, wake.copy(awaitingScreenDecision = true).mode("", false, true))
         for (card in listOf(
             wake.copy(transcript = "hello"), wake.copy(phase = AssistantPhase.THINKING),
-            wake.copy(awaitingScreenDecision = true), wake.copy(isSharing = true), wake.copy(error = "failure"),
+            wake.copy(pendingTools = listOf(UIMessagePart.Tool("id", "test", "{}"))),
+            wake.copy(isSharing = true), wake.copy(error = "failure"),
             wake.copy(userAttachments = listOf(UIMessagePart.Image("file:///one.jpg"))),
             wake.copy(reply = listOf(UIMessagePart.Text("reply"))),
         )) {

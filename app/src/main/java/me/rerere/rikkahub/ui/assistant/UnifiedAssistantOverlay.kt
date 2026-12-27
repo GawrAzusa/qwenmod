@@ -115,7 +115,9 @@ internal data class OverlayActivity(
     val error: Boolean = false,
     val pendingTools: Boolean = false,
     val hasReply: Boolean = false,
-)
+) {
+    val animateOrb get() = !pendingTools && (generating || listening && speechCarrierActive(speechVisualLevel(audioLevel)))
+}
 
 internal val AssistantCardCornerRadius = 26.dp
 internal val AssistantCardHorizontalPadding = 16.dp
@@ -205,11 +207,11 @@ internal fun UnifiedAssistantOverlayCard(
             shadowElevation = 6.dp,
         ) {
             Column(
-                Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel)
+                Modifier.fillMaxWidth().geminiGlow(phase, activity.audioLevel, state.pausedForUser)
                     .padding(horizontal = AssistantCardHorizontalPadding).padding(top = AssistantHeaderTopPadding),
             ) {
                 Row(Modifier.fillMaxWidth().height(AssistantHeaderHeight), verticalAlignment = Alignment.CenterVertically) {
-                    if (activity.generating) {
+                    if (activity.generating && !state.pausedForUser) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(HugeIcons.Sparkles, null, Modifier.size(18.dp), tint = colors.primary)
@@ -725,7 +727,7 @@ private fun UnifiedAssistantMiniOrb(activity: OverlayActivity, onClick: () -> Un
     val spin = remember { Animatable(0f) }
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val resumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
-    val morphing = resumed && (activity.generating || activity.listening)
+    val morphing = resumed && activity.animateOrb
     LaunchedEffect(morphing) {
         val morphSpring = spring<Float>(dampingRatio = 0.6f, stiffness = 200f, visibilityThreshold = 0.1f)
         if (!morphing) {
