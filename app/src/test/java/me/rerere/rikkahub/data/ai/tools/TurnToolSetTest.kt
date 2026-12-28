@@ -22,6 +22,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.prepareChatMessages
 import me.rerere.rikkahub.data.ai.tools.local.withLocalExecutionPolicy
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
 import me.rerere.rikkahub.data.ai.tools.selector.RequestToolsProtocol
@@ -34,11 +35,17 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.withChatExecutionPolicy
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.utils.toLocalString
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.uuid.Uuid
 
 /** 选择、会话状态、工具集和 agent 循环接在一起：中途补入的工具要真的发给模型，批准后要真的能执行 */
@@ -100,6 +107,34 @@ class TurnToolSetTest {
             onInjected = { names, declared -> state.recordInjected("c", snapshot.userMessageId, names, declared) },
             onRequested = { _, _, _ -> },
         )
+    }
+
+    @Test
+    fun `turn freezes transformed system bytes until local date or zone changes`() = runTest {
+        val turn = toolSetFor(ToolSelectionSessionState(), user)
+        suspend fun step(utc: String, local: String, zone: String = "Asia/Shanghai"): String {
+            val clock = Clock.fixed(Instant.parse(utc), ZoneId.of(zone))
+            val request = prepareChatMessages(listOf(user), 0, clock, { append("base") }, toolSet = turn) { messages ->
+                val system = messages.first()
+                val marker = UIMessagePart.Text("transformed at $utc in $zone")
+                listOf(system.copy(parts = system.parts + marker)) + messages.drop(1)
+            }
+            val date = LocalDate.parse(local.substringBefore(' '))
+            val stamped = request.last().toText()
+            assertTrue("<current_local_time>$local (" in stamped && ", $zone," in stamped)
+            val system = request.first().toText()
+            assertTrue(system, "Today is ${date.toLocalString(true)}." in system)
+            return system
+        }
+
+        val first = step("2026-12-28T15:58:00Z", "2026-12-28 23:58")
+        val late = step("2026-12-28T15:59:00Z", "2026-12-28 23:59")
+        assertArrayEquals(first.toByteArray(), late.toByteArray())
+        val next = step("2026-12-28T16:01:00Z", "2026-12-29 00:01")
+        val later = step("2026-12-28T16:02:00Z", "2026-12-29 00:02")
+        assertArrayEquals(next.toByteArray(), later.toByteArray())
+        val moved = step("2026-12-28T16:02:00Z", "2026-12-29 00:02", "Asia/Singapore")
+        assertTrue("Asia/Singapore" in moved)
     }
 
     private suspend fun run(toolSet: TurnToolSet, vararg messages: UIMessage): AgentEvent.Finished {

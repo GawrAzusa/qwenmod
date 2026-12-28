@@ -40,7 +40,7 @@ internal class TimeSpecResolver(
 ) {
     val now = clock.millis()
 
-    fun resolve(args: JsonObject): Long {
+    fun resolve(args: JsonObject, daily: Boolean = false): Long {
         val keys = listOf("delay_seconds", "after_minutes", "hour", "local_datetime", "trigger_at")
         val key = keys.singleOrNull { it in args }
             ?: throw IllegalArgumentException(TIME_SPEC_DESCRIPTION)
@@ -69,7 +69,10 @@ internal class TimeSpecResolver(
                     val offset = parsed.query(java.time.temporal.TemporalQueries.offset())
                     local.toInstant(offset ?: localOffset(local)).toEpochMilli()
                 }
-                else -> raw.toLong()
+                else -> {
+                    val triggerAt = raw.toLong()
+                    if (daily) nextDailyTrigger(triggerAt, now, zone) else triggerAt
+                }
             }
         } catch (e: DateTimeException) {
             throw IllegalArgumentException("Invalid $key: ${e.message}", e)

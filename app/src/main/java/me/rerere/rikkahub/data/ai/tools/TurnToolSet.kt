@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifestBuilder
@@ -8,6 +10,8 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolRequest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSource
+import java.time.LocalDate
+import java.time.ZoneId
 
 /**
  * 一轮对话当前注入的工具，声明、审批、执行和系统提示词里的未注入清单都读这一份
@@ -28,6 +32,21 @@ class TurnToolSet(
     private var injectedNames: List<String> = selection.selectedNames
     private val initialNames = injectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet()
     internal val initialPrompts = prompts(initialNames)
+
+    private class CachedSystemMessage(val date: LocalDate, val zone: ZoneId, val message: UIMessage)
+    private var systemMessage: CachedSystemMessage? = null
+
+    // Freeze the transformed prefix only while its local date and zone still match the live timestamp.
+    internal fun freezeSystemMessage(messages: List<UIMessage>, date: LocalDate, zone: ZoneId): List<UIMessage> {
+        val index = messages.indexOfFirst { it.role == MessageRole.SYSTEM }
+        if (index < 0) return messages
+        val cached = systemMessage
+        if (cached != null && cached.date == date && cached.zone == zone) {
+            return messages.toMutableList().apply { this[index] = cached.message }
+        }
+        systemMessage = CachedSystemMessage(date, zone, messages[index])
+        return messages
+    }
 
     private fun prompts(names: List<String>) = names.mapNotNull { toolsByName[it] }.map(toolPrompt).filterNot { it.isBlank() }
 
@@ -68,6 +87,7 @@ class TurnToolSet(
     // 自愈显式切换全量模式，保留既有契约：不再向模型声明点菜入口和清单。
     fun injectAll() {
         manifest = ToolManifest.EMPTY
+        systemMessage = null
         inject(allTools.map { it.name }.distinct())
     }
 

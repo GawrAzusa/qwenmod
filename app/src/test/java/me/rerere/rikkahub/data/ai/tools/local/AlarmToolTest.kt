@@ -26,6 +26,7 @@ class AlarmToolTest {
 
     private fun schedule(
         raw: String,
+        clock: Clock = this.clock,
         launcher: SystemClockLauncher = SystemClockLauncher { launches.add(it) },
     ) = setAlarm(Json.parseToJsonElement(raw).jsonObject, TimeSpecResolver(clock), launcher, conversation) {
         scheduled += it
@@ -154,12 +155,33 @@ class AlarmToolTest {
     }
 
     @Test
+    fun `expired daily epoch keeps local time and milliseconds across spring DST`() {
+        val ny = Clock.fixed(Instant.parse("2027-03-14T11:00:00Z"), ZoneId.of("America/New_York"))
+        val past = Instant.parse("2027-03-10T13:00:12.345Z").toEpochMilli()
+        val result = schedule("""{"trigger_at":$past,"repeat":"daily"}""", ny)
+        assertEquals("2027-03-14T12:00:12.345Z", result.text("trigger_at"))
+        assertEquals("daily", scheduled.single().repeat)
+        assertEquals(result.getValue("trigger_at_millis").jsonPrimitive.long, scheduled.single().triggerAt)
+    }
+
+    @Test
+    fun `morning brief rolls an expired epoch to tomorrow even with repeat none`() {
+        val past = Instant.parse("2026-12-28T00:00:00Z").toEpochMilli()
+        val result = schedule("""{"trigger_at":$past,"preset":"morning_brief","repeat":"none"}""")
+        assertEquals("2026-12-29T00:00:00Z", result.text("trigger_at"))
+        assertEquals("daily", scheduled.single().repeat)
+        assertTrue(scheduled.single().aiMessage)
+    }
+
+    @Test
     fun `invalid times return field errors without launching or registering`() {
         for ((input, error) in listOf(
             """{"hour":24,"minute":0}""" to "Invalid hour",
             """{"hour":1,"minute":60}""" to "Invalid hour",
             """{"local_datetime":"2026-02-30T07:00"}""" to "Invalid local_datetime",
             """{"trigger_at":${clock.millis()}}""" to "trigger_at must be in the future",
+            """{"trigger_at":1,"repeat":"none"}""" to "trigger_at must be in the future",
+            """{"local_datetime":"2026-12-28T08:00","repeat":"daily"}""" to "local_datetime must be in the future",
             """{"delay_seconds":0}""" to "delay_seconds must be positive",
             """{"after_minutes":-1}""" to "after_minutes must give a positive duration",
         )) {

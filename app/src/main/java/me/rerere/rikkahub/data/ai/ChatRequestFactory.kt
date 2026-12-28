@@ -139,7 +139,6 @@ class ChatTurnContext(
     var selfHealUsed: Boolean = false,
 ) {
     internal var trace: AssistantStageLatencyLogger.Turn? = null
-    internal var systemMessage: UIMessage? = null
     val tools: List<Tool> get() = toolSet.tools
 }
 
@@ -329,7 +328,6 @@ class ChatRequestFactory(
                 }
                 turn.selfHealUsed = true
                 turn.toolSet.injectAll()
-                turn.systemMessage = null // 全量自愈明确撤下清单。
                 val supersededParts = if (base.parts.size <= message.parts.size) message.parts.drop(base.parts.size) else message.parts
                 val supersededTextChars = supersededParts.filterIsInstance<UIMessagePart.Text>().sumOf { it.text.length }
                 val supersededCalls = supersededParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName }
@@ -436,11 +434,12 @@ class ChatRequestFactory(
         val assistant = turn.assistant
         val requestMessages = prepareChatMessages(
             messages, assistant.contextMessageLimit,
+            toolSet = turn.toolSet,
             systemPrompt = {
                 appendChatSystemPrompt(assistant, turn.conversationSystemPrompt, turn.memories, turn.toolSet)
             },
         ) { projected ->
-            val transformed = projected.transforms(
+            projected.transforms(
                 transformers = inputTransformers,
                 context = context,
                 model = turn.model,
@@ -449,15 +448,6 @@ class ChatRequestFactory(
                 processingStatus = processingStatus,
                 workspaceCwd = turn.workspaceCwd,
             )
-            // Freeze the actual model prefix after date, placeholder and prompt injection transforms.
-            val index = transformed.indexOfFirst { it.role == MessageRole.SYSTEM }
-            val first = turn.systemMessage
-            if (first == null) {
-                turn.systemMessage = transformed.getOrNull(index)
-                transformed
-            } else {
-                transformed.toMutableList().apply { this[index] = first }
-            }
         }
         val params = TextGenerationParams(
             model = turn.model,
@@ -531,20 +521,24 @@ internal suspend fun prepareChatMessages(
     limit: Int,
     clock: java.time.Clock = java.time.Clock.systemDefaultZone(),
     systemPrompt: StringBuilder.() -> Unit,
+    toolSet: TurnToolSet? = null,
     transform: suspend (List<UIMessage>) -> List<UIMessage>,
 ): List<UIMessage> {
     val now = java.time.Clock.fixed(clock.instant(), clock.zone)
+    val today = java.time.LocalDate.now(now)
     val system = buildString {
         systemPrompt()
         appendLine()
-        append("Today is ${java.time.LocalDate.now(now).toLocalString(true)}.")
+        append("Today is ${today.toLocalString(true)}.")
     }
     val projected = buildList {
         add(UIMessage.system(prompt = system).copy(isSynthetic = true))
         addAll(ContextOffloadPolicy.apply(messages.limitContext(limit)).withContinuationHint())
     }
     // After reminders, injections and templates, before notices become synthetic user turns.
-    return TransientTurnTimeTransformer(now).applyTo(transform(projected)).expandNotices()
+    val transformed = transform(projected)
+    val frozen = toolSet?.freezeSystemMessage(transformed, today, now.zone) ?: transformed
+    return TransientTurnTimeTransformer(now).applyTo(frozen).expandNotices()
 }
 
 private const val CONTINUATION_HINT =

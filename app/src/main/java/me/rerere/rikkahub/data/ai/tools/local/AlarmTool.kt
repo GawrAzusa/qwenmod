@@ -30,6 +30,8 @@ import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.service.AlarmReceiver
 import java.time.Clock
 import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
@@ -44,8 +46,6 @@ object ReminderPreset {
 object ReminderRepeat {
     const val DAILY = "daily"
 }
-
-private const val DAY_MS = 24L * 60L * 60L * 1000L
 
 @Serializable
 data class AlarmEntry(
@@ -266,11 +266,6 @@ internal fun setAlarm(
     conversationId: Uuid?,
     registerApp: (AlarmEntry) -> JsonObject,
 ): JsonObject {
-    val triggerAt = try {
-        time.resolve(args)
-    } catch (e: IllegalArgumentException) {
-        return alarmError(e.message ?: "Invalid alarm time")
-    }
     val requestedTarget = args["target"]?.jsonPrimitive?.contentOrNull
     if (requestedTarget != null && requestedTarget !in listOf(SYSTEM_CLOCK, "app")) {
         return alarmError("target must be system_clock or app")
@@ -281,6 +276,11 @@ internal fun setAlarm(
         null, "none", "" -> null
         ReminderRepeat.DAILY -> ReminderRepeat.DAILY
         else -> return alarmError("repeat must be none or daily")
+    }
+    val triggerAt = try {
+        time.resolve(args, daily = repeat == ReminderRepeat.DAILY)
+    } catch (e: IllegalArgumentException) {
+        return alarmError(e.message ?: "Invalid alarm time")
     }
     val wantsAi = args["ai_message"]?.jsonPrimitive?.booleanOrNull == true || preset != null
     val userLabel = args["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
@@ -480,11 +480,15 @@ internal fun scheduleAlarmEntry(
     }.getOrDefault(false)
 }
 
-/** 下一次每日提醒的时刻：在当前时刻之后、与原时刻同一天内的时间点 */
-internal fun nextDailyTrigger(triggerAt: Long, now: Long): Long {
-    var next = triggerAt
-    while (next <= now) next += DAY_MS
-    return next
+/** 旧的重排调用沿用固定 24 小时间隔；新建每日提醒时传入本地时区，按日历日顺延。 */
+internal fun nextDailyTrigger(triggerAt: Long, now: Long, zone: ZoneId = ZoneOffset.UTC): Long {
+    if (triggerAt > now) return triggerAt
+    val original = Instant.ofEpochMilli(triggerAt).atZone(zone)
+    val current = Instant.ofEpochMilli(now).atZone(zone)
+    val today = current.toLocalDate()
+    val candidate = original.with(today)
+    val next = if (candidate.isAfter(current)) candidate else original.with(today.plusDays(1))
+    return next.toInstant().toEpochMilli()
 }
 
 /** 简单判断当前是否允许排精确闹钟（Android 12+ 需要 "闹钟和提醒" 特殊权限） */
