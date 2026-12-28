@@ -12,7 +12,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -257,6 +259,120 @@ class AlarmToolTest {
             assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
             assertEquals(DEFAULT_ALARM_LABEL, retry.text("label"))
         }
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun `rounding corrections across raw target minute boundary deduplicate without swallowing distinct alarms`() = runTest {
+        for (boundary in listOf(
+            Instant.parse("2026-12-28T16:12:59Z"), // 00:12:59 before raw target minute
+            Instant.parse("2026-12-28T16:13:00Z"), // 00:13:00 exact raw target minute
+            Instant.parse("2026-12-28T16:13:01Z"), // 00:13:01 after raw target minute, before 00:14
+            Instant.parse("2026-12-28T16:13:59Z"), // 00:13:59 last second before scheduled 00:14
+        )) {
+            val sent = mutableListOf<SystemClockIntent>()
+            var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { sent.add(it) }
+            val first = tool.runSet("""{"action":"set","after_minutes":5}""")
+            assertEquals("2026-12-29T00:14", first.text("scheduled_local_time"))
+            now = Clock.fixed(boundary, clock.zone)
+            val correction = tool.runSet("""{"action":"set","hour":0,"minute":13}""")
+            assertEquals(boundary.toString(), JsonPrimitive(true), correction["deduplicated"])
+            assertEquals(boundary.toString(), first.text("trigger_at"), correction.text("trigger_at"))
+            assertEquals(boundary.toString(), 1, sent.size)
+        }
+
+        // Short sub-minute delay: 00:08:30 + 20s -> 00:09, then 00:08:32 date-less 00:08 correction
+        run {
+            val sent = mutableListOf<SystemClockIntent>()
+            var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { sent.add(it) }
+            val first = tool.runSet("""{"action":"set","delay_seconds":20}""")
+            assertEquals("2026-12-29T00:09", first.text("scheduled_local_time"))
+            now = Clock.fixed(Instant.parse("2026-12-28T16:08:32Z"), clock.zone)
+            val correction = tool.runSet("""{"action":"set","hour":0,"minute":8}""")
+            assertEquals(JsonPrimitive(true), correction["deduplicated"])
+            assertEquals(first.text("trigger_at"), correction.text("trigger_at"))
+            assertEquals(1, sent.size)
+        }
+
+        // Must NOT swallow explicit next-day dates, different labels, different repeat, different zones, or post-expiry calls
+        val tomorrowEpoch = Instant.parse("2026-12-29T16:13:00Z").toEpochMilli()
+        for ((checkName, secondNow, secondSpec) in listOf(
+            Triple("explicit_local_datetime_tomorrow", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","local_datetime":"2026-12-30T00:13"}"""),
+            Triple("explicit_trigger_at_tomorrow", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","kind":"alarm","trigger_at":$tomorrowEpoch}"""),
+            Triple("different_explicit_label", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","hour":0,"minute":13,"label":"起床"}"""),
+            Triple("different_repeat_daily", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","hour":0,"minute":13,"repeat":"daily"}"""),
+            Triple("different_zone_tokyo", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), ZoneId.of("Asia/Tokyo")), """{"action":"set","hour":0,"minute":13}"""),
+            Triple("after_scheduled_alarm_expired", Clock.fixed(Instant.parse("2026-12-28T16:14:00Z"), clock.zone), """{"action":"set","hour":0,"minute":13}"""),
+        )) {
+            val sent = mutableListOf<SystemClockIntent>()
+            var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { sent.add(it) }
+            tool.runSet("""{"action":"set","after_minutes":5}""")
+            now = secondNow
+            val second = tool.runSet(secondSpec)
+            assertFalse(checkName, "deduplicated" in second)
+            assertEquals(checkName, "intent_sent", second.text("status"))
+            assertEquals(checkName, 2, sent.size)
+        }
+    }
+
+    @Test
+    fun `restoreFromTurnMessages tolerates legacy results without scheduled_local_time or note`() = runTest {
+        val partialLegacyOutput = buildJsonObject {
+            put("target", SYSTEM_CLOCK)
+            put("intent_action", AlarmClock.ACTION_SET_ALARM)
+            put("status", "intent_sent")
+            put("trigger_at", "2026-12-28T16:14:00Z")
+            put("label", DEFAULT_ALARM_LABEL)
+        }.toString()
+        val formattedLegacyOutput = buildJsonObject {
+            put("target", SYSTEM_CLOCK)
+            put("intent_action", AlarmClock.ACTION_SET_ALARM)
+            put("status", "intent_sent")
+            put("kind", "alarm")
+            put("label", "早起")
+            put("repeat", "none")
+            put("trigger_at", "2026-12-28T16:14:00Z")
+            put("formatted_time", "2026-12-29 00:14:00 +08:00")
+        }.toString()
+        val messages = listOf(
+            UIMessage.user("设闹钟"),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Notice("notice", "mid-turn notice"))),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "legacy-partial",
+                        toolName = ALARM_TOOL_NAME,
+                        input = """{"action":"set","after_minutes":5}""",
+                        output = listOf(UIMessagePart.Text(partialLegacyOutput)),
+                    ),
+                    UIMessagePart.Tool(
+                        toolCallId = "legacy-formatted",
+                        toolName = ALARM_TOOL_NAME,
+                        input = """{"action":"set","after_minutes":5,"label":"早起"}""",
+                        output = listOf(UIMessagePart.Text(formattedLegacyOutput)),
+                    ),
+                ),
+            ),
+        )
+        val restored = SentSystemAlarms().apply { restoreFromTurnMessages(messages) }
+        val sent = mutableListOf<SystemClockIntent>()
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { sent.add(it) }
+            .withSentSystemAlarms(restored)
+
+        // Legacy record with formatted_time (and no scheduled_local_time / no note) deduplicates cleanly without throwing
+        val retryFormatted = tool.runSet("""{"action":"set","after_minutes":5,"label":"早起"}""")
+        assertEquals(JsonPrimitive(true), retryFormatted["deduplicated"])
+        assertEquals("Duplicate skipped.", retryFormatted.text("note"))
+        assertEquals(0, sent.size)
+
+        // Incomplete partial record without scheduled_local_time or formatted_time was safely skipped
+        val freshDefault = tool.runSet("""{"action":"set","after_minutes":5}""")
+        assertFalse("deduplicated" in freshDefault)
         assertEquals(1, sent.size)
     }
 

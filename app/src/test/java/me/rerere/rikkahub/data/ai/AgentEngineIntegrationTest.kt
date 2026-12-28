@@ -449,7 +449,8 @@ class AgentEngineIntegrationTest {
             },
         )
         conversation = pausedConv.upsertMessage(pausedConv.messageNodes.last().id, approvedMessage)
-        now = Clock.fixed(Instant.parse("2026-12-28T16:09:01Z"), clock.zone)
+        // Resume after raw target minute 00:13 has already arrived while rounded 00:14 is still pending.
+        now = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
         provider.call(
             ALARM_TOOL_NAME to """{"action":"set","after_minutes":5}""",
             ALARM_TOOL_NAME to """{"action":"set","hour":0,"minute":13}""",
