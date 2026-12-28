@@ -4,18 +4,23 @@ import java.time.Clock
 import java.time.ZoneId
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
+import me.rerere.rikkahub.assistant.OrbStage
 import me.rerere.rikkahub.data.ai.tools.local.TimeSpecResolver
 import me.rerere.rikkahub.data.ai.tools.local.setAlarm
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AssistantOrbToolProgressTest {
@@ -142,6 +147,82 @@ class AssistantOrbToolProgressTest {
         }
         val denied = call.copy(approvalState = ToolApprovalState.Denied(), output = listOf(UIMessagePart.Text("denied")))
         assertNotEquals(OrbReplyDigest.Kind.DONE, digest(running.copy(reply = listOf(done, denied)))?.kind)
+    }
+
+    private suspend fun verifyOutcome(name: String, payload: String, success: Boolean) {
+        val trace = AssistantStageLatencyLogger({ 1L }) { _, _ -> }.start(voice = false)
+        val instrumented = trace.instrument(Tool(name, "") { listOf(UIMessagePart.Text(payload)) })
+        val call = tool.copy(toolName = name, input = "{}", output = instrumented.execute(buildJsonObject {}))
+        val bubble = requireNotNull(digest(running.copy(reply = listOf(call))))
+        bubble.stage?.let { trace.bubbleVisible(it) }
+        trace.finish()
+        val events = trace.snapshot().events
+        assertEquals(payload, listOf(success, success, success, success), listOf(
+            bubble.kind == OrbReplyDigest.Kind.DONE,
+            bubble.stage == OrbStage.TOOL_DONE,
+            events.any { "stage=tool_done" in it },
+            events.single { "event=tool_end" in it }.endsWith("ok=true"),
+        ))
+        if (!success) {
+            assertEquals(OrbReplyDigest.Kind.ERROR, bubble.kind)
+            assertEquals(R.string.assistant_orb_call_failed, bubble.stringRes)
+            assertTrue(events.last().endsWith("confirm_visible_ms=-1"))
+            assertTrue(events.single { "event=tool_end" in it }.endsWith("ok=false"))
+        }
+    }
+
+    @Test
+    fun phoneRejectionsNeverConfirmOrLogSuccess() = runTest {
+        for (failure in listOf(
+            "tap failed: the system rejected it. Observe the screen and try another way.",
+            "press back failed: the system rejected it. Observe the screen and try another way.",
+            "click (touch fallback) failed: the system rejected it. Observe the screen and try another way.",
+            "scroll_forward failed: element 2 (ListView) did not accept the accessibility action. Try 'scroll'.",
+            "Phone Use is not enabled. Ask the user to turn on accessibility.",
+            "The background floating window is turned off, so the user cannot watch or stop you.",
+            "Permission denied: missing access",
+        )) verifyOutcome("phone_use", failure, false)
+        verifyOutcome("phone_use", "tap done.\nScreen text: tap failed: the system rejected it.", true)
+    }
+
+    @Test
+    fun workspaceTimeoutsAndShellFailuresNeverConfirmOrLogSuccess() = runTest {
+        verifyOutcome("workspace_shell", """{"exitCode":0,"stdout":"","stderr":"","timedOut":true}""", false)
+        verifyOutcome("workspace_shell", """{"exitCode":1,"stdout":"","stderr":"","timedOut":false}""", false)
+        verifyOutcome("workspace_shell_output", """{"status":"exited","exitCode":2,"output":""}""", false)
+        verifyOutcome("shizuku_shell", """{"batch":true,"results":[{"exit_code":0},{"timed_out":true}]}""", false)
+        verifyOutcome("workspace_shell", """{"exitCode":0,"stderr":"warning","timedOut":false}""", true)
+        verifyOutcome("workspace_shell_kill", """{"status":"killed","exitCode":137}""", true)
+        verifyOutcome("workspace_read_file", """{"path":"a","text":"Error: exitCode 1"}""", true)
+    }
+
+    @Test
+    fun structuredAndPlainFailuresAgreeAcrossOrbAndTrace() = runTest {
+        for (field in listOf("isError", "is_error", "timedOut", "timed_out", "cancelled", "denied")) {
+            verifyOutcome("other", """{"$field":true}""", false)
+        }
+        for (status in listOf("error", "failed", "denied", "cancelled", "timeout", "timed_out")) {
+            verifyOutcome("other", """{"status":"$status"}""", false)
+        }
+        for (failure in listOf(
+            "Error: inaccessible", "Tool execution timed out", "Tool call failed: unavailable",
+            "Failed to execute MCP tool: missing", """{"error":"工具执行超时 (tool timed out)。"}""",
+            """{"ok":false}""", """{"success":false}""", """{"error":{"code":1}}""",
+        )) verifyOutcome("other", failure, false)
+        verifyOutcome("virtual_screen", "REFUSED: user has not enabled virtual screen", false)
+        verifyOutcome("request_tools", "未补入任何工具：请求的工具可能已在本轮注入、名称不匹配或属于不可用工具。", false)
+        verifyOutcome("generate_image", "请先在设置「媒体生成 / 助手默认绘图模型」中配置绘图供应商、密钥和图片模型。", false)
+        verifyOutcome("other", """{"error":null,"isError":false,"info":{"error":"old"}}""", true)
+        verifyOutcome("other", """{"error":"  ","results":[{"error":"example"}]}""", true)
+    }
+
+    @Test
+    fun pendingOrDeniedCallsNeverResurfaceAnEarlierConfirmation() {
+        for (approval in listOf(ToolApprovalState.Pending, ToolApprovalState.Denied(), ToolApprovalState.Answered("no"))) {
+            val call = tool.copy(toolCallId = "new", startedAt = null, approvalState = approval)
+            assertNull(digest(running.copy(reply = listOf(done, call)))?.stage)
+            assertNull(digest(running.copy(reply = listOf(call.copy(output = done.output))))?.stage)
+        }
     }
 
     @Test

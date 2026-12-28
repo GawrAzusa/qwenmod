@@ -54,6 +54,7 @@ import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
+import me.rerere.rikkahub.assistant.indicatesToolFailure
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
@@ -278,7 +279,7 @@ internal suspend fun ConversationSession.tryRelativeAlarmTurn(
             startedAt = kotlin.time.Clock.System.now(),
         )
         val running = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool), stepCount = 0)
-        val result = trace.measureTool(ALARM_TOOL_NAME, { it.error == null }) {
+        val result = trace.measureTool(ALARM_TOOL_NAME, { !it.payload.indicatesToolFailure(ALARM_TOOL_NAME) }) {
             RelativeAlarmFastPath.tryExecute(command, clock, launcher) {
                 publishReply(job, nodeId, running)
             }

@@ -406,7 +406,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         val offset: ZoneOffset,
         val triggerInstant: Instant,
         val scheduledLocal: LocalDateTime,
-        val rawTruncatedLocal: LocalDateTime?,
+        val roundedFrom: LocalDateTime?,
         val daily: Boolean,
         val effectiveLabel: String,
         val result: JsonObject,
@@ -420,7 +420,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
             nowInstant: Instant,
             currentZone: ZoneId,
         ): Boolean {
-            val raw = rawTruncatedLocal ?: return false
+            val raw = roundedFrom?.truncatedTo(ChronoUnit.MINUTES) ?: return false
             if (!nowInstant.isBefore(triggerInstant)) return false
             if (raw == incomingLocal) return true
             if (!dateLessHourSpec) return false
@@ -504,18 +504,20 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                     }
                 } else null
                 val isRelative = args.hasRelativeTimeSpec()
-                val delayMillis = if (isRelative) {
+                val rounded = result.booleanOrNull("rounded_up_to_whole_minute") == true
+                val resolved = if (isRelative || rounded) {
                     try {
-                        TimeSpecResolver(Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)).resolve(args)
+                        TimeSpecResolver(Clock.fixed(Instant.EPOCH, zone ?: offset)).resolve(args)
                     } catch (_: IllegalArgumentException) {
                         continue
                     }
                 } else null
-                val rounded = result.booleanOrNull("rounded_up_to_whole_minute") == true
-                val rawTruncatedLocal = if (rounded) {
+                val roundedFrom = if (rounded) {
                     result.stringOrNull("exact_target_local")?.let { raw ->
                         try {
-                            LocalDateTime.parse(raw).truncatedTo(ChronoUnit.MINUTES)
+                            val target = LocalDateTime.parse(raw)
+                            // The result stores whole seconds; recover explicit fractions without changing the scheduled date.
+                            if (isRelative) target else target.withNano(Instant.ofEpochMilli(checkNotNull(resolved)).nano)
                         } catch (_: DateTimeParseException) {
                             null
                         }
@@ -523,12 +525,12 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                 } else null
                 records += SentRecord(
                     isRelative = isRelative,
-                    delayMillis = delayMillis,
+                    delayMillis = resolved.takeIf { isRelative },
                     zone = zone,
                     offset = offset,
                     triggerInstant = triggerInstant,
                     scheduledLocal = scheduledLocal,
-                    rawTruncatedLocal = rawTruncatedLocal,
+                    roundedFrom = roundedFrom,
                     daily = result.stringOrNull("repeat") == ReminderRepeat.DAILY,
                     effectiveLabel = effectiveLabel,
                     result = result,
@@ -544,7 +546,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         rawLabel: String,
         effectiveLabel: String,
         delayMillis: Long?,
-        rawTruncatedMinute: ZonedDateTime?,
+        roundedFrom: LocalDateTime?,
         dateLessHourSpec: Boolean = false,
         nowInstant: Instant = minute.toInstant(),
         send: () -> JsonObject,
@@ -563,19 +565,20 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                 !prior.isRelative &&
                     prior.daily == daily &&
                     prior.scheduledLocal == incomingLocal &&
+                    prior.roundedFrom == roundedFrom &&
                     prior.offset == minute.offset &&
                     prior.effectiveLabel == effectiveLabel &&
                     prior.matchesZone(minute.zone)
             }?.result
-            if (explicitMatch != null) {
+            // Only whole-minute corrections can alias a rounded relative alarm, even without a label.
+            if (explicitMatch != null || roundedFrom != null) {
                 explicitMatch
             } else {
                 val matchingRelatives = records.filter { prior ->
-                    prior.isRelative &&
+                    prior.isRelative && prior.roundedFrom != null &&
                         prior.daily == daily &&
                         ((prior.scheduledLocal == incomingLocal && prior.offset == minute.offset) ||
-                            (rawTruncatedMinute == null &&
-                                prior.matchesRawTruncated(incomingLocal, dateLessHourSpec, nowInstant, minute.zone))) &&
+                            prior.matchesRawTruncated(incomingLocal, dateLessHourSpec, nowInstant, minute.zone)) &&
                         prior.matchesZone(minute.zone)
                 }
                 (matchingRelatives.firstOrNull { it.effectiveLabel == effectiveLabel }
@@ -592,7 +595,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
             offset = minute.offset,
             triggerInstant = minute.toInstant(),
             scheduledLocal = incomingLocal,
-            rawTruncatedLocal = rawTruncatedMinute?.toLocalDateTime(),
+            roundedFrom = roundedFrom,
             daily = daily,
             effectiveLabel = result.stringOrNull("label") ?: effectiveLabel,
             result = result,
@@ -638,7 +641,7 @@ internal fun setSystemClock(
         rawLabel = rawLabel,
         effectiveLabel = label,
         delayMillis = if (relative) triggerAt - time.now else null,
-        rawTruncatedMinute = truncated.takeIf { rounded },
+        roundedFrom = local.toLocalDateTime().takeIf { rounded },
         dateLessHourSpec = dateLessHourSpec,
         nowInstant = Instant.ofEpochMilli(time.now),
     ) {

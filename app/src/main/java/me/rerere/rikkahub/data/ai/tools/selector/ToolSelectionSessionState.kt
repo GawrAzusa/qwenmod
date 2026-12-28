@@ -15,6 +15,7 @@ class ToolSelectionSessionState {
         var lastResult: ToolSelectionResult? = null,
         // 这一轮当前注入的工具，按发给模型的顺序；中途补入、工具断开之后和 lastResult 不同，下一轮拿它比较
         var injectedNames: List<String> = emptyList(),
+        var selfHealedFullInjection: Boolean = false,
         // 这一轮更早声明过的工具，中途补入和重建上下文时更新，后来断开或不再声明的也留着
         var declaredNames: Set<String> = emptySet(),
         // 本会话用过或命中过的记忆/日历等多步工作流域，后续轮次用剩下的名额保留（避免同话题换措辞后写族被剥掉）
@@ -107,6 +108,7 @@ class ToolSelectionSessionState {
             state.lastMessageId = input.userMessageId
             state.lastResult = result
             state.injectedNames = result.selectedNames
+            state.selfHealedFullInjection = false
             state.declaredNames = emptySet()
             return result
         }
@@ -121,11 +123,13 @@ class ToolSelectionSessionState {
         userMessageId: String,
         toolNames: List<String>,
         declaredNames: Set<String>,
+        selfHealed: Boolean = false,
     ) {
         val state = states[conversationId] ?: return
         synchronized(state) {
             if (state.lastMessageId != userMessageId) return
             state.injectedNames = toolNames
+            state.selfHealedFullInjection = selfHealed
             state.declaredNames = declaredNames
         }
     }
@@ -137,10 +141,13 @@ class ToolSelectionSessionState {
      * 已经不可用的工具直接去掉，同一轮里又恢复时只带回调用过的
      */
     private fun ConvState.restoreTurn(first: ToolSelectionResult, input: ToolSelectionInput): ToolSelectionResult {
-        val available = input.availableSpecs.mapTo(HashSet()) { it.name }
+        val available = input.availableSpecs.mapTo(linkedSetOf()) { it.name }
         declaredNames = declaredNames + injectedNames
-        injectedNames = (injectedNames + input.forcedToolNames.sorted()).distinct().filter { it in available }
-        return first.withInjected(injectedNames, ToolSelectionSource.MID_TURN).copy(
+        // 自愈没有点菜结果承载使用说明；恢复全量声明和系统提示，但保留首轮路由模式用于统计。
+        val extra = if (selfHealedFullInjection) available else input.forcedToolNames.sorted()
+        val source = if (selfHealedFullInjection) ToolSelectionSource.FULL_ESCAPE else ToolSelectionSource.MID_TURN
+        injectedNames = (injectedNames + extra).distinct().filter { it in available }
+        return first.withInjected(injectedNames, source).copy(
             toolListChanged = null,
             declaredNames = declaredNames,
         )

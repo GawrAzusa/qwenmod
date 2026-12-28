@@ -25,7 +25,7 @@ class TurnToolSet(
     selection: ToolSelectionResult,
     private val allTools: List<Tool>,
     availableSpecs: List<ToolRoutingSpec>,
-    private val onInjected: (injectedNames: List<String>, declaredNames: Set<String>) -> Unit,
+    private val onInjected: (injectedNames: List<String>, declaredNames: Set<String>, selfHealed: Boolean) -> Unit,
     onRequested: (ToolRequest, added: List<String>, skipped: List<String>) -> Unit,
     private val toolPrompt: (Tool) -> String = { "" },
 ) {
@@ -102,14 +102,14 @@ class TurnToolSet(
         // 自愈重试没有 request_tools 结果，需把全部工具说明放回系统消息。
         val names = allTools.map { it.name }.distinct()
         systemPrompts = prompts(names)
-        inject(names)
+        inject(names, selfHealed = true)
     }
 
-    private fun inject(names: List<String>) {
+    private fun inject(names: List<String>, selfHealed: Boolean = false) {
         injectedNames = names
         tools = buildTools()
         declaredNames = declaredNames + tools.map { it.name }
-        onInjected(names, declaredNames)
+        onInjected(names, declaredNames, selfHealed)
     }
 
     private fun hasRemaining() = candidates.any { it.name !in injectedNames }

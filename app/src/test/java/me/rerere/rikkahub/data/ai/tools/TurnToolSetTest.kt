@@ -104,7 +104,7 @@ class TurnToolSetTest {
             selection = selection,
             allTools = tools,
             availableSpecs = specs,
-            onInjected = { names, declared -> state.recordInjected("c", snapshot.userMessageId, names, declared) },
+            onInjected = { names, declared, selfHealed -> state.recordInjected("c", snapshot.userMessageId, names, declared, selfHealed) },
             onRequested = { _, _, _ -> },
         )
     }

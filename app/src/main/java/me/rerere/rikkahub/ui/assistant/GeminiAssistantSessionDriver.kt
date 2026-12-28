@@ -33,6 +33,7 @@ import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenTurnResult
+import me.rerere.rikkahub.assistant.toolOutputSucceeded
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.service.ChatError
@@ -498,11 +499,17 @@ internal fun GeminiAssistantUiState.currentOrbTool(): UIMessagePart.Tool? {
     if (phase == AssistantPhase.THINKING && voicePhase == AssistantVoicePhase.THINKING_STREAMING) return null
     val calls = reply.filterIsInstance<UIMessagePart.Tool>()
     val current = calls.lastOrNull { it.startedAt != null && it.finishedAt == null && !it.isExecuted }
-        ?: calls.lastOrNull { it.isExecuted }
-    // A denied/answered call must not bring back an earlier success.
+        ?: calls.lastOrNull()?.takeIf { it.isExecuted }
+    // Never walk past a pending, denied or answered call to an earlier confirmation.
     return current?.takeIf {
         it.approvalState == ToolApprovalState.Auto || it.approvalState == ToolApprovalState.Approved
     }
+}
+
+internal fun UIMessagePart.Tool.orbProgressKind() = when {
+    !isExecuted -> OrbReplyDigest.Kind.RUNNING
+    toolOutputSucceeded(toolName, output) -> OrbReplyDigest.Kind.DONE
+    else -> OrbReplyDigest.Kind.ERROR
 }
 
 internal fun List<UIMessagePart>.assistantReplyParts() = flatMap { part ->

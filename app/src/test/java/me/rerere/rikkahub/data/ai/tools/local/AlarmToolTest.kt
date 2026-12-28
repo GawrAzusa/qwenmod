@@ -91,6 +91,66 @@ class AlarmToolTest {
         assertTrue(launches.all { it.action == AlarmClock.ACTION_SET_ALARM && it.numbers[AlarmClock.EXTRA_HOUR] == 0 })
     }
 
+    @Test
+    fun `rounded explicit alarms are independent of relative alarms in either order`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        for (label in listOf("", "wake")) {
+            val explicit = if (label.isEmpty()) {
+                """{"action":"set","local_datetime":"2026-12-29T00:13:45"}"""
+            } else {
+                """{"action":"set","local_datetime":"2026-12-29T00:13:45","label":"wake"}"""
+            }
+            val requests = listOf(relativeWake to "wake", explicit to label.ifEmpty { DEFAULT_ALARM_LABEL })
+            for (order in listOf(requests, requests.reversed())) {
+                val sent = mutableListOf<SystemClockIntent>()
+                val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { sent.add(it) }
+                val results = order.map { tool.runSet(it.first) }
+                assertEquals(order.map { it.second }, sent.map { it.label })
+                assertEquals(listOf(14, 14), sent.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+                for ((index, result) in results.withIndex()) {
+                    val seconds = if (order[index].first == relativeWake) 30 else 45
+                    assertEquals("2026-12-29T00:13:$seconds", result.text("exact_target_local"))
+                    assertFalse("deduplicated" in result)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `an unrounded relative alarm cannot absorb an unlabeled alarm across labels`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:00Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        tool.runSet(relativeWake)
+        tool.runSet("""{"action":"set","hour":0,"minute":13}""")
+        assertEquals(listOf("wake", DEFAULT_ALARM_LABEL), launches.map { it.label })
+    }
+
+    @Test
+    fun `same label explicit retries match the exact target not just the clock minute`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        for (seconds in listOf(30, 45)) {
+            val target = "2026-12-29T00:13:$seconds"
+            val request = """{"action":"set","local_datetime":"$target"}"""
+            assertEquals(target, tool.runSet(request).text("exact_target_local"))
+            assertEquals(JsonPrimitive(true), tool.runSet(request)["deduplicated"])
+        }
+        assertEquals(2, launches.size)
+    }
+
+    @Test
+    fun `both whole minute aliases still correct a named rounded relative alarm`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        tool.runSet(relativeWake)
+        for (minute in listOf(13, 14)) {
+            val result = tool.runSet("""{"action":"set","hour":0,"minute":$minute}""")
+            assertEquals(JsonPrimitive(true), result["deduplicated"])
+            assertEquals("wake", result.text("label"))
+        }
+        assertEquals(1, launches.size)
+    }
+
     private fun rebuild(result: JsonObject, zone: ZoneId = clock.zone): Tool {
         val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, relativeWake, listOf(UIMessagePart.Text(result.toString())))
         val history = listOf(UIMessage.user("wake"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call)))

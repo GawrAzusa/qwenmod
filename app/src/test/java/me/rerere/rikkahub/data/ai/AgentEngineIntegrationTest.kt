@@ -407,8 +407,8 @@ class AgentEngineIntegrationTest {
                 selection = selection,
                 allTools = freshTools,
                 availableSpecs = specs,
-                onInjected = { names, declared ->
-                    selectionState.recordInjected(conversation.id.toString(), snapshot.userMessageId, names, declared)
+                onInjected = { names, declared, selfHealed ->
+                    selectionState.recordInjected(conversation.id.toString(), snapshot.userMessageId, names, declared, selfHealed)
                 },
                 onRequested = { _, _, _ -> },
             )

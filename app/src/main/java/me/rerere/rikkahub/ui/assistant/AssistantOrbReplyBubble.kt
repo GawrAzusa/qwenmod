@@ -55,7 +55,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.OrbStage
@@ -128,24 +127,8 @@ private fun JsonObject?.clockTime(zone: ZoneId): String? {
     }
 }
 
-private fun JsonObject.indicatesFailure(): Boolean =
-    "error" in this || field("ok") == "false" || field("success") == "false" ||
-        field("cancelled") == "true" || field("canceled") == "true" || field("isError") == "true" ||
-        when (field("status")?.lowercase()) {
-            "error", "failed", "failure", "denied", "cancelled", "canceled", "not_found" -> true
-            else -> false
-        }
-
-private fun UIMessagePart.isFailedResult(): Boolean = when (this) {
-    is UIMessagePart.Text -> text.startsWith("Failed to execute MCP tool:") ||
-        (text.firstOrNull { !it.isWhitespace() } == '{' && text.toolObject()?.indicatesFailure() == true)
-    is UIMessagePart.ServerTool -> status == ServerToolStatus.FAILED
-    is UIMessagePart.ToolResult -> (content as? JsonObject)?.indicatesFailure() == true
-    else -> false
-}
-
 private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbReplyDigest? {
-    val kind = if (isExecuted) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.RUNNING
+    val kind = orbProgressKind()
     fun status(res: Int, arg: String = "") = OrbReplyDigest(kind, arg, "${kind.name}:$turn$toolCallId", res)
 
     fun failed() = OrbReplyDigest(OrbReplyDigest.Kind.ERROR, "", "err:$turn$toolCallId", R.string.assistant_orb_call_failed)
@@ -153,7 +136,7 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
     if (!wake && toolName != ALARM_TOOL_NAME) {
         val name = toolName.substringAfterLast("__").replace('_', ' ').take(48)
         if (isExecuted) return when {
-            output.any { it.isFailedResult() } -> failed()
+            kind == OrbReplyDigest.Kind.ERROR -> failed()
             toolName == "get_time_info" -> status(R.string.assistant_orb_time_done)
             toolName == "search_web" -> status(R.string.assistant_orb_search_done)
             else -> status(R.string.assistant_orb_call_done, name)
@@ -174,7 +157,7 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
         if (!isExecuted) return status(R.string.assistant_orb_manage)
         val result = (output.singleOrNull() as? UIMessagePart.Text)?.text?.toolObject() ?: return null
         return when {
-            result.indicatesFailure() -> failed()
+            kind == OrbReplyDigest.Kind.ERROR -> failed()
             action == "list" && result["entries"] is JsonArray -> status(R.string.assistant_orb_tasks_listed)
             action == "cancel" && result.field("cancelled")?.toIntOrNull() != null -> status(R.string.assistant_orb_task_cancelled)
             action == "open_system_alarms" && result.field("status") == "intent_sent" -> status(R.string.assistant_orb_clock_requested)
@@ -184,7 +167,7 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
     // Only the local result, never a proposed argument or model text, may confirm an action.
     val data = if (isExecuted) {
         val result = (output.singleOrNull() as? UIMessagePart.Text)?.text?.toolObject() ?: return null
-        if (result.indicatesFailure() || "entries" in result || "cancelled" in result) return null
+        if (kind == OrbReplyDigest.Kind.ERROR || "entries" in result || "cancelled" in result) return null
         result
     } else args
     val clockKind = data.field("kind") ?: if (action == "set_timer") "timer" else args.field("kind")

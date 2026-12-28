@@ -3,10 +3,13 @@ package me.rerere.rikkahub.assistant
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
 import kotlin.uuid.Uuid
 
@@ -107,9 +110,7 @@ internal class AssistantStageLatencyLogger(
         }
 
         fun instrument(tool: Tool): Tool = tool.copy(execute = { args ->
-            measureTool(tool.name, { output: List<UIMessagePart> ->
-                output.isNotEmpty() && output.none { it is UIMessagePart.Text && it.text.isToolError() }
-            }) { tool.execute(args) }
+            measureTool(tool.name, { toolOutputSucceeded(tool.name, it) }) { tool.execute(args) }
         })
 
         suspend fun <T> measureTool(toolName: String, succeeded: (T) -> Boolean, execute: suspend () -> T): T {
@@ -160,13 +161,71 @@ internal class AssistantStageLatencyLogger(
     }
 }
 
-private fun String.isToolError(): Boolean {
-    if (firstOrNull { !it.isWhitespace() } != '{') return false
-    val result = try {
-        Json.parseToJsonElement(this) as? JsonObject ?: return false
-    } catch (_: IllegalArgumentException) {
-        return false // Plain text output is not a structured error.
+// Inspect only the result envelope. File contents, stdout and nested search hits are data, not status.
+private val failureFlags = listOf("cancelled", "canceled", "denied", "isError", "is_error", "timedOut", "timed_out")
+private val failureStatuses = setOf(
+    "error", "failed", "failure", "denied", "rejected", "cancelled", "canceled", "not_found", "timeout", "timed_out",
+)
+
+internal fun JsonObject.indicatesToolFailure(toolName: String): Boolean {
+    fun field(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+    val error = get("error")
+    if (error != null && error != JsonNull && (error !is JsonPrimitive || error.content.isNotBlank())) return true
+    if (field("ok") == "false" || field("success") == "false" || failureFlags.any { field(it) == "true" }) return true
+    val status = field("status")?.lowercase()
+    if (status in failureStatuses) return true
+    // workspace_shell reports the command's exit status, not a dedicated grep/no-matches result.
+    // workspace_shell_kill, in contrast, returns the terminated task as its successful result.
+    if (toolName == "workspace_shell" || toolName == "workspace_shell_output") {
+        return status == "killed" || field("exitCode")?.toIntOrNull()?.let { it != 0 } == true
     }
-    return "error" in result || (result["ok"] as? JsonPrimitive)?.booleanOrNull == false ||
-        (result["success"] as? JsonPrimitive)?.booleanOrNull == false
+    if (toolName == "shizuku_shell") {
+        if (field("exit_code")?.toIntOrNull()?.let { it != 0 } == true) return true
+        if (field("batch") == "true") return (get("results") as? JsonArray)?.any {
+            it is JsonObject && it.indicatesToolFailure(toolName)
+        } == true
+    }
+    return false
 }
+
+private val phoneActionFailure = Regex("""^[a-z_]+(?: [a-z_]+| \(touch fallback\))? failed:""")
+private val failurePrefixes = listOf(
+    "Error:", "Failed to execute MCP tool:", "Tool execution timed out", "Tool call failed",
+    "Tool execution denied by user", "Permission denied:", "Access denied:",
+)
+
+private fun String.isToolFailure(toolName: String): Boolean {
+    val value = trimStart()
+    if (value.startsWith('{')) {
+        val result = try {
+            Json.parseToJsonElement(value) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            null // Plain text may also start with a brace.
+        }
+        return result?.indicatesToolFailure(toolName) == true
+    }
+    if (value == "(no output)" || failurePrefixes.any { value.startsWith(it, ignoreCase = true) }) return true
+    return when (toolName) {
+        "phone_use" -> phoneActionFailure.containsMatchIn(value) || value.startsWith("Phone Use is not enabled.") ||
+            value.startsWith("The background floating window is turned off,") ||
+            value.startsWith("\"千问大小姐 Phone Use\" is on in the system accessibility settings, but the system has stopped")
+        "request_tools" -> value.startsWith("request_tools 需要至少提供") || value.startsWith("未补入任何工具：")
+        "generate_image" -> value.startsWith("请先在设置「媒体生成 / 助手默认绘图模型」")
+        "virtual_screen" -> value.startsWith("REFUSED:")
+        else -> false
+    }
+}
+
+internal fun toolOutputSucceeded(toolName: String, output: List<UIMessagePart>): Boolean =
+    output.isNotEmpty() && output.none { part ->
+        when (part) {
+            is UIMessagePart.Text -> part.text.isToolFailure(toolName)
+            is UIMessagePart.ServerTool -> part.status != ServerToolStatus.COMPLETED
+            is UIMessagePart.ToolResult -> when (val content = part.content) {
+                is JsonObject -> content.indicatesToolFailure(toolName)
+                is JsonPrimitive -> content.contentOrNull?.isToolFailure(toolName) != false
+                else -> false
+            }
+            else -> false
+        }
+    }

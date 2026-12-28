@@ -81,7 +81,7 @@ class ToolRoutingCacheStabilityTest {
         assertEquals(snapshot, first.manifest.text)
         val resumed = turn()
         assertEquals(before, prompt(resumed, next))
-        val last = resumed.tools.last().execute(Json.parseToJsonElement("""{"tools":["media_control"]}"""))
+        val last = resumed.tools.last().execute(Json.parseToJsonElement("""{"tools":["media_control","use_skill"]}"""))
         assertTrue("media_control" in (last.single() as UIMessagePart.Text).text)
         assertEquals(before, prompt(resumed, next))
         assertFalse(resumed.tools.any { it.name == "request_tools" })
@@ -92,34 +92,66 @@ class ToolRoutingCacheStabilityTest {
     fun `self healing restores instructions on retry without reviving the manifest`() = runTest {
         val turn = routingTurn()
         val first = turn()
-        suspend fun prompt() = prepareChatMessages(
-            listOf(UIMessage.user("你好")), 0, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), {
-                appendChatSystemPrompt(Assistant(systemPrompt = "base", enableMemory = false), null, emptyList(), first)
-            }, toolSet = first,
-        ) { it }.first().toText()
         assertTrue(first.manifest.injected)
-        assertFalse("weather instructions" in prompt())
+        assertFalse("weather instructions" in prompt(first))
         first.injectAll()
-        assertTrue("weather instructions" in prompt())
-        assertEquals(ToolManifest.EMPTY, first.manifest)
+        val retry = prompt(first)
         val restored = turn()
-        assertFalse(restored.tools.any { it.name == "request_tools" })
-        assertEquals(ToolManifest.EMPTY, restored.manifest)
+        for (set in listOf(first, restored, turn())) {
+            assertFalse(set.tools.any { it.name == "request_tools" })
+            assertEquals(ToolManifest.EMPTY, set.manifest)
+            assertEquals(retry, prompt(set))
+            assertTrue("weather instructions" in prompt(set))
+            assertTrue("<available_skills>test</available_skills>" in prompt(set))
+        }
     }
 
-    private fun routingTurn(): () -> TurnToolSet {
-        val request = input("你好", listOf("alarm_reminder", "weather", "chart_display", "media_control"))
+    @Test
+    fun `requested tools keep instructions in the result until self healing or the next turn`() = runTest {
         val state = ToolSelectionSessionState()
+        val turn = routingTurn(state)
+        val first = turn()
+        val initial = prompt(first)
+        val result = first.tools.last().execute(Json.parseToJsonElement("""{"tools":["weather","use_skill"]}"""))
+        val text = (result.single() as UIMessagePart.Text).text
+        assertTrue("weather instructions" in text && "<available_skills>test</available_skills>" in text)
+        assertEquals(initial, prompt(first))
+        val resumed = turn()
+        assertEquals(initial, prompt(resumed))
+        resumed.injectAll()
+        assertEquals(prompt(resumed), prompt(turn()))
+        val next = routingTurn(state, "next")()
+        assertTrue(next.tools.map { it.name }.containsAll(listOf("weather", "use_skill")))
+        assertTrue("weather instructions" in prompt(next))
+        assertTrue("<available_skills>test</available_skills>" in prompt(next))
+    }
+
+    private suspend fun prompt(set: TurnToolSet) = prepareChatMessages(
+        listOf(UIMessage.user("你好")), 0, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), {
+            appendChatSystemPrompt(Assistant(systemPrompt = "base", enableMemory = false), null, emptyList(), set)
+        }, toolSet = set,
+    ) { it }.first().toText()
+
+    private fun routingTurn(
+        state: ToolSelectionSessionState = ToolSelectionSessionState(),
+        id: String = "turn",
+    ): () -> TurnToolSet {
+        val request = input("你好", listOf("alarm_reminder", "weather", "chart_display", "media_control", "use_skill"))
+            .copy(userMessageId = id)
         fun turn() = TurnToolSet(
             selection = state.select("c", request),
             allTools = request.availableSpecs.map { spec ->
-                Tool(spec.name, spec.name, systemPrompt = { _, _ ->
-                    if (spec.name == "weather") "weather instructions" else "  "
+                Tool(spec.name, spec.name, systemPrompt = { model, _ ->
+                    when (spec.name) {
+                        "weather" -> "weather instructions"
+                        "use_skill" -> "<available_skills>${model.modelId}</available_skills>"
+                        else -> "  "
+                    }
                 }) { emptyList() }
             },
             availableSpecs = request.availableSpecs,
             toolPrompt = { it.systemPrompt(Model(modelId = "test"), emptyList()) },
-            onInjected = { names, declared -> state.recordInjected("c", "turn", names, declared) },
+            onInjected = { names, declared, selfHealed -> state.recordInjected("c", id, names, declared, selfHealed) },
             onRequested = { _, _, _ -> },
         )
         return ::turn

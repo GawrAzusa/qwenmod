@@ -198,12 +198,13 @@ class ChatRequestFactory(
             allTools = allTools,
             availableSpecs = creation.availableSpecs,
             toolPrompt = { it.systemPrompt(model, promptMessages) },
-            onInjected = { injectedNames, declaredNames ->
+            onInjected = { injectedNames, declaredNames, selfHealed ->
                 toolSelectionState.recordInjected(
                     conversationId = conversation.id.toString(),
                     userMessageId = creation.snapshot.userMessageId,
                     toolNames = injectedNames,
                     declaredNames = declaredNames,
+                    selfHealed = selfHealed,
                 )
             },
             onRequested = { request, added, skipped ->
