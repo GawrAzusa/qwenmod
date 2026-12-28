@@ -82,7 +82,12 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.ui.components.cards.HtmlCardBlock
+import me.rerere.rikkahub.ui.components.cards.HtmlCardSplitter
+import me.rerere.rikkahub.ui.components.cards.MessagePiece
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
+import me.rerere.rikkahub.ui.components.richtext.preview.containsInlinePreviewFence
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
@@ -425,6 +430,45 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Text -> {
                         // 只有正在生成的最后一段文字可能停在没写完的语法上
                         val streamingText = loading && block.index == parts.lastIndex
+                        val processedContent = remember(part.text, role, assistant) {
+                            when (role) {
+                                MessageRole.USER -> part.text.replaceRegexes(
+                                    assistant = assistant,
+                                    scope = AssistantAffectScope.USER,
+                                    visual = true,
+                                )
+                                else -> part.text.replaceRegexes(
+                                    assistant = assistant,
+                                    scope = AssistantAffectScope.ASSISTANT,
+                                    visual = true,
+                                )
+                            }
+                        }
+                        val autoPreviewHtml = settings.displaySetting.autoPreviewCodeBlocks
+                        val cardPieces = remember(processedContent, streamingText, autoPreviewHtml) {
+                            if (streamingText || processedContent.isBlank()) {
+                                emptyList()
+                            } else {
+                                HtmlCardSplitter.split(
+                                    text = processedContent,
+                                    autoRenderFencedHtml = autoPreviewHtml,
+                                    autoRenderRawHtml = autoPreviewHtml,
+                                )
+                            }
+                        }
+                        val hasHtmlCards = remember(cardPieces) {
+                            cardPieces.any { it is MessagePiece.HtmlCard }
+                        }
+                        // 内嵌预览自己负责高度；外层再做强制定高动画会让 WebView 每一帧被重新测量。
+                        val hasInlinePreview = remember(processedContent, hasHtmlCards) {
+                            hasHtmlCards || containsInlinePreviewFence(processedContent)
+                        }
+                        val cardContent = @Composable {
+                            CardMessagePieces(
+                                pieces = cardPieces,
+                                onClickCitation = handleClickCitation,
+                            )
+                        }
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 ChatMessageBubble(
@@ -434,69 +478,90 @@ private fun MessagePartsBlock(
                                     // 用户气泡不占满整行，和助手的回复错开
                                     modifier = Modifier
                                         .padding(start = 24.dp)
-                                        .animateContentSize(),
+                                        .then(if (hasInlinePreview) Modifier else Modifier.animateContentSize()),
                                 ) {
-                                    MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.USER,
-                                            visual = true,
-                                        ),
-                                        onClickCitation = handleClickCitation
-                                    )
+                                    if (hasHtmlCards) {
+                                        cardContent()
+                                    } else {
+                                        MarkdownBlock(
+                                            content = processedContent,
+                                            onClickCitation = handleClickCitation
+                                        )
+                                    }
                                 }
                             } else {
                                 if (settings.displaySetting.showAssistantBubble) {
-                                    val content = part.text.replaceRegexes(
-                                        assistant = assistant,
-                                        scope = AssistantAffectScope.ASSISTANT,
-                                        visual = true,
-                                    )
-                                    val splitByParagraph = settings.displaySetting.splitAssistantBubbleByParagraph
-                                    // 拆成多个气泡只影响显示，消息本身还是一条
-                                    val paragraphs = remember(content, splitByParagraph) {
-                                        if (splitByParagraph) {
-                                            splitMarkdownParagraphs(content).ifEmpty { listOf(content) }
-                                        } else {
-                                            listOf(content)
+                                    if (hasHtmlCards) {
+                                        ChatMessageBubble(
+                                            role = role,
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                            modifier = if (hasInlinePreview) Modifier else Modifier.animateContentSize(),
+                                        ) {
+                                            cardContent()
                                         }
-                                    }
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        paragraphs.fastForEachIndexed { index, paragraph ->
-                                            key(index) {
-                                                ChatMessageBubble(
-                                                    role = role,
-                                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                                    modifier = Modifier.animateContentSize(),
-                                                ) {
-                                                    MarkdownBlock(
-                                                        content = paragraph,
-                                                        streaming = streamingText && index == paragraphs.lastIndex,
-                                                        onClickCitation = handleClickCitation,
-                                                    )
+                                    } else {
+                                        val splitByParagraph = settings.displaySetting.splitAssistantBubbleByParagraph
+                                        // 拆成多个气泡只影响显示，消息本身还是一条
+                                        val paragraphs = remember(processedContent, splitByParagraph) {
+                                            if (splitByParagraph) {
+                                                splitMarkdownParagraphs(processedContent).ifEmpty { listOf(processedContent) }
+                                            } else {
+                                                listOf(processedContent)
+                                            }
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            paragraphs.fastForEachIndexed { index, paragraph ->
+                                                key(index) {
+                                                    val paragraphStreaming = streamingText && index == paragraphs.lastIndex
+                                                    val paragraphHasPreview = remember(paragraph) {
+                                                        containsInlinePreviewFence(paragraph)
+                                                    }
+                                                    ChatMessageBubble(
+                                                        role = role,
+                                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                                        modifier = if (paragraphStreaming || paragraphHasPreview) {
+                                                            Modifier
+                                                        } else {
+                                                            Modifier.animateContentSize()
+                                                        },
+                                                    ) {
+                                                        MarkdownBlock(
+                                                            content = paragraph,
+                                                            streaming = paragraphStreaming,
+                                                            onClickCitation = handleClickCitation,
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 } else {
-                                    MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.ASSISTANT,
-                                            visual = true,
-                                        ),
-                                        streaming = streamingText,
-                                        onClickCitation = handleClickCitation,
-                                        modifier = Modifier
-                                            .animateContentSize()
-                                    )
+                                    if (hasHtmlCards) {
+                                        cardContent()
+                                    } else {
+                                        MarkdownBlock(
+                                            content = processedContent,
+                                            streaming = streamingText,
+                                            onClickCitation = handleClickCitation,
+                                            modifier = if (streamingText || hasInlinePreview) {
+                                                Modifier
+                                            } else {
+                                                Modifier.animateContentSize()
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        // Markdown 由 BetterText 渲染，要用它自己的选择容器；生成中也可以选择
+                        // Markdown 由 BetterText 渲染，要用它自己的选择容器；生成中也可以选择。
+                        // Automatic live previews are deliberately confined to the main chat text:
+                        // reasoning, tool cards and export have their own height animations/capture
+                        // constraints. Manual source/preview toggles still work everywhere.
                         SelectableContent {
-                            textContent()
+                            CompositionLocalProvider(LocalInlinePreviewAuto provides true) {
+                                textContent()
+                            }
                         }
                     }
 
@@ -584,6 +649,37 @@ private fun MessagePartsBlock(
 private val BubbleCorner = 24.dp
 private val BubbleTailCorner = 6.dp
 private val BubblePressedCorner = 12.dp
+
+@Composable
+private fun CardMessagePieces(
+    pieces: List<MessagePiece>,
+    onClickCitation: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        pieces.fastForEachIndexed { index, piece ->
+            key(index) {
+                when (piece) {
+                    is MessagePiece.Markdown -> if (piece.content.isNotBlank()) {
+                        MarkdownBlock(
+                            content = piece.content,
+                            onClickCitation = onClickCitation,
+                        )
+                    }
+                    is MessagePiece.HtmlCard -> HtmlCardBlock(
+                        html = piece.html,
+                        title = piece.title,
+                        sourceLanguage = piece.sourceLanguage,
+                        collapsedByDefault = piece.collapsedByDefault,
+                    )
+                }
+            }
+        }
+    }
+}
 
 /**
  * 消息气泡：大圆角，靠头像一侧的顶角收紧；可点击时按下其余圆角也跟着收紧

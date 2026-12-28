@@ -44,3 +44,8 @@
 -dontwarn org.slf4j.**
 -dontwarn org.apache.logging.log4j.**
 -dontwarn org.ietf.jgss.**
+
+# Inline previews expose a minimal bridge to JavaScript by method name.
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

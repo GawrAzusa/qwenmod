@@ -51,6 +51,7 @@ internal fun Modifier.previewSwipeGesture(
     scope: CoroutineScope,
     layoutDirection: LayoutDirection,
     canEnterPreview: () -> Boolean,
+    canSwipe: () -> Boolean = { true },
     isPreviewMode: () -> Boolean,
     onPreviewModeChange: (Boolean) -> Unit,
 ): Modifier = pointerInput(layoutDirection) {
@@ -71,6 +72,9 @@ internal fun Modifier.previewSwipeGesture(
         val startInPreview = isPreviewMode()
         // 空对话没什么可概览的
         if (!startInPreview && !canEnterPreview()) return@awaitEachGesture
+        // A gesture that started inside an inline preview belongs to that preview, including
+        // horizontal drags on sliders and other controls.
+        if (!startInPreview && !canSwipe()) return@awaitEachGesture
         var slop = 0f
         val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
             val towardsPreview = -over * sign > 0
@@ -79,6 +83,7 @@ internal fun Modifier.previewSwipeGesture(
                 slop = over
             }
         } ?: return@awaitEachGesture
+        if (!startInPreview && !canSwipe()) return@awaitEachGesture
 
         val width = size.width.toFloat().coerceAtLeast(1f)
         val tracker = VelocityTracker()

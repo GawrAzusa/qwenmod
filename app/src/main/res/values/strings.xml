@@ -2306,4 +2306,11 @@
   <string name="assistant_overlay_photo_attached">Photo</string>
   <string name="assistant_overlay_continuous_voice_on">Continuous chat: on</string>
   <string name="assistant_overlay_continuous_voice_off">Continuous chat: off</string>
+  <string name="code_block_view_source">View source</string>
+  <string name="code_block_fullscreen_preview">Full screen preview</string>
+  <string name="code_block_preview_rendering">Rendering preview…</string>
+  <string name="code_block_preview_streaming">Generating…</string>
+  <string name="code_block_preview_failed">Preview failed to render</string>
+  <string name="setting_display_page_code_block_auto_preview_title">Code block auto preview</string>
+  <string name="setting_display_page_code_block_auto_preview_desc">Render SVG, HTML and Mermaid blocks inline in the chat message while streaming. Turn off to show source by default; each block can still be toggled manually. External scripts and network access are blocked inside previews.</string>
 </resources>

@@ -20,6 +20,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -47,6 +48,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
@@ -192,8 +194,12 @@ private fun ReasoningContent(
             )
         }
         // Markdown 由 BetterText 渲染，要用它自己的选择容器；生成中也可以选择
-        SelectableContent {
-            reasoningContent()
+        // Reasoning is composed inside an animated, height-limited card. Auto-mounted WebViews
+        // there would fight that animation; source/manual preview stays available.
+        CompositionLocalProvider(LocalInlinePreviewAuto provides false) {
+            SelectableContent {
+                reasoningContent()
+            }
         }
     }
 }

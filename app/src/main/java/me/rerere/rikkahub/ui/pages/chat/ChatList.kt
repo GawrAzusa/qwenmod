@@ -15,15 +15,17 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,7 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.withConversation
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewTouchLock
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
@@ -73,6 +76,14 @@ import me.rerere.ui.components.ListSelectableItem
 private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
+
+private data class ReplyScrollState(
+    val layout: LazyListLayoutInfo,
+    val scrolling: Boolean,
+    val canScrollForward: Boolean,
+    val loading: Boolean,
+    val scrollRequest: Int,
+)
 
 @Composable
 fun ChatList(
@@ -108,6 +119,8 @@ fun ChatList(
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     val scope = rememberCoroutineScope()
+    // Shared with ChatListNormal so a gesture that starts in a preview can also block the map swipe.
+    val previewTouchLock = remember { mutableStateOf(false) }
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val currentOnPreviewModeChange by rememberUpdatedState(onPreviewModeChange)
     val currentConversation by rememberUpdatedState(conversation)
@@ -128,6 +141,7 @@ fun ChatList(
                 layoutDirection = layoutDirection,
                 // 关掉左滑进入后，从菜单打开的对话地图仍然可以右滑返回
                 canEnterPreview = { swipeToConversationMap && currentConversation.messageNodes.isNotEmpty() },
+                canSwipe = { !previewTouchLock.value },
                 isPreviewMode = { currentPreviewMode },
                 onPreviewModeChange = { currentOnPreviewModeChange(it) },
             ),
@@ -151,6 +165,7 @@ fun ChatList(
                 compressing = compressing,
                 processingStatus = processingStatus,
                 settings = settings,
+                previewTouchLock = previewTouchLock,
                 hazeState = hazeState,
                 errors = errors,
                 onDismissError = onDismissError,
@@ -224,6 +239,7 @@ private fun ChatListNormal(
     compressing: Boolean,
     processingStatus: String? = null,
     settings: Settings,
+    previewTouchLock: MutableState<Boolean>,
     hazeState: HazeState,
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
@@ -247,6 +263,10 @@ private fun ChatListNormal(
     var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
     val density = LocalDensity.current
+    // While a gesture that started inside an inline preview is down, the list must not steal it.
+    var stickyFollowBottom by remember(state, conversation.id, scrollAnchor) { mutableStateOf(true) }
+    // Pixels covered by the input bar; used when deciding whether the bottom spacer is visible.
+    val inputBarHeightPx = with(density) { innerPadding.calculateBottomPadding().toPx() }.roundToInt()
     val activity = LocalActivity.current as? me.rerere.rikkahub.RouteActivity
     // 监听器只注册一次，设置和内边距要实时读：首次组合时设置可能还是 Settings.dummy()
     val currentDisplaySetting by rememberUpdatedState(settings.displaySetting)
@@ -270,15 +290,15 @@ private fun ChatListNormal(
         activity?.volumeKeyListeners?.add(listener)
         onDispose {
             activity?.volumeKeyListeners?.remove(listener)
+            previewTouchLock.value = false
         }
     }
 
-    fun List<LazyListItemInfo>.isAtBottom(): Boolean {
-        val lastItem = lastOrNull() ?: return false
-        val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
+    fun LazyListLayoutInfo.isAtBottom(): Boolean {
+        val lastItem = visibleItemsInfo.lastOrNull() ?: return false
+        if (lastItem.key != ScrollBottomKey) return false
         val lastPos = lastItem.offset + lastItem.size
-        val inputPos = (state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt())
-        // println("lastPos = $lastPos, inputPos = $inputPos  | ${lastPos <= inputPos - 8}")
+        val inputPos = viewportEndOffset - inputBarHeightPx
         return lastPos <= inputPos - 8
     }
 
@@ -318,13 +338,47 @@ private fun ChatListNormal(
             .fillMaxSize(),
     ) {
         // 停在底部时跟随输出；有置顶的用户消息时回复在它下面展开，不跟随
-        LaunchedEffect(state) {
-            snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
-                if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null) {
-                    if (visibleItemsInfo.isAtBottom()) {
-                        state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
-                    }
+        LaunchedEffect(state, conversation.id, scrollAnchor) {
+            var wasLoading = false
+            var wasAtBottom = false
+            var lastScrollRequest = scrollAnchor.scrollRequest
+            snapshotFlow {
+                ReplyScrollState(
+                    state.layoutInfo,
+                    state.isScrollInProgress,
+                    state.canScrollForward,
+                    loadingState,
+                    scrollAnchor.scrollRequest,
+                )
+            }.collect { (layout, scrolling, canScrollForward, loadingNow, scrollRequest) ->
+                val followsRequest = scrollAnchor.followReply && scrollRequest != lastScrollRequest
+                lastScrollRequest = scrollRequest
+                if (scrollAnchor.nodeId != null || layout.visibleItemsInfo.isEmpty()) return@collect
+
+                val atBottom = layout.isAtBottom() || !canScrollForward
+                when {
+                    followsRequest -> stickyFollowBottom = true
+                    scrolling -> stickyFollowBottom = atBottom
+                    atBottom -> stickyFollowBottom = true
+                    loadingNow && !wasLoading ->
+                        stickyFollowBottom = wasAtBottom || (scrollAnchor.followReply && scrollAnchor.scrollPending)
                 }
+                wasAtBottom = atBottom
+                wasLoading = loadingNow
+
+                // A document-driven preview can grow while the reply is streaming. Keep following
+                // even if measuring the preview pushed the bottom spacer out of the viewport.
+                if (!scrolling && loadingNow && stickyFollowBottom && canScrollForward) {
+                    state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
+                }
+            }
+        }
+
+        // A lost ACTION_CANCEL must not leave the chat list permanently unscrollable.
+        LaunchedEffect(previewTouchLock.value) {
+            if (previewTouchLock.value) {
+                delay(15_000)
+                previewTouchLock.value = false
             }
         }
 
@@ -341,8 +395,12 @@ private fun ChatListNormal(
         }
 
         ChatFontProvider(displaySetting = settings.displaySetting) {
+          CompositionLocalProvider(
+              LocalInlinePreviewTouchLock provides { active -> previewTouchLock.value = active },
+          ) {
             LazyColumn(
                 state = state,
+                userScrollEnabled = !previewTouchLock.value,
                 // 顶部留白放进 contentPadding，让消息可以滚动到透明标题栏下面
                 contentPadding = PaddingValues(16.dp) + PaddingValues(
                     top = innerPadding.calculateTopPadding(),
@@ -450,6 +508,7 @@ private fun ChatListNormal(
                 )
             }
             }
+          }
         }
 
         Box(

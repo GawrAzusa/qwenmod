@@ -2300,4 +2300,11 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_overlay_photo_attached">照片</string>
   <string name="assistant_overlay_continuous_voice_on">连续对话：开</string>
   <string name="assistant_overlay_continuous_voice_off">连续对话：关</string>
+  <string name="code_block_view_source">查看源码</string>
+  <string name="code_block_fullscreen_preview">全屏预览</string>
+  <string name="code_block_preview_rendering">正在渲染预览…</string>
+  <string name="code_block_preview_streaming">生成中…</string>
+  <string name="code_block_preview_failed">预览渲染失败</string>
+  <string name="setting_display_page_code_block_auto_preview_title">代码块自动预览</string>
+  <string name="setting_display_page_code_block_auto_preview_desc">在聊天消息正文中自动渲染 SVG、HTML 和 Mermaid 代码块，并在生成过程中逐步更新。关闭后默认显示源码，仍可手动切换预览。预览中禁止外部脚本和网络访问。</string>
 </resources>

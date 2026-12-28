@@ -1,58 +1,90 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import me.rerere.ui.toast.ToastType
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Download01
-import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.Screen
-import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.components.richtext.preview.INLINE_PREVIEW_BRIDGE_NAME
+import me.rerere.rikkahub.ui.components.richtext.preview.INLINE_PREVIEW_CSP
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewBox
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewBridge
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFrame
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewHeightState
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewLoading
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewWebState
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewWebView
+import me.rerere.rikkahub.ui.components.richtext.preview.newPreviewOrigin
 import me.rerere.rikkahub.ui.context.LocalToaster
-import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.escapeHtml
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.toCssHex
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
-import me.rerere.ui.webview.WEB_VIEW_BASE_URL
-import me.rerere.ui.webview.WebView
-import me.rerere.ui.webview.WebViewContentCache
-import me.rerere.ui.webview.rememberWebViewState
 
+@Stable
+class MermaidPreviewController {
+    internal var exportAction: (() -> Unit)? = null
+
+    fun export() {
+        exportAction?.invoke()
+    }
+}
+
+/** Compatibility entry point for debug/demo screens; the chat uses the stateful overload. */
 @Composable
 fun Mermaid(
     code: String,
     modifier: Modifier = Modifier,
 ) {
+    InlinePreviewFrame(
+        previewLanguage = "mermaid",
+        code = code,
+        complete = true,
+    ) { heightState, _ ->
+        Mermaid(
+            code = code,
+            complete = true,
+            heightState = heightState,
+            modifier = modifier,
+            controller = null,
+        )
+    }
+}
+
+@Composable
+internal fun Mermaid(
+    code: String,
+    complete: Boolean,
+    heightState: InlinePreviewHeightState,
+    modifier: Modifier = Modifier,
+    controller: MermaidPreviewController? = null,
+) {
+    if (!complete) {
+        InlinePreviewBox(heightState, modifier) {
+            InlinePreviewLoading(streaming = true, modifier = Modifier.fillMaxSize())
+        }
+        return
+    }
+
     val colorScheme = MaterialTheme.colorScheme
-    val darkMode = LocalDarkMode.current
     val context = LocalContext.current
     val activity = LocalActivity.current
     val toaster = LocalToaster.current
-    val navController = LocalNavController.current
 
-    val jsInterface = remember {
+    val jsInterface = remember(activity, context, toaster) {
         MermaidInterface(
             onExportImage = { base64Image ->
                 runCatching {
@@ -85,72 +117,36 @@ fun Mermaid(
         )
     }
 
-    val html = remember(code, colorScheme, darkMode) {
-        buildMermaidHtml(
-            code = code,
-            colorScheme = colorScheme,
+    val html = remember(code, colorScheme) { buildMermaidHtml(code, colorScheme) }
+    val bridge = remember(heightState) {
+        InlinePreviewBridge(
+            onContentHeight = { heightDp -> heightState.submit(heightDp.dp) },
         )
     }
-
-    val webViewState = rememberWebViewState(
-        data = html,
-        baseUrl = WEB_VIEW_BASE_URL,
-        mimeType = "text/html",
-        encoding = "UTF-8",
-        interfaces = mapOf(
-            "AndroidInterface" to jsInterface
-        ),
-        settings = {
-            builtInZoomControls = true
-            displayZoomControls = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
-        }
-    )
-
-    Column(
-        modifier = modifier
-    ) {
-        WebView(
-            state = webViewState,
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .height(200.dp),
+    DisposableEffect(bridge) {
+        onDispose { bridge.dispose() }
+    }
+    val state = remember(html, bridge, jsInterface) {
+        InlinePreviewWebState(
+            html = html,
+            interfaces = mapOf(
+                INLINE_PREVIEW_BRIDGE_NAME to bridge,
+                "AndroidInterface" to jsInterface,
+            ),
+            baseUrl = newPreviewOrigin(),
         )
-
-        if (activity != null) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.End)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                IconButton(
-                    onClick = {
-                        val contentId = WebViewContentCache.store(context.cacheDir, html)
-                        navController.navigate(Screen.WebView(contentId = contentId))
-                    },
-                ) {
-                    Icon(
-                        HugeIcons.View,
-                        contentDescription = stringResource(R.string.code_block_preview)
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        webViewState.webView?.evaluateJavascript(
-                            "exportSvgToPng();",
-                            null
-                        )
-                    },
-                ) {
-                    Icon(
-                        HugeIcons.Download01,
-                        contentDescription = stringResource(R.string.mermaid_export)
-                    )
-                }
-            }
+    }
+    DisposableEffect(controller, state) {
+        controller?.exportAction = {
+            state.webView?.evaluateJavascript("exportSvgToPng();", null)
         }
+        onDispose {
+            if (controller?.exportAction != null) controller.exportAction = null
+        }
+    }
+
+    InlinePreviewBox(heightState, modifier) { webModifier ->
+        InlinePreviewWebView(state, webModifier)
     }
 }
 
@@ -159,11 +155,11 @@ private class MermaidInterface(
 ) {
     @JavascriptInterface
     fun exportImage(base64Image: String) {
-        onExportImage(base64Image)
+        Handler(Looper.getMainLooper()).post { onExportImage(base64Image) }
     }
 }
 
-private fun buildMermaidHtml(
+internal fun buildMermaidHtml(
     code: String,
     colorScheme: ColorScheme,
 ): String {
@@ -185,6 +181,7 @@ private fun buildMermaidHtml(
         <head>
             <meta charset="UTF-8">
             <meta name="viewport" content="width=1024">
+            <meta http-equiv="Content-Security-Policy" content="$INLINE_PREVIEW_CSP">
             <script src="${WEB_VIEW_ASSET_URL}/html/mermaid.min.js"></script>
             <style>
                 body {
@@ -296,6 +293,39 @@ private fun buildMermaidHtml(
                     AndroidInterface.exportImage('');
                 }
               };
+            </script>
+            <script>
+            (function() {
+              var bridge = window.AndroidPreviewBridge;
+              if (!bridge) return;
+              var lastHeight = 0;
+              var lastWidth = 0;
+              var pending = false;
+              function measure() {
+                pending = false;
+                var svg = document.querySelector('.mermaid svg');
+                if (!svg) return;
+                var height = Math.ceil(document.body.getBoundingClientRect().height);
+                var width = Math.round(window.innerWidth);
+                if (height > 0 && (Math.abs(height - lastHeight) >= 2 || width !== lastWidth)) {
+                  lastHeight = height;
+                  lastWidth = width;
+                  bridge.onContentHeight(height, width);
+                }
+              }
+              function schedule() {
+                if (pending) return;
+                pending = true;
+                window.requestAnimationFrame(measure);
+              }
+              window.addEventListener('load', function() { window.setTimeout(schedule, 0); });
+              window.addEventListener('resize', schedule);
+              if (typeof ResizeObserver !== 'undefined') {
+                new ResizeObserver(schedule).observe(document.body);
+              }
+              if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
+              schedule();
+            })();
             </script>
         </body>
         </html>

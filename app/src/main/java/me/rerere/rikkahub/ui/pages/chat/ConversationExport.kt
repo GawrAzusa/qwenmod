@@ -104,6 +104,7 @@ import me.rerere.rikkahub.ui.components.message.ChatMessageServerToolStep
 import me.rerere.rikkahub.ui.components.message.groupMessageParts
 import me.rerere.rikkahub.ui.components.message.tools.memoryToolTitle
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
@@ -552,7 +553,8 @@ private fun ExportedChatImage(
     RikkahubTheme {
         CompositionLocalProvider(
             LocalNavController provides navigator,
-            LocalToaster provides toasterState
+            LocalToaster provides toasterState,
+            LocalInlinePreviewAuto provides false,
         ) {
             Surface(
                 modifier = Modifier.width(540.dp) // like 1080p but with density independence

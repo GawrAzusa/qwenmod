@@ -376,6 +376,12 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_wrap_title)) },
                     )
                     switchItem(
+                        checked = displaySetting.autoPreviewCodeBlocks,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoPreviewCodeBlocks = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_preview_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_preview_title)) },
+                    )
+                    switchItem(
                         checked = displaySetting.codeBlockAutoCollapse,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(codeBlockAutoCollapse = it)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_collapse_desc)) },

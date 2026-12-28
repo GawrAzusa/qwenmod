@@ -189,6 +189,8 @@ data class DisplaySetting(
     val defaultAssistantImageModelId: String = "",
     val codeBlockAutoWrap: Boolean = false,
     val codeBlockAutoCollapse: Boolean = false,
+    // 代码块内的 SVG/HTML/Mermaid 是否自动内嵌渲染。关闭后仍可手动点预览。
+    val autoPreviewCodeBlocks: Boolean = true,
     val showLineNumbers: Boolean = false,
     val ttsOnlyReadQuoted: Boolean = false,
     val ttsOnlyReadOutsideBrackets: Boolean = false,
