@@ -330,10 +330,12 @@ class WakeSessionDriverTest {
                     onTtsEnabledChanged = { prefs.speaker = it },
                     initialContinuousVoiceEnabled = { prefs.continuous },
                     onContinuousVoiceEnabledChanged = { prefs.continuous = it },
-                    send = enqueue ?: {
-                        checkAdmission()
-                        sent.add(it)
-                        VoiceTurnHandle(id, completion ?: CompletableDeferred(response))
+                    send = { parts ->
+                        if (enqueue != null) enqueue(parts) else {
+                            checkAdmission()
+                            sent.add(parts)
+                            VoiceTurnHandle(id, completion ?: CompletableDeferred(response))
+                        }
                     },
                     speak = {
                         spoken.add(it)

@@ -2318,4 +2318,25 @@
   <string name="code_block_preview_failed">Preview failed to render</string>
   <string name="setting_display_page_code_block_auto_preview_title">Code block auto preview</string>
   <string name="setting_display_page_code_block_auto_preview_desc">Render SVG, HTML and Mermaid blocks inline in the chat message while streaming. Turn off to show source by default; each block can still be toggled manually. External scripts and network access are blocked inside previews.</string>
+  <string name="assistant_orb_time">Checking the time…</string>
+  <string name="assistant_orb_search">Searching the web…</string>
+  <string name="assistant_orb_phone">Using the phone…</string>
+  <string name="assistant_orb_settings">Accessing system settings…</string>
+  <string name="assistant_orb_weather">Checking the weather…</string>
+  <string name="assistant_orb_call">Running %1$s…</string>
+  <string name="assistant_orb_manage">Managing scheduled tasks…</string>
+  <string name="assistant_orb_alarm">Setting an alarm…</string>
+  <string name="assistant_orb_alarm_at">Setting an alarm for %1$s…</string>
+  <string name="assistant_orb_alarm_minutes">Setting an alarm in %1$s min…</string>
+  <string name="assistant_orb_alarm_seconds">Setting an alarm in %1$s sec…</string>
+  <string name="assistant_orb_alarm_done">✓ Alarm set</string>
+  <string name="assistant_orb_alarm_done_at">✓ Alarm set for %1$s</string>
+  <string name="assistant_orb_timer_done_minutes">✓ Timer set for %1$s min</string>
+  <string name="assistant_orb_timer_done_seconds">✓ Timer set for %1$s sec</string>
+  <string name="assistant_orb_reminder">Setting a reminder…</string>
+  <string name="assistant_orb_reminder_done">✓ Reminder set</string>
+  <string name="assistant_orb_reminder_done_at">✓ Reminder set for %1$s</string>
+  <string name="assistant_orb_wake">Scheduling assistant wake-up…</string>
+  <string name="assistant_orb_wake_done">✓ Assistant wake-up scheduled</string>
+  <string name="assistant_orb_wake_done_at">✓ Assistant will wake at %1$s</string>
 </resources>

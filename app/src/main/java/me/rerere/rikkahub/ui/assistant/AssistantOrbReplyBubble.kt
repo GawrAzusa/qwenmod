@@ -42,6 +42,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -49,7 +50,19 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.OrbStage
+import me.rerere.rikkahub.assistant.reportsFailure
+import me.rerere.rikkahub.assistant.toolResultObject
+import java.time.DateTimeException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sign
 
@@ -71,25 +84,117 @@ internal fun cleanOrbReplyPreview(raw: String, maxChars: Int = Int.MAX_VALUE): S
     return text.take(maxChars - 1).dropLastWhile { it.isHighSurrogate() || it.isWhitespace() } + "…"
 }
 
-internal data class OrbReplyDigest(val kind: Kind, val text: String, val key: String) {
-    enum class Kind { TOOL, ERROR, REPLY }
+internal data class OrbReplyDigest(
+    val kind: Kind,
+    val text: String,
+    val key: String,
+    val stringRes: Int? = null,
+) {
+    enum class Kind { TOOL, ERROR, REPLY, RUNNING, DONE }
+
+    val stage get() = when (kind) {
+        Kind.RUNNING -> OrbStage.TOOL_RUNNING
+        Kind.DONE -> OrbStage.TOOL_DONE
+        Kind.REPLY -> OrbStage.FINAL_REPLY
+        else -> null
+    }
+}
+
+private fun JsonObject?.field(key: String) = (this?.get(key) as? JsonPrimitive)?.contentOrNull
+
+private val clockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+private fun JsonObject?.clockTime(zone: ZoneId): String? {
+    val hour = field("hour")?.toIntOrNull()
+    val minute = field("minute")?.toIntOrNull()
+    if (hour != null && hour in 0..23 && minute != null && minute in 0..59) {
+        return "%02d:%02d".format(Locale.ROOT, hour, minute)
+    }
+    val trigger = field("trigger_at") ?: return null
+    return try {
+        val instant = trigger.toLongOrNull()?.let { Instant.ofEpochMilli(it) } ?: Instant.parse(trigger)
+        clockFormat.format(instant.atZone(zone))
+    } catch (_: DateTimeException) {
+        null
+    }
+}
+
+private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbReplyDigest? {
+    val kind = if (isExecuted) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.RUNNING
+    fun status(res: Int, arg: String = "") = OrbReplyDigest(kind, arg, "${kind.name}:$turn$toolCallId", res)
+
+    val wake = toolName == "schedule_self_wake"
+    if (!wake && toolName != "alarm_reminder") {
+        if (isExecuted) return null
+        return when (toolName) {
+            "get_time_info" -> status(R.string.assistant_orb_time)
+            "search_web" -> status(R.string.assistant_orb_search)
+            "phone_use" -> status(R.string.assistant_orb_phone)
+            "system_settings" -> status(R.string.assistant_orb_settings)
+            "weather" -> status(R.string.assistant_orb_weather)
+            else -> status(R.string.assistant_orb_call, toolName.substringAfterLast("__").replace('_', ' ').take(48))
+        }
+    }
+
+    val args = input.toolResultObject()
+    if ((args.field("action") ?: "set") != "set") {
+        return if (isExecuted) null else status(R.string.assistant_orb_manage)
+    }
+    // Only the local result, never a proposed argument or model text, may confirm an action.
+    val data = if (isExecuted) {
+        val result = (output.singleOrNull() as? UIMessagePart.Text)?.text?.toolResultObject() ?: return null
+        if (result.reportsFailure() || "entries" in result || "cancelled" in result) return null
+        result
+    } else args
+    val reminder = (data.field("kind") ?: args.field("kind")) == "reminder"
+    val at = data.clockTime(zone)
+    val seconds = data.field("delay_seconds")?.toIntOrNull()?.takeIf { it > 0 }
+    val minutes = data.field("after_minutes")?.toIntOrNull()?.takeIf { it > 0 }
+        ?: seconds?.takeIf { it % 60 == 0 }?.div(60)
+    if (!isExecuted) return when {
+        wake -> status(R.string.assistant_orb_wake)
+        reminder -> status(R.string.assistant_orb_reminder)
+        minutes != null -> status(R.string.assistant_orb_alarm_minutes, minutes.toString())
+        seconds != null -> status(R.string.assistant_orb_alarm_seconds, seconds.toString())
+        at != null -> status(R.string.assistant_orb_alarm_at, at)
+        else -> status(R.string.assistant_orb_alarm)
+    }
+    if (at == null && minutes == null && seconds == null && data.field("label").isNullOrBlank()) return null
+    return when {
+        wake && at != null -> status(R.string.assistant_orb_wake_done_at, at)
+        wake -> status(R.string.assistant_orb_wake_done)
+        reminder && at != null -> status(R.string.assistant_orb_reminder_done_at, at)
+        reminder -> status(R.string.assistant_orb_reminder_done)
+        at != null -> status(R.string.assistant_orb_alarm_done_at, at)
+        minutes != null -> status(R.string.assistant_orb_timer_done_minutes, minutes.toString())
+        seconds != null -> status(R.string.assistant_orb_timer_done_seconds, seconds.toString())
+        else -> status(R.string.assistant_orb_alarm_done)
+    }
 }
 
 internal fun GeminiAssistantUiState.replyText() = reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
 
-internal fun orbReplyDigest(state: GeminiAssistantUiState, toolPromptFormatter: (Int, String) -> String): OrbReplyDigest? {
+internal fun orbReplyDigest(
+    state: GeminiAssistantUiState,
+    zone: ZoneId = ZoneId.systemDefault(),
+    toolPromptFormatter: (Int, String) -> String,
+): OrbReplyDigest? {
     val tools = state.pendingTools
     if (tools.isNotEmpty()) return OrbReplyDigest(
         OrbReplyDigest.Kind.TOOL, toolPromptFormatter(tools.size, tools.first().toolName),
         "tool:${tools.joinToString(",") { it.toolCallId }}",
     )
-    if (state.generating) return null
     val turn = state.userMessageId?.let { "$it:" }.orEmpty()
+    val tool = state.currentOrbTool()
+    if (state.generating) return tool?.progressDigest(turn, zone)
     state.error?.trim()?.let { return OrbReplyDigest(OrbReplyDigest.Kind.ERROR, it, "err:$turn$it") }
-    val reply = state.replyText()
-    if (reply.isBlank()) return null
+    // A pre-tool sentence is not a final reply. Keep a confirmed action until new text arrives.
+    val confirmed = tool?.takeIf { it.isExecuted }?.progressDigest(turn, zone)
+    val reply = if (confirmed == null) state.replyText() else state.reply.takeLastWhile { it !== tool }
+        .filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    if (reply.isBlank()) return confirmed
     val preview = cleanOrbReplyPreview(reply)
-    if (preview.isEmpty()) return null
+    if (preview.isEmpty()) return confirmed
     return OrbReplyDigest(OrbReplyDigest.Kind.REPLY, preview, "reply:$turn${reply.hashCode()}:${reply.length}")
 }
 
@@ -106,7 +211,9 @@ internal data class OrbReplyState(
         return copy(
             wasPill = true,
             dismissedKey = when {
-                state.generating && digest == null -> null
+                state.generating && digest == null -> baseline?.takeIf {
+                    it.startsWith("RUNNING:") || it.startsWith("DONE:")
+                }
                 baseline?.startsWith("err:") == true && baseline != digest?.key -> null
                 else -> baseline
             },
@@ -161,6 +268,7 @@ internal fun AssistantOrbReplyBubble(
     onTouchableBoundsChanged: (List<IntRect>) -> Unit,
     onExpand: () -> Unit,
     onDismiss: () -> Unit,
+    onVisible: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val onRight = layout.onRight
@@ -170,10 +278,13 @@ internal fun AssistantOrbReplyBubble(
     val scrollState = key(digest.key) { rememberScrollState() }
     val pop = remember { Animatable(0f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(Spring.DampingRatioNoBouncy, 420f)) }
-    var swipe by remember { mutableFloatStateOf(0f) }
+    var swipe by remember(digest.key) { mutableFloatStateOf(0f) }
     val scale = 0.76f + 0.24f * pop.value
     val translation = swipe + (if (onRight) 1f else -1f) * with(displayDensity) { 8.dp.toPx() } * (1f - pop.value)
     val opacity = pop.value * (1f - abs(swipe) / with(displayDensity) { 220.dp.toPx() }).coerceIn(0f, 1f)
+    if (opacity > 0f && bubbleSize != IntSize.Zero) {
+        LaunchedEffect(digest.key) { onVisible() }
+    }
     SideEffect {
         onTouchableBoundsChanged(if (opacity == 0f) listOf(layout.orb) else layout.touchableRects(bubbleSize, scale, translation))
     }
@@ -246,7 +357,8 @@ internal fun AssistantOrbReplyBubble(
             if (digest.kind == OrbReplyDigest.Kind.TOOL) {
                 Box(Modifier.padding(bottom = 5.dp).size(24.dp, 4.dp).background(colors.primary, CircleShape))
             }
-            Text(digest.text, style = MaterialTheme.typography.bodyMedium)
+            val message = digest.stringRes?.let { stringResource(it, digest.text) } ?: digest.text
+            Text(message, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

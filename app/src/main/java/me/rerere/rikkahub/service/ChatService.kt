@@ -51,6 +51,7 @@ import me.rerere.common.android.Logging
 import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
@@ -835,6 +836,7 @@ class ChatService(
         conversationId: Uuid,
         parts: List<UIMessagePart>,
         assistantOwned: Boolean = true,
+        trace: AssistantStageLatencyLogger.Turn? = null,
     ): VoiceTurnHandle {
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
@@ -855,6 +857,7 @@ class ChatService(
             }
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
             val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint)
+            trace?.enqueued(handle.turnId) // Publish the binding before dispatch can start the agent.
             dispatchInbox(conversationId)
             handle
         }
@@ -1242,6 +1245,7 @@ class ChatService(
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
             val turn = requestFactory.createContext(settings, conversation)
+            turn.trace = session.assistantTurn?.let { AssistantStageLatencyLogger.shared.find(it.id) }
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {

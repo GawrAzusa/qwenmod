@@ -5,7 +5,9 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
 import me.rerere.ai.agent.RetryPolicy
@@ -17,13 +19,17 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
@@ -66,6 +72,51 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatRequestFactory"
 
+/** Instrument actual requests (including retries), not preparation, previews or UI throttling. */
+private class TimedAssistantProvider<T : ProviderSetting>(
+    private val delegate: Provider<T>,
+    private val trace: AssistantStageLatencyLogger.Turn,
+) : Provider<T> by delegate {
+    override suspend fun generateText(
+        providerSetting: T,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+    ): TextGenerationResult {
+        val round = trace.roundStart()
+        try {
+            return delegate.generateText(providerSetting, messages, params).also {
+                if (it.message.parts.isNotEmpty()) round.firstToken()
+            }
+        } finally {
+            round.end()
+        }
+    }
+
+    override suspend fun streamText(
+        providerSetting: T,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+    ): Flow<StreamChunk> = flow {
+        val round = trace.roundStart()
+        try {
+            delegate.streamText(providerSetting, messages, params).collect { chunk ->
+                val content = when (chunk) {
+                    is StreamChunk.TextDelta -> chunk.text.isNotEmpty()
+                    is StreamChunk.ReasoningDelta -> chunk.text.isNotEmpty()
+                    is StreamChunk.ToolCallStart -> chunk.toolName.isNotEmpty()
+                    is StreamChunk.ToolCallDelta -> chunk.inputDelta.isNotEmpty() || chunk.toolNameDelta.isNotEmpty()
+                    is StreamChunk.ServerToolStart, is StreamChunk.ImageDelta, is StreamChunk.ImageSnapshot -> true
+                    else -> false
+                }
+                if (content) round.firstToken()
+                emit(chunk)
+            }
+        } finally {
+            round.end()
+        }
+    }
+}
+
 /**
  * 一轮对话的请求上下文，按会话固定的配置解析一次。
  *
@@ -88,6 +139,7 @@ class ChatTurnContext(
     val routingSnapshot: ConversationRoutingSnapshot,
     var selfHealUsed: Boolean = false,
 ) {
+    internal var trace: AssistantStageLatencyLogger.Turn? = null
     val tools: List<Tool> get() = toolSet.tools
 }
 
@@ -193,14 +245,16 @@ class ChatRequestFactory(
         hasPendingInput: suspend () -> Boolean = { false },
         sealPendingInput: suspend () -> Unit = {},
     ): Pair<AgentRequest, AgentHooks> {
+        val trace = turn.trace
+        val provider = usageRecorder.wrap(
+            providerManager.getProviderByType(turn.providerSetting),
+            UsageTag(UsageSource.CHAT, turn.assistant.id, turn.conversationId),
+        )
         val request = AgentRequest(
-            provider = usageRecorder.wrap(
-                providerManager.getProviderByType(turn.providerSetting),
-                UsageTag(UsageSource.CHAT, turn.assistant.id, turn.conversationId),
-            ),
+            provider = if (trace == null) provider else TimedAssistantProvider(provider, trace),
             providerSetting = turn.providerSetting,
             messages = messages,
-            tools = { turn.tools },
+            tools = { if (trace == null) turn.tools else turn.tools.map(trace::instrument) },
             stream = turn.assistant.streamOutput,
             retry = turn.settings.retryPolicy(),
         )
@@ -416,7 +470,7 @@ class ChatRequestFactory(
             if (system.isNotBlank()) {
                 add(UIMessage.system(prompt = system).copy(isSynthetic = true))
             }
-            addAll(messages.limitContext(assistant.contextMessageLimit).withContinuationHint())
+            addAll(ContextOffloadPolicy.apply(messages.limitContext(assistant.contextMessageLimit)).withContinuationHint())
         }.transforms(
             transformers = inputTransformers,
             context = context,

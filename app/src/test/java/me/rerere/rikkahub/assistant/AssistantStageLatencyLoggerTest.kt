@@ -1,0 +1,103 @@
+package me.rerere.rikkahub.assistant
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessagePart
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.uuid.Uuid
+
+class AssistantStageLatencyLoggerTest {
+    private var now = 100L
+    private val lines = mutableListOf<String>()
+    private val logger = AssistantStageLatencyLogger({ now }) { tag, line ->
+        assertEquals("QwenAssistantPerf", tag)
+        lines.add(line)
+    }
+
+    @Test
+    fun measuresActualStagesOnceAndRejectsSensitiveNamesAndPayloads() = runBlocking {
+        val secret = "SECRET_USER_SPEECH"
+        val id = Uuid.random()
+        val turn = logger.start(voice = true)
+        now += 7
+        turn.enqueued(id)
+        assertSame(turn, logger.find(id))
+        val round = turn.roundStart()
+        now += 12
+        round.firstToken()
+        round.firstToken()
+        now += 8
+        round.end()
+        val tool = Tool("alarm_reminder", secret) {
+            now += 4
+            listOf(UIMessagePart.Text("{\"label\":\"$secret\"}"))
+        }
+        turn.bubbleVisible(OrbStage.TOOL_RUNNING)
+        turn.instrument(tool).execute(JsonPrimitive(secret))
+        turn.bubbleVisible(OrbStage.TOOL_DONE)
+        turn.bubbleVisible(OrbStage.TOOL_DONE)
+        val second = turn.roundStart()
+        now += 5
+        second.end()
+        turn.instrument(Tool(secret, secret) {
+            listOf(UIMessagePart.Text("{\"error\":\"$secret\"}"))
+        }).execute(JsonPrimitive(secret))
+        turn.bubbleVisible(OrbStage.FINAL_REPLY)
+        turn.firstAudio()
+        turn.firstAudio()
+        turn.finish()
+        turn.finish()
+        val snapshot = logger.snapshots().single()
+        assertTrue(snapshot.finished)
+        assertEquals(lines, snapshot.events)
+        assertTrue(lines.all { "turnTraceId=${snapshot.turnTraceId}" in it && '\n' !in it })
+        assertFalse(lines.any { secret in it || id.toString() in it })
+        fun once(match: String) = assertEquals(match, 1, lines.count { match in it })
+        once("asr_done")
+        once("turn_enqueued duration_ms=7")
+        once("llm_ttft")
+        once("llm_ttft round=1 ttft_ms=12")
+        once("llm_round_end round=1 duration_ms=20")
+        once("tool_start round=1 tool=alarm_reminder")
+        once("tool_end round=1 tool=alarm_reminder duration_ms=4 ok=true")
+        once("tool_end round=2 tool=other duration_ms=0 ok=false")
+        once("orb_bubble_visible stage=tool_done elapsed_from_enqueue_ms=24")
+        once("tts_first_audio elapsed_from_enqueue_ms=29")
+        once("turn_summary rounds=2 tools=[alarm_reminder,other] total_ms=36 confirm_visible_ms=24")
+    }
+
+    @Test
+    fun ringContainsOnlyLatestTwentyIncludingInFlight() {
+        val ids = List(22) { Uuid.random() }
+        ids.forEachIndexed { i, id ->
+            val turn = logger.start(voice = false)
+            turn.enqueued(id)
+            if (i < 21) turn.finish()
+        }
+        val snapshots = logger.snapshots()
+        assertEquals(20, snapshots.size)
+        assertEquals(20, snapshots.map { it.turnTraceId }.distinct().size)
+        assertNull(logger.find(ids[1]))
+        assertFalse(snapshots.last().finished)
+        assertTrue(snapshots.first().finished)
+        assertFalse(lines.any { "asr_done" in it })
+    }
+
+    @Test
+    fun thrownToolFailureIsNotSwallowedOrLogged() = runBlocking {
+        val turn = logger.start(voice = false)
+        turn.enqueued(Uuid.random())
+        turn.roundStart().end()
+        val error = IllegalStateException("/private/token")
+        val tool = turn.instrument(Tool("search_web", "") { throw error })
+        assertSame(error, runCatching { tool.execute(JsonPrimitive("key")) }.exceptionOrNull())
+        assertTrue(lines.last().contains("ok=false"))
+        assertFalse(lines.any { "/private" in it })
+    }
+}

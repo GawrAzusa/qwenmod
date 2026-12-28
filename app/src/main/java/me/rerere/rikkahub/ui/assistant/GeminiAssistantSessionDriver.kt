@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenPayload
@@ -489,6 +490,17 @@ internal fun Conversation.assistantState(
         pendingTools = pendingToolCalls,
         error = error,
     )
+}
+
+// An input can stream for many frames before execution; do not claim it is running yet.
+internal fun GeminiAssistantUiState.currentOrbTool(): UIMessagePart.Tool? {
+    // THINKING with a retained reply is the pre-admission phase of a new voice turn.
+    if (phase == AssistantPhase.THINKING && voicePhase == AssistantVoicePhase.THINKING_STREAMING) return null
+    val calls = reply.filterIsInstance<UIMessagePart.Tool>().filter {
+        it.approvalState == ToolApprovalState.Auto || it.approvalState == ToolApprovalState.Approved
+    }
+    return calls.lastOrNull { it.startedAt != null && it.finishedAt == null && !it.isExecuted }
+        ?: calls.lastOrNull { it.isExecuted }
 }
 
 internal fun List<UIMessagePart>.assistantReplyParts() = flatMap { part ->
