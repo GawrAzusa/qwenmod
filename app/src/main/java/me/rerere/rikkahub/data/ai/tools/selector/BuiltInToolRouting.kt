@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools.selector
 
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
+
 /**
  * R38 内置工具静态路由注册表（第一层）。
  *
@@ -13,7 +16,7 @@ object BuiltInToolRouting {
 
     // Preload dependencies of enabled families before ranking, including later request_tools activations.
     internal val timeConsumers = setOf(
-        "alarm_reminder", "schedule_self_wake", "calendar_query", "calendar_create", "calendar_update", "calendar_delete",
+        ALARM_TOOL_NAME, SELF_WAKE_TOOL_NAME, "calendar_query", "calendar_create", "calendar_update", "calendar_delete",
     )
 
     internal fun dependenciesOf(tools: Collection<String>): Set<String> =
@@ -31,8 +34,8 @@ object BuiltInToolRouting {
         "virtual_screen",
         "memory_search",
         "search_web",
-        "alarm_reminder",
-        "schedule_self_wake",
+        ALARM_TOOL_NAME,
+        SELF_WAKE_TOOL_NAME,
         "get_time_info",
         "get_device_info",
         "show_card",
@@ -83,8 +86,8 @@ object BuiltInToolRouting {
         "chart_display" to listOf("line chart", "bar chart", "pie chart", "data chart", "visualize data"),
         "show_card" to listOf("show card", "structured card", "rich card", "card message", "display card"),
         "system_settings" to listOf("system settings", "open settings", "adjust brightness", "turn on wifi", "airplane mode", "bluetooth switch"),
-        "alarm_reminder" to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock", "set a timer", "countdown"),
-        "schedule_self_wake" to listOf("reach out later", "check in later", "wake myself", "follow up later", "proactive follow up"),
+        ALARM_TOOL_NAME to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock", "set a timer", "countdown"),
+        SELF_WAKE_TOOL_NAME to listOf("reach out later", "check in later", "wake myself", "follow up later", "proactive follow up"),
         "notifications" to listOf("notification bar", "read notifications", "check notifications", "what notifications"),
         "media_control" to listOf("play music", "pause music", "next song", "previous song", "skip song", "resume music"),
         "search_files" to listOf("find file", "find files", "search files", "find photos", "search photos", "find pictures", "search album"),
@@ -199,14 +202,14 @@ object BuiltInToolRouting {
             secondary = listOf("设置", "亮度", "wifi"),
         ),
         spec(
-            "alarm_reminder", "alarm",
+            ALARM_TOOL_NAME, "alarm",
             primary = listOf("提醒我", "设闹钟", "定闹钟", "叫我起床", "定时提醒", "到点提醒", "闹钟") + relativeTime,
             secondary = listOf("提醒"),
             negative = listOf("提醒过了", "重新提醒", "取消提醒"),
         ),
         // #23: AI 自主唤醒未来自己（仅助手开启时可用；注册为 core 保证开关开启时不会因关键词漏注入）
         spec(
-            "schedule_self_wake", "self_wake",
+            SELF_WAKE_TOOL_NAME, "self_wake",
             primary = listOf(
                 "主动找我", "主动来找我", "稍后主动找我", "主动联系我", "主动开口",
                 "明天再问我", "明天再问", "再问问我", "晚点再问我", "以后再说",

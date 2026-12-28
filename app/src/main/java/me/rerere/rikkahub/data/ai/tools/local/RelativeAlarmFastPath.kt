@@ -42,7 +42,7 @@ object RelativeAlarmFastPath {
                 else -> 1
             }
         }
-        if (seconds !in 1..86400) return null
+        if (seconds !in 1..MAX_TIMER_SECONDS) return null
         return Command(seconds, if (suffix.startsWith("后")) "alarm" else "timer")
     }
 
@@ -60,7 +60,7 @@ object RelativeAlarmFastPath {
     internal fun tryExecute(command: Command, clock: Clock, launcher: SystemClockLauncher): Result {
         val time = TimeSpecResolver(clock)
         val trigger = time.resolve(buildJsonObject { put("delay_seconds", command.seconds) })
-        val label = if (command.kind == "timer") "倒计时" else "闹钟"
+        val label = if (command.kind == "timer") DEFAULT_TIMER_LABEL else DEFAULT_ALARM_LABEL
         val payload = setSystemClock(time, trigger, command.kind, label, daily = false, launcher = launcher)
         val error = payload["error"]?.jsonPrimitive?.content
         val formatted = payload["formatted_time"]?.jsonPrimitive?.content

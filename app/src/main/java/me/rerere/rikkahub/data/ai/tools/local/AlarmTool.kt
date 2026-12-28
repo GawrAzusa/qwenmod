@@ -109,6 +109,9 @@ object AlarmRegistry {
 
 internal const val ALARM_TOOL_NAME = "alarm_reminder"
 internal const val SYSTEM_CLOCK = "system_clock"
+internal const val MAX_TIMER_SECONDS = 86_400
+internal const val DEFAULT_ALARM_LABEL = "闹钟"
+internal const val DEFAULT_TIMER_LABEL = "倒计时"
 
 /** Plain values keep Android's minute/second Intent contract testable on the JVM. */
 internal data class SystemClockIntent(
@@ -173,7 +176,7 @@ internal fun buildAlarmTool(
         Set alarms, countdowns and reminders. action=set: $TIME_SPEC_DESCRIPTION
         For ordinary alarms use kind=alarm, target=system_clock (default); users can see and dismiss them in Clock.
         Clock accepts the next HH:mm only (rounded UP to the next minute if necessary); for a precise countdown
-        use action=set_timer or kind=timer (system_clock, 1..86400 seconds, no repeat). A sent intent is not proof of ringing.
+        use action=set_timer or kind=timer (system_clock, 1..$MAX_TIMER_SECONDS seconds, no repeat). A sent intent is not proof of ringing.
         For an exact date, in-app list/cancel, AI speech or morning brief, use target=app. kind=alarm rings and
         requests AI speech in the bound conversation; kind=reminder notifies, with ai_message=true for AI speech.
         Save the user's own words in note. preset=morning_brief forces daily AI weather and calendar briefing;
@@ -293,8 +296,8 @@ internal fun setAlarm(
         else -> "alarm"
     }
     val label = userLabel ?: when (kind) {
-        "timer" -> "倒计时"
-        "alarm" -> "闹钟"
+        "timer" -> DEFAULT_TIMER_LABEL
+        "alarm" -> DEFAULT_ALARM_LABEL
         else -> "提醒"
     }
     if (timer && (requestedTarget == "app" || repeat != null || wantsAi)) {
@@ -357,8 +360,8 @@ internal fun setSystemClock(
     val request: SystemClockIntent
     if (kind == "timer") {
         val duration = triggerAt - time.now
-        if (duration !in 1_000L..86_400_000L || duration % 1000 != 0L) {
-            return alarmError("Clock timer requires 1..86400 whole seconds")
+        if (duration !in 1_000L..MAX_TIMER_SECONDS * 1_000L || duration % 1000 != 0L) {
+            return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
         }
         effective = triggerAt
         request = SystemClockIntent(

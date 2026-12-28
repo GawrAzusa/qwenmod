@@ -57,6 +57,8 @@ import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.OrbStage
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -128,8 +130,8 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
     val kind = if (isExecuted) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.RUNNING
     fun status(res: Int, arg: String = "") = OrbReplyDigest(kind, arg, "${kind.name}:$turn$toolCallId", res)
 
-    val wake = toolName == "schedule_self_wake"
-    if (!wake && toolName != "alarm_reminder") {
+    val wake = toolName == SELF_WAKE_TOOL_NAME
+    if (!wake && toolName != ALARM_TOOL_NAME) {
         if (isExecuted) return null
         return when (toolName) {
             "get_time_info" -> status(R.string.assistant_orb_time)
