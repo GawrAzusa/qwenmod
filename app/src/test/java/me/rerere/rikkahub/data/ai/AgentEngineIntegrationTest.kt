@@ -11,11 +11,38 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import android.content.ContextWrapper
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.agent.AgentHooks
+import me.rerere.ai.agent.AgentRequest
+import me.rerere.ai.agent.StepRequest
+import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.TurnToolSet
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SystemClockIntent
+import me.rerere.rikkahub.data.ai.tools.local.buildAlarmTool
+import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
+import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
+import me.rerere.rikkahub.service.replyTargetOf
 import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.assistant.OrbStage
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockLauncher
@@ -280,5 +307,189 @@ class AgentEngineIntegrationTest {
         session.setJob(job, message = plain)
         job.join()
         assertTrue(latency.snapshots().isEmpty())
+    }
+
+    @Test
+    fun systemAlarmDeduplicationSurvivesApprovalContextRebuildAndResetsOnNewUserTurn() = runTest {
+        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val launches = mutableListOf<SystemClockIntent>()
+        val shellRuns = mutableListOf<String>()
+        val selectionState = ToolSelectionSessionState()
+        val specs = listOf(
+            BuiltInToolRouting.specByName.getValue(ALARM_TOOL_NAME).copy(core = true),
+            ToolRoutingSpec(name = "shizuku_shell", domain = "shell", core = true),
+        )
+        val provider = object : Provider<ProviderSetting> {
+            private val responses = ArrayDeque<List<StreamChunk>>()
+            private var seq = 0
+
+            fun call(vararg calls: Pair<String, String>) {
+                val chunks = buildList {
+                    for ((name, input) in calls) {
+                        val id = "call-${seq++}"
+                        add(StreamChunk.ToolCallStart(id, name))
+                        add(StreamChunk.ToolCallDelta(id, inputDelta = input))
+                        add(StreamChunk.ToolCallEnd(id))
+                    }
+                    add(StreamChunk.Finish("tool_calls"))
+                }
+                responses += chunks
+            }
+
+            fun reply(text: String) {
+                responses += listOf(
+                    StreamChunk.TextStart("text"),
+                    StreamChunk.TextDelta("text", text),
+                    StreamChunk.TextEnd("text"),
+                    StreamChunk.Finish("stop"),
+                )
+            }
+
+            override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
+
+            override suspend fun generateText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): TextGenerationResult = error("not used")
+
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> {
+                val chunks = responses.removeFirst()
+                return flow { chunks.forEach { emit(it) } }
+            }
+        }
+
+        suspend fun executeTurn(
+            conversation: Conversation,
+            regenerateNodeId: Uuid? = null,
+        ): Pair<Conversation, AgentEvent.Finished> {
+            val target = replyTargetOf(conversation, regenerateNodeId)
+            val snapshot = checkNotNull(ConversationToolSelectionExtractor.extract(conversation, emptySet()))
+            val freshTools = listOf(
+                buildAlarmTool(ContextWrapper(null), conversation.id, clockProvider = { now }) {
+                    launches += it
+                    true
+                }.withLocalExecutionPolicy().withChatExecutionPolicy(false),
+                Tool(
+                    name = "shizuku_shell",
+                    description = "shell",
+                    needsApproval = { true },
+                    execute = {
+                        shellRuns += "ran"
+                        listOf(UIMessagePart.Text("ok"))
+                    },
+                ).withLocalExecutionPolicy().withChatExecutionPolicy(false),
+            )
+            val selection = selectionState.select(
+                conversation.id.toString(),
+                ToolSelectionInput(
+                    userMessageId = snapshot.userMessageId,
+                    userText = snapshot.userText,
+                    availableSpecs = specs,
+                    stickyToolNames = snapshot.stickyToolNames,
+                    usedToolNames = snapshot.usedToolNames,
+                    forcedToolNames = snapshot.forcedToolNames,
+                ),
+            )
+            val toolSet = TurnToolSet(
+                selection = selection,
+                allTools = freshTools,
+                availableSpecs = specs,
+                onInjected = { names, declared ->
+                    selectionState.recordInjected(conversation.id.toString(), snapshot.userMessageId, names, declared)
+                },
+                onRequested = { _, _, _ -> },
+            )
+            toolSet.restoreTurnState(target.history)
+            val trace = AssistantStageLatencyLogger(clockMs = { 42L }, log = { _, _ -> }).start(voice = false)
+            val hooks = object : AgentHooks {
+                override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
+                    val prepared = prepareChatMessages(messages, 0, now, { append("system") }, toolSet = toolSet) { it }
+                    return StepRequest(prepared, TextGenerationParams(model = Model(modelId = "m")))
+                }
+            }
+            val finished = runAgent(
+                AgentRequest(
+                    provider = provider,
+                    providerSetting = ProviderSetting.OpenAI(),
+                    messages = target.history,
+                    tools = { toolSet.tools.map(trace::instrument) },
+                ),
+                hooks,
+            ).toList().last() as AgentEvent.Finished
+            return conversation.upsertMessage(target.nodeId, finished.message) to finished
+        }
+
+        val firstUser = UIMessage.user("5分钟后叫我，并检查后台")
+        var conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(firstUser.toMessageNode()))
+
+        // Step 1 sends rounded relative alarm (00:08:30 + 5m -> 00:14); Step 2 pauses with shizuku_shell + queued retry.
+        provider.call(ALARM_TOOL_NAME to """{"action":"set","after_minutes":5}""")
+        provider.call(
+            "shizuku_shell" to "{}",
+            ALARM_TOOL_NAME to """{"action":"set","delay_seconds":300}""",
+        )
+        val (pausedConv, waiting) = executeTurn(conversation)
+        assertTrue(waiting.reason is AgentFinishReason.AwaitingApproval)
+        assertEquals(1, launches.size)
+        assertTrue(shellRuns.isEmpty())
+
+        // User approves pending tool; turn resumes with a freshly rebuilt TurnToolSet and AlarmTool across minute boundary.
+        val approvedMessage = waiting.message.copy(
+            parts = waiting.message.parts.map { part ->
+                if (part is UIMessagePart.Tool && part.isPending) {
+                    part.copy(approvalState = ToolApprovalState.Approved)
+                } else {
+                    part
+                }
+            },
+        )
+        conversation = pausedConv.upsertMessage(pausedConv.messageNodes.last().id, approvedMessage)
+        now = Clock.fixed(Instant.parse("2026-12-28T16:09:01Z"), clock.zone)
+        provider.call(
+            ALARM_TOOL_NAME to """{"action":"set","after_minutes":5}""",
+            ALARM_TOOL_NAME to """{"action":"set","hour":0,"minute":13}""",
+        )
+        provider.reply("已设好闹钟")
+        val (completedConv, finished) = executeTurn(conversation)
+        conversation = completedConv
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(listOf("ran"), shellRuns)
+        assertEquals(1, launches.size)
+
+        val alarmOutputs = finished.message.getTools()
+            .filter { it.toolName == ALARM_TOOL_NAME }
+            .map { Json.parseToJsonElement((it.output.single() as UIMessagePart.Text).text).jsonObject }
+        assertEquals(4, alarmOutputs.size)
+        assertFalse("deduplicated" in alarmOutputs[0])
+        for (retryOutput in alarmOutputs.drop(1)) {
+            assertEquals(JsonPrimitive(true), retryOutput["deduplicated"])
+            assertEquals(alarmOutputs[0]["trigger_at"], retryOutput["trigger_at"])
+            assertEquals("2026-12-29T00:14", retryOutput.getValue("scheduled_local_time").jsonPrimitive.content)
+        }
+
+        // Regenerating that assistant reply is a fresh attempt and must NOT inherit the old branch's alarm.
+        val firstReplyNodeId = conversation.messageNodes.last().id
+        provider.call(ALARM_TOOL_NAME to """{"action":"set","after_minutes":5}""")
+        provider.reply("重新生成完成")
+        val (_, regenerated) = executeTurn(conversation, regenerateNodeId = firstReplyNodeId)
+        assertEquals(AgentFinishReason.Completed, regenerated.reason)
+        assertEquals(2, launches.size)
+
+        // A new user turn must allow scheduling the same relative alarm again.
+        val secondUser = UIMessage.user("再定一个5分钟后的闹钟")
+        conversation = conversation.copy(messageNodes = conversation.messageNodes + secondUser.toMessageNode())
+        provider.call(ALARM_TOOL_NAME to """{"action":"set","after_minutes":5}""")
+        provider.reply("新的闹钟也设好了")
+        val (_, secondFinished) = executeTurn(conversation)
+        assertEquals(AgentFinishReason.Completed, secondFinished.reason)
+        assertEquals(3, launches.size)
+        val secondTurnAlarm = secondFinished.message.getTools().single()
+        val secondJson = Json.parseToJsonElement((secondTurnAlarm.output.single() as UIMessagePart.Text).text).jsonObject
+        assertFalse("deduplicated" in secondJson)
     }
 }

@@ -168,22 +168,119 @@ class AlarmToolTest {
         assertFalse("deduplicated" in other)
         assertEquals(listOf("起床", "吃药"), launches.map { it.label })
         assertEquals(listOf(14, 13), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
-        val retry = tool.runSet("""{"action":"set","hour":0,"minute":13}""")
-        assertEquals("吃药", retry.text("label"))
+        val otherRetry = tool.runSet("""{"action":"set","hour":0,"minute":13,"label":"吃药"}""")
+        assertEquals(JsonPrimitive(true), otherRetry["deduplicated"])
+        assertEquals("吃药", otherRetry.text("label"))
+        val unnamedCorrection = tool.runSet("""{"action":"set","hour":0,"minute":13}""")
+        assertEquals(JsonPrimitive(true), unnamedCorrection["deduplicated"])
+        assertEquals("起床", unnamedCorrection.text("label"))
         assertEquals(2, launches.size)
     }
 
     @Test
-    fun `different labels at one real minute retain both dispatches for retries`() = runTest {
-        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
-        val a = """{"action":"set","hour":7,"label":"A"}"""
-        val b = """{"action":"set","hour":7,"label":"B"}"""
-        tool.runSet(a)
-        tool.runSet(b)
-        assertEquals("A", tool.runSet(a).text("label"))
-        assertEquals("B", tool.runSet(b).text("label"))
-        assertEquals(JsonPrimitive(true), tool.runSet("""{"action":"set","hour":7}""")["deduplicated"])
-        assertEquals(listOf("A", "B"), launches.map { it.label })
+    fun `different relative requests landing in the same rounded minute dispatch in both orders`() = runTest {
+        val crossMinute = listOf(
+            Instant.parse("2026-12-28T16:08:59Z") to ("""{"action":"set","after_minutes":5,"label":"A"}""" to "A"),
+            Instant.parse("2026-12-28T16:09:01Z") to ("""{"action":"set","after_minutes":4}""" to DEFAULT_ALARM_LABEL),
+        )
+        for (order in listOf(crossMinute, crossMinute.reversed())) {
+            val sent = mutableListOf<SystemClockIntent>()
+            var now = Clock.fixed(order.first().first, clock.zone)
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { sent.add(it) }
+            for ((instant, specAndLabel) in order) {
+                now = Clock.fixed(instant, clock.zone)
+                val result = tool.runSet(specAndLabel.first)
+                assertFalse("deduplicated" in result)
+                assertEquals("2026-12-29T00:14", result.text("scheduled_local_time"))
+                assertEquals(specAndLabel.second, result.text("label"))
+            }
+            assertEquals(order.map { it.second.second }, sent.map { it.label })
+            assertEquals(listOf(14, 14), sent.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        }
+
+        val fixedNow = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        for (secondSpec in listOf(
+            """{"action":"set","delay_seconds":301}""" to DEFAULT_ALARM_LABEL,
+            """{"action":"set","delay_seconds":301,"label":"A"}""" to "A",
+        )) {
+            val pair = listOf("""{"action":"set","delay_seconds":300,"label":"A"}""" to "A", secondSpec)
+            for (order in listOf(pair, pair.reversed())) {
+                val sent = mutableListOf<SystemClockIntent>()
+                val tool = buildAlarmTool(ContextWrapper(null), conversation, fixedNow) { sent.add(it) }
+                for ((spec, expectedLabel) in order) {
+                    val result = tool.runSet(spec)
+                    assertFalse("deduplicated" in result)
+                    assertEquals(expectedLabel, result.text("label"))
+                }
+                assertEquals(order.map { it.second }, sent.map { it.label })
+                assertEquals(2, sent.size)
+                for ((spec, expectedLabel) in order) {
+                    val retry = tool.runSet(spec)
+                    assertEquals(JsonPrimitive(true), retry["deduplicated"])
+                    assertEquals(expectedLabel, retry.text("label"))
+                }
+                assertEquals(2, sent.size)
+            }
+        }
+    }
+
+    @Test
+    fun `relative default label and explicit named label stay symmetric while default rounding corrections deduplicate`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val pair = listOf(
+            """{"action":"set","after_minutes":5}""" to DEFAULT_ALARM_LABEL,
+            """{"action":"set","hour":0,"minute":14,"label":"A"}""" to "A",
+        )
+        for (order in listOf(pair, pair.reversed())) {
+            val sent = mutableListOf<SystemClockIntent>()
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { sent.add(it) }
+            for ((spec, expectedLabel) in order) {
+                val result = tool.runSet(spec)
+                assertFalse("deduplicated" in result)
+                assertEquals(expectedLabel, result.text("label"))
+            }
+            assertEquals(order.map { it.second }, sent.map { it.label })
+            assertEquals(2, sent.size)
+        }
+
+        val sent = mutableListOf<SystemClockIntent>()
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { sent.add(it) }
+        val first = tool.runSet("""{"action":"set","after_minutes":5}""")
+        for (correction in listOf(
+            """{"action":"set","hour":0,"minute":13}""",
+            """{"action":"set","hour":0,"minute":13,"label":"闹钟"}""",
+            """{"action":"set","hour":0,"minute":14}""",
+            """{"action":"set","hour":0,"minute":14,"label":"闹钟"}""",
+        )) {
+            val retry = tool.runSet(correction)
+            assertEquals(JsonPrimitive(true), retry["deduplicated"])
+            assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
+            assertEquals(DEFAULT_ALARM_LABEL, retry.text("label"))
+        }
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun `different labels at one real minute retain all dispatches including default label in any order`() = runTest {
+        val a = """{"action":"set","hour":7,"label":"A"}""" to "A"
+        val b = """{"action":"set","hour":7,"label":"B"}""" to "B"
+        val unnamed = """{"action":"set","hour":7}""" to DEFAULT_ALARM_LABEL
+        for (order in listOf(listOf(a, b, unnamed), listOf(unnamed, a, b))) {
+            val sent = mutableListOf<SystemClockIntent>()
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { sent.add(it) }
+            for ((spec, expectedLabel) in order) {
+                val result = tool.runSet(spec)
+                assertFalse("deduplicated" in result)
+                assertEquals(expectedLabel, result.text("label"))
+            }
+            assertEquals(order.map { it.second }, sent.map { it.label })
+            for ((spec, expectedLabel) in order) {
+                val retry = tool.runSet(spec)
+                assertEquals(JsonPrimitive(true), retry["deduplicated"])
+                assertEquals(expectedLabel, retry.text("label"))
+            }
+            assertEquals(3, sent.size)
+        }
     }
 
     @Test

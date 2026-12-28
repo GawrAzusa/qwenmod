@@ -249,6 +249,7 @@ class ChatRequestFactory(
         hasPendingInput: suspend () -> Boolean = { false },
         sealPendingInput: suspend () -> Unit = {},
     ): Pair<AgentRequest, AgentHooks> {
+        turn.toolSet.restoreTurnState(messages)
         val trace = turn.trace
         val provider = usageRecorder.wrap(
             providerManager.getProviderByType(turn.providerSetting),

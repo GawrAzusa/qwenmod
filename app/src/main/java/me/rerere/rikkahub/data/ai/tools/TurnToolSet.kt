@@ -4,6 +4,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
+import me.rerere.rikkahub.data.ai.tools.local.withSentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifestBuilder
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRequest
@@ -27,7 +29,15 @@ class TurnToolSet(
     onRequested: (ToolRequest, added: List<String>, skipped: List<String>) -> Unit,
     private val toolPrompt: (Tool) -> String = { "" },
 ) {
-    private val toolsByName = allTools.associateBy { it.name }
+    private val sentSystemAlarms = SentSystemAlarms()
+    private var turnStateRestored = false
+    private val toolsByName = allTools.map { it.withSentSystemAlarms(sentSystemAlarms) }.associateBy { it.name }
+
+    internal fun restoreTurnState(messages: List<UIMessage>) {
+        if (turnStateRestored) return
+        turnStateRestored = true
+        sentSystemAlarms.restoreFromTurnMessages(messages)
+    }
     private val candidates = availableSpecs.filter { it.name in toolsByName }
     private var injectedNames: List<String> = selection.selectedNames
     private val initialNames = injectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet()

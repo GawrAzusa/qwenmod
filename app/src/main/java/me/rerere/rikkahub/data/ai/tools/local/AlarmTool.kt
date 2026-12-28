@@ -24,16 +24,23 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.service.AlarmReceiver
 import java.time.Clock
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Calendar
@@ -237,21 +244,25 @@ internal fun buildAlarmTool(
     execute = alarmExecutor(context, conversationId, clockProvider, launcher),
 )
 
+internal fun Tool.withSentSystemAlarms(sentAlarms: SentSystemAlarms): Tool =
+    if (name != ALARM_TOOL_NAME) this else copy(execute = { args -> withContext(sentAlarms) { execute(args) } })
+
 private fun alarmExecutor(
     context: Context,
     conversationId: Uuid?,
     clockProvider: () -> Clock,
     launcher: SystemClockLauncher,
 ): suspend (JsonElement) -> List<UIMessagePart> {
-    val sentAlarms = SentSystemAlarms()
+    val defaultSentAlarms = SentSystemAlarms()
     return { args ->
         val clock = clockProvider()
+        val activeSentAlarms = currentCoroutineContext()[SentSystemAlarms] ?: defaultSentAlarms
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
         val target = args.jsonObject["target"]?.jsonPrimitive?.contentOrNull
         val payload = if (action in listOf("list", "cancel") && target != null && target != "app") {
             alarmError("Use open_system_alarms to manage system alarms")
         } else when (action) {
-            "set", "set_timer" -> setAlarm(args.jsonObject, TimeSpecResolver(clock), launcher, conversationId, sentAlarms) {
+            "set", "set_timer" -> setAlarm(args.jsonObject, TimeSpecResolver(clock), launcher, conversationId, activeSentAlarms) {
                 registerAppAlarm(context, it)
             }
             "open_system_alarms" -> launchClock(launcher, SystemClockIntent(AlarmClock.ACTION_SHOW_ALARMS))
@@ -331,8 +342,8 @@ internal fun setAlarm(
     if (timer || (kind == "alarm" && !wantsAi && requestedTarget != "app")) {
         return setSystemClock(
             time, triggerAt, kind, label, repeat != null, sentAlarms,
-            relative = "after_minutes" in args || "delay_seconds" in args,
-            normalizedLabel = userLabel.orEmpty(),
+            relative = args.hasRelativeTimeSpec(),
+            rawLabel = userLabel.orEmpty(),
             launcher = launcher,
         )
     }
@@ -376,56 +387,138 @@ private fun alarmDetails(
 
 private val localSeconds = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss", Locale.ROOT)
 
-internal class SentSystemAlarms {
-    private data class RelativeKey(
-        val delayMillis: Long,
-        val zone: ZoneId,
+private fun JsonObject.hasRelativeTimeSpec(): Boolean = "after_minutes" in this || "delay_seconds" in this
+
+internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlarms) {
+    companion object Key : CoroutineContext.Key<SentSystemAlarms>
+
+    // Live dispatches carry their exact ZoneId; restored dispatches from persisted tool parts match by trigger offset.
+    private data class SentRecord(
+        val isRelative: Boolean,
+        val delayMillis: Long?,
+        val zone: ZoneId?,
+        val offset: ZoneOffset,
+        val triggerInstant: Instant,
+        val scheduledLocal: LocalDateTime,
+        val rawTruncatedLocal: LocalDateTime?,
         val daily: Boolean,
-        val normalizedLabel: String,
-    )
+        val effectiveLabel: String,
+        val result: JsonObject,
+    ) {
+        fun matchesZone(currentZone: ZoneId): Boolean =
+            if (zone != null) zone == currentZone else currentZone.rules.getOffset(triggerInstant) == offset
+    }
 
-    // A tool can outlive a time-zone change. The same wall minute in another zone is a different alarm.
-    private data class MinuteKey(val minute: ZonedDateTime, val daily: Boolean)
+    private val records = mutableListOf<SentRecord>()
 
-    private val relativeRequests = mutableMapOf<RelativeKey, JsonObject>()
-    private val targets = mutableMapOf<MinuteKey, MutableMap<String, JsonObject>>()
-    private val roundingAliases = mutableMapOf<MinuteKey, MutableMap<String, JsonObject>>()
+    private fun duplicateOf(original: JsonObject) = JsonObject(original + buildJsonObject {
+        put("deduplicated", true)
+        put("note", "Duplicate skipped. ${original.getValue("note").jsonPrimitive.content}")
+    })
 
-    private fun Map<String, JsonObject>.matching(label: String) =
-        if (label.isEmpty()) values.firstOrNull() else get(label)
+    @Synchronized
+    fun restoreFromTurnMessages(messages: List<UIMessage>) {
+        if (messages.lastOrNull()?.role != MessageRole.ASSISTANT) return
+        val lastUserIndex = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
+        for (message in messages.subList(lastUserIndex + 1, messages.size)) {
+            if (message.role != MessageRole.ASSISTANT) continue
+            for (part in message.getTools()) {
+                if (part.toolName != ALARM_TOOL_NAME || !part.isExecuted) continue
+                val outputText = part.output.filterIsInstance<UIMessagePart.Text>().singleOrNull()?.text ?: continue
+                val (args, result) = try {
+                    Json.parseToJsonElement(part.input).jsonObject to Json.parseToJsonElement(outputText).jsonObject
+                } catch (_: IllegalArgumentException) {
+                    continue
+                }
+                if (result["status"]?.jsonPrimitive?.contentOrNull != "intent_sent") continue
+                if (result["intent_action"]?.jsonPrimitive?.contentOrNull != AlarmClock.ACTION_SET_ALARM) continue
+                if (result["deduplicated"]?.jsonPrimitive?.booleanOrNull == true) continue
+                val effectiveLabel = result.getValue("label").jsonPrimitive.content
+                val triggerInstant = Instant.parse(result.getValue("trigger_at").jsonPrimitive.content)
+                val scheduledLocal = LocalDateTime.parse(result.getValue("scheduled_local_time").jsonPrimitive.content)
+                val isRelative = args.hasRelativeTimeSpec()
+                val delayMillis = if (isRelative) {
+                    TimeSpecResolver(Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)).resolve(args)
+                } else null
+                val rounded = result["rounded_up_to_whole_minute"]?.jsonPrimitive?.booleanOrNull == true
+                val rawTruncatedLocal = if (rounded) {
+                    LocalDateTime.parse(result.getValue("exact_target_local").jsonPrimitive.content)
+                        .truncatedTo(ChronoUnit.MINUTES)
+                } else null
+                val offsetSeconds = (scheduledLocal.toEpochSecond(ZoneOffset.UTC) - triggerInstant.epochSecond).toInt()
+                records += SentRecord(
+                    isRelative = isRelative,
+                    delayMillis = delayMillis,
+                    zone = null,
+                    offset = ZoneOffset.ofTotalSeconds(offsetSeconds),
+                    triggerInstant = triggerInstant,
+                    scheduledLocal = scheduledLocal,
+                    rawTruncatedLocal = rawTruncatedLocal,
+                    daily = result["repeat"]?.jsonPrimitive?.contentOrNull == ReminderRepeat.DAILY,
+                    effectiveLabel = effectiveLabel,
+                    result = result,
+                )
+            }
+        }
+    }
 
     @Synchronized
     fun sendOnce(
         minute: ZonedDateTime,
         daily: Boolean,
-        normalizedLabel: String,
+        rawLabel: String,
+        effectiveLabel: String,
         delayMillis: Long?,
         rawTruncatedMinute: ZonedDateTime?,
         send: () -> JsonObject,
     ): JsonObject {
-        val key = MinuteKey(minute, daily)
-        val relative = delayMillis?.let { RelativeKey(it, minute.zone, daily, normalizedLabel) }
-        // Only an explicit time can be a model's attempt to undo rounding.
-        val original = relative?.let { relativeRequests[it] }
-            ?: targets[key]?.matching(normalizedLabel)
-            ?: if (relative == null) roundingAliases[key]?.matching(normalizedLabel) else null
-        if (original != null) {
-            return JsonObject(original + buildJsonObject {
-                put("deduplicated", true)
-                put("note", "Duplicate skipped. ${original.getValue("note").jsonPrimitive.content}")
-            })
-        }
-        val result = send()
-        if ("error" in result) return result
-        val sentLabel = result.getValue("label").jsonPrimitive.content
-        targets.getOrPut(key) { mutableMapOf() }[sentLabel] = result
-        if (relative != null) {
-            relativeRequests[relative] = result
-            if (rawTruncatedMinute != null) {
-                val alias = MinuteKey(rawTruncatedMinute, daily)
-                roundingAliases.getOrPut(alias) { mutableMapOf() }[sentLabel] = result
+        val incomingLocal = minute.toLocalDateTime()
+        val original = if (delayMillis != null) {
+            records.firstOrNull { prior ->
+                prior.isRelative &&
+                    prior.delayMillis == delayMillis &&
+                    prior.daily == daily &&
+                    prior.effectiveLabel == effectiveLabel &&
+                    prior.matchesZone(minute.zone)
+            }?.result
+        } else {
+            val explicitMatch = records.firstOrNull { prior ->
+                !prior.isRelative &&
+                    prior.daily == daily &&
+                    prior.scheduledLocal == incomingLocal &&
+                    prior.offset == minute.offset &&
+                    prior.effectiveLabel == effectiveLabel &&
+                    prior.matchesZone(minute.zone)
+            }?.result
+            if (explicitMatch != null) {
+                explicitMatch
+            } else {
+                val matchingRelatives = records.filter { prior ->
+                    prior.isRelative &&
+                        prior.daily == daily &&
+                        ((prior.scheduledLocal == incomingLocal && prior.offset == minute.offset) ||
+                            prior.rawTruncatedLocal == incomingLocal) &&
+                        prior.matchesZone(minute.zone)
+                }
+                (matchingRelatives.firstOrNull { it.effectiveLabel == effectiveLabel }
+                    ?: if (rawLabel.isEmpty()) matchingRelatives.firstOrNull() else null)?.result
             }
         }
+        if (original != null) return duplicateOf(original)
+        val result = send()
+        if ("error" in result) return result
+        records += SentRecord(
+            isRelative = delayMillis != null,
+            delayMillis = delayMillis,
+            zone = minute.zone,
+            offset = minute.offset,
+            triggerInstant = minute.toInstant(),
+            scheduledLocal = incomingLocal,
+            rawTruncatedLocal = rawTruncatedMinute?.toLocalDateTime(),
+            daily = daily,
+            effectiveLabel = result.getValue("label").jsonPrimitive.content,
+            result = result,
+        )
         return result
     }
 }
@@ -439,7 +532,7 @@ internal fun setSystemClock(
     daily: Boolean,
     sentAlarms: SentSystemAlarms = SentSystemAlarms(),
     relative: Boolean = false,
-    normalizedLabel: String = label,
+    rawLabel: String = label,
     launcher: SystemClockLauncher,
 ): JsonObject {
     if (kind == "timer") {
@@ -461,7 +554,10 @@ internal fun setSystemClock(
     val rounded = local != truncated
     val minute = if (rounded) truncated.plusMinutes(1) else truncated
     return sentAlarms.sendOnce(
-        minute, daily, normalizedLabel,
+        minute = minute,
+        daily = daily,
+        rawLabel = rawLabel,
+        effectiveLabel = label,
         delayMillis = if (relative) triggerAt - time.now else null,
         rawTruncatedMinute = truncated.takeIf { rounded },
     ) {
