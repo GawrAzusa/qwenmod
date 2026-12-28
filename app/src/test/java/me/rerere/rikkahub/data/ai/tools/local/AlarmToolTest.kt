@@ -90,8 +90,14 @@ class AlarmToolTest {
             """{"action":"set","kind":"alarm","trigger_at":${clock.millis() + 300000}}""",
             """{"target":"system_clock","after_minutes":5}""",
             """{"delay_seconds":300,"label":"闹钟"}""",
+            """{"action":"set","delay_seconds":300}""",
+            """{"after_minutes":5}""",
+            """{"local_datetime":"2026-12-29T00:03:30"}""",
+            """{"hour":0,"minute":4}""",
         )) {
             val result = schedule(input)
+            assertEquals(AlarmClock.ACTION_SET_ALARM, launches.last().action)
+            assertEquals("intent_sent", result.text("status"))
             assertEquals("system_clock", result.text("target"))
             assertEquals("alarm", result.text("kind"))
             assertEquals("2026-12-29 00:04:00 +08:00", result.text("formatted_time"))
@@ -136,6 +142,7 @@ class AlarmToolTest {
     @Test
     fun `legacy reminder and morning brief remain app only`() {
         schedule("""{"trigger_at":${clock.millis() + 60000}}""")
+        assertEquals(clock.millis() + 60000, scheduled.single().triggerAt)
         assertEquals("reminder", scheduled.single().kind)
         assertFalse(scheduled.single().aiMessage)
         schedule("""{"kind":"reminder","hour":8,"preset":"morning_brief","repeat":"none","note":"早安"}""")
@@ -144,6 +151,23 @@ class AlarmToolTest {
         assertEquals("daily", brief.repeat)
         assertEquals("早安", brief.note)
         assertTrue(launches.isEmpty())
+    }
+
+    @Test
+    fun `invalid times return field errors without launching or registering`() {
+        for ((input, error) in listOf(
+            """{"hour":24,"minute":0}""" to "Invalid hour",
+            """{"hour":1,"minute":60}""" to "Invalid hour",
+            """{"local_datetime":"2026-02-30T07:00"}""" to "Invalid local_datetime",
+            """{"trigger_at":${clock.millis()}}""" to "trigger_at must be in the future",
+            """{"delay_seconds":0}""" to "delay_seconds must be positive",
+            """{"after_minutes":-1}""" to "after_minutes must give a positive duration",
+        )) {
+            val result = schedule(input)
+            assertTrue(input, result.text("error").startsWith(error))
+            assertFalse("status" in result || "trigger_at" in result)
+        }
+        assertTrue(launches.isEmpty() && scheduled.isEmpty())
     }
 
     @Test

@@ -92,21 +92,44 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
-    fun `at most four reads run and consecutive writes are exclusive barriers`() = runTest {
-        val starts = mutableListOf<Pair<String, Long>>()
-        val names = listOf("a", "b", "c", "d", "e", "write1", "write2", "f", "g")
-        val tools = names.map { name ->
-            Tool(name, "", readOnly = !name.startsWith("write")) {
-                starts += name to currentTime
+    fun `at most four reads run at once`() = runTest {
+        val starts = mutableListOf<Long>()
+        val tools = (1..5).map { index ->
+            Tool("read$index", "", readOnly = true) {
+                starts += currentTime
                 delay(100)
-                result(name)
+                result("ok")
             }
         }
-        val finished = runAgent(request(tools), hooks).toList().finished()
+        runAgent(request(tools), hooks).toList()
+        assertEquals(listOf(0L, 0L, 0L, 0L, 100L), starts)
+        assertEquals(200L, currentTime)
+    }
 
-        assertEquals(names.zip(listOf(0L, 0L, 0L, 0L, 100L, 200L, 300L, 400L, 400L)), starts)
-        assertEquals(names, finished.message.getTools().map { it.text() })
-        assertEquals(500L, currentTime)
+    @Test
+    fun `a write UI MCP or undeclared call serializes the entire batch`() = runTest {
+        val reads = listOf("read1", "read2")
+        for (other in listOf("write", "phone_use", "remote__mcp", "undeclared")) {
+            for (names in listOf(reads + other, listOf(other) + reads)) {
+                val events = mutableListOf<String>()
+                val tools = names.filterNot { it == "undeclared" }.map { name ->
+                    Tool(name, "", readOnly = name in reads) {
+                        events += "start $name"
+                        delay(100)
+                        events += "end $name"
+                        result(name)
+                    }
+                }
+                val calls = names.map { call(it) }
+                val outputs = runAgent(request(tools, calls), hooks).toList().finished().message.getTools()
+                assertEquals(names.toString(), tools.flatMap { listOf("start ${it.name}", "end ${it.name}") }, events)
+                assertEquals(names, outputs.map { it.toolName })
+                outputs.forEach {
+                    if (it.toolName == "undeclared") assertTrue("not found" in it.error())
+                    else assertEquals(it.toolName, it.text())
+                }
+            }
+        }
     }
 
     @Test
@@ -138,18 +161,20 @@ class AgentLoopUpgradeTest {
                 return listOf(UIMessagePart.Notice("steer", "change plans"))
             }
         }
-        val started = mutableListOf<Int>()
-        val tools = (1..6).map { index ->
-            Tool("tool$index", "", readOnly = index <= 5) {
-                started += index
-                delay(10)
-                if (index == 1) pending = true
-                result("ok")
+        for (mixed in listOf(false, true)) {
+            val started = mutableListOf<Int>()
+            val tools = (1..6).map { index ->
+                Tool("tool$index", "", readOnly = !mixed || index < 6) {
+                    started += index
+                    delay(10)
+                    if (index == 1) pending = true
+                    result("ok")
+                }
             }
+            val message = runAgent(request(tools), steer).toList().finished().message
+            assertEquals(if (mixed) listOf(1) else listOf(1, 2, 3, 4), started)
+            assertTrue(message.getTools().drop(started.size).all { it.error().contains("跳过") && it.startedAt == null })
         }
-        val message = runAgent(request(tools), steer).toList().finished().message
-        assertEquals(listOf(1, 2, 3, 4), started)
-        assertTrue(message.getTools().takeLast(2).all { it.error().contains("跳过") && it.startedAt == null })
     }
 
     @Test
@@ -173,31 +198,36 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
-    fun `cancelling the collector cancels both reads without executing the write`() = runTest {
-        var running = 0
-        var wrote = false
-        val started = CompletableDeferred<Unit>()
-        val reads = (1..2).map { index ->
-            Tool("read$index", "", readOnly = true, timeoutMillis = 500L) {
-                if (++running == 2) started.complete(Unit)
-                try {
-                    awaitCancellation()
-                } finally {
-                    running--
+    fun `cancelling the collector stops parallel reads and serial batches before a write`() = runTest {
+        for (mixed in listOf(false, true)) {
+            var running = 0
+            var wrote = false
+            val started = CompletableDeferred<Unit>()
+            val reads = listOf(0L, 90_000L).mapIndexed { index, timeout ->
+                Tool("read$index", "", readOnly = true, timeoutMillis = timeout) {
+                    running++
+                    if (mixed || running == 2) started.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        running--
+                    }
                 }
             }
-        }
-        val write = Tool("write", "") { wrote = true; result("ok") }
-        val events = mutableListOf<AgentEvent>()
-        val job = launch { runAgent(request(reads + write), hooks).toList(events) }
-        withTimeout(100L) { started.await() }
-        job.cancelAndJoin()
+            val write = Tool("write", "") { wrote = true; result("ok") }
+            val tools = if (mixed) reads + write else reads
+            val events = mutableListOf<AgentEvent>()
+            val job = launch { runAgent(request(tools), hooks).toList(events) }
+            withTimeout(100L) { started.await() }
+            assertEquals(if (mixed) 1 else 2, running)
+            job.cancelAndJoin()
 
-        assertEquals(0L, currentTime)
-        assertEquals(0, running)
-        assertFalse(wrote)
-        assertTrue(events.none { it is AgentEvent.Finished })
-        assertTrue(events.filterIsInstance<AgentEvent.MessageUpdated>().none { it.message.getTools().any { t -> t.isExecuted } })
+            assertEquals(0L, currentTime)
+            assertEquals(0, running)
+            assertFalse(wrote)
+            assertTrue(events.none { it is AgentEvent.Finished })
+            assertTrue(events.filterIsInstance<AgentEvent.MessageUpdated>().none { it.message.getTools().any { t -> t.isExecuted } })
+        }
     }
 
     @Test

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai.tools.local
 
 import android.content.Context
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -192,7 +193,16 @@ private fun createSelfWake(
         return errorJson("AI_MESSAGE_DISABLED: user turned off the global 'Let AI speak when a reminder fires' gate")
     }
     val time = TimeSpecResolver(clock)
-    val now = time.now
+    return setSelfWake(args, time, conversationId, assistantId) { registerSelfWake(context, time, it) }
+}
+
+internal fun setSelfWake(
+    args: JsonObject,
+    time: TimeSpecResolver,
+    conversationId: Uuid,
+    assistantId: String?,
+    register: (AlarmEntry) -> JsonObject,
+): JsonObject {
     val triggerAt = try {
         resolveSelfWakeTime(args, time)
     } catch (e: IllegalArgumentException) {
@@ -203,18 +213,34 @@ private fun createSelfWake(
     val label = args["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
         ?: "AI 主动关心"
 
+    val draft = AlarmEntry(
+        id = 0,
+        triggerAt = triggerAt,
+        label = label,
+        kind = "reminder",
+        conversationId = conversationId.toString(),
+        note = reason,
+        aiMessage = true,
+        selfWake = true,
+        assistantId = assistantId,
+    )
+    return register(draft)
+}
+
+private fun registerSelfWake(context: Context, time: TimeSpecResolver, draft: AlarmEntry): JsonObject {
+    val now = time.now
     SelfWakeRegistry.pruneExpired(context, now)
     val existing = AlarmRegistry.load(context)
-    val convId = conversationId.toString()
+    val convId = checkNotNull(draft.conversationId)
     val pending = existing.filter { it.selfWake && it.conversationId == convId }
     if (pending.size >= SELF_WAKE_MAX_PENDING_PER_CONVERSATION) {
         return errorJson("SELF_WAKE_LIMIT: at most $SELF_WAKE_MAX_PENDING_PER_CONVERSATION pending self-wakes per conversation")
     }
-    if (isDuplicateSelfWake(existing, convId, triggerAt, reason)) {
+    if (isDuplicateSelfWake(existing, convId, draft.triggerAt, checkNotNull(draft.note))) {
         return errorJson("SELF_WAKE_DUPLICATE: a similar self-wake already exists near that time")
     }
     val zone = time.zone
-    val targetDay = Instant.ofEpochMilli(triggerAt).atZone(zone).toLocalDate()
+    val targetDay = Instant.ofEpochMilli(draft.triggerAt).atZone(zone).toLocalDate()
     if (SelfWakeRegistry.countForDay(context, targetDay, now, zone) >= SELF_WAKE_MAX_PER_DAY) {
         return errorJson("SELF_WAKE_DAILY_LIMIT: at most $SELF_WAKE_MAX_PER_DAY self-wakes can fire per day")
     }
@@ -222,26 +248,13 @@ private fun createSelfWake(
         openExactAlarmSettings(context)
         return errorJson("PERMISSION_DENIED: exact alarm access is required; grant page opened, ask user to allow it then retry")
     }
-    val id = AlarmRegistry.nextId(context)
-    val entry = AlarmEntry(
-        id = id,
-        triggerAt = triggerAt,
-        label = label,
-        kind = "reminder",
-        conversationId = convId,
-        note = reason,
-        aiMessage = true,
-        repeat = null,
-        preset = null,
-        selfWake = true,
-        assistantId = assistantId,
-    )
+    val entry = draft.copy(id = AlarmRegistry.nextId(context))
     if (!scheduleAlarmEntry(context, entry)) return errorJson("failed to schedule self-wake")
     AlarmRegistry.add(context, entry)
     return buildJsonObject {
-        put("id", id)
-        put("trigger_at", Instant.ofEpochMilli(triggerAt).toString())
-        put("label", label)
+        put("id", entry.id)
+        put("trigger_at", Instant.ofEpochMilli(entry.triggerAt).toString())
+        put("label", entry.label)
         put("self_wake", true)
         put("reason_saved", true)
         put("pending_for_conversation", pending.size + 1)

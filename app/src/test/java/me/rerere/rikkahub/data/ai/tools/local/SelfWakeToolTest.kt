@@ -3,7 +3,10 @@ package me.rerere.rikkahub.data.ai.tools.local
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -14,21 +17,74 @@ import org.junit.Test
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
+import kotlin.uuid.Uuid
 
 class SelfWakeToolTest {
+    private val time = TimeSpecResolver(Clock.fixed(Instant.parse("2026-12-27T16:00:00Z"), ZoneId.of("Asia/Shanghai")))
+    private val conversation = Uuid.random()
+
+    private val expected = Instant.parse("2026-12-27T16:05:00Z").toEpochMilli()
+    private val validTimes = listOf(
+        """{"after_minutes":5}""",
+        """{"delay_seconds":300}""",
+        """{"local_datetime":"2026-12-28T00:05"}""",
+        """{"trigger_at":$expected}""",
+        """{"hour":0,"minute":5}""",
+    )
+
+    private fun setArgs(spec: String) = buildJsonObject {
+        put("action", "set")
+        put("reason", "跟进")
+        Json.parseToJsonElement(spec).jsonObject.forEach { (key, value) -> put(key, value) }
+    }
+
     @Test
     fun `relative local and legacy inputs use the same five minute gate`() {
-        val time = TimeSpecResolver(Clock.fixed(Instant.parse("2026-12-27T16:00:00Z"), ZoneId.of("Asia/Shanghai")))
         fun resolve(raw: String) = resolveSelfWakeTime(Json.parseToJsonElement(raw).jsonObject, time)
-        val expected = time.now + SELF_WAKE_MIN_LEAD_MS
-        assertEquals(expected, resolve("""{"after_minutes":5}"""))
-        assertEquals(expected, resolve("""{"delay_seconds":300}"""))
-        assertEquals(expected, resolve("""{"local_datetime":"2026-12-28T00:05"}"""))
-        assertEquals(expected, resolve("""{"trigger_at":$expected}"""))
-        assertEquals(expected, resolve("""{"hour":0,"minute":5}"""))
+        validTimes.forEach { assertEquals(it, expected, resolve(it)) }
         val failure = assertThrows(IllegalArgumentException::class.java) { resolve("""{"after_minutes":4.99}""") }
         assertTrue(failure.message!!.startsWith("SELF_WAKE_TOO_SOON"))
         assertThrows(IllegalArgumentException::class.java) { resolve("""{"after_minutes":5,"delay_seconds":300}""") }
+    }
+
+    @Test
+    fun `set registers relative local and legacy self wakes at the exact requested instant`() {
+        for (spec in validTimes) {
+            val registered = mutableListOf<AlarmEntry>()
+            val result = setSelfWake(setArgs(spec), time, conversation, "assistant") {
+                registered += it
+                buildJsonObject { put("id", 7) }
+            }
+            val entry = registered.single()
+            assertEquals(spec, expected, entry.triggerAt)
+            assertEquals(conversation.toString(), entry.conversationId)
+            assertEquals("assistant", entry.assistantId)
+            assertEquals("跟进", entry.note)
+            assertTrue(entry.selfWake && entry.aiMessage)
+            assertEquals("7", result.getValue("id").jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `set reports invalid or too early times without registering a self wake`() {
+        for ((spec, prefix) in listOf(
+            """{"delay_seconds":299}""" to "SELF_WAKE_TOO_SOON",
+            """{"after_minutes":4.99}""" to "SELF_WAKE_TOO_SOON",
+            """{"hour":0,"minute":4}""" to "SELF_WAKE_TOO_SOON",
+            """{"local_datetime":"2026-12-28T00:04:59"}""" to "SELF_WAKE_TOO_SOON",
+            """{"trigger_at":${time.now + SELF_WAKE_MIN_LEAD_MS - 1}}""" to "SELF_WAKE_TOO_SOON",
+            """{"trigger_at":${time.now}}""" to "trigger_at must be in the future",
+            """{"hour":24}""" to "Invalid hour",
+            """{"local_datetime":"invalid"}""" to "Invalid local_datetime",
+            """{"delay_seconds":0}""" to "delay_seconds must be positive",
+            """{"after_minutes":5,"delay_seconds":300}""" to "Specify exactly one",
+        )) {
+            val result = setSelfWake(setArgs(spec), time, conversation, "assistant") {
+                error("unexpected registration: $spec")
+            }
+            assertTrue(spec, result.getValue("error").jsonPrimitive.content.startsWith(prefix))
+            assertFalse("id" in result || "trigger_at" in result)
+        }
     }
 
     @Test

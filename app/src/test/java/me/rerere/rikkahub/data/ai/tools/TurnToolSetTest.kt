@@ -1,9 +1,11 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.AgentHooks
@@ -20,6 +22,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.local.withLocalExecutionPolicy
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
 import me.rerere.rikkahub.data.ai.tools.selector.RequestToolsProtocol
 import me.rerere.rikkahub.data.ai.tools.selector.RouterMissKind
@@ -28,10 +31,12 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionInput
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
+import me.rerere.rikkahub.data.ai.withChatExecutionPolicy
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -66,6 +71,7 @@ class TurnToolSetTest {
         state: ToolSelectionSessionState,
         vararg messages: UIMessage,
         specs: List<ToolRoutingSpec> = this.specs,
+        tools: List<Tool> = toolsFor(specs),
     ): TurnToolSet {
         val snapshot = checkNotNull(
             ConversationToolSelectionExtractor.extract(
@@ -89,7 +95,7 @@ class TurnToolSetTest {
         )
         return TurnToolSet(
             selection = selection,
-            allTools = toolsFor(specs),
+            allTools = tools,
             availableSpecs = specs,
             onInjected = { names, declared -> state.recordInjected("c", snapshot.userMessageId, names, declared) },
             onRequested = { _, _, _ -> },
@@ -121,6 +127,39 @@ class TurnToolSetTest {
             ),
             hooks,
         ).toList().last() as AgentEvent.Finished
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `local and chat policies preserve shell image and MCP deadlines past sixty seconds`() = runTest {
+        val ordinary = "get_device_info"
+        val names = listOf(
+            ordinary, "shizuku_shell", "workspace_shell", "workspace_shell_output", "generate_image", "mcp__test__slow",
+        )
+        for (name in names) {
+            val spec = ToolRoutingSpec(name, domain = "test", core = true, isMcp = name == "mcp__test__slow")
+            val tool = Tool(name, "") {
+                delay(61_000)
+                listOf(UIMessagePart.Text("done"))
+            }.withLocalExecutionPolicy().withChatExecutionPolicy(spec.isMcp)
+            val set = toolSetFor(ToolSelectionSessionState(), user, specs = listOf(spec), tools = listOf(tool))
+            val start = testScheduler.currentTime
+            provider.call(name)
+            provider.reply("done")
+            val output = run(set, user).message.getTools().single().output.single() as UIMessagePart.Text
+            if (name == ordinary) {
+                assertNull(tool.timeoutMillis)
+                assertEquals(60_000L, testScheduler.currentTime - start)
+                assertTrue("超时" in output.text)
+            } else {
+                assertEquals(name, 0L, tool.timeoutMillis)
+                assertEquals(name, "done", output.text)
+                assertEquals(name, 61_000L, testScheduler.currentTime - start)
+                provider.call(name)
+                assertNull(name, withTimeoutOrNull(10L) { run(set, user) })
+                assertEquals(name, 61_010L, testScheduler.currentTime - start)
+            }
+        }
     }
 
     private fun UIMessage.approveAll() = copy(

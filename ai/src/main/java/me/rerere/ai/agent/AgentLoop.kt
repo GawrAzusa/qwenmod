@@ -289,10 +289,11 @@ var recoveryAttempts = 0
         })
     }
 
-    // 只有执行本身在子协程中进行。按原顺序判断重复调用、发布结果和通知，非只读调用前先清空队列。
+    // 先判定整批，避免在遇到写操作或未知工具之前就并发启动读操作。
     private suspend fun executeTools() = coroutineScope {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
-        val permits = Semaphore(4)
+        val readOnlyBatch = tools.all { !it.canRun() || findTool(it.toolName)?.readOnly == true }
+        val permits = if (readOnlyBatch) Semaphore(4) else null
         val reads = ArrayDeque<Pair<Int, Deferred<UIMessagePart.Tool>>>()
         var guardNoticeAdded = false
 
@@ -328,16 +329,15 @@ var recoveryAttempts = 0
             }
 
             val runs = tool.canRun()
-            val definition = findTool(tool.toolName)
-            val blocked = runs && tool.isTruncated() && definition?.requiresCompleteOutput() == true
-            val parallel = runs && !blocked && sameToolStreak < 6 && definition?.readOnly == true
+            val blocked = runs && tool.isTruncated() && findTool(tool.toolName)?.requiresCompleteOutput() == true
+            val permit = permits?.takeIf { runs && !blocked && sameToolStreak < 6 }
             // 在父协程取许可，排队期间不计时，拿到许可后再检查是否有插话。
-            if (parallel) permits.acquire()
-            drainReads(readyOnly = parallel)
+            permit?.acquire()
+            drainReads(readyOnly = permit != null)
 
             // MOD r14: 用户刚插话：不再执行旧计划里的工具，标记为跳过，让模型下一步重新决策
             if (hooks.hasPendingInput()) {
-                if (parallel) permits.release()
+                permit?.release()
                 drainReads()
                 markSkipped(
                     tool,
@@ -377,12 +377,12 @@ var recoveryAttempts = 0
                 val output = execute(started)
                 return started.copy(output = output, finishedAt = if (runs) Clock.System.now() else started.finishedAt)
             }
-            if (parallel) {
+            if (permit != null) {
                 reads.addLast(sameToolStreak to async {
                     try {
                         complete()
                     } finally {
-                        permits.release()
+                        permit.release()
                     }
                 })
             } else {
