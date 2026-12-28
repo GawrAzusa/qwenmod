@@ -51,7 +51,8 @@ import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationRoutingSnapshot
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
-import me.rerere.rikkahub.data.ai.prompts.EnvironmentPrompt
+import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
+import me.rerere.rikkahub.data.ai.transformers.TransientTurnTimeTransformer
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
@@ -190,9 +191,12 @@ class ChatRequestFactory(
             workspaceCwd = conversation.workspaceCwd,
             snapshot = snapshot,
         )
+        // Decorate the whole pool before selection, including lazy injection and recovery.
+        val mcpNames = creation.availableSpecs.filter { it.isMcp }.mapTo(hashSetOf()) { it.name }
+        val allTools = creation.allAvailableTools.map { it.withChatExecutionPolicy(it.name in mcpNames) }
         val toolSet = TurnToolSet(
             selection = creation.selection,
-            allTools = creation.allAvailableTools,
+            allTools = allTools,
             availableSpecs = creation.availableSpecs,
             onInjected = { injectedNames, declaredNames ->
                 toolSelectionState.recordInjected(
@@ -222,7 +226,7 @@ class ChatRequestFactory(
             workspaceCwd = conversation.workspaceCwd,
             memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
             toolSet = toolSet,
-            allTools = creation.allAvailableTools,
+            allTools = allTools,
             unavailableToolNames = creation.unavailableNames,
             toolSelection = creation.selection,
             routingSnapshot = creation.snapshot,
@@ -428,8 +432,9 @@ class ChatRequestFactory(
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     ): StepRequest {
         val assistant = turn.assistant
-        val requestMessages = buildList {
-            val system = buildString {
+        val requestMessages = prepareChatMessages(
+            messages, assistant.contextMessageLimit,
+            systemPrompt = {
                 val effectiveSystemPrompt =
                     if (assistant.allowConversationSystemPrompt && !turn.conversationSystemPrompt.isNullOrBlank()) {
                         turn.conversationSystemPrompt
@@ -438,17 +443,6 @@ class ChatRequestFactory(
                     }
                 if (effectiveSystemPrompt.isNotBlank()) {
                     append(effectiveSystemPrompt)
-                }
-                // R38.7 #4：日期/时区动态文本统一放 system prompt，工具定义保持稳定
-                run {
-                    val zone = java.time.ZoneId.systemDefault()
-                    val now = java.time.ZonedDateTime.now(zone)
-                    appendLine()
-                    append(EnvironmentPrompt.build(
-                        today = now.toLocalDate().toLocalString(true),
-                        timeZoneId = zone.id,
-                        utcOffset = now.offset.id,
-                    ))
                 }
 
                 // 记忆
@@ -466,20 +460,18 @@ class ChatRequestFactory(
                     appendLine()
                     append(turn.toolSet.manifest.text)
                 }
-            }
-            if (system.isNotBlank()) {
-                add(UIMessage.system(prompt = system).copy(isSynthetic = true))
-            }
-            addAll(ContextOffloadPolicy.apply(messages.limitContext(assistant.contextMessageLimit)).withContinuationHint())
-        }.transforms(
-            transformers = inputTransformers,
-            context = context,
-            model = turn.model,
-            assistant = assistant,
-            settings = turn.settings,
-            processingStatus = processingStatus,
-            workspaceCwd = turn.workspaceCwd,
-        ).expandNotices()
+            },
+        ) { projected ->
+            projected.transforms(
+                transformers = inputTransformers,
+                context = context,
+                model = turn.model,
+                assistant = assistant,
+                settings = turn.settings,
+                processingStatus = processingStatus,
+                workspaceCwd = turn.workspaceCwd,
+            )
+        }
         val params = TextGenerationParams(
             model = turn.model,
             temperature = assistant.temperature,
@@ -499,6 +491,42 @@ class ChatRequestFactory(
         )
         return StepRequest(requestMessages, params)
     }
+}
+
+internal fun Tool.withChatExecutionPolicy(isMcp: Boolean): Tool = when {
+    // MCP owns its request deadline. A remote name never grants read-only privileges.
+    isMcp -> copy(readOnly = false, timeoutMillis = 0L)
+    name == "workspace_shell" || name == "workspace_shell_output" -> copy(timeoutMillis = 0L)
+    name == "workspace_write_file" || name == "workspace_edit_file" || name in MemoryToolNames.WRITES ->
+        copy(rejectOnTruncatedOutput = true)
+    // workspace_read_file can also materialize images as new chat attachments.
+    else -> when (name) {
+        "search_web", "scrape_web", "recent_chats", "conversation_search", "use_skill",
+        MemoryToolNames.READ, MemoryToolNames.LIST, MemoryToolNames.SEARCH -> copy(readOnly = true)
+        else -> this
+    }
+}
+
+/** One local time snapshot per request, even across midnight or a device timezone change. */
+internal suspend fun prepareChatMessages(
+    messages: List<UIMessage>,
+    limit: Int,
+    clock: java.time.Clock = java.time.Clock.systemDefaultZone(),
+    systemPrompt: StringBuilder.() -> Unit,
+    transform: suspend (List<UIMessage>) -> List<UIMessage>,
+): List<UIMessage> {
+    val now = java.time.Clock.fixed(clock.instant(), clock.zone)
+    val system = buildString {
+        systemPrompt()
+        appendLine()
+        append("Today is ${java.time.LocalDate.now(now).toLocalString(true)}.")
+    }
+    val projected = buildList {
+        add(UIMessage.system(prompt = system).copy(isSynthetic = true))
+        addAll(ContextOffloadPolicy.apply(messages.limitContext(limit)).withContinuationHint())
+    }
+    // After reminders, injections and templates, before notices become synthetic user turns.
+    return TransientTurnTimeTransformer(now).applyTo(transform(projected)).expandNotices()
 }
 
 private const val CONTINUATION_HINT =

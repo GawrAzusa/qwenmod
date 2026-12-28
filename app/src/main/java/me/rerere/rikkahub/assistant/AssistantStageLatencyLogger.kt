@@ -106,7 +106,13 @@ internal class AssistantStageLatencyLogger(
         }
 
         fun instrument(tool: Tool): Tool = tool.copy(execute = { args ->
-            val name = if (tool.name in publicNames) tool.name else "other"
+            measureTool(tool.name, { output: List<UIMessagePart> ->
+                output.isNotEmpty() && output.none { it is UIMessagePart.Text && it.text.isToolError() }
+            }) { tool.execute(args) }
+        })
+
+        suspend fun <T> measureTool(toolName: String, succeeded: (T) -> Boolean, execute: suspend () -> T): T {
+            val name = if (toolName in publicNames) toolName else "other"
             val start = clockMs()
             val round = synchronized(this) {
                 tools.add(name)
@@ -115,14 +121,12 @@ internal class AssistantStageLatencyLogger(
             }
             var ok = false
             try {
-                tool.execute(args).also { output ->
-                    ok = output.isNotEmpty() && output.none { it is UIMessagePart.Text && it.text.isToolError() }
-                }
+                return execute().also { ok = succeeded(it) }
             } finally {
                 val now = clockMs()
                 record(now, "tool_end round=$round tool=$name duration_ms=${now - start} ok=$ok")
             }
-        })
+        }
 
         @Synchronized
         fun bubbleVisible(stage: OrbStage, instance: Int = 0) {

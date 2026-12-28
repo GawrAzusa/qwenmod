@@ -206,6 +206,14 @@ class LocalTools(
         if (options.contains(LocalToolOption.Tts)) {
             tools.add(buildVoiceMessageTool(conversationId, settingsStore))
         }
-        return tools
+        return tools.map { it.withLocalExecutionPolicy() }
     }
+}
+
+// Calendar mutations are separate tools. Weather persists resolved coordinates; keep it serial.
+internal fun Tool.withLocalExecutionPolicy(): Tool = when (name) {
+    "get_time_info", "get_device_info", "calendar_query" -> copy(readOnly = true)
+    // Both have internal budgets (including service binding / generation) longer than a minute.
+    "shizuku_shell", "generate_image" -> copy(timeoutMillis = 0L)
+    else -> this
 }

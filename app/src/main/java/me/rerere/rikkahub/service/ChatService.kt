@@ -60,6 +60,9 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.RelativeAlarmFastPath
+import me.rerere.rikkahub.data.ai.tools.local.systemClockLauncher
 import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
 import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
@@ -218,6 +221,58 @@ internal suspend fun ConversationSession.deliverTurnResult(
     }
     val handedOffVoice = consumeHandedOffVoiceDelivery(message, result)
     if (!handedOffVoice || appInForeground()) generationDone.emit(id)
+}
+
+/** Called only after the new user node is saved; regeneration, edits and approvals bypass it. */
+internal suspend fun ConversationSession.tryRelativeAlarmTurn(
+    queued: QueuedMessage,
+    assistant: Assistant,
+    latency: AssistantStageLatencyLogger = AssistantStageLatencyLogger.shared,
+    execute: (RelativeAlarmFastPath.Command) -> RelativeAlarmFastPath.Result,
+): UIMessage? {
+    if (!queued.answer || queued.isEditing || queued.queueHint == QueueHint.STEER_FALLBACK) return null
+    val text = (queued.parts.singleOrNull() as? UIMessagePart.Text)?.text ?: return null
+    val command = RelativeAlarmFastPath.match(assistant, text) ?: return null
+    val job = currentCoroutineContext().job
+    synchronized(this) {
+        job.ensureActive()
+        val user = state.value.currentMessages.lastOrNull() ?: return null
+        // Never act on rewritten input or race a pending steer into a different command.
+        if (user.id != queued.id || user.role != MessageRole.USER || user.parts != queued.parts) return null
+        if (getJob() !== job || inbox.hasSteers() || !closeSteerGate()) return null
+    }
+
+    val existing = latency.find(queued.id)
+    val trace = existing ?: latency.start(voice = false).also { it.enqueued(queued.id) }
+    try {
+        val start = kotlin.time.Clock.System.now()
+        val result = trace.measureTool(ALARM_TOOL_NAME, { it.error == null }) { execute(command) }
+        val tool = UIMessagePart.Tool(
+            toolCallId = Uuid.random().toString(),
+            toolName = result.toolName,
+            input = buildJsonObject {
+                put("action", "set")
+                put("target", result.target)
+                put("kind", result.kind)
+                put("delay_seconds", command.seconds)
+            }.toString(),
+            output = listOf(UIMessagePart.Text(result.payload.toString())),
+            startedAt = start,
+            finishedAt = kotlin.time.Clock.System.now(),
+        )
+        val message = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(tool, UIMessagePart.Text(result.confirmationText)),
+            stepCount = 0,
+        ).let { it.copy(finishedAt = it.createdAt) }
+        update { it.copy(chatSuggestions = emptyList()) }
+        publishReply(job, Uuid.random(), message)
+        finishGeneration()
+        return message
+    } finally {
+        // Voice-owned traces include first audio and are closed by the voice coordinator.
+        if (existing == null) trace.finish()
+    }
 }
 
 /** Bind before starting: an approval can arrive while the previous job is still flushing. */
@@ -1015,7 +1070,21 @@ class ChatService(
                 session.flush()
                 session.submittingMessage = null
 
-                val result = if (queued.answer) runTurn(session) else null
+                val localReply = if (parsedToolCommand == null && notices.isEmpty() && resumeNotice == null) {
+                    session.tryRelativeAlarmTurn(queued, assistant) { command ->
+                        RelativeAlarmFastPath.tryExecute(command, java.time.Clock.systemDefaultZone(), systemClockLauncher(context))
+                    }
+                } else null
+                val result = when {
+                    !queued.answer -> null
+                    localReply == null -> runTurn(session)
+                    else -> {
+                        val sender = assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+                        appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, localReply, sender))
+                        appEventBus.emit(AppEvent.ChatGenerationEnded(conversationId, sender, localReply.toText().take(50)))
+                        TurnResult.Finished(AgentFinishReason.Completed)
+                    }
+                }
 
                 if (!queued.assistantOwned && queued.reply != null && result is TurnResult.Finished &&
                     result.reason is AgentFinishReason.AwaitingApproval

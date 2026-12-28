@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
 import android.content.Context
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -17,6 +18,7 @@ object RelativeAlarmFastPath {
         val triggerAtMillis: Long?,
         val formattedTime: String?,
         val confirmationText: String,
+        val payload: JsonObject,
         val error: String? = null,
     )
 
@@ -53,9 +55,13 @@ object RelativeAlarmFastPath {
         text: String,
         clock: Clock,
         launcher: SystemClockLauncher,
-    ): Result? {
-        if (LocalToolOption.Alarms !in assistant.localTools) return null
-        val command = parse(text) ?: return null
+    ): Result? = match(assistant, text)?.let { tryExecute(it, clock, launcher) }
+
+    // Separate admission from dispatch so misses never start telemetry or close the steer gate.
+    internal fun match(assistant: Assistant, text: String): Command? =
+        if (LocalToolOption.Alarms in assistant.localTools) parse(text) else null
+
+    internal fun tryExecute(command: Command, clock: Clock, launcher: SystemClockLauncher): Result {
         val time = TimeSpecResolver(clock)
         val trigger = time.resolve(buildJsonObject { put("delay_seconds", command.seconds) })
         val label = if (command.kind == "timer") "倒计时" else "闹钟"
@@ -75,6 +81,7 @@ object RelativeAlarmFastPath {
             triggerAtMillis = payload["trigger_at_millis"]?.jsonPrimitive?.long,
             formattedTime = formatted,
             confirmationText = confirmation,
+            payload = payload,
             error = error,
         )
     }
