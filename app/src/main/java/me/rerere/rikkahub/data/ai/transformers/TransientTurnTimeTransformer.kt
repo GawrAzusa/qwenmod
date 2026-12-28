@@ -10,9 +10,7 @@ import java.util.Locale
 /** Request-only: never add the moving clock to system instructions or stored history. */
 class TransientTurnTimeTransformer(
     private val clock: Clock = Clock.systemDefaultZone(),
-) : InputMessageTransformer {
-    override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>) = applyTo(messages)
-
+) {
     internal fun applyTo(messages: List<UIMessage>): List<UIMessage> {
         val index = messages.indexOfLast {
             it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
