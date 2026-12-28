@@ -292,7 +292,10 @@ var recoveryAttempts = 0
     // 先判定整批，避免在遇到写操作或未知工具之前就并发启动读操作。
     private suspend fun executeTools() = coroutineScope {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
-        val readOnlyBatch = tools.all { !it.canRun() || findTool(it.toolName)?.readOnly == true }
+        val readOnlyBatch = tools.all { call ->
+            call.approvalState == ToolApprovalState.Auto && !call.isTruncated() &&
+                findTool(call.toolName)?.isReadOnlySafe == true && call.hasCompleteArguments()
+        }
         val permits = if (readOnlyBatch) Semaphore(4) else null
         val reads = ArrayDeque<Pair<Int, Deferred<UIMessagePart.Tool>>>()
         var guardNoticeAdded = false
@@ -492,6 +495,14 @@ var recoveryAttempts = 0
 
 private fun Tool.requiresCompleteOutput() = rejectOnTruncatedOutput || name == "file_write" || name == "file_edit" ||
     name.endsWith("_write_file") || name.endsWith("_edit_file")
+
+// A stream can end mid-argument even without a length finish reason. runTool reports the parse error.
+private fun UIMessagePart.Tool.hasCompleteArguments(): Boolean = try {
+    json.parseToJsonElement(input.ifBlank { "{}" })
+    true
+} catch (_: IllegalArgumentException) {
+    false
+}
 
 private fun UIMessagePart.Tool.canRun() =
     approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved

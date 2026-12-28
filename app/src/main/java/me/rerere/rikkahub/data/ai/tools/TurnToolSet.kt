@@ -41,7 +41,8 @@ class TurnToolSet(
     private val candidates = availableSpecs.filter { it.name in toolsByName }
     private var injectedNames: List<String> = selection.selectedNames
     private val initialNames = injectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet()
-    internal val initialPrompts = prompts(initialNames)
+    internal var systemPrompts = prompts(initialNames)
+        private set
 
     private class CachedSystemMessage(val date: LocalDate, val zone: ZoneId, val message: UIMessage)
     private var systemMessage: CachedSystemMessage? = null
@@ -98,7 +99,10 @@ class TurnToolSet(
     fun injectAll() {
         manifest = ToolManifest.EMPTY
         systemMessage = null
-        inject(allTools.map { it.name }.distinct())
+        // 自愈重试没有 request_tools 结果，需把全部工具说明放回系统消息。
+        val names = allTools.map { it.name }.distinct()
+        systemPrompts = prompts(names)
+        inject(names)
     }
 
     private fun inject(names: List<String>) {

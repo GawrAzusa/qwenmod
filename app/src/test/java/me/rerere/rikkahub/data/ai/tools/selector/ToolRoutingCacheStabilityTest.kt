@@ -65,7 +65,7 @@ class ToolRoutingCacheStabilityTest {
         val clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)
         suspend fun prompt(set: TurnToolSet, history: List<UIMessage>) = prepareChatMessages(history, 0, clock, {
             appendChatSystemPrompt(Assistant(systemPrompt = "base", enableMemory = false), null, emptyList(), set)
-        }) { it }.first().toText()
+        }, toolSet = set) { it }.first().toText()
         val history = listOf(UIMessage.user("你好"))
         val before = prompt(first, history)
         val snapshot = first.manifest.text
@@ -89,11 +89,18 @@ class ToolRoutingCacheStabilityTest {
     }
 
     @Test
-    fun `self healing cannot revive a manifest on approval restore`() {
+    fun `self healing restores instructions on retry without reviving the manifest`() = runTest {
         val turn = routingTurn()
         val first = turn()
+        suspend fun prompt() = prepareChatMessages(
+            listOf(UIMessage.user("你好")), 0, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), {
+                appendChatSystemPrompt(Assistant(systemPrompt = "base", enableMemory = false), null, emptyList(), first)
+            }, toolSet = first,
+        ) { it }.first().toText()
         assertTrue(first.manifest.injected)
+        assertFalse("weather instructions" in prompt())
         first.injectAll()
+        assertTrue("weather instructions" in prompt())
         assertEquals(ToolManifest.EMPTY, first.manifest)
         val restored = turn()
         assertFalse(restored.tools.any { it.name == "request_tools" })

@@ -496,11 +496,13 @@ internal fun Conversation.assistantState(
 internal fun GeminiAssistantUiState.currentOrbTool(): UIMessagePart.Tool? {
     // THINKING with a retained reply is the pre-admission phase of a new voice turn.
     if (phase == AssistantPhase.THINKING && voicePhase == AssistantVoicePhase.THINKING_STREAMING) return null
-    val calls = reply.filterIsInstance<UIMessagePart.Tool>().filter {
+    val calls = reply.filterIsInstance<UIMessagePart.Tool>()
+    val current = calls.lastOrNull { it.startedAt != null && it.finishedAt == null && !it.isExecuted }
+        ?: calls.lastOrNull { it.isExecuted }
+    // A denied/answered call must not bring back an earlier success.
+    return current?.takeIf {
         it.approvalState == ToolApprovalState.Auto || it.approvalState == ToolApprovalState.Approved
     }
-    return calls.lastOrNull { it.startedAt != null && it.finishedAt == null && !it.isExecuted }
-        ?: calls.lastOrNull { it.isExecuted }
 }
 
 internal fun List<UIMessagePart>.assistantReplyParts() = flatMap { part ->

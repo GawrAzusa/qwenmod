@@ -127,8 +127,15 @@ class SelfWakeToolTest {
             assertEquals("assistant", entry.assistantId)
             assertEquals("跟进", entry.note)
             assertTrue(entry.selfWake && entry.aiMessage)
+            assertEquals("scheduled", result["status"]?.jsonPrimitive?.content)
             assertEquals("7", result.getValue("id").jsonPrimitive.content)
         }
+    }
+
+    @Test
+    fun `registration errors are not scheduled`() {
+        val failure = buildJsonObject { put("error", "failed to schedule self-wake") }
+        assertEquals(failure, setSelfWake(setArgs(validTimes.first()), time, conversation, null) { failure })
     }
 
     @Test

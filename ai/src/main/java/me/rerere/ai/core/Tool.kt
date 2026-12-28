@@ -18,7 +18,7 @@ data class Tool(
     val needsApproval: (JsonElement) -> Boolean = { false },
     // 本地执行策略不进入序列化协议。
     /** 仅允许可安全并发、没有副作用的工具选择加入。 */
-    @Transient val readOnly: Boolean = false,
+    @Transient val isReadOnlySafe: Boolean = false,
     /** null 使用循环默认值，非正数由工具自行管理超时。 */
     @Transient val timeoutMillis: Long? = null,
     /** 输出触顶或参数不完整时拒绝执行，避免部分写入。 */
@@ -33,7 +33,7 @@ data class Tool(
         systemPrompt: (Model, List<UIMessage>) -> String = { _, _ -> "" },
         needsApproval: (JsonElement) -> Boolean = { false },
         execute: suspend (JsonElement) -> List<UIMessagePart>,
-    ) : this(name, description, parameters, systemPrompt, needsApproval, readOnly = false, execute = execute)
+    ) : this(name, description, parameters, systemPrompt, needsApproval, isReadOnlySafe = false, execute = execute)
 
     @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
     @JvmName("component6")
@@ -48,7 +48,7 @@ data class Tool(
         systemPrompt: (Model, List<UIMessage>) -> String = this.systemPrompt,
         needsApproval: (JsonElement) -> Boolean = this.needsApproval,
         execute: suspend (JsonElement) -> List<UIMessagePart> = this.execute,
-    ) = copy(name, description, parameters, systemPrompt, needsApproval, readOnly = readOnly, execute = execute)
+    ) = copy(name, description, parameters, systemPrompt, needsApproval, isReadOnlySafe = isReadOnlySafe, execute = execute)
 }
 
 @Serializable

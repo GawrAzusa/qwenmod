@@ -2337,4 +2337,19 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_orb_wake">正在设置助理唤醒…</string>
   <string name="assistant_orb_wake_done">✓ 已设置助理唤醒</string>
   <string name="assistant_orb_wake_done_at">✓ 已设置 %1$s 唤醒助理</string>
+  <string name="setting_asr_android_prewarm">检查并预热本地 AI 模型</string>
+  <string name="setting_asr_android_checking">正在检查并预热…</string>
+  <string name="setting_asr_android_advanced_ready">Gemini Nano (Advanced · %1$s) 已预热</string>
+  <string name="setting_asr_android_basic_ready">ML Kit (Basic · %1$s) 已预热</string>
+  <string name="setting_asr_android_downloading">正在下载 %1$s · 已接收 %2$,d 字节</string>
+  <string name="setting_asr_android_missing">缺少语音模型。请开启自动下载后重试。</string>
+  <string name="setting_asr_android_unsupported">本地 AI 需要 Android 12 或更高版本，将改用 Android 语音识别。</string>
+  <string name="setting_asr_android_fallback">ML Kit 暂不可用，识别时将尝试 Android 语音服务。</string>
+  <string name="assistant_orb_time_done">已查询时间</string>
+  <string name="assistant_orb_search_done">网页搜索结束</string>
+  <string name="assistant_orb_call_done">%1$s 调用结束</string>
+  <string name="assistant_orb_tasks_listed">已查询定时任务</string>
+  <string name="assistant_orb_task_cancelled">已取消定时任务</string>
+  <string name="assistant_orb_clock_requested">已请求打开系统时钟</string>
+  <string name="assistant_orb_call_failed">工具调用未成功</string>
 </resources>

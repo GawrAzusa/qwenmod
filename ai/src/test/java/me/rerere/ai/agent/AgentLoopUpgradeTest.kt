@@ -75,7 +75,7 @@ class AgentLoopUpgradeTest {
     fun `reads overlap but results are published in call order`() = runTest {
         val completed = mutableListOf<String>()
         val tools = listOf(300L, 200L, 100L).map { ms ->
-            Tool("read$ms", "", readOnly = true) {
+            Tool("read$ms", "", isReadOnlySafe = true) {
                 delay(ms)
                 completed += "$ms"
                 result("$ms")
@@ -95,7 +95,7 @@ class AgentLoopUpgradeTest {
     fun `at most four reads run at once`() = runTest {
         val starts = mutableListOf<Long>()
         val tools = (1..5).map { index ->
-            Tool("read$index", "", readOnly = true) {
+            Tool("read$index", "", isReadOnlySafe = true) {
                 starts += currentTime
                 delay(100)
                 result("ok")
@@ -113,7 +113,7 @@ class AgentLoopUpgradeTest {
             for (names in listOf(reads + other, listOf(other) + reads)) {
                 val events = mutableListOf<String>()
                 val tools = names.filterNot { it == "undeclared" }.map { name ->
-                    Tool(name, "", readOnly = name in reads) {
+                    Tool(name, "", isReadOnlySafe = name in reads) {
                         events += "start $name"
                         delay(100)
                         events += "end $name"
@@ -133,9 +133,48 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
+    fun `read safety is an explicit opt in`() {
+        val tool = Tool("unknown", "") { emptyList() }
+        assertEquals(false, Tool::class.java.methods.singleOrNull { it.name == "isReadOnlySafe" }?.invoke(tool))
+    }
+
+    @Test
+    fun `approved reads serialize the whole batch`() = checkSerialBatch(ToolApprovalState.Approved)
+
+    @Test
+    fun `denied writes serialize the whole batch`() = checkSerialBatch(ToolApprovalState.Denied())
+
+    @Test
+    fun `answered calls serialize the whole batch`() = checkSerialBatch(ToolApprovalState.Answered("yes"))
+
+    @Test
+    fun `output limit serializes even safe reads`() = checkSerialBatch(ToolApprovalState.Auto, reason = "length")
+
+    @Test
+    fun `incomplete read arguments serialize the whole batch`() = checkSerialBatch(ToolApprovalState.Auto, input = "{")
+
+    private fun checkSerialBatch(state: ToolApprovalState, reason: String = "tool_calls", input: String = "{}") = runTest {
+        var active = 0
+        var maxConcurrent = 0
+        val tools = listOf("first", "second", "other").map { name ->
+            Tool(name, "", isReadOnlySafe = name != "other" || state !is ToolApprovalState.Denied) {
+                maxConcurrent = maxOf(maxConcurrent, ++active)
+                delay(100)
+                active--
+                result(name)
+            }
+        }
+        val calls = listOf(call("first"), call("second"), call("other", input).copy(approvalState = state))
+        val outputs = runAgent(request(tools, calls, reason, stream = false), hooks).toList().finished().message.getTools()
+        assertEquals(1, maxConcurrent)
+        assertEquals(listOf("first", "second"), outputs.take(2).map { it.text() })
+        assertEquals(state, outputs.last().approvalState)
+    }
+
+    @Test
     fun `repeated concurrent calls still warn on three and stop before six`() = runTest {
         var executions = 0
-        val read = Tool("read", "", readOnly = true) {
+        val read = Tool("read", "", isReadOnlySafe = true) {
             executions++
             delay(50)
             result("ok")
@@ -164,7 +203,7 @@ class AgentLoopUpgradeTest {
         for (mixed in listOf(false, true)) {
             val started = mutableListOf<Int>()
             val tools = (1..6).map { index ->
-                Tool("tool$index", "", readOnly = !mixed || index < 6) {
+                Tool("tool$index", "", isReadOnlySafe = !mixed || index < 6) {
                     started += index
                     delay(10)
                     if (index == 1) pending = true
@@ -204,7 +243,7 @@ class AgentLoopUpgradeTest {
             var wrote = false
             val started = CompletableDeferred<Unit>()
             val reads = listOf(0L, 90_000L).mapIndexed { index, timeout ->
-                Tool("read$index", "", readOnly = true, timeoutMillis = timeout) {
+                Tool("read$index", "", isReadOnlySafe = true, timeoutMillis = timeout) {
                     running++
                     if (mixed || running == 2) started.complete(Unit)
                     try {
@@ -236,7 +275,7 @@ class AgentLoopUpgradeTest {
         val tools = listOf(
             Tool("save", "", rejectOnTruncatedOutput = true) { writes++; result("saved") },
             Tool("workspace_edit_file", "") { writes++; result("edited") },
-            Tool("read", "", readOnly = true) { result("read") },
+            Tool("read", "", isReadOnlySafe = true) { result("read") },
         )
         for ((reason, stream) in listOf("length" to true, "MAX_TOKENS" to false, "incomplete:max_output_tokens" to true)) {
             val request = request(tools, reason = reason, stream = stream)
@@ -272,7 +311,7 @@ class AgentLoopUpgradeTest {
         var writes = 0
         val tools = listOf(
             Tool("workspace_write_file", "") { writes++; result("saved") },
-            Tool("review", "", needsApproval = { true }, readOnly = true) { result("approved") },
+            Tool("review", "", needsApproval = { true }, isReadOnlySafe = true) { result("approved") },
         )
         verifyApprovalGuard(tools, tools)
         assertEquals(0, writes)

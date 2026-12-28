@@ -76,6 +76,57 @@ class AlarmToolTest {
         assertTrue(first.text("note").contains("do NOT call alarm_reminder"))
     }
 
+    private val relativeWake = """{"action":"set","after_minutes":5,"label":"wake"}"""
+
+    @Test
+    fun `only exact minutes can correct the raw target of a rounded relative alarm`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        tool.runSet(relativeWake)
+        val correction = tool.runSet("""{"action":"set","local_datetime":"2026-12-29T00:13","label":"wake"}""")
+        assertEquals(JsonPrimitive(true), correction["deduplicated"])
+        assertEquals("2026-12-29T00:14", correction.text("scheduled_local_time"))
+        tool.runSet("""{"action":"set","local_datetime":"2026-12-29T00:12:30","label":"wake"}""")
+        assertEquals(listOf(14, 13), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        assertTrue(launches.all { it.action == AlarmClock.ACTION_SET_ALARM && it.numbers[AlarmClock.EXTRA_HOUR] == 0 })
+    }
+
+    private fun rebuild(result: JsonObject, zone: ZoneId = clock.zone): Tool {
+        val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, relativeWake, listOf(UIMessagePart.Text(result.toString())))
+        val history = listOf(UIMessage.user("wake"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call)))
+        val restored = SentSystemAlarms().apply { restoreFromTurnMessages(history) }
+        return buildAlarmTool(ContextWrapper(null), conversation, clock.withZone(zone)) { launches.add(it) }
+            .withSentSystemAlarms(restored)
+    }
+
+    @Test
+    fun `approval rebuild distinguishes zone IDs even at the same offset`() = runTest {
+        val sent = schedule(relativeWake)
+        assertEquals(JsonPrimitive(true), rebuild(sent).runSet(relativeWake)["deduplicated"])
+        val retry = rebuild(sent, ZoneId.of("Asia/Singapore")).runSet(relativeWake)
+        assertEquals(2, launches.size)
+        assertFalse("deduplicated" in retry)
+        assertEquals("Asia/Shanghai", sent.text("scheduled_zone_id"))
+        assertEquals("Asia/Singapore", retry.text("scheduled_zone_id"))
+    }
+
+    @Test
+    fun `invalid persisted zone never falls back to an offset`() = runTest {
+        val sent = schedule(relativeWake)
+        val malformed = JsonObject(sent + ("scheduled_zone_id" to JsonPrimitive("Invalid/Zone")))
+        assertFalse("deduplicated" in rebuild(malformed).runSet(relativeWake))
+        assertEquals(2, launches.size)
+    }
+
+    @Test
+    fun `legacy formatted time one second off trigger cannot suppress a retry`() = runTest {
+        val legacy = schedule(relativeWake) - "scheduled_local_time" - "scheduled_zone_id"
+        val mismatch = JsonObject(legacy + ("formatted_time" to JsonPrimitive("2026-12-29 00:04:01 +08:00")))
+        assertEquals("2026-12-29 00:04:00 +08:00", legacy.getValue("formatted_time").jsonPrimitive.content)
+        assertFalse("deduplicated" in rebuild(mismatch).runSet(relativeWake))
+        assertEquals(2, launches.size)
+    }
+
     @Test
     fun `relative retries across a minute boundary return the first dispatch`() = runTest {
         var now = Clock.fixed(Instant.parse("2026-12-28T16:08:59Z"), clock.zone)

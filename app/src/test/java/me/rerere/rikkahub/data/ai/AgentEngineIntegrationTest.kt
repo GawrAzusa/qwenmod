@@ -162,27 +162,35 @@ class AgentEngineIntegrationTest {
     }
 
     @Test
+    fun fileSearchIsSafeOnlyForLocalTools() {
+        val search = Tool("search_files", "") { emptyList() }
+        assertTrue(search.withLocalExecutionPolicy().isReadOnlySafe)
+        assertTrue(search.withChatExecutionPolicy(false).isReadOnlySafe)
+        assertFalse(search.withLocalExecutionPolicy().withChatExecutionPolicy(true).isReadOnlySafe)
+    }
+
+    @Test
     fun executionPoliciesSurviveInstrumentationAndDoNotTrustRemoteNames() {
         val trace = latency.start(voice = false)
         fun policy(name: String, mcp: Boolean = false): Tool {
             val tool = Tool(name, "") { emptyList() }.withLocalExecutionPolicy().withChatExecutionPolicy(mcp)
             return trace.instrument(tool)
         }
-        for (name in listOf("get_time_info", "get_device_info", "calendar_query", "search_web", "memory_search")) {
-            assertTrue(name, policy(name).readOnly)
+        for (name in listOf("get_time_info", "get_device_info", "calendar_query", "search_files", "search_web", "memory_search")) {
+            assertTrue(name, policy(name).isReadOnlySafe)
         }
         for (name in listOf("alarm_reminder", "phone_use", "calendar", "calendar_create", "calendar_update",
             "calendar_delete", "weather", "workspace_read_file", "unknown")) {
-            assertFalse(name, policy(name).readOnly)
+            assertFalse(name, policy(name).isReadOnlySafe)
         }
         for (name in listOf("workspace_write_file", "workspace_edit_file", "memory_write", "memory_str_replace")) {
             assertTrue(name, policy(name).rejectOnTruncatedOutput)
-            assertFalse(name, policy(name).readOnly)
+            assertFalse(name, policy(name).isReadOnlySafe)
         }
         for (tool in listOf(policy("workspace_shell"), policy("workspace_shell_output"),
             policy("external__slow", true), policy("get_time_info", true))) {
             assertEquals(tool.name, 0L, tool.timeoutMillis)
-            assertFalse(tool.name, tool.readOnly)
+            assertFalse(tool.name, tool.isReadOnlySafe)
         }
         assertNull(policy("get_time_info").timeoutMillis)
     }

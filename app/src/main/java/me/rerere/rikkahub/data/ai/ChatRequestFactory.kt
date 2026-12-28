@@ -492,7 +492,7 @@ internal fun StringBuilder.appendChatSystemPrompt(
         appendLine()
         append(buildMemoryPrompt(memories))
     }
-    toolSet.initialPrompts.forEach { prompt ->
+    toolSet.systemPrompts.forEach { prompt ->
         appendLine()
         append(prompt)
     }
@@ -504,14 +504,14 @@ internal fun StringBuilder.appendChatSystemPrompt(
 
 internal fun Tool.withChatExecutionPolicy(isMcp: Boolean): Tool = when {
     // MCP owns its request deadline. A remote name never grants read-only privileges.
-    isMcp -> copy(readOnly = false, timeoutMillis = 0L)
+    isMcp -> copy(isReadOnlySafe = false, timeoutMillis = 0L)
     name == "workspace_shell" || name == "workspace_shell_output" -> copy(timeoutMillis = 0L)
     name == "workspace_write_file" || name == "workspace_edit_file" || name in MemoryToolNames.WRITES ->
         copy(rejectOnTruncatedOutput = true)
     // workspace_read_file can also materialize images as new chat attachments.
     else -> when (name) {
-        "search_web", "scrape_web", "recent_chats", "conversation_search", "use_skill",
-        MemoryToolNames.READ, MemoryToolNames.LIST, MemoryToolNames.SEARCH -> copy(readOnly = true)
+        "search_web", "scrape_web", "search_files", "recent_chats", "conversation_search", "use_skill",
+        MemoryToolNames.READ, MemoryToolNames.LIST, MemoryToolNames.SEARCH -> copy(isReadOnlySafe = true)
         else -> this
     }
 }

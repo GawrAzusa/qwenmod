@@ -381,6 +381,7 @@ private fun alarmDetails(
     val instant = Instant.ofEpochMilli(triggerAt)
     put("target", target)
     if (target == "app") put("status", "scheduled")
+    if (target == SYSTEM_CLOCK) put("scheduled_zone_id", time.zone.id)
     put("kind", kind)
     if (kind == "timer") put("duration_seconds", (triggerAt - time.now) / 1000)
     put("label", label)
@@ -397,7 +398,7 @@ private fun JsonObject.hasRelativeTimeSpec(): Boolean = "after_minutes" in this 
 internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlarms) {
     companion object Key : CoroutineContext.Key<SentSystemAlarms>
 
-    // Live dispatches carry their exact ZoneId; restored dispatches from persisted tool parts match by trigger offset.
+    // Only legacy results without a zone ID use the trigger offset.
     private data class SentRecord(
         val isRelative: Boolean,
         val delayMillis: Long?,
@@ -493,6 +494,15 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                     }
                 } ?: continue
                 val (scheduledLocal, offset) = parseRestoredSchedule(result, triggerInstant) ?: continue
+                val zone = if ("scheduled_zone_id" in result) {
+                    val id = result["scheduled_zone_id"] as? JsonPrimitive ?: continue
+                    if (!id.isString) continue
+                    try {
+                        ZoneId.of(id.content)
+                    } catch (_: DateTimeException) {
+                        continue
+                    }
+                } else null
                 val isRelative = args.hasRelativeTimeSpec()
                 val delayMillis = if (isRelative) {
                     try {
@@ -514,7 +524,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                 records += SentRecord(
                     isRelative = isRelative,
                     delayMillis = delayMillis,
-                    zone = null,
+                    zone = zone,
                     offset = offset,
                     triggerInstant = triggerInstant,
                     scheduledLocal = scheduledLocal,
@@ -564,7 +574,8 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                     prior.isRelative &&
                         prior.daily == daily &&
                         ((prior.scheduledLocal == incomingLocal && prior.offset == minute.offset) ||
-                            prior.matchesRawTruncated(incomingLocal, dateLessHourSpec, nowInstant, minute.zone)) &&
+                            (rawTruncatedMinute == null &&
+                                prior.matchesRawTruncated(incomingLocal, dateLessHourSpec, nowInstant, minute.zone))) &&
                         prior.matchesZone(minute.zone)
                 }
                 (matchingRelatives.firstOrNull { it.effectiveLabel == effectiveLabel }

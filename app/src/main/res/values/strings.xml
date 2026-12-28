@@ -2343,4 +2343,11 @@
   <string name="assistant_orb_wake">Scheduling assistant wake-up…</string>
   <string name="assistant_orb_wake_done">✓ Assistant wake-up scheduled</string>
   <string name="assistant_orb_wake_done_at">✓ Assistant will wake at %1$s</string>
+  <string name="assistant_orb_time_done">Time checked</string>
+  <string name="assistant_orb_search_done">Web search finished</string>
+  <string name="assistant_orb_call_done">%1$s finished</string>
+  <string name="assistant_orb_tasks_listed">Scheduled tasks checked</string>
+  <string name="assistant_orb_task_cancelled">Scheduled task cancelled</string>
+  <string name="assistant_orb_clock_requested">Sent request to open Clock</string>
+  <string name="assistant_orb_call_failed">Tool call did not succeed</string>
 </resources>

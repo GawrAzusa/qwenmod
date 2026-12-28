@@ -108,6 +108,43 @@ class AssistantOrbToolProgressTest {
     }
 
     @Test
+    fun ordinaryAndManagementCallsShowLocalizedCompletionBeforeFinalReply() {
+        fun verify(name: String, action: String, payload: String) {
+            val call = tool.copy(toolName = name, input = """{"action":"$action"}""")
+            val start = requireNotNull(digest(running.copy(reply = listOf(call))))
+            val executed = call.copy(output = listOf(UIMessagePart.Text(payload)))
+            val finish = digest(running.copy(reply = listOf(executed)))
+            assertEquals(name, OrbReplyDigest.Kind.RUNNING, start.kind)
+            assertEquals(name, OrbReplyDigest.Kind.DONE, finish?.kind)
+            assertNotEquals(start.key, finish?.key)
+            assertNotEquals(null, finish?.stringRes)
+            assertNotEquals(start.stringRes, finish?.stringRes)
+        }
+        verify("get_time_info", "now", """{"time":"12:00"}""")
+        verify("search_web", "search", """{"results":[]}""")
+        verify("use_skill", "read", "instructions")
+        for (name in listOf("alarm_reminder", "schedule_self_wake")) {
+            verify(name, "list", """{"entries":[]}""")
+            verify(name, "cancel", """{"cancelled":7}""")
+        }
+        verify("alarm_reminder", "open_system_alarms", """{"status":"intent_sent"}""")
+    }
+
+    @Test
+    fun failedCancelledOrDeniedCallsNeverShowSuccessEvenAfterAnotherResult() {
+        val call = tool.copy(toolCallId = "new", toolName = "search_web", input = "{}")
+        for (payload in listOf("""{"status":"error"}""", """{"status":"cancelled"}""", """{"status":"denied"}""",
+            """{"ok":false}""", """{"success":false}""", """{"error":"failed"}""", """{"cancelled":true}""")) {
+            val failed = call.copy(output = listOf(UIMessagePart.Text("partial"), UIMessagePart.Text(payload)))
+            assertEquals(payload, OrbReplyDigest.Kind.ERROR, digest(running.copy(reply = listOf(failed)))?.kind)
+            val list = tool.copy(input = """{"action":"list"}""", output = listOf(UIMessagePart.Text(payload)))
+            assertEquals(payload, OrbReplyDigest.Kind.ERROR, digest(running.copy(reply = listOf(list)))?.kind)
+        }
+        val denied = call.copy(approvalState = ToolApprovalState.Denied(), output = listOf(UIMessagePart.Text("denied")))
+        assertNotEquals(OrbReplyDigest.Kind.DONE, digest(running.copy(reply = listOf(done, denied)))?.kind)
+    }
+
+    @Test
     fun sameStageDoesNotReplayAcrossGapsButNewCallDoes() {
         val first = requireNotNull(digest(running))
         val gap = running.copy(reply = emptyList())
