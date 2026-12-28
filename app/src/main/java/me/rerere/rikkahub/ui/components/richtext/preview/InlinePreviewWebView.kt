@@ -441,10 +441,17 @@ internal fun InlinePreviewWebView(
         null
     }
     val touchLock = rememberUpdatedState(LocalInlinePreviewTouchLock.current)
+    val focusController = LocalInlinePreviewFocusController.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(Unit) {
-        onDispose { touchLock.value(false) }
+    DisposableEffect(state, focusController) {
+        val clearFocus: () -> Unit = { state.webView?.clearFocus() }
+        focusController?.attach(clearFocus)
+        onDispose {
+            clearFocus()
+            focusController?.detach(clearFocus)
+            mainHandler.post { touchLock.value(false) }
+        }
     }
     // Push the app theme into the loaded document without reloading it, so card state and
     // `rikka-theme-change` listeners survive an app light/dark switch. The initial document

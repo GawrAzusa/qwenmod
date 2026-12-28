@@ -18,6 +18,29 @@ import kotlin.math.roundToInt
  */
 internal val LocalInlinePreviewTouchLock = compositionLocalOf<(Boolean) -> Unit> { { _ -> } }
 
+/**
+ * Lets a host drop native focus from the currently mounted preview WebView before it is hidden
+ * or removed. A focused AndroidView child removed during a Compose frame can re-enter layout and
+ * trigger "LayoutNode should be attached to an owner".
+ */
+internal class InlinePreviewFocusController {
+    private var clearAction: (() -> Unit)? = null
+
+    fun attach(action: () -> Unit) {
+        clearAction = action
+    }
+
+    fun detach(action: () -> Unit) {
+        if (clearAction === action) clearAction = null
+    }
+
+    fun clear() {
+        clearAction?.invoke()
+    }
+}
+
+internal val LocalInlinePreviewFocusController = compositionLocalOf<InlinePreviewFocusController?> { null }
+
 /** Image export composes Markdown without Android views; previews must stay as source there. */
 internal val LocalInlinePreviewAuto = compositionLocalOf { false }
 
