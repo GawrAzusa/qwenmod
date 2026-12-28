@@ -51,7 +51,7 @@ internal fun InlineHtmlPreview(
     val bridge = rememberHeightBridge(heightState) { message ->
         if (!message.isNullOrBlank()) renderError = message
     }
-    val shell = remember(theme) { buildInlineHtmlShell(theme) }
+    val shell = remember { buildInlineHtmlShell(theme) }
     val state = remember(shell, bridge) {
         InlinePreviewWebState(
             html = shell,
@@ -111,7 +111,7 @@ internal fun InlineHtmlPreview(
 
     val failed = renderError != null || parseFailed || state.hasError || state.rendererGone
     InlinePreviewBox(heightState, modifier) { webModifier ->
-        InlinePreviewWebView(state, webModifier)
+        InlinePreviewWebView(state, webModifier, theme = theme)
         if (failed) {
             InlinePreviewFailure(Modifier.fillMaxSize())
         } else if (!hasContent) {
@@ -134,7 +134,7 @@ internal fun InlineSvgPreview(
     val bridge = rememberHeightBridge(heightState) { message ->
         if (!message.isNullOrBlank()) renderError = message
     }
-    val shell = remember(theme) { buildInlineSvgShell(theme) }
+    val shell = remember { buildInlineSvgShell(theme) }
     val state = remember(shell, bridge) {
         InlinePreviewWebState(
             html = shell,
@@ -194,7 +194,7 @@ internal fun InlineSvgPreview(
 
     val failed = renderError != null || parseFailed || state.hasError || state.rendererGone
     InlinePreviewBox(heightState, modifier) { webModifier ->
-        InlinePreviewWebView(state, webModifier)
+        InlinePreviewWebView(state, webModifier, theme = theme)
         if (failed) {
             InlinePreviewFailure(Modifier.fillMaxSize())
         } else if (!hasContent) {

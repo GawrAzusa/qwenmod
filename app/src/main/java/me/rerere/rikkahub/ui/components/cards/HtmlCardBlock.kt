@@ -31,10 +31,9 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.richtext.preview.InlineHtmlPreview
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFrame
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFullscreenDialog
-import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewTheme
 import me.rerere.rikkahub.ui.components.richtext.preview.InlineSvgPreview
 import me.rerere.rikkahub.ui.components.richtext.preview.buildStandaloneHtml
-import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.components.richtext.preview.rememberInlinePreviewTheme
 import me.rerere.rikkahub.utils.toCssHex
 
 private fun cardPreviewLanguage(html: String, sourceLanguage: String): String {
@@ -58,15 +57,10 @@ internal fun HtmlCardBlock(
     collapsedByDefault: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val darkMode = LocalDarkMode.current
-    val colorScheme = MaterialTheme.colorScheme
-    val previewTheme = remember(darkMode, colorScheme) {
-        InlinePreviewTheme(
-            dark = darkMode,
-            surface = colorScheme.surface.toCssHex(),
-            onSurface = colorScheme.onSurface.toCssHex(),
-            primary = colorScheme.primary.toCssHex(),
-        )
+    val previewTheme = rememberInlinePreviewTheme()
+    val fullscreenSurface = MaterialTheme.colorScheme.surface
+    val fullscreenTheme = remember(previewTheme, fullscreenSurface) {
+        previewTheme.copy(shellBackground = fullscreenSurface.toCssHex())
     }
     val previewLanguage = remember(html, sourceLanguage) {
         cardPreviewLanguage(html, sourceLanguage)
@@ -75,8 +69,8 @@ internal fun HtmlCardBlock(
         ?: if (previewLanguage == "svg") "SVG" else "HTML"
     var expanded by remember(html, collapsedByDefault) { mutableStateOf(!collapsedByDefault) }
     var fullscreen by remember(html) { mutableStateOf(false) }
-    val fullscreenHtml = remember(html, previewLanguage, previewTheme) {
-        runCatching { buildStandaloneHtml(html, previewLanguage, previewTheme) }.getOrNull()
+    val fullscreenHtml = remember(html, previewLanguage, fullscreenTheme) {
+        runCatching { buildStandaloneHtml(html, previewLanguage, fullscreenTheme) }.getOrNull()
     }
 
     Surface(
@@ -159,6 +153,7 @@ internal fun HtmlCardBlock(
             title = resolvedTitle,
             html = fullscreenHtml,
             onDismiss = { fullscreen = false },
+            theme = fullscreenTheme,
         )
     }
 }

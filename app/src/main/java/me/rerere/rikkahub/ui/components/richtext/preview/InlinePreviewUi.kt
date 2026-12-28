@@ -222,6 +222,7 @@ internal fun InlinePreviewFullscreenDialog(
     title: String,
     html: String,
     onDismiss: () -> Unit,
+    theme: InlinePreviewTheme? = null,
 ) {
     val bridge = remember { InlinePreviewBridge() }
     DisposableEffect(bridge) {
@@ -271,6 +272,7 @@ internal fun InlinePreviewFullscreenDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
+                    theme = theme,
                 )
             }
         }

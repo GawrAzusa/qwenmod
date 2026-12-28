@@ -28,6 +28,12 @@ app/src/main/java/me/rerere/rikkahub/ui/components/richtext/preview/
 `InlinePreviewDocuments.kt` 为 HTML / SVG 生成一个很小的本地文档壳：
 
 - 固定的 viewport、CSP 和基础样式；
+- 建文档期在 `<head><style>:root{...}</style>` 注入 28 个 `--md-*`（外加 `--rikka-*`）主题变量和
+  `--md-is-dark`，并把 `data-theme`、对应 class、`color-scheme` 写到 `<html>`；卡片脚本解析期即可读取；
+- 随壳注入主题桥（对齐上游 `a30dba5` 的 `CardDocumentBuilder` 契约）：`window.RikkaCardTheme`、
+  `window.__rikkaApplyTheme`、`rikka-theme-change` 事件，以及会跟随 App 主题改写
+  `@media (prefers-color-scheme: ...)` 和 `matchMedia()` 结果的运行时逻辑；App 切换深浅色时通过
+  `evaluateJavascript` 原地更新变量和事件，不重建 WebView 文档；
 - `window.__rikkaUpdateHtml` / `window.__rikkaCompleteHtml` / `window.__rikkaUpdateSvg`；
 - 一个 DOM 对账器，保留未变化节点的身份（按钮、输入框、canvas 状态不因流式更新而重建）；
 - HTML script 在围栏闭合时按原顺序注入，等待本地外部脚本的 load/error 后再合成
@@ -53,8 +59,11 @@ app/src/main/java/me/rerere/rikkahub/ui/components/richtext/preview/
 - 每个 WebView 只加载一次壳；流式 token 通过 JS 更新，不再调用 `loadDataWithBaseURL`。
 - `PreviewWebView` 继承自 `ViewportSoftwareLayer.ContentView`，支持官方 Android 12/12L
   软件层修复：只分配可见矩形，离屏立即释放位图；其余 API 版本走正常硬件路径。
-- 释放时设置不可交互标志，停止页面，移除 JS 接口，延迟到 Compose 布局结束后再销毁；
-  `onRenderProcessGone` 走同一条释放路径并通知界面显示失败占位。
+- 释放时设置不可交互标志，停止页面，移除 JS 接口，整段清理（`visibility = GONE`、`stopLoading`、
+  `onPause`、`removeJavascriptInterface`）统一投递到主线程消息队列，等当前 Compose 布局/绘制结束后
+  再执行，避免在 `AndroidView.onRelease` 的布局阶段同步改 View 状态触发
+  `LayoutNode should be attached to an owner`；销毁再延迟到下一帧之后；
+  `onRenderProcessGone` 与已释放 WebView 的回调走同一条延迟释放路径并通知界面显示失败占位。
 - 前后台切换时按 Lifecycle 调用 `onPause` / `onResume`，页面状态保留。
 - LazyColumn 本身负责整个消息离开视野时的回收；列表使用稳定的 `MessageNode.id` 作为 key。
 
