@@ -3,6 +3,7 @@
   <h1>千问大小姐</h1>
   <p><strong>把手机变成会帮你做事的 AI 助手</strong></p>
   <p>基于 <a href="https://github.com/rikkahub/rikkahub">RikkaHub</a> 的增强版：保留多模型聊天、MCP、Skills 等完整能力，重点增加手机操控、聊天内交互预览、精美卡片、电脑浏览器访问、主动提醒和实用小工具。</p>
+<p><strong>重要运行依赖：<a href="https://github.com/RikkaApps/Shizuku">Shizuku</a></strong>（后台虚拟屏、Shizuku 命令行与组合键监听等能力依赖它） · <a href="docs/shizuku-guide.md">查看 Shizuku 安装与授权教程</a></p>
   <p>
     <a href="https://github.com/yunran521/rikkahub-mod/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/yunran521/rikkahub-mod?label=Release&style=flat-square" /></a>
     <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" />
@@ -21,6 +22,9 @@
 
 > [!WARNING]
 > 这是第三方修改版，和官方 RikkaHub 没有关系。部分功能会用到无障碍、通知读取、悬浮窗、Shizuku 等权限，请确认信任后再安装。
+
+> [!IMPORTANT]
+> **Shizuku 是本版的重要运行依赖**：后台虚拟屏操作（AI 在后台帮你操作 App、不抢主屏）、Shizuku 命令行、组合键监听等核心能力都需要 Shizuku 已启动并授权。Shizuku 是独立开源软件，和本项目没有隶属关系，请从 [Shizuku 官方仓库](https://github.com/RikkaApps/Shizuku) 下载。**安装和授权步骤请看：[Shizuku 安装与授权教程](docs/shizuku-guide.md)**。
 
 ## 🌟 这些独有体验，很多手机 AI 助手还没有
 
@@ -122,7 +126,7 @@ AI 会自己看当前屏幕、一步步操作，并检查有没有成功；页�
 
 ### 后台操作：你玩你的，它干它的
 
-如果你愿意安装并授权 **Shizuku**，AI 可以在后台的“隐形小屏幕”里打开 App 干活：
+如果你愿意安装并授权 **[Shizuku](https://github.com/RikkaApps/Shizuku)**（[安装与授权教程](docs/shizuku-guide.md)），AI 可以在后台的“隐形小屏幕”里打开 App 干活：
 
 - 你可以同时在主屏聊天、看视频或玩游戏，任务不会抢你的屏幕。
 - 想看进度可以打开一个悬浮预览窗，能拖动、缩放、双击放大、长按隐藏。
@@ -208,7 +212,7 @@ AI 会自己看当前屏幕、一步步操作，并检查有没有成功；页�
 
 > 如果你只是日常聊天、用用提醒和天气，这一节可以跳过，不影响使用。
 
-- 安装 **Shizuku** 并授权后，可以解锁后台虚拟屏操作、悬浮预览窗和受控的系统命令能力。
+- 安装 **[Shizuku](https://github.com/RikkaApps/Shizuku)** 并授权（[教程](docs/shizuku-guide.md)）后，可以解锁后台虚拟屏操作、悬浮预览窗和受控的系统命令能力。
 - Android 11 及以上可以通过无线调试配对授权 Shizuku，不一定要 Root；已经 Root 的手机也可以直接用 Root 启动。
 - 执行系统命令时，只读查询类命令可以直接执行；可能修改或删除东西的命令必须经过你确认。
 - 已移除谷歌服务（Firebase/GMS）依赖，类原生、AOSP 或去谷歌的精简系统也能正常用，不会弹“需要谷歌框架”。
@@ -239,7 +243,7 @@ AI 会自己看当前屏幕、一步步操作，并检查有没有成功；页�
 | 通知使用权 | 查看、点开或划掉通知栏消息 |
 | 精确闹钟 / 提醒 | 闹钟、提醒、日程到点准时让 AI 主动发言 |
 | 电池优化白名单 / 自启动 | 防止手机把提醒或后台任务杀掉 |
-| Shizuku | 后台虚拟屏操作、受控系统命令（需自行安装 Shizuku 并授权） |
+| Shizuku | 后台虚拟屏操作、受控系统命令（需自行安装并授权，[安装教程](docs/shizuku-guide.md) / [官方仓库](https://github.com/RikkaApps/Shizuku)） |
 
 ## ❓ 新手常见问题
 
@@ -265,5 +269,6 @@ AI 会自己看当前屏幕、一步步操作，并检查有没有成功；页�
 ## 📄 许可证与致谢
 
 - 本项目基于 [RikkaHub](https://github.com/rikkahub/rikkahub) 修改，沿用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）。
+- 后台虚拟屏、Shizuku 命令行与部分高级能力依赖独立开源项目 [Shizuku](https://github.com/RikkaApps/Shizuku)（[安装与授权教程](docs/shizuku-guide.md)）；本项目与 Shizuku 官方没有隶属关系。
 - 虚拟屏部分参考并致谢 [Mika](https://github.com/wangzan101/Mika)（Apache-2.0）与 scrcpy 相关实现。
 - 感谢所有上游贡献者与协作者提交的修复和改进。
