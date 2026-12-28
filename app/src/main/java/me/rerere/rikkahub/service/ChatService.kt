@@ -101,7 +101,6 @@ import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withAssistantUpdate
 import me.rerere.rikkahub.data.model.withNodeFavorite
-import me.rerere.rikkahub.data.model.withToolApproval
 import me.rerere.rikkahub.data.model.withTranslation
 import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
@@ -303,6 +302,15 @@ internal suspend fun ConversationSession.tryRelativeAlarmTurn(
     }
 }
 
+// The UI sends only an ID. Never guess which call was selected if several are pending with that ID.
+private fun Conversation.decidePendingTool(toolCallId: String, decision: ToolApprovalState): Conversation? {
+    val target = pendingToolCalls.singleOrNull { it.toolCallId == toolCallId } ?: return null
+    val node = messageNodes.first { node -> node.currentMessage.parts.any { it === target } }
+    val message = node.currentMessage
+    val parts = message.parts.map { if (it === target) target.copy(approvalState = decision) else it }
+    return upsertMessage(node.id, message.copy(parts = parts))
+}
+
 /** Bind before starting: an approval can arrive while the previous job is still flushing. */
 internal fun ConversationSession.launchToolApproval(
     toolCallId: String,
@@ -320,7 +328,7 @@ internal fun ConversationSession.launchToolApproval(
     val replyId = owner?.let { bindAssistantApproval(it, toolCallId) ?: return@synchronized }
     val cancelOnStop = sharesCancellationWith(owner)
     val pending = state.value.pendingToolCalls
-    if (isInitialized && pending.none { it.toolCallId == toolCallId }) return@synchronized
+    if (isInitialized && pending.singleOrNull { it.toolCallId == toolCallId } == null) return@synchronized
     val hasOtherPendingTools = pending.any { it.toolCallId != toolCallId }
     val job = createJob(!hasOtherPendingTools) {
         try {
@@ -331,9 +339,9 @@ internal fun ConversationSession.launchToolApproval(
                 }
                 initialize()
                 val updated = tryUpdate { current ->
-                    if (owner == null) return@tryUpdate current.withToolApproval(toolCallId, decision)
+                    if (owner == null) return@tryUpdate current.decidePendingTool(toolCallId, decision)
                     if (bindAssistantApproval(owner, toolCallId) != replyId) return@tryUpdate null
-                    current.editApprovalReply(checkNotNull(replyId)) { it.withToolApproval(toolCallId, decision) }
+                    current.editApprovalReply(checkNotNull(replyId)) { it.decidePendingTool(toolCallId, decision) }
                 } ?: return@afterPreviousGeneration
                 flush()
                 currentCoroutineContext().ensureActive()

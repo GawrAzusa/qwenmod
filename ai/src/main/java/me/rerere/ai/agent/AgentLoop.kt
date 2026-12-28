@@ -291,17 +291,21 @@ var recoveryAttempts = 0
 
     // 先判定整批，避免在遇到写操作或未知工具之前就并发启动读操作。
     private suspend fun executeTools() = coroutineScope {
-        val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
-        val readOnlyBatch = tools.all { call ->
+        // Provider IDs may be blank or reused. During execution only notices are appended.
+        val tools = checkNotNull(message).parts.mapIndexedNotNull { index, part ->
+            if (part is UIMessagePart.Tool && !part.isExecuted) IndexedValue(index, part) else null
+        }
+        val readOnlyBatch = tools.all { (_, call) ->
             call.approvalState == ToolApprovalState.Auto && !call.isTruncated() &&
                 findTool(call.toolName)?.isReadOnlySafe == true && call.hasCompleteArguments()
         }
         val permits = if (readOnlyBatch) Semaphore(4) else null
-        val reads = ArrayDeque<Pair<Int, Deferred<UIMessagePart.Tool>>>()
+        class Read(val partIndex: Int, val streak: Int, val result: Deferred<UIMessagePart.Tool>)
+        val reads = ArrayDeque<Read>()
         var guardNoticeAdded = false
 
-        suspend fun publish(completed: UIMessagePart.Tool, streak: Int) {
-            updateTool(completed.toolCallId) { completed }
+        suspend fun publish(partIndex: Int, completed: UIMessagePart.Tool, streak: Int) {
+            updateTool(partIndex, completed)
             if (streak == 3 && !guardNoticeAdded) {
                 guardNoticeAdded = true
                 appendGuardNotice(
@@ -314,14 +318,14 @@ var recoveryAttempts = 0
 
         suspend fun drainReads(readyOnly: Boolean = false) {
             while (reads.isNotEmpty()) {
-                val (streak, result) = reads.first()
-                if (readyOnly && !result.isCompleted) break
-                publish(result.await(), streak)
+                val read = reads.first()
+                if (readyOnly && !read.result.isCompleted) break
+                publish(read.partIndex, read.result.await(), read.streak)
                 reads.removeFirst()
             }
         }
 
-        for (tool in tools) {
+        for ((partIndex, tool) in tools) {
             currentCoroutineContext().ensureActive()
             val fingerprint = "${tool.toolName}\n${tool.input}"
             if (fingerprint == lastToolFingerprint) {
@@ -343,7 +347,7 @@ var recoveryAttempts = 0
                 permit?.release()
                 drainReads()
                 markSkipped(
-                    tool,
+                    partIndex, tool,
                     "用户刚插入新消息，这一步按旧计划跳过了；请先按用户的新要求重新判断下一步，不要重复旧步骤。",
                 )
                 continue
@@ -353,7 +357,7 @@ var recoveryAttempts = 0
             if (sameToolStreak >= 6) {
                 forceFinalAnswer = true
                 markSkipped(
-                    tool,
+                    partIndex, tool,
                     "防死胡同保护：已连续多次用相同参数调用 ${tool.toolName} 且没有进展，自动停止本次调用。",
                 )
                 if (!guardNoticeAdded) {
@@ -369,39 +373,35 @@ var recoveryAttempts = 0
             }
 
             if (blocked) {
-                publish(tool.copy(output = errorOutput(TRUNCATED_ERROR), finishedAt = Clock.System.now()), sameToolStreak)
+                val rejected = tool.copy(output = errorOutput(TRUNCATED_ERROR), finishedAt = Clock.System.now())
+                publish(partIndex, rejected, sameToolStreak)
                 continue
             }
 
             // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
             val started = if (runs) tool.copy(startedAt = Clock.System.now(), finishedAt = null) else tool
-            if (runs) updateTool(tool.toolCallId) { started }
+            if (runs) updateTool(partIndex, started)
             suspend fun complete(): UIMessagePart.Tool {
                 val output = execute(started)
                 return started.copy(output = output, finishedAt = if (runs) Clock.System.now() else started.finishedAt)
             }
             if (permit != null) {
-                reads.addLast(sameToolStreak to async {
+                reads.addLast(Read(partIndex, sameToolStreak, async {
                     try {
                         complete()
                     } finally {
                         permit.release()
                     }
-                })
+                }))
             } else {
-                publish(complete(), sameToolStreak)
+                publish(partIndex, complete(), sameToolStreak)
             }
         }
         drainReads()
     }
 
-    private suspend fun markSkipped(tool: UIMessagePart.Tool, reason: String) {
-        updateTool(tool.toolCallId) {
-            it.copy(
-                output = errorOutput(reason),
-                finishedAt = Clock.System.now(),
-            )
-        }
+    private suspend fun markSkipped(partIndex: Int, tool: UIMessagePart.Tool, reason: String) {
+        updateTool(partIndex, tool.copy(output = errorOutput(reason), finishedAt = Clock.System.now()))
     }
 
     private suspend fun appendGuardNotice(title: String, text: String) {
@@ -409,15 +409,10 @@ var recoveryAttempts = 0
         update(current.copy(parts = current.parts + UIMessagePart.Notice(title = title, text = text)))
     }
 
-    private suspend fun updateTool(toolCallId: String, transform: (UIMessagePart.Tool) -> UIMessagePart.Tool) {
+    private suspend fun updateTool(partIndex: Int, updated: UIMessagePart.Tool) {
         val current = checkNotNull(message)
-        update(
-            current.copy(
-                parts = current.parts.map { part ->
-                    if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) transform(part) else part
-                }
-            )
-        )
+        check(partIndex in current.parts.indices && current.parts[partIndex] is UIMessagePart.Tool)
+        update(current.copy(parts = current.parts.toMutableList().also { it[partIndex] = updated }))
     }
 
     private suspend fun execute(tool: UIMessagePart.Tool): List<UIMessagePart> =

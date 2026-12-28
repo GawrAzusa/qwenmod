@@ -188,10 +188,15 @@ internal fun orbReplyDigest(
     )
     val turn = state.userMessageId?.let { "$it:" }.orEmpty()
     val tool = state.currentOrbTool()
-    if (state.generating) return tool?.progressDigest(turn, zone)
+    // Dismissing one call must not dismiss the next one with the same provider ID.
+    fun UIMessagePart.Tool.progress(): OrbReplyDigest? {
+        val ordinal = state.reply.asSequence().takeWhile { it !== this }.count { it is UIMessagePart.Tool }
+        return progressDigest("$turn$ordinal:", zone)
+    }
+    if (state.generating) return tool?.progress()
     state.error?.trim()?.let { return OrbReplyDigest(OrbReplyDigest.Kind.ERROR, it, "err:$turn$it") }
     // A pre-tool sentence is not a final reply. Keep a confirmed action until new text arrives.
-    val confirmed = tool?.takeIf { it.isExecuted }?.progressDigest(turn, zone)
+    val confirmed = tool?.takeIf { it.isExecuted }?.progress()
     val reply = if (confirmed == null) state.replyText() else state.reply.takeLastWhile { it !== tool }
         .filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
     if (reply.isBlank()) return confirmed

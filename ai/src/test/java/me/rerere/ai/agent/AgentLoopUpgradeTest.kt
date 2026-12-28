@@ -92,6 +92,82 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
+    fun `parallel reads with empty IDs keep their own slots`() = verifyReadSlots("")
+
+    @Test
+    fun `parallel reads with duplicate IDs keep their own slots`() = verifyReadSlots("dup-1")
+
+    private fun verifyReadSlots(id: String) = runTest {
+        val completed = mutableListOf<String>()
+        val read = Tool("search_files", "", isReadOnlySafe = true) { args ->
+            val query = args.jsonObject.getValue("q").jsonPrimitive.content
+            delay(if (query == "q1") 200L else 50L)
+            completed += query
+            result("found $query")
+        }
+        val calls = listOf("q1", "q2").map { call(read.name, """{"q":"$it"}""", id) }
+        val events = runAgent(request(listOf(read), calls, stream = false), hooks).toList()
+        assertEquals(200L, currentTime)
+        assertEquals(listOf("q2", "q1"), completed)
+        val final = events.finished().message.getTools()
+        assertEquals(listOf("found q1", "found q2"), final.map { it.text() })
+        val frames = events.filterIsInstance<AgentEvent.MessageUpdated>().map { it.message.getTools() }
+        for (frame in frames + listOf(final)) {
+            assertEquals(calls, frame.map { it.copy(startedAt = null, finishedAt = null, output = emptyList()) })
+        }
+        val states = frames.map { frame ->
+            frame.map { call ->
+                when {
+                    call.isExecuted -> call.text()
+                    call.startedAt != null -> "started"
+                    else -> "idle"
+                }
+            }
+        }.distinct()
+        assertEquals(listOf(
+            listOf("idle", "idle"), listOf("started", "idle"), listOf("started", "started"),
+            listOf("found q1", "started"), listOf("found q1", "found q2"),
+        ), states)
+    }
+
+    @Test
+    fun `blank ID approval and truncated write stay local on resume in either order`() = runTest {
+        val tools = listOf(
+            Tool("file_write", "", needsApproval = { true }) { result("saved") },
+            Tool("read", "") { result("auto") },
+        )
+        val valid = call("file_write", id = "")
+        val broken = call("file_write", "{", "")
+        for (writes in listOf(listOf(valid, broken), listOf(broken, valid))) {
+            val request = request(tools, writes + call("read", id = ""), stream = false)
+            val paused = runAgent(request, hooks).toList().finished()
+            assertEquals(AgentFinishReason.AwaitingApproval(setOf("")), paused.reason)
+            val pending = paused.message.getTools().single { it.isPending }
+            assertEquals(valid.copy(approvalState = ToolApprovalState.Pending), pending)
+            for (decision in listOf(ToolApprovalState.Denied("no"), ToolApprovalState.Answered("yes"), ToolApprovalState.Approved)) {
+                val resumed = paused.message.copy(parts = listOf(UIMessagePart.Text("before")) + paused.message.parts.map {
+                    if (it === pending) pending.copy(approvalState = decision) else it
+                })
+                val events = runAgent(request.copy(messages = request.messages + resumed), hooks).toList()
+                val calls = events.finished().message.getTools()
+                assertEquals(writes.map { it.input }, calls.take(2).map { it.input })
+                val guarded = calls[writes.indexOf(broken)]
+                assertTrue("截断" in guarded.error())
+                assertNull(guarded.startedAt)
+                val decided = calls[writes.indexOf(valid)]
+                assertEquals(decision, decided.approvalState)
+                assertNull(decided.metadata)
+                when (decision) {
+                    is ToolApprovalState.Denied -> assertTrue("denied" in decided.error())
+                    is ToolApprovalState.Answered -> assertEquals("yes", decided.text())
+                    else -> assertEquals("saved", decided.text())
+                }
+                assertEquals("auto", calls.last().text())
+            }
+        }
+    }
+
+    @Test
     fun `at most four reads run at once`() = runTest {
         val starts = mutableListOf<Long>()
         val tools = (1..5).map { index ->

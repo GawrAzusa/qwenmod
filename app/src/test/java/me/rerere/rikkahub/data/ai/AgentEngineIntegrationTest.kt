@@ -49,6 +49,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
 import me.rerere.rikkahub.data.ai.tools.withOutputTruncation
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockIntent
 import me.rerere.rikkahub.data.ai.tools.local.buildAlarmTool
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
@@ -76,8 +77,10 @@ import me.rerere.rikkahub.service.QueueHint
 import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.deliverTurnResult
+import me.rerere.rikkahub.service.launchToolApproval
 import me.rerere.rikkahub.service.tryRelativeAlarmTurn
 import me.rerere.rikkahub.ui.assistant.OrbReplyDigest
+import me.rerere.rikkahub.ui.assistant.OrbReplyState
 import me.rerere.rikkahub.ui.assistant.assistantState
 import me.rerere.rikkahub.ui.assistant.currentOrbTool
 import me.rerere.rikkahub.ui.assistant.orbReplyDigest
@@ -591,6 +594,47 @@ class AgentEngineIntegrationTest {
         }
     }
 
+    @Test
+    fun approvalNeverChangesSiblingsOrAuthorizesAmbiguousIds() = runTest {
+        val pending = UIMessagePart.Tool("", "review", "{}", approvalState = ToolApprovalState.Pending)
+        val other = UIMessagePart.Tool("", "read", "{}")
+        val done = other.copy(output = listOf(UIMessagePart.Text("done")))
+        for (sibling in listOf(other, pending.copy(toolName = "another"))) {
+            for (decision in listOf(ToolApprovalState.Approved, ToolApprovalState.Denied(), ToolApprovalState.Answered("ok"))) {
+                val reply = UIMessage.assistant("").copy(parts = listOf(done, pending, sibling))
+                val initial = Conversation.ofId(Uuid.random(), messages = listOf(reply.toMessageNode()))
+                val session = ConversationSession(initial.id, initial, backgroundScope, FakeConversationStore(), {})
+                session.initialize(load = { initial })
+                var resumed = false
+                session.launchToolApproval(
+                    "", decision, MutableSharedFlow(), appInForeground = { true },
+                    createJob = { _, block -> backgroundScope.launch(start = CoroutineStart.LAZY) { block() } },
+                    initialize = {}, continueTurn = { resumed = true; TurnResult.Finished(AgentFinishReason.Completed) },
+                    onFailure = { throw it },
+                )
+                session.getJob()?.join()
+                val expected = if (sibling.isPending) pending else pending.copy(approvalState = decision)
+                assertEquals(listOf(done, expected, sibling), session.state.value.currentMessages.single().parts)
+                assertEquals(!sibling.isPending, resumed)
+            }
+        }
+    }
+
+    @Test
+    fun dismissingOrbProgressDoesNotHideTheNextBlankIdCall() {
+        val user = UIMessage.user("read")
+        val first = UIMessagePart.Tool("", "search_files", "{}", startedAt = kotlin.time.Clock.System.now())
+        fun progress(vararg calls: UIMessagePart.Tool): OrbReplyDigest {
+            val reply = UIMessage.assistant("").copy(parts = calls.toList())
+            val conversation = Conversation.ofId(Uuid.random(), messages = listOf(user.toMessageNode(), reply.toMessageNode()))
+            val state = conversation.assistantState(reply.id, true)
+            assertEquals(calls.last(), state.currentOrbTool())
+            return checkNotNull(orbReplyDigest(state, clock.zone) { _, _ -> "approval" })
+        }
+        val dismissed = OrbReplyState(wasPill = true).dismiss(progress(first))
+        assertNotNull(dismissed.active(progress(first, first.copy(input = """{"q":"next"}"""))))
+    }
+
     private fun scriptedProvider() =
         object : Provider<ProviderSetting> {
             private val responses = ArrayDeque<List<StreamChunk>>()
@@ -652,7 +696,17 @@ class AgentEngineIntegrationTest {
         verifyAlarmResume(retryId = "retry")
     }
 
-    private suspend fun verifyAlarmResume(retryId: String? = null) {
+    @Test
+    fun twoBlankIdAlarmsSurviveApprovalWithBlankRetries() = runTest {
+        verifyAlarmResume(retryId = "", pair = true)
+    }
+
+    @Test
+    fun twoBlankIdAlarmsSurviveApprovalWithFreshRetries() = runTest {
+        verifyAlarmResume(retryId = "retry", pair = true)
+    }
+
+    private suspend fun verifyAlarmResume(retryId: String? = null, pair: Boolean = false) {
         val context = object : ContextWrapper(null) {
             override fun getFilesDir() = outputFolder.root
         }
@@ -661,7 +715,9 @@ class AgentEngineIntegrationTest {
         val provider = scriptedProvider()
         val label = "a".repeat(33_000)
         fun relative(name: String) = """{"action":"set","after_minutes":5,"label":"$name"}"""
-        val input = relative(label)
+        val labels = if (pair) listOf(label, "b".repeat(33_000)) else listOf(label)
+        val inputs = labels.map(::relative)
+        val input = inputs.first()
         val user = UIMessage.user("5分钟后叫我，并检查后台")
         val results = mutableListOf<UIMessagePart.Text>()
 
@@ -693,39 +749,60 @@ class AgentEngineIntegrationTest {
             provider.call("shizuku_shell" to "{}", ALARM_TOOL_NAME to input)
             provider.reply("完成")
         } else {
-            val alarm = UIMessagePart.Tool("", ALARM_TOOL_NAME, input)
+            val alarms = inputs.map { UIMessagePart.Tool("", ALARM_TOOL_NAME, it) }
             val shell = UIMessagePart.Tool("approval", "shizuku_shell", "{}")
-            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(alarm))
-            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(shell, alarm.copy(toolCallId = retryId)))
-            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("完成")))
+            val retries = alarms.mapIndexed { index, alarm ->
+                alarm.copy(toolCallId = if (index == 0 || retryId.isEmpty()) retryId else "$retryId-$index")
+            }
+            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = alarms)
+            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(shell) + retries)
+            provider.generated += UIMessage.assistant("完成")
         }
         val paused = run(listOf(user))
         assertTrue(paused.reason is AgentFinishReason.AwaitingApproval)
-        assertEquals(AlarmClock.ACTION_SET_ALARM, launches.single().action)
-        assertEquals(0, launches.single().numbers[AlarmClock.EXTRA_HOUR])
-        assertEquals(14, launches.single().numbers[AlarmClock.EXTRA_MINUTES])
+        assertEquals(labels.size, launches.size)
+        launches.forEachIndexed { index, intent ->
+            assertEquals(AlarmClock.ACTION_SET_ALARM, intent.action)
+            assertEquals(0, intent.numbers[AlarmClock.EXTRA_HOUR])
+            assertEquals(14, intent.numbers[AlarmClock.EXTRA_MINUTES])
+            assertTrue(intent.label == labels[index])
+        }
         val history = Json.decodeFromString<List<UIMessage>>(Json.encodeToString(listOf(user, paused.message)))
-        fun preview(message: UIMessage) = message.getTools().first().output.single() as UIMessagePart.Text
-        val truncated = preview(history.last())
-        assertTrue(truncated.text.startsWith("[Tool output truncated:"))
-        val metadata = requireNotNull(truncated.metadata).toString()
-        assertTrue(metadata.encodeToByteArray().size < 1024 && label !in metadata)
-        // Age the result past the four recent messages, then resume the original branch.
+        // Age the results past the four recent messages, then resume the original branch.
         val projected = ContextOffloadPolicy.apply(history + List(4) { UIMessage.user("later") }).take(history.size)
-        assertTrue(preview(projected.last()).text.startsWith("[Tool output offloaded:"))
-        assertEquals(truncated.metadata, preview(projected.last()).metadata)
+        fun preview(message: UIMessage, index: Int) = (message.parts[index] as UIMessagePart.Tool).output.single() as UIMessagePart.Text
+        for (index in inputs.indices) {
+            val truncated = preview(history.last(), index)
+            assertTrue(truncated.text.startsWith("[Tool output truncated:"))
+            val metadata = requireNotNull(truncated.metadata)
+            assertTrue(metadata.toString().encodeToByteArray().size < 1024)
+            val offloaded = preview(projected.last(), index)
+            assertTrue(offloaded.text.startsWith("[Tool output offloaded:"))
+            assertEquals(metadata, offloaded.metadata)
+        }
         val approved = projected.last().copy(parts = projected.last().parts.map {
             if (it is UIMessagePart.Tool && it.isPending) it.copy(approvalState = ToolApprovalState.Approved) else it
         })
         now = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
         val finished = run(listOf(projected.first(), approved))
         assertEquals(AgentFinishReason.Completed, finished.reason)
-        assertEquals(listOf(14), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
-        assertEquals(2, results.size)
-        val retry = Json.parseToJsonElement(results.last().text).jsonObject
-        assertEquals(JsonPrimitive(true), retry["deduplicated"])
-        assertEquals(JsonPrimitive("2026-12-29T00:14"), retry["scheduled_local_time"])
-        assertTrue(retry["label"]?.jsonPrimitive?.content == label)
+        val slots = history.last().getTools().take(labels.size)
+        assertEquals(slots, paused.message.getTools().take(labels.size))
+        val persistedLabels = slots.map { it.inputAsJson().jsonObject.getValue("label").jsonPrimitive.content.first() }
+        assertEquals("persisted slots: $persistedLabels", List(labels.size) { 14 }, launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        assertEquals(2 * labels.size, results.size)
+        for (index in inputs.indices) {
+            assertTrue(slots[index].input == inputs[index])
+            val receipt = requireNotNull(preview(history.last(), index).metadata)
+            assertNotNull(SystemAlarmReceipt.restore(Json.parseToJsonElement(inputs[index]).jsonObject, receipt))
+            val retry = Json.parseToJsonElement(results[labels.size + index].text).jsonObject
+            assertEquals(JsonPrimitive(true), retry["deduplicated"])
+            assertEquals(JsonPrimitive("2026-12-29T00:14"), retry["scheduled_local_time"])
+            assertTrue(retry["label"]?.jsonPrimitive?.content == labels[index])
+            assertEquals(receipt, preview(finished.message, index).metadata)
+            assertTrue(finished.message.getTools()[index].input == inputs[index])
+            assertTrue(finished.message.getTools().takeLast(labels.size)[index].input == inputs[index])
+        }
         if (retryId != null) return
 
         provider.call(ALARM_TOOL_NAME to relative(label.dropLast(1) + "b"))
