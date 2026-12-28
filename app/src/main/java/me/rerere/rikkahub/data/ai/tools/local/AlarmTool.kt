@@ -15,6 +15,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -32,7 +33,9 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Calendar
 import java.util.Locale
 import kotlin.uuid.Uuid
@@ -231,14 +234,24 @@ internal fun buildAlarmTool(
             required = listOf("action")
         )
     },
-    execute = { args ->
+    execute = alarmExecutor(context, conversationId, clockProvider, launcher),
+)
+
+private fun alarmExecutor(
+    context: Context,
+    conversationId: Uuid?,
+    clockProvider: () -> Clock,
+    launcher: SystemClockLauncher,
+): suspend (JsonElement) -> List<UIMessagePart> {
+    val sentAlarms = SentSystemAlarms()
+    return { args ->
         val clock = clockProvider()
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
         val target = args.jsonObject["target"]?.jsonPrimitive?.contentOrNull
         val payload = if (action in listOf("list", "cancel") && target != null && target != "app") {
             alarmError("Use open_system_alarms to manage system alarms")
         } else when (action) {
-            "set", "set_timer" -> setAlarm(args.jsonObject, TimeSpecResolver(clock), launcher, conversationId) {
+            "set", "set_timer" -> setAlarm(args.jsonObject, TimeSpecResolver(clock), launcher, conversationId, sentAlarms) {
                 registerAppAlarm(context, it)
             }
             "open_system_alarms" -> launchClock(launcher, SystemClockIntent(AlarmClock.ACTION_SHOW_ALARMS))
@@ -264,14 +277,15 @@ internal fun buildAlarmTool(
             else -> buildJsonObject { put("error", "unknown action: $action") }
         }
         listOf(UIMessagePart.Text(payload.toString()))
-    },
-)
+    }
+}
 
 internal fun setAlarm(
     args: JsonObject,
     time: TimeSpecResolver,
     launcher: SystemClockLauncher,
     conversationId: Uuid?,
+    sentAlarms: SentSystemAlarms = SentSystemAlarms(),
     registerApp: (AlarmEntry) -> JsonObject,
 ): JsonObject {
     val requestedTarget = args["target"]?.jsonPrimitive?.contentOrNull
@@ -315,7 +329,11 @@ internal fun setAlarm(
         return alarmError("Reminders and AI speech require target=app")
     }
     if (timer || (kind == "alarm" && !wantsAi && requestedTarget != "app")) {
-        return setSystemClock(time, triggerAt, kind, label, repeat != null, launcher)
+        return setSystemClock(
+            time, triggerAt, kind, label, repeat != null, sentAlarms,
+            relative = "after_minutes" in args || "delay_seconds" in args,
+            launcher = launcher,
+        )
     }
     val entry = AlarmEntry(
         id = 0, // assigned at registration
@@ -355,6 +373,36 @@ private fun alarmDetails(
     put("formatted_time", alarmFormat.format(instant.atZone(time.zone)))
 }
 
+private val localSeconds = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss", Locale.ROOT)
+
+internal class SentSystemAlarms {
+    // A tool can outlive a time-zone change. The same wall minute in another zone is a different alarm.
+    private val sent = mutableMapOf<Pair<ZonedDateTime, Boolean>, JsonObject>()
+
+    @Synchronized
+    fun sendOnce(
+        minute: ZonedDateTime,
+        daily: Boolean,
+        rawTruncatedMinute: ZonedDateTime?,
+        send: () -> JsonObject,
+    ): JsonObject {
+        val key = minute to daily
+        sent[key]?.let { original ->
+            return JsonObject(original + buildJsonObject {
+                put("deduplicated", true)
+                put("note", "Duplicate skipped. ${original.getValue("note").jsonPrimitive.content}")
+            })
+        }
+        val result = send()
+        if ("error" !in result) {
+            sent[key] = result
+            // A model may try to undo rounding after seeing a minute-only current time.
+            if (rawTruncatedMinute != null) sent.putIfAbsent(rawTruncatedMinute to daily, result)
+        }
+        return result
+    }
+}
+
 /** Clock has no date or seconds fields for alarms. Never send a different day or an earlier minute. */
 internal fun setSystemClock(
     time: TimeSpecResolver,
@@ -362,42 +410,63 @@ internal fun setSystemClock(
     kind: String,
     label: String,
     daily: Boolean,
+    sentAlarms: SentSystemAlarms = SentSystemAlarms(),
+    relative: Boolean = false,
     launcher: SystemClockLauncher,
 ): JsonObject {
-    val effective: Long
-    val request: SystemClockIntent
     if (kind == "timer") {
         val duration = triggerAt - time.now
         if (duration !in 1_000L..MAX_TIMER_SECONDS * 1_000L || duration % 1000 != 0L) {
             return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
         }
-        effective = triggerAt
-        request = SystemClockIntent(
+        val request = SystemClockIntent(
             AlarmClock.ACTION_SET_TIMER,
             mapOf(AlarmClock.EXTRA_LENGTH to (duration / 1000).toInt()),
             label,
         )
-    } else {
-        val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
-        val minute = if (local.second == 0 && local.nano == 0) local else local.plusMinutes(1).withSecond(0).withNano(0)
-        effective = try {
-            time.nextOccurrence(minute.hour, minute.minute)
-        } catch (e: IllegalArgumentException) {
-            return alarmError(e.message ?: "Invalid local alarm time")
-        }
-        if (Instant.ofEpochMilli(effective) != minute.toInstant()) {
-            return alarmError("Clock only supports the next occurrence of HH:mm; use target=app")
-        }
-        request = SystemClockIntent(
+        val result = launchClock(launcher, request)
+        if ("error" in result) return result
+        return JsonObject(result + alarmDetails(time, triggerAt, SYSTEM_CLOCK, kind, label, daily))
+    }
+    val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
+    val truncated = local.truncatedTo(ChronoUnit.MINUTES)
+    val rounded = local != truncated
+    val minute = if (rounded) truncated.plusMinutes(1) else truncated
+    val effective = try {
+        time.nextOccurrence(minute.hour, minute.minute)
+    } catch (e: IllegalArgumentException) {
+        return alarmError(e.message ?: "Invalid local alarm time")
+    }
+    if (Instant.ofEpochMilli(effective) != minute.toInstant()) {
+        return alarmError("Clock only supports the next occurrence of HH:mm; use target=app")
+    }
+    return sentAlarms.sendOnce(minute, daily, truncated.takeIf { relative && rounded }) {
+        val request = SystemClockIntent(
             AlarmClock.ACTION_SET_ALARM,
             mapOf(AlarmClock.EXTRA_HOUR to minute.hour, AlarmClock.EXTRA_MINUTES to minute.minute),
             label,
             daily,
         )
+        val result = launchClock(launcher, request)
+        if ("error" in result) return@sendOnce result
+        val sent = "Android Clock alarm request for ${minute.toLocalTime()} already sent."
+        val details = buildJsonObject {
+            put("delivery", SYSTEM_CLOCK)
+            put("hour", minute.hour)
+            put("minute", minute.minute)
+            put("scheduled_local_time", minute.toLocalDateTime().toString())
+            put("requested_at_local", localSeconds.format(Instant.ofEpochMilli(time.now).atZone(time.zone)))
+            put("exact_target_local", localSeconds.format(local))
+            put("rounded_up_to_whole_minute", rounded)
+            put("note", if (rounded) {
+                "$sent ACTION_SET_ALARM only supports whole minutes (HH:mm), so exact_target_local was rounded up " +
+                    "to avoid ringing early. Task complete — do NOT call alarm_reminder again to adjust by 1 minute."
+            } else {
+                "$sent Task complete."
+            })
+        }
+        JsonObject(result + alarmDetails(time, effective, SYSTEM_CLOCK, kind, label, daily) + details)
     }
-    val result = launchClock(launcher, request)
-    if ("error" in result) return result
-    return JsonObject(result + alarmDetails(time, effective, SYSTEM_CLOCK, kind, label, daily))
 }
 
 private fun registerAppAlarm(context: Context, draft: AlarmEntry): JsonObject {

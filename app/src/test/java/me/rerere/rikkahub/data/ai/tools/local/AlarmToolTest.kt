@@ -6,11 +6,13 @@ import android.provider.AlarmClock
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +40,69 @@ class AlarmToolTest {
 
     private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
 
+    private suspend fun Tool.runSet(spec: String): JsonObject {
+        val output = execute(Json.parseToJsonElement(spec)).single() as UIMessagePart.Text
+        return Json.parseToJsonElement(output.text).jsonObject
+    }
+
+    @Test
+    fun `rounded relative alarm explains the delay and rejects same turn corrections`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        val relative = """{"action":"set","after_minutes":5}"""
+        val first = tool.runSet(relative)
+        assertEquals(AlarmClock.ACTION_SET_ALARM, launches.single().action)
+        assertEquals(mapOf(AlarmClock.EXTRA_HOUR to 0, AlarmClock.EXTRA_MINUTES to 14), launches.single().numbers)
+        assertEquals("2026-12-29T00:14", first.text("scheduled_local_time"))
+        assertEquals("intent_sent", first.text("status"))
+        assertEquals(AlarmClock.ACTION_SET_ALARM, first.text("intent_action"))
+        for (spec in listOf("""{"action":"set","hour":0,"minute":13}""", relative)) {
+            val retry = tool.runSet(spec)
+            assertEquals(1, launches.size)
+            assertEquals(JsonPrimitive(true), retry["deduplicated"])
+            assertEquals("intent_sent", retry.text("status"))
+            assertEquals(JsonPrimitive(0), retry["hour"])
+            assertEquals(JsonPrimitive(14), retry["minute"])
+            assertEquals(first.text("scheduled_local_time"), retry.text("scheduled_local_time"))
+            assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
+            assertTrue(retry.text("note").contains("00:14"))
+        }
+        assertEquals("2026-12-29T00:08:30", first.text("requested_at_local"))
+        assertEquals("2026-12-29T00:13:30", first.text("exact_target_local"))
+        assertEquals(JsonPrimitive(true), first["rounded_up_to_whole_minute"])
+        assertTrue(first.text("note").contains("00:14"))
+        assertTrue(first.text("note").contains("do NOT call alarm_reminder"))
+    }
+
+    @Test
+    fun `adjacent explicit minutes and different repeat schedules stay distinct`() = runTest {
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+        val first = tool.runSet("""{"action":"set","hour":7,"minute":0}""")
+        tool.runSet("""{"action":"set","hour":7,"minute":1}""")
+        assertEquals(listOf(0, 1), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        assertEquals(JsonPrimitive(false), first["rounded_up_to_whole_minute"])
+        assertEquals("2026-12-29T07:00:00", first.text("exact_target_local"))
+        assertTrue(first.text("note").contains("07:00"))
+        tool.runSet("""{"action":"set","hour":7,"minute":0,"repeat":"daily"}""")
+        assertEquals(listOf(false, false, true), launches.map { it.daily })
+    }
+
+    @Test
+    fun `only successful dispatches in this tool instance suppress retries`() = runTest {
+        val spec = """{"action":"set","hour":7}"""
+        fun newTool() = buildAlarmTool(ContextWrapper(null), conversation, clock) {
+            launches.add(it)
+            launches.size > 1
+        }
+        val tool = newTool()
+        assertEquals("NO_CLOCK_APP", tool.runSet(spec).text("error"))
+        assertEquals("intent_sent", tool.runSet(spec).text("status"))
+        assertEquals(JsonPrimitive(true), tool.runSet(spec)["deduplicated"])
+        assertEquals(2, launches.size)
+        assertEquals("intent_sent", newTool().runSet(spec).text("status"))
+        assertEquals(3, launches.size)
+    }
+
     @Test
     fun `reused alarm samples the current zone once per set`() = runTest {
         var current = clock
@@ -51,9 +116,9 @@ class AlarmToolTest {
         assertEquals(0, samples)
         suspend fun runSet(spec: String): JsonObject {
             val before = samples
-            val output = tool.execute(Json.parseToJsonElement(spec)).single() as UIMessagePart.Text
+            val result = tool.runSet(spec)
             assertEquals(before + 1, samples)
-            return Json.parseToJsonElement(output.text).jsonObject
+            return result
         }
         suspend fun checkZone(
             nextHourTrigger: String,
