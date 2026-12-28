@@ -1,10 +1,19 @@
 package me.rerere.rikkahub.data.ai.tools.selector
 
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.appendChatSystemPrompt
+import me.rerere.rikkahub.data.ai.prepareChatMessages
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
+import me.rerere.rikkahub.data.model.Assistant
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -51,30 +60,61 @@ class ToolRoutingCacheStabilityTest {
 
     @Test
     fun `requests append sorted schemas without rewriting the first prompt even on resume`() = runTest {
-        val request = input("你好", listOf("alarm_reminder", "weather", "chart_display", "media_control"))
-        val state = ToolSelectionSessionState()
-        fun turn() = TurnToolSet(
-            selection = state.select("c", request),
-            allTools = request.availableSpecs.map { Tool(name = it.name, description = it.name, execute = { emptyList() }) },
-            availableSpecs = request.availableSpecs,
-            onInjected = { names, declared -> state.recordInjected("c", "turn", names, declared) },
-            onRequested = { _, _, _ -> },
-        )
+        val turn = routingTurn()
         val first = turn()
+        val clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)
+        suspend fun prompt(set: TurnToolSet, history: List<UIMessage>) = prepareChatMessages(history, 0, clock, {
+            appendChatSystemPrompt(Assistant(systemPrompt = "base", enableMemory = false), null, emptyList(), set)
+        }) { it }.first().toText()
+        val history = listOf(UIMessage.user("你好"))
+        val before = prompt(first, history)
         val snapshot = first.manifest.text
         assertTrue(snapshot.contains("weather"))
         val result = first.tools.last().execute(Json.parseToJsonElement("""{"tools":["weather","chart_display"]}"""))
         val text = (result.single() as UIMessagePart.Text).text
+        val next = history + UIMessage.assistant("more")
+        assertArrayEquals(before.toByteArray(), prompt(first, next).toByteArray())
+        assertTrue(before.startsWith("base\n$snapshot\nToday is "))
+        assertTrue("weather instructions" in text)
         assertTrue("weather" in text && "现在可以直接调用" in text)
         assertEquals(listOf("alarm_reminder", "chart_display", "weather", "request_tools"), first.tools.map { it.name })
         assertEquals(snapshot, first.manifest.text)
         val resumed = turn()
-        assertEquals(snapshot, resumed.manifest.text)
+        assertEquals(before, prompt(resumed, next))
         val last = resumed.tools.last().execute(Json.parseToJsonElement("""{"tools":["media_control"]}"""))
         assertTrue("media_control" in (last.single() as UIMessagePart.Text).text)
-        assertEquals(snapshot, resumed.manifest.text)
-        assertTrue(resumed.manifest.injected)
+        assertEquals(before, prompt(resumed, next))
         assertFalse(resumed.tools.any { it.name == "request_tools" })
-        assertEquals(snapshot, turn().manifest.text)
+        assertEquals(ToolManifest.EMPTY, turn().manifest)
+    }
+
+    @Test
+    fun `self healing cannot revive a manifest on approval restore`() {
+        val turn = routingTurn()
+        val first = turn()
+        assertTrue(first.manifest.injected)
+        first.injectAll()
+        assertEquals(ToolManifest.EMPTY, first.manifest)
+        val restored = turn()
+        assertFalse(restored.tools.any { it.name == "request_tools" })
+        assertEquals(ToolManifest.EMPTY, restored.manifest)
+    }
+
+    private fun routingTurn(): () -> TurnToolSet {
+        val request = input("你好", listOf("alarm_reminder", "weather", "chart_display", "media_control"))
+        val state = ToolSelectionSessionState()
+        fun turn() = TurnToolSet(
+            selection = state.select("c", request),
+            allTools = request.availableSpecs.map { spec ->
+                Tool(spec.name, spec.name, systemPrompt = { _, _ ->
+                    if (spec.name == "weather") "weather instructions" else "  "
+                }) { emptyList() }
+            },
+            availableSpecs = request.availableSpecs,
+            toolPrompt = { it.systemPrompt(Model(modelId = "test"), emptyList()) },
+            onInjected = { names, declared -> state.recordInjected("c", "turn", names, declared) },
+            onRequested = { _, _, _ -> },
+        )
+        return ::turn
     }
 }

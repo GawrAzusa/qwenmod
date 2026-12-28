@@ -35,6 +35,19 @@ class AlarmToolTest {
     private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
 
     @Test
+    fun `clock activity disappearing between resolution and start is not a success`() {
+        var starts = 0
+        val result = schedule("""{"action":"set","hour":7}""") {
+            starts++
+            throw android.content.ActivityNotFoundException()
+        }
+        assertEquals(1, starts)
+        assertEquals("NO_CLOCK_APP", result.text("error"))
+        assertFalse("status" in result || "trigger_at" in result)
+        assertTrue(scheduled.isEmpty())
+    }
+
+    @Test
     fun `system alarm rolls over midnight and never writes the app registry`() {
         val result = schedule("""{"action":"set","hour":7,"minute":3,"label":"起床","repeat":"daily"}""")
         val intent = launches.single()
@@ -64,6 +77,8 @@ class AlarmToolTest {
             assertTrue(intent.skipUi)
             assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK, intent.flags)
             assertEquals("timer", result.text("kind"))
+            assertEquals("intent_sent", result.text("status"))
+            assertEquals(30L, result.getValue("duration_seconds").jsonPrimitive.long)
             assertEquals(clock.millis() + 30000L, result.getValue("trigger_at_millis").jsonPrimitive.long)
         }
         assertTrue(scheduled.isEmpty())
@@ -100,6 +115,7 @@ class AlarmToolTest {
     fun `explicit app and AI alarms keep exact seconds conversation and speech`() {
         val result = schedule("""{"target":"app","hour":8}""")
         assertEquals("app", result.text("target"))
+        assertEquals("scheduled", result.text("status"))
         assertEquals("alarm", result.text("kind"))
         schedule("""{"kind":"alarm","ai_message":true,"local_datetime":"2026-12-29T00:00:07"}""")
         assertEquals(Instant.parse("2026-12-28T16:00:07Z").toEpochMilli(), scheduled.last().triggerAt)

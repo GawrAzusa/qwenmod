@@ -20,7 +20,8 @@ class RelativeAlarmFastPathTest {
         for ((text, seconds, kind) in listOf(
             Triple("设置一个5分钟后的闹钟", 300, "alarm"),
             Triple("定个10分钟后的闹钟", 600, "alarm"),
-            Triple("帮我设一个半小时后的闹钟", 1800, "alarm"),
+            Triple("帮我设个半小时后的闹钟", 1800, "alarm"),
+            Triple("半小时后叫我", 1800, "alarm"),
             Triple("5分钟后叫我", 300, "alarm"),
             Triple("请帮我设个 1 小时后的闹钟！", 3600, "alarm"),
             Triple("一刻钟后叫我起床", 900, "alarm"),
@@ -46,6 +47,7 @@ class RelativeAlarmFastPathTest {
         val disabled = assistant.copy(localTools = listOf(LocalToolOption.TimeInfo))
         assertNull(RelativeAlarmFastPath.tryExecute(disabled, "5分钟后叫我", clock, forbidden))
         val unsupported = listOf(
+            "设一个半小时后的闹钟", "帮我设一个半小时后的闹钟", "设置一个 半小时的倒计时",
             "为什么5分钟后叫我", "怎么设置一个5分钟后的闹钟", "5分钟后叫我吗", "5分钟后叫我呢", "5分钟后叫我？",
             "取消5分钟后的闹钟", "删掉5分钟后的闹钟", "改成5分钟后叫我", "别5分钟后叫我", "不要5分钟后叫我",
             "5分钟后叫我然后订餐", "顺便5分钟后叫我", "5分钟后叫我并且发消息", "如果5分钟后叫我", "再5分钟后叫我",

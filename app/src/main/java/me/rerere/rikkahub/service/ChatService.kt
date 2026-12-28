@@ -113,6 +113,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -223,20 +224,40 @@ internal suspend fun ConversationSession.deliverTurnResult(
     if (!handedOffVoice || appInForeground()) generationDone.emit(id)
 }
 
+/** Bind a standalone command to the next answering user message before considering shortcuts. */
+internal class NextTurnToolOverrides(private val selection: ToolSelectionSessionState) {
+    private val pending = ConcurrentHashMap<Uuid, ExplicitToolCommand>()
+
+    fun register(conversationId: Uuid, command: ExplicitToolCommand) {
+        pending[conversationId] = command
+    }
+
+    fun bind(conversationId: Uuid, queued: QueuedMessage, inlineCommand: ExplicitToolCommand?): Boolean {
+        if (!queued.answer) return false
+        val previous = pending.remove(conversationId)
+        val command = inlineCommand ?: previous ?: return false
+        selection.registerTurnOverride(conversationId.toString(), queued.id.toString(), command)
+        return true
+    }
+}
+
 /** Called only after the new user node is saved; regeneration, edits and approvals bypass it. */
 internal suspend fun ConversationSession.tryRelativeAlarmTurn(
     queued: QueuedMessage,
     assistant: Assistant,
     latency: AssistantStageLatencyLogger = AssistantStageLatencyLogger.shared,
+    hasToolOverride: Boolean = false,
     execute: (RelativeAlarmFastPath.Command) -> RelativeAlarmFastPath.Result,
 ): UIMessage? {
-    if (!queued.answer || queued.isEditing || queued.queueHint == QueueHint.STEER_FALLBACK) return null
+    if (hasToolOverride || !queued.answer || queued.isEditing || queued.queueHint == QueueHint.STEER_FALLBACK) return null
     val text = (queued.parts.singleOrNull() as? UIMessagePart.Text)?.text ?: return null
     val command = RelativeAlarmFastPath.match(assistant, text) ?: return null
     val job = currentCoroutineContext().job
     synchronized(this) {
         job.ensureActive()
-        val user = state.value.currentMessages.lastOrNull() ?: return null
+        val conversation = state.value
+        if (assistant.allowConversationSystemPrompt && !conversation.customSystemPrompt.isNullOrBlank()) return null
+        val user = conversation.currentMessages.lastOrNull() ?: return null
         // Never act on rewritten input or race a pending steer into a different command.
         if (user.id != queued.id || user.role != MessageRole.USER || user.parts != queued.parts) return null
         if (getJob() !== job || inbox.hasSteers() || !closeSteerGate()) return null
@@ -379,6 +400,7 @@ class ChatService(
     private val providerManager: ProviderManager,
     private val toolSelectionState: ToolSelectionSessionState,
 ) {
+    private val nextTurnTools = NextTurnToolOverrides(toolSelectionState)
     private val conversationStore = object : ConversationStore {
         override suspend fun prepareWrite(): (Conversation) -> Conversation {
             // 会话落库即视为开始，此时把助手的配置固定到会话上
@@ -1016,7 +1038,7 @@ class ChatService(
                         part !is UIMessagePart.Text || part.text.isNotBlank()
                     }
                     if (!hasContent) {
-                        toolSelectionState.registerNextTurnOverride(conversationId.toString(), command)
+                        nextTurnTools.register(conversationId, command)
                         val targetLabel = when (command) {
                             ExplicitToolCommand.All -> "全量工具"
                             is ExplicitToolCommand.Server -> "MCP server ${command.name} 的全部工具"
@@ -1035,11 +1057,6 @@ class ChatService(
                         )
                         return@launchGenerationJob
                     }
-                    toolSelectionState.registerTurnOverride(
-                        conversationId = conversationId.toString(),
-                        userMessageId = queued.id.toString(),
-                        command = command,
-                    )
                 }
 
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
@@ -1070,8 +1087,9 @@ class ChatService(
                 session.flush()
                 session.submittingMessage = null
 
-                val localReply = if (parsedToolCommand == null && notices.isEmpty() && resumeNotice == null) {
-                    session.tryRelativeAlarmTurn(queued, assistant) { command ->
+                val hasOverride = nextTurnTools.bind(conversationId, queued, parsedToolCommand?.command)
+                val localReply = if (notices.isEmpty() && resumeNotice == null) {
+                    session.tryRelativeAlarmTurn(queued, assistant, hasToolOverride = hasOverride) { command ->
                         RelativeAlarmFastPath.tryExecute(command, java.time.Clock.systemDefaultZone(), systemClockLauncher(context))
                     }
                 } else null

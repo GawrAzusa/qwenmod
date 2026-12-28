@@ -74,7 +74,7 @@ import kotlin.uuid.Uuid
 private const val TAG = "ChatRequestFactory"
 
 /** Instrument actual requests (including retries), not preparation, previews or UI throttling. */
-private class TimedAssistantProvider<T : ProviderSetting>(
+internal class TimedAssistantProvider<T : ProviderSetting>(
     private val delegate: Provider<T>,
     private val trace: AssistantStageLatencyLogger.Turn,
 ) : Provider<T> by delegate {
@@ -85,9 +85,7 @@ private class TimedAssistantProvider<T : ProviderSetting>(
     ): TextGenerationResult {
         val round = trace.roundStart()
         try {
-            return delegate.generateText(providerSetting, messages, params).also {
-                if (it.message.parts.isNotEmpty()) round.firstToken()
-            }
+            return delegate.generateText(providerSetting, messages, params)
         } finally {
             round.end()
         }
@@ -141,6 +139,7 @@ class ChatTurnContext(
     var selfHealUsed: Boolean = false,
 ) {
     internal var trace: AssistantStageLatencyLogger.Turn? = null
+    internal var systemMessage: UIMessage? = null
     val tools: List<Tool> get() = toolSet.tools
 }
 
@@ -194,10 +193,12 @@ class ChatRequestFactory(
         // Decorate the whole pool before selection, including lazy injection and recovery.
         val mcpNames = creation.availableSpecs.filter { it.isMcp }.mapTo(hashSetOf()) { it.name }
         val allTools = creation.allAvailableTools.map { it.withChatExecutionPolicy(it.name in mcpNames) }
+        val promptMessages = conversation.currentMessages
         val toolSet = TurnToolSet(
             selection = creation.selection,
             allTools = allTools,
             availableSpecs = creation.availableSpecs,
+            toolPrompt = { it.systemPrompt(model, promptMessages) },
             onInjected = { injectedNames, declaredNames ->
                 toolSelectionState.recordInjected(
                     conversationId = conversation.id.toString(),
@@ -328,6 +329,7 @@ class ChatRequestFactory(
                 }
                 turn.selfHealUsed = true
                 turn.toolSet.injectAll()
+                turn.systemMessage = null // 全量自愈明确撤下清单。
                 val supersededParts = if (base.parts.size <= message.parts.size) message.parts.drop(base.parts.size) else message.parts
                 val supersededTextChars = supersededParts.filterIsInstance<UIMessagePart.Text>().sumOf { it.text.length }
                 val supersededCalls = supersededParts.filterIsInstance<UIMessagePart.Tool>().map { it.toolName }
@@ -435,34 +437,10 @@ class ChatRequestFactory(
         val requestMessages = prepareChatMessages(
             messages, assistant.contextMessageLimit,
             systemPrompt = {
-                val effectiveSystemPrompt =
-                    if (assistant.allowConversationSystemPrompt && !turn.conversationSystemPrompt.isNullOrBlank()) {
-                        turn.conversationSystemPrompt
-                    } else {
-                        assistant.systemPrompt
-                    }
-                if (effectiveSystemPrompt.isNotBlank()) {
-                    append(effectiveSystemPrompt)
-                }
-
-                // 记忆
-                if (assistant.enableMemory) {
-                    appendLine()
-                    append(buildMemoryPrompt(turn.memories))
-                }
-                // 工具prompt
-                turn.tools.forEach { tool ->
-                    appendLine()
-                    append(tool.systemPrompt(turn.model, messages))
-                }
-                // R38.6 ①：可用未注入工具名清单（无 schema），只在普通路由轮实际注入时拼接
-                if (turn.toolSet.manifest.injected) {
-                    appendLine()
-                    append(turn.toolSet.manifest.text)
-                }
+                appendChatSystemPrompt(assistant, turn.conversationSystemPrompt, turn.memories, turn.toolSet)
             },
         ) { projected ->
-            projected.transforms(
+            val transformed = projected.transforms(
                 transformers = inputTransformers,
                 context = context,
                 model = turn.model,
@@ -471,6 +449,15 @@ class ChatRequestFactory(
                 processingStatus = processingStatus,
                 workspaceCwd = turn.workspaceCwd,
             )
+            // Freeze the actual model prefix after date, placeholder and prompt injection transforms.
+            val index = transformed.indexOfFirst { it.role == MessageRole.SYSTEM }
+            val first = turn.systemMessage
+            if (first == null) {
+                turn.systemMessage = transformed.getOrNull(index)
+                transformed
+            } else {
+                transformed.toMutableList().apply { this[index] = first }
+            }
         }
         val params = TextGenerationParams(
             model = turn.model,
@@ -490,6 +477,37 @@ class ChatRequestFactory(
             sessionId = turn.conversationId.toString(),
         )
         return StepRequest(requestMessages, params)
+    }
+}
+
+internal fun StringBuilder.appendChatSystemPrompt(
+    assistant: Assistant,
+    conversationSystemPrompt: String?,
+    memories: List<MemoryFile>,
+    toolSet: TurnToolSet,
+) {
+    val effectiveSystemPrompt =
+        if (assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()) {
+            conversationSystemPrompt
+        } else {
+            assistant.systemPrompt
+        }
+    if (effectiveSystemPrompt.isNotBlank()) {
+        append(effectiveSystemPrompt)
+    }
+
+    // 记忆
+    if (assistant.enableMemory) {
+        appendLine()
+        append(buildMemoryPrompt(memories))
+    }
+    toolSet.initialPrompts.forEach { prompt ->
+        appendLine()
+        append(prompt)
+    }
+    if (toolSet.manifest.injected) {
+        appendLine()
+        append(toolSet.manifest.text)
     }
 }
 

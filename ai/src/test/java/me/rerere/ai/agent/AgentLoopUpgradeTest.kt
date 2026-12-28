@@ -58,6 +58,20 @@ class AgentLoopUpgradeTest {
     private fun List<AgentEvent>.finished() = last() as AgentEvent.Finished
 
     @Test
+    fun `outer deadline cancels the turn instead of publishing a tool error`() = runTest {
+        val events = mutableListOf<AgentEvent>()
+        val wait = Tool("wait", "", timeoutMillis = 500L) { awaitCancellation() }
+        val failure = runCatching {
+            withTimeout(10L) { runAgent(request(listOf(wait)), hooks).toList(events) }
+        }.exceptionOrNull()
+        assertTrue(failure is kotlinx.coroutines.TimeoutCancellationException)
+        assertEquals(10L, currentTime)
+        val calls = events.filterIsInstance<AgentEvent.MessageUpdated>().flatMap { it.message.getTools() }
+        assertTrue(calls.any { it.startedAt != null })
+        assertTrue(calls.none { it.isExecuted })
+    }
+
+    @Test
     fun `reads overlap but results are published in call order`() = runTest {
         val completed = mutableListOf<String>()
         val tools = listOf(300L, 200L, 100L).map { ms ->
@@ -230,15 +244,30 @@ class AgentLoopUpgradeTest {
             Tool("workspace_write_file", "") { writes++; result("saved") },
             Tool("review", "", needsApproval = { true }, readOnly = true) { result("approved") },
         )
-        val request = request(tools, reason = "max_tokens")
+        verifyApprovalGuard(tools, tools)
+        assertEquals(0, writes)
+    }
+
+    @Test
+    fun `a writer unavailable until approval is still protected by the step limit`() = runTest {
+        var writes = 0
+        val review = Tool("review", "", needsApproval = { true }) { result("approved") }
+        val writer = Tool("save", "", rejectOnTruncatedOutput = true) { writes++; result("saved") }
+        verifyApprovalGuard(listOf(review), listOf(writer, review))
+        assertEquals(0, writes)
+    }
+
+    private suspend fun verifyApprovalGuard(initial: List<Tool>, restored: List<Tool>) {
+        val request = request(initial, restored.map { call(it.name) }, reason = "length")
         val waiting = runAgent(request, hooks).toList().finished()
         assertEquals(AgentFinishReason.AwaitingApproval(setOf("review")), waiting.reason)
         val approved = waiting.message.copy(parts = waiting.message.parts.map {
             if (it is UIMessagePart.Tool && it.toolName == "review") it.copy(approvalState = ToolApprovalState.Approved) else it
         })
-        val resumed = runAgent(request.copy(messages = request.messages + approved), hooks).toList().finished()
-        assertEquals(0, writes)
-        assertTrue(resumed.message.getTools().first().error().contains("截断"))
+        val resume = request.copy(messages = request.messages + approved, tools = { restored })
+        val resumed = runAgent(resume, hooks).toList().finished()
+        val failure = resumed.message.getTools().first().error()
+        assertTrue("截断" in failure && "分段重试" in failure)
         assertEquals("approved", resumed.message.getTools().last().text())
     }
 

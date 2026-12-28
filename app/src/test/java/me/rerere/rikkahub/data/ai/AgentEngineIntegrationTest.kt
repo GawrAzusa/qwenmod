@@ -1,9 +1,15 @@
 package me.rerere.rikkahub.data.ai
 
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.core.MessageRole
@@ -12,13 +18,20 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.data.ai.tools.local.RelativeAlarmFastPath
+import me.rerere.rikkahub.data.ai.tools.local.SystemClockLauncher
 import me.rerere.rikkahub.data.ai.tools.local.withLocalExecutionPolicy
+import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
+import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
+import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionInput
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.transformers.applyTimeReminder
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
+import me.rerere.rikkahub.service.NextTurnToolOverrides
 import me.rerere.rikkahub.service.QueueHint
 import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.service.TurnResult
@@ -35,15 +48,87 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.time.Clock
-import java.time.Duration
-import java.time.Instant
-import java.time.ZoneId
-import kotlin.uuid.Uuid
 
 class AgentEngineIntegrationTest {
     private val clock = Clock.fixed(Instant.parse("2026-12-28T02:07:00Z"), ZoneId.of("Asia/Shanghai"))
     private val latency = AssistantStageLatencyLogger(clockMs = { 42L }, log = { _, _ -> })
+
+    private suspend fun TestScope.alarmTurn(
+        assistant: Assistant = Assistant(),
+        customPrompt: String? = null,
+        conversationId: Uuid = Uuid.random(),
+        queuedId: Uuid = Uuid.random(),
+        overrides: NextTurnToolOverrides? = null,
+        launcher: SystemClockLauncher = SystemClockLauncher { error("must use the model") },
+    ): UIMessage? {
+        val user = UIMessage.user("5分钟后叫我").copy(id = queuedId)
+        val initial = Conversation.ofId(conversationId).copy(
+            customSystemPrompt = customPrompt, messageNodes = listOf(user.toMessageNode()),
+        )
+        val store = FakeConversationStore()
+        val session = ConversationSession(initial.id, initial, backgroundScope, store, {})
+        session.initialize(load = { initial })
+        val queued = QueuedMessage(id = user.id, parts = user.parts)
+        var local: UIMessage? = null
+        val job = launch(start = CoroutineStart.LAZY) {
+            val bound = overrides?.bind(session.id, queued, null) == true
+            local = session.tryRelativeAlarmTurn(queued, assistant, latency, bound) {
+                RelativeAlarmFastPath.tryExecute(it, clock, launcher)
+            }
+        }
+        session.setJob(job, message = queued)
+        job.join()
+        if (local != null) assertEquals(local, checkNotNull(store.persisted).currentMessages.last())
+        return local
+    }
+
+    @Test
+    fun customInstructionsAlwaysGoThroughTheModel() = runTest {
+        assertNull(alarmTurn(Assistant(systemPrompt = "Ask before setting alarms")))
+        assertNull(alarmTurn(Assistant(allowConversationSystemPrompt = true), "Never use the clock"))
+        assertTrue(latency.snapshots().isEmpty())
+    }
+
+    @Test
+    fun standaloneToolsOverrideIsConsumedByTheAlarmNotTheFollowingMessage() = runTest {
+        val selection = ToolSelectionSessionState()
+        val command = checkNotNull(ToolCommandParser.parse("/tools all")).command
+        val conversation = Uuid.random()
+        val alarmId = Uuid.random()
+        val overrides = NextTurnToolOverrides(selection)
+        overrides.register(conversation, command)
+        fun select(id: String, text: String) = selection.select(conversation.toString(), ToolSelectionInput(
+            userMessageId = id, userText = text, usedToolNames = emptySet(),
+            availableSpecs = listOf(BuiltInToolRouting.specByName.getValue("alarm_reminder")),
+        )).explicitCommand
+        val local = alarmTurn(conversationId = conversation, queuedId = alarmId, overrides = overrides) { true }
+        val alarm = if (local == null) select(alarmId.toString(), "5分钟后叫我") else null
+        val ordinary = QueuedMessage(parts = listOf(UIMessagePart.Text("你好")))
+        assertFalse(overrides.bind(conversation, ordinary, null))
+        assertNull(select(ordinary.id.toString(), "你好"))
+        assertEquals(ExplicitToolCommand.All, alarm)
+        assertTrue(latency.snapshots().isEmpty())
+    }
+
+    @Test
+    fun clockDispatchFailuresArePersistedOnceAndNeverFallThrough() = runTest {
+        for (failure in listOf("NO_CLOCK_APP", "CLOCK_PERMISSION_DENIED")) {
+            var starts = 0
+            val message = checkNotNull(alarmTurn {
+                starts++
+                if (failure == "CLOCK_PERMISSION_DENIED") throw SecurityException()
+                false
+            })
+            assertEquals(1, starts)
+            assertEquals(0, message.stepCount)
+            assertTrue("未设置" in message.toText())
+            val payload = message.getTools().single().output.single() as UIMessagePart.Text
+            assertTrue(failure in payload.text)
+            val trace = latency.snapshots().last()
+            assertTrue(trace.finished && trace.events.last().contains("turn_summary rounds=0"))
+            assertTrue(trace.events.single { "tool_end" in it }.endsWith("ok=false"))
+        }
+    }
 
     @Test
     fun executionPoliciesSurviveInstrumentationAndDoNotTrustRemoteNames() {

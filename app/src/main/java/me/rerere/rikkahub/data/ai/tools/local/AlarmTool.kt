@@ -334,7 +334,9 @@ private fun alarmDetails(
 ) = buildJsonObject {
     val instant = Instant.ofEpochMilli(triggerAt)
     put("target", target)
+    if (target == "app") put("status", "scheduled")
     put("kind", kind)
+    if (kind == "timer") put("duration_seconds", (triggerAt - time.now) / 1000)
     put("label", label)
     put("repeat", if (daily) ReminderRepeat.DAILY else "none")
     put("trigger_at", instant.toString())

@@ -1,16 +1,23 @@
 package me.rerere.rikkahub.assistant
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.TimedAssistantProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.uuid.Uuid
 
 class AssistantStageLatencyLoggerTest {
     private var now = 100L
@@ -18,6 +25,54 @@ class AssistantStageLatencyLoggerTest {
     private val logger = AssistantStageLatencyLogger({ now }) { tag, line ->
         assertEquals("QwenAssistantPerf", tag)
         lines.add(line)
+    }
+
+    @Test
+    fun lateCallbacksCannotChangeTheArchivedSummary() {
+        val turn = logger.start(voice = false)
+        val round = turn.roundStart()
+        turn.finish()
+        val archived = turn.snapshot()
+        turn.bubbleVisible(OrbStage.TOOL_DONE)
+        turn.firstAudio()
+        round.end()
+        turn.finish()
+        assertEquals(archived, turn.snapshot())
+        assertEquals(archived.events, lines)
+        assertTrue(lines.last().endsWith("confirm_visible_ms=-1"))
+    }
+
+    @Test
+    fun nonStreamingResponseIsNotAFirstToken() = runBlocking {
+        val delegate = object : Provider<ProviderSetting> {
+            override suspend fun listModels(providerSetting: ProviderSetting) = emptyList<Model>()
+            override suspend fun generateText(
+                providerSetting: ProviderSetting, messages: List<UIMessage>, params: TextGenerationParams,
+            ): TextGenerationResult {
+                now += 30
+                return TextGenerationResult("id", "test", UIMessage.assistant("complete"), "stop")
+            }
+            override suspend fun streamText(
+                providerSetting: ProviderSetting, messages: List<UIMessage>, params: TextGenerationParams,
+            ) = error("not streaming")
+        }
+        val timed = TimedAssistantProvider(delegate, logger.start(voice = false))
+        timed.generateText(ProviderSetting.OpenAI(), listOf(UIMessage.user("hi")), TextGenerationParams(Model(modelId = "test")))
+        assertTrue(lines.last().endsWith("llm_round_end round=1 duration_ms=30"))
+        assertFalse(lines.any { "llm_ttft" in it })
+    }
+
+    @Test
+    fun largeJsonUsesTopLevelFailureFieldsNotSubstringMatches() = runBlocking {
+        val turn = logger.start(voice = false)
+        val long = "x".repeat(9000)
+        for ((json, ok) in listOf(
+            """{"label":"$long","ok":false}""" to false,
+            """{"label":"$long","info":{"error":"detail"},"ok":true}""" to true,
+        )) {
+            turn.instrument(Tool("search_web", "") { listOf(UIMessagePart.Text(json)) }).execute(JsonPrimitive(1))
+            assertTrue(lines.last().endsWith("ok=$ok"))
+        }
     }
 
     @Test

@@ -1,15 +1,22 @@
 package me.rerere.rikkahub.ui.assistant
 
+import java.time.Clock
+import java.time.ZoneId
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.local.TimeSpecResolver
+import me.rerere.rikkahub.data.ai.tools.local.setAlarm
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
-import java.time.ZoneId
-import kotlin.time.Instant
-import kotlin.uuid.Uuid
 
 class AssistantOrbToolProgressTest {
     private val tool = UIMessagePart.Tool(
@@ -26,6 +33,32 @@ class AssistantOrbToolProgressTest {
     private val final = completed.copy(phase = AssistantPhase.IDLE, reply = listOf(done, UIMessagePart.Text("**Done**")))
     private fun digest(state: GeminiAssistantUiState) = orbReplyDigest(state, ZoneId.of("Asia/Shanghai")) { _, _ -> "approval" }
     private fun OrbReplyState.step(state: GeminiAssistantUiState, pill: Boolean = true) = advance(pill, state, digest(state))
+
+    @Test
+    fun realClockResultsDistinguishRequestsFromConfirmedSchedules() {
+        val clock = Clock.fixed(java.time.Instant.parse("2026-12-28T00:00:00Z"), ZoneId.of("Asia/Shanghai"))
+        fun verify(input: String, progress: Int, completion: Int, argument: String) {
+            val args = Json.parseToJsonElement(input).jsonObject
+            val payload = setAlarm(args, TimeSpecResolver(clock), { true }, null) { buildJsonObject { put("id", 1) } }
+            val call = tool.copy(input = input)
+            val executed = call.copy(output = listOf(UIMessagePart.Text(payload.toString())))
+            val result = requireNotNull(digest(running.copy(reply = listOf(executed))))
+            assertEquals(OrbReplyDigest.Kind.DONE, result.kind)
+            assertEquals(completion, result.stringRes)
+            assertEquals(argument, result.text)
+            assertEquals(progress, digest(running.copy(reply = listOf(call)))?.stringRes)
+        }
+        verify("""{"action":"set_timer","delay_seconds":30}""", R.string.assistant_orb_timer,
+            R.string.assistant_orb_timer_sent_seconds, "30")
+        verify("""{"action":"set","kind":"timer","after_minutes":5}""", R.string.assistant_orb_timer,
+            R.string.assistant_orb_timer_sent_minutes, "5")
+        verify("""{"action":"set","target":"system_clock","hour":9,"minute":15}""", R.string.assistant_orb_alarm_at,
+            R.string.assistant_orb_alarm_sent_at, "09:15")
+        verify("""{"action":"set","target":"app","hour":9,"minute":15}""", R.string.assistant_orb_alarm_at,
+            R.string.assistant_orb_alarm_done_at, "09:15")
+        verify("""{"action":"set","kind":"reminder","hour":9,"minute":15}""", R.string.assistant_orb_reminder,
+            R.string.assistant_orb_reminder_done_at, "09:15")
+    }
 
     @Test
     fun runningToConfirmedToFinalUsesDistinctStableKeys() {
@@ -96,6 +129,10 @@ class AssistantOrbToolProgressTest {
         assertEquals(R.string.assistant_orb_timer_done_seconds, result("""{"delay_seconds":25}""")?.stringRes)
         assertEquals(R.string.assistant_orb_reminder_done, result("""{"label":"x","kind":"reminder"}""")?.stringRes)
         assertNull(result("""{"ok":false,"trigger_at":12345}"""))
+        val long = "x".repeat(9000)
+        assertNull(result("""{"label":"$long","ok":false}"""))
+        assertNull(result("""{"label":"$long","error":"denied"}"""))
+        assertEquals(R.string.assistant_orb_alarm_done, result("""{"label":"$long","info":{"error":"old"}}""")?.stringRes)
         assertNull(result("""{"trigger_at":"not a timestamp"}"""))
         val preamble = UIMessagePart.Text("I will do it")
         assertEquals(digest(completed), digest(final.copy(reply = listOf(preamble, done))))

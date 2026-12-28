@@ -2325,6 +2325,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_orb_alarm_seconds">正在设置 %1$s 秒后的闹钟…</string>
   <string name="assistant_orb_alarm_done">✓ 已设好闹钟</string>
   <string name="assistant_orb_alarm_done_at">✓ 已设好 %1$s 闹钟</string>
+  <string name="assistant_orb_timer">正在设置倒计时…</string>
+  <string name="assistant_orb_alarm_sent_at">✓ 已发送 %1$s 闹钟请求</string>
+  <string name="assistant_orb_timer_sent_minutes">✓ 已发送 %1$s 分钟倒计时请求</string>
+  <string name="assistant_orb_timer_sent_seconds">✓ 已发送 %1$s 秒倒计时请求</string>
   <string name="assistant_orb_timer_done_minutes">✓ 已设好 %1$s 分钟倒计时</string>
   <string name="assistant_orb_timer_done_seconds">✓ 已设好 %1$s 秒倒计时</string>
   <string name="assistant_orb_reminder">正在设置提醒…</string>

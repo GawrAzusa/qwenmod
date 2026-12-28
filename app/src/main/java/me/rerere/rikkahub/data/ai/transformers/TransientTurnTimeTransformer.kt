@@ -14,10 +14,11 @@ class TransientTurnTimeTransformer(
     override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>) = applyTo(messages)
 
     internal fun applyTo(messages: List<UIMessage>): List<UIMessage> {
-        val index = messages.indexOfLast { it.role == MessageRole.USER && !it.isSynthetic }
+        val index = messages.indexOfLast {
+            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
+        }
         if (index < 0) return messages
         val user = messages[index]
-        if (user.isContextCheckpoint || user.isNoticeOnly) return messages
         if (user.parts.any { it is UIMessagePart.Text && "<current_local_time>" in it.text }) return messages
         val time = formatter.format(clock.instant().atZone(clock.zone))
         val tag = UIMessagePart.Text("\n<current_local_time>$time</current_local_time>")

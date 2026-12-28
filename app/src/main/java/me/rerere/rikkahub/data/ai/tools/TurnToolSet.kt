@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolManifestBuilder
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRequest
@@ -15,14 +16,20 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSource
  * 要靠它还原出内容和顺序都相同的工具
  */
 class TurnToolSet(
-    private val selection: ToolSelectionResult,
+    selection: ToolSelectionResult,
     private val allTools: List<Tool>,
-    private val availableSpecs: List<ToolRoutingSpec>,
+    availableSpecs: List<ToolRoutingSpec>,
     private val onInjected: (injectedNames: List<String>, declaredNames: Set<String>) -> Unit,
     onRequested: (ToolRequest, added: List<String>, skipped: List<String>) -> Unit,
+    private val toolPrompt: (Tool) -> String = { "" },
 ) {
     private val toolsByName = allTools.associateBy { it.name }
+    private val candidates = availableSpecs.filter { it.name in toolsByName }
     private var injectedNames: List<String> = selection.selectedNames
+    private val initialNames = injectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet()
+    internal val initialPrompts = prompts(initialNames)
+
+    private fun prompts(names: List<String>) = names.mapNotNull { toolsByName[it] }.map(toolPrompt).filterNot { it.isBlank() }
 
     // 模型从清单里点菜后把对应 schema 补进来，从下一次请求开始可用
     private val requestTools = createRequestToolsTool(
@@ -31,14 +38,23 @@ class TurnToolSet(
         activeToolNames = { injectedNames.toSet() },
         onAdded = { added -> inject(injectedNames + added.map { it.name }) },
         onRequested = onRequested,
-    )
+    ).let { request ->
+        request.copy(execute = { args ->
+            val previousSize = injectedNames.size
+            val result = request.execute(args)
+            // 只把本次新解锁的使用说明放进工具结果，避免改写已缓存的系统消息。
+            val added = prompts(injectedNames.drop(previousSize))
+            if (added.isEmpty()) result else {
+                val text = result.single() as UIMessagePart.Text
+                listOf(text.copy(text = text.text + "\n" + added.joinToString("\n")))
+            }
+        })
+    }
 
-    // 审批恢复时 MID_TURN 标明首轮之后追加的工具，不能让它们改写原来的系统提示词。
-    var manifest: ToolManifest = ToolManifestBuilder.build(
-        selection.mode,
-        availableSpecs,
-        selection.selectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet(),
-    )
+    // 同轮点菜时冻结清单；重建时若无可补入的工具，不再提示调用已撤下的 request_tools。
+    var manifest: ToolManifest = if (hasRemaining()) {
+        ToolManifestBuilder.build(selection.mode, candidates, initialNames)
+    } else ToolManifest.EMPTY
         private set
 
     /** 按发给模型的顺序；还有工具没注入的普通路由轮，末尾带着 request_tools */
@@ -62,10 +78,10 @@ class TurnToolSet(
         onInjected(names, declaredNames)
     }
 
+    private fun hasRemaining() = candidates.any { it.name !in injectedNames }
+
     private fun buildTools(): List<Tool> {
         val injected = injectedNames.mapNotNull { toolsByName[it] }
-        // The prompt is a snapshot; only the API declaration tracks remaining tools.
-        val hasRemaining = manifest.injected && availableSpecs.any { it.name !in injectedNames && it.name in toolsByName }
-        return if (hasRemaining) injected + requestTools else injected
+        return if (manifest.injected && hasRemaining()) injected + requestTools else injected
     }
 }

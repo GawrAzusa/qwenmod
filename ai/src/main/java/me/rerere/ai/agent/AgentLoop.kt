@@ -285,9 +285,7 @@ var recoveryAttempts = 0
             else -> return this
         }
         return copy(parts = parts.mapIndexed { index, part ->
-            if (index >= from && part is UIMessagePart.Tool && !part.isExecuted &&
-                findTool(part.toolName)?.requiresCompleteOutput() == true
-            ) part.markTruncated() else part
+            if (index >= from && part is UIMessagePart.Tool && !part.isExecuted) part.markTruncated() else part
         })
     }
 
@@ -330,7 +328,9 @@ var recoveryAttempts = 0
             }
 
             val runs = tool.canRun()
-            val parallel = runs && !tool.isTruncated() && sameToolStreak < 6 && findTool(tool.toolName)?.readOnly == true
+            val definition = findTool(tool.toolName)
+            val blocked = runs && tool.isTruncated() && definition?.requiresCompleteOutput() == true
+            val parallel = runs && !blocked && sameToolStreak < 6 && definition?.readOnly == true
             // 在父协程取许可，排队期间不计时，拿到许可后再检查是否有插话。
             if (parallel) permits.acquire()
             drainReads(readyOnly = parallel)
@@ -365,7 +365,7 @@ var recoveryAttempts = 0
                 continue
             }
 
-            if (runs && tool.isTruncated()) {
+            if (blocked) {
                 publish(tool.copy(output = errorOutput(TRUNCATED_ERROR), finishedAt = Clock.System.now()), sameToolStreak)
                 continue
             }

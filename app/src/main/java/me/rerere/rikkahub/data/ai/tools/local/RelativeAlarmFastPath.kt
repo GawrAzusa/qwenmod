@@ -26,7 +26,7 @@ object RelativeAlarmFastPath {
 
     // Match the entire sentence. Questions, negation, recurrence, AI requests and extra clauses cannot match.
     private val command = Regex(
-        """(?:请[ \t]*)?(?:帮我[ \t]*)?(?:(?:设置|设|定|订)[ \t]*(?:一个|个)?[ \t]*)?""" +
+        """(?:请[ \t]*)?(?:帮我[ \t]*)?(?:(?:设置|设|定|订)[ \t]*(?:一个(?![ \t]*半小时)|个)?[ \t]*)?""" +
             """(半小时|一刻钟|([1-9][0-9]{0,4})[ \t]*(秒钟?|分钟|小时))[ \t]*""" +
             """(后叫我(?:起床)?|后(?:的)?闹钟|的?倒计时|的?计时器)[。！!]?""",
     )
@@ -59,7 +59,7 @@ object RelativeAlarmFastPath {
 
     // Separate admission from dispatch so misses never start telemetry or close the steer gate.
     internal fun match(assistant: Assistant, text: String): Command? =
-        if (LocalToolOption.Alarms in assistant.localTools) parse(text) else null
+        if (assistant.systemPrompt.isBlank() && LocalToolOption.Alarms in assistant.localTools) parse(text) else null
 
     internal fun tryExecute(command: Command, clock: Clock, launcher: SystemClockLauncher): Result {
         val time = TimeSpecResolver(clock)

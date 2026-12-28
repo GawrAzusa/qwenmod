@@ -65,6 +65,7 @@ internal class AssistantStageLatencyLogger(
 
         @Synchronized
         private fun record(now: Long, event: String) {
+            if (finished) return
             val line = "turnTraceId=$id at_ms=$now event=$event"
             if (events.size == 128) events.removeFirst()
             events.addLast(line)
@@ -130,6 +131,7 @@ internal class AssistantStageLatencyLogger(
 
         @Synchronized
         fun bubbleVisible(stage: OrbStage, instance: Int = 0) {
+            if (finished) return
             val bubble = stage to instance
             if (lastBubble == bubble) return
             lastBubble = bubble
@@ -141,7 +143,7 @@ internal class AssistantStageLatencyLogger(
 
         @Synchronized
         fun firstAudio() {
-            if (heardAudio) return
+            if (finished || heardAudio) return
             heardAudio = true
             val now = clockMs()
             record(now, "tts_first_audio elapsed_from_enqueue_ms=${now - enqueuedAt}")
@@ -150,27 +152,21 @@ internal class AssistantStageLatencyLogger(
         @Synchronized
         fun finish() {
             if (finished) return
-            finished = true
             val now = clockMs()
             record(now, "turn_summary rounds=$rounds tools=[${tools.joinToString(",")}] " +
                 "total_ms=${now - started} confirm_visible_ms=${confirmMs ?: -1}")
+            finished = true
         }
     }
 }
 
-internal fun String.toolResultObject(): JsonObject? = try {
-    Json.parseToJsonElement(this) as? JsonObject
-} catch (_: IllegalArgumentException) {
-    null // Not every tool returns JSON.
-}
-
-internal fun JsonObject.reportsFailure() = "error" in this ||
-    (get("ok") as? JsonPrimitive)?.booleanOrNull == false ||
-    (get("success") as? JsonPrimitive)?.booleanOrNull == false
-
 private fun String.isToolError(): Boolean {
     if (firstOrNull { !it.isWhitespace() } != '{') return false
-    // Avoid reparsing a whole accessibility tree or large web response just for a metric.
-    if (length > 8192) return "\"error\"" in this
-    return toolResultObject()?.reportsFailure() == true
+    val result = try {
+        Json.parseToJsonElement(this) as? JsonObject ?: return false
+    } catch (_: IllegalArgumentException) {
+        return false // Plain text output is not a structured error.
+    }
+    return "error" in result || (result["ok"] as? JsonPrimitive)?.booleanOrNull == false ||
+        (result["success"] as? JsonPrimitive)?.booleanOrNull == false
 }

@@ -16,6 +16,18 @@ class TransientTurnTimeTransformerTest {
     private val transformer = TransientTurnTimeTransformer(Clock.fixed(now, ZoneId.of("Asia/Shanghai")))
 
     @Test
+    fun `notice only user after a real user is skipped without being copied`() {
+        val user = UIMessage.user("latest")
+        val notice = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Notice("info", "pending")))
+        val after = transformer.applyTo(listOf(user, notice))
+        assertEquals(user.id, after.first().id)
+        assertEquals("\n<current_local_time>2026-12-28 10:07 (Mon, Asia/Shanghai, +08:00)</current_local_time>",
+            (after.first().parts.last() as UIMessagePart.Text).text)
+        assertSame(notice, after.last())
+        assertEquals("latest", user.toText())
+    }
+
+    @Test
     fun `only last user is copied even if an assistant message follows it`() {
         val system = UIMessage.user("fixed").copy(role = MessageRole.SYSTEM)
         val user = UIMessage.user("5分钟后叫我")
