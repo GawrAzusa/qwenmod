@@ -3,9 +3,9 @@ package me.rerere.rikkahub.data.ai.tools.selector
 /**
  * R38.7.2 回放语料。
  *
- * 口径：实测注入面 72 工具（内置 44 = 静态 45 去掉当时未启用的 conversation_read，MCP 28）。
- * 每个工具 4 条：前 3 条基础盘（72×3=216），第 4 条 holdout（72 条，逐工具至少 1 条）。
- * 总 288 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
+ * 口径：实测注入面 73 工具（内置 45 = 静态 46 去掉当时未启用的 conversation_read，MCP 28）。
+ * 每个工具 4 条：前 3 条基础盘（73×3=219），第 4 条 holdout（73 条，逐工具至少 1 条）。
+ * 总 292 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
  */
 enum class ReplaySplit { BASE, HOLDOUT }
 
@@ -204,6 +204,12 @@ object ToolRouterReplayFixtures {
             "生成一个折线图看趋势",
             "做一个饼图展示比例",
             "把结果做可视化图表",
+        ),
+        "show_card" to listOf(
+            "把今天的天气做成卡片展示",
+            "用卡片总结一下今天的日程",
+            "把手机设备状态生成一张卡片",
+            "把早安简报做成卡片消息",
         ),
         "system_settings" to listOf(
             "打开系统设置把亮度调低",

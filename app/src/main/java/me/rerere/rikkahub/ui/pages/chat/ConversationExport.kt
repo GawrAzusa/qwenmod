@@ -88,9 +88,11 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.RikkaCardValidator
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
+import me.rerere.ai.ui.toPlainTextSummary
 import me.rerere.ai.util.encodeBase64
 import me.rerere.common.android.appTempFolder
 import me.rerere.rikkahub.R
@@ -102,6 +104,8 @@ import me.rerere.rikkahub.ui.components.message.MessagePartBlock
 import me.rerere.rikkahub.ui.components.message.ThinkingStep
 import me.rerere.rikkahub.ui.components.message.ChatMessageServerToolStep
 import me.rerere.rikkahub.ui.components.message.groupMessageParts
+import me.rerere.rikkahub.ui.components.message.isSuccessfulShowCard
+import me.rerere.rikkahub.ui.components.cards.RikkaCardView
 import me.rerere.rikkahub.ui.components.message.tools.memoryToolTitle
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
@@ -421,6 +425,13 @@ private fun buildMarkdownExport(
                 }
 
                 is UIMessagePart.Tool -> {
+                    if (part.isSuccessfulShowCard()) {
+                        RikkaCardValidator.parseOrNull(part.inputAsJson(), strict = false)?.let { card ->
+                            append(card.toPlainTextSummary())
+                            appendLine()
+                            appendLine()
+                        }
+                    }
                     append("**Tool**: `${part.toolName}`")
                     appendLine()
                     if (part.toolCallId.isNotBlank()) {
@@ -698,6 +709,13 @@ private fun ExportedChatMessage(
                     is MessagePartBlock.ChartBlock -> {
                         val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
                         spec?.let { ChartCard(spec = it) }
+                    }
+
+                    is MessagePartBlock.CardBlock -> {
+                        val card = remember(block.tool.input) {
+                            RikkaCardValidator.parseOrNull(block.tool.inputAsJson(), strict = false)
+                        }
+                        card?.let { RikkaCardView(card = it, actionsEnabled = false) }
                     }
 
                     is MessagePartBlock.ContentBlock -> {

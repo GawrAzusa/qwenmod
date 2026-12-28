@@ -41,6 +41,11 @@ sealed class LocalToolOption {
     @SerialName("chart_display")
     data object ChartDisplay : LocalToolOption()
 
+    // MOD #25: AI 通用结构化卡片（默认关闭，仅用户手动开启）
+    @Serializable
+    @SerialName("show_card")
+    data object ShowCard : LocalToolOption()
+
     @Serializable
     @SerialName("phone_use")
     data object PhoneUse : LocalToolOption()

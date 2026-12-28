@@ -38,19 +38,19 @@ class ToolRouterReplayTest {
     )
 
     @Test
-    fun `corpus shape 72 tools x 4 split 1 fourth per group`() {
-        assertEquals(72, fixtures.availableSpecs.size)
-        assertEquals(44, fixtures.availableSpecs.count { !it.isMcp })
+    fun `corpus shape 73 tools x 4 split 1 fourth per group`() {
+        assertEquals(73, fixtures.availableSpecs.size)
+        assertEquals(45, fixtures.availableSpecs.count { !it.isMcp })
         assertEquals(28, fixtures.availableSpecs.count { it.isMcp })
-        assertEquals(72, fixtures.cases.map { it.tool }.toSet().size)
+        assertEquals(73, fixtures.cases.map { it.tool }.toSet().size)
         fixtures.availableSpecs.forEach { spec ->
             val rows = fixtures.casesFor(spec.name)
             assertEquals("${spec.name} sample count", 4, rows.size)
             assertEquals("${spec.name} base", 3, rows.count { it.split == ReplaySplit.BASE })
             assertEquals("${spec.name} holdout", 1, rows.count { it.split == ReplaySplit.HOLDOUT })
         }
-        assertEquals(216, fixtures.cases.count { it.split == ReplaySplit.BASE })
-        assertEquals(72, fixtures.cases.count { it.split == ReplaySplit.HOLDOUT })
+        assertEquals(219, fixtures.cases.count { it.split == ReplaySplit.BASE })
+        assertEquals(73, fixtures.cases.count { it.split == ReplaySplit.HOLDOUT })
         val groups = fixtures.cases.groupBy { it.group }
         groups.forEach { (group, rows) ->
             val holdout = rows.count { it.split == ReplaySplit.HOLDOUT }
@@ -88,7 +88,7 @@ class ToolRouterReplayTest {
         assertTrue("retry requests counted", report.allMode.extraRetryRequests == 2)
         assertTrue("router rounds > 0: ${report.routerCost.routerCount}", report.routerCost.routerCount > 0)
         assertTrue("negative cases > 0", report.negative.total == fixtures.negativeCases.size)
-        assertEquals(72, report.groupStats.sumOf { it.second } / 4)
+        assertEquals(73, report.groupStats.sumOf { it.second } / 4)
     }
 
     @Test

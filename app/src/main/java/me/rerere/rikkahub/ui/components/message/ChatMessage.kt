@@ -67,6 +67,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.RikkaCardValidator
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
@@ -85,6 +86,7 @@ import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.cards.HtmlCardBlock
 import me.rerere.rikkahub.ui.components.cards.HtmlCardSplitter
 import me.rerere.rikkahub.ui.components.cards.MessagePiece
+import me.rerere.rikkahub.ui.components.cards.RikkaCardView
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
 import me.rerere.rikkahub.ui.components.richtext.preview.containsInlinePreviewFence
@@ -316,6 +318,7 @@ private fun MessagePartsBlock(
     onUserMessageClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val navController = LocalNavController.current
     // 消息输出HapticFeedback
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
@@ -423,6 +426,29 @@ private fun MessagePartsBlock(
             is MessagePartBlock.ChartBlock -> key(block.index) {
                 val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
                 spec?.let { ChartCard(spec = it) }
+            }
+
+            is MessagePartBlock.CardBlock -> key(block.index) {
+                val card = remember(block.tool.input) {
+                    RikkaCardValidator.parseOrNull(block.tool.inputAsJson(), strict = false)
+                }
+                card?.let {
+                    RikkaCardView(
+                        card = it,
+                        onOpenTarget = { target ->
+                            when (target) {
+                                "home" -> navController.navigate(Screen.Home)
+                                "history" -> navController.navigate(Screen.History)
+                                "settings" -> navController.navigate(Screen.Setting)
+                                "web-server" -> navController.navigate(Screen.SettingWeb)
+                                "stats" -> navController.navigate(Screen.Stats)
+                                "assistant-tools" -> assistant?.id?.let { id ->
+                                    navController.navigate(Screen.AssistantLocalTool(id.toString()))
+                                }
+                            }
+                        },
+                    )
+                }
             }
 
             is MessagePartBlock.ContentBlock -> key(block.index) {

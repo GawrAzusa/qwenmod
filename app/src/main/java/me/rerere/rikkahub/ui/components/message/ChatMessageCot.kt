@@ -25,6 +25,7 @@ import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import me.rerere.ai.ui.RikkaCardValidator
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
@@ -38,6 +39,7 @@ import kotlin.time.DurationUnit
 import me.rerere.rikkahub.utils.JsonInstant
 
 internal const val CHART_DISPLAY_TOOL_NAME = "chart_display"
+internal const val SHOW_CARD_TOOL_NAME = "show_card"
 
 /**
  * 思考步骤类型，用于分组 Reasoning、客户端 Tool、ServerTool 和 Notice
@@ -223,6 +225,9 @@ sealed interface MessagePartBlock {
 
     /** 成功执行的 chart_display 工具调用, 在正文中以图表卡片展示 */
     data class ChartBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
+
+    /** 成功执行的 show_card 工具调用, 在正文中以原生结构化卡片展示 */
+    data class CardBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
 }
 
 /**
@@ -249,11 +254,20 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
             }
 
             is UIMessagePart.Tool -> {
-                if (part.isSuccessfulChartDisplay()) {
-                    flushThinkingSteps()
-                    result.add(MessagePartBlock.ChartBlock(part, index))
-                } else {
-                    currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+                when {
+                    part.isSuccessfulChartDisplay() -> {
+                        flushThinkingSteps()
+                        result.add(MessagePartBlock.ChartBlock(part, index))
+                    }
+
+                    part.isSuccessfulShowCard() -> {
+                        flushThinkingSteps()
+                        result.add(MessagePartBlock.CardBlock(part, index))
+                    }
+
+                    else -> {
+                        currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+                    }
                 }
             }
 
@@ -283,4 +297,13 @@ private fun UIMessagePart.Tool.isSuccessfulChartDisplay(): Boolean {
     val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
     val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
     return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true
+}
+
+internal fun UIMessagePart.Tool.isSuccessfulShowCard(): Boolean {
+    if (toolName != SHOW_CARD_TOOL_NAME || !isExecuted) return false
+    val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
+    if ((result?.get("success") as? JsonPrimitive)?.booleanOrNull != true) return false
+    // 入参损坏/未知 schema 时不渲染畸形卡片，继续按普通工具步骤降级展示
+    return RikkaCardValidator.parseOrNull(inputAsJson(), strict = false) != null
 }

@@ -47,6 +47,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.jsonObjectOrNull
+import me.rerere.ai.ui.RikkaCardValidator
 import me.rerere.rikkahub.ui.components.richtext.CodeHighlightText
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -59,6 +60,7 @@ import me.rerere.hugeicons.stroke.Eraser
 import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.MagicWand01
 import me.rerere.hugeicons.stroke.Message02
+import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Search01
@@ -631,6 +633,22 @@ object ChartDisplayToolUI : ToolUIRenderer {
             stringResource(R.string.chat_message_tool_chart_display)
         } else {
             stringResource(R.string.chat_message_tool_chart_display_with_title, chartTitle)
+        }
+    }
+}
+
+object ShowCardToolUI : ToolUIRenderer {
+    override val toolName: String = "show_card"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Notification01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val cardTitle = RikkaCardValidator.parseOrNull(context.arguments, strict = false)?.header?.title
+        return if (cardTitle.isNullOrBlank()) {
+            stringResource(R.string.chat_message_tool_show_card)
+        } else {
+            stringResource(R.string.chat_message_tool_show_card_with_title, cardTitle)
         }
     }
 }

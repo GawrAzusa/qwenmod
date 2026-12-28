@@ -24,6 +24,7 @@ object BuiltInToolRouting {
         "alarm_reminder",
         "schedule_self_wake",
         "get_device_info",
+        "show_card",
         "workspace_read_file",
         "workspace_write_file",
         "workspace_edit_file",
@@ -69,6 +70,7 @@ object BuiltInToolRouting {
         "calendar_update" to listOf("reschedule", "move the meeting", "change the event", "postpone the meeting", "update calendar"),
         "calendar_delete" to listOf("cancel event", "delete event", "remove event", "cancel meeting", "delete meeting"),
         "chart_display" to listOf("line chart", "bar chart", "pie chart", "data chart", "visualize data"),
+        "show_card" to listOf("show card", "structured card", "rich card", "card message", "display card"),
         "system_settings" to listOf("system settings", "open settings", "adjust brightness", "turn on wifi", "airplane mode", "bluetooth switch"),
         "alarm_reminder" to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock"),
         "schedule_self_wake" to listOf("reach out later", "check in later", "wake myself", "follow up later", "proactive follow up"),
@@ -172,6 +174,13 @@ object BuiltInToolRouting {
             primary = listOf("折线图", "柱状图", "饼图", "数据图表", "趋势图", "可视化图表", "图表"),
             secondary = listOf("可视化", "画图"),
             negative = listOf("画一张", "生成图片", "配图", "插画"),
+        ),
+        // #25: AI 通用结构化卡片；用户手动开启才可用，开启后作为 core 常驻注入，避免天气/日程等场景漏召回
+        spec(
+            "show_card", "card",
+            primary = listOf("展示卡片", "显示卡片", "生成卡片", "卡片消息", "卡片展示", "做成卡片", "用卡片", "卡片总结", "卡片提醒"),
+            secondary = listOf("卡片", "摘要卡片"),
+            negative = listOf("卡片游戏", "卡牌"),
         ),
         spec(
             "system_settings", "settings",

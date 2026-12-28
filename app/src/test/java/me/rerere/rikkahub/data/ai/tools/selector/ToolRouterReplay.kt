@@ -15,9 +15,9 @@ import kotlin.math.sqrt
  * 6) 真机抽样：no_keyword_tool 空位注入 + server 点名全量注入（本类先做纯逻辑验证，真机栏另记）
  */
 object ToolRouterReplay {
-    const val FULL_BASELINE_TOKENS = 18_010 // 72×250 + 10 = 18,010
+    const val FULL_BASELINE_TOKENS = 18_260 // 73×250 + 10 = 18,260
     const val SCHEMA_TOKENS_PER_TOOL = 250
-    private const val EXTRA_TOKENS_FOR_FIRST = 10 // 72×250 + 10 = 18,010
+    private const val EXTRA_TOKENS_FOR_FIRST = 10 // 73×250 + 10 = 18,260
 
     val schemaTokens: Map<String, Int> = run {
         val names = ToolRouterReplayFixtures.availableSpecs.map { it.name }.sorted()

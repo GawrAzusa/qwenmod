@@ -492,6 +492,13 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_chart_display_title,
                 description = R.string.assistant_page_local_tools_chart_display_desc,
             )
+            // #25: 通用结构化卡片（默认关闭，由用户手动开启）
+            toolItem(
+                option = LocalToolOption.ShowCard,
+                icon = HugeIcons.Notification01,
+                title = R.string.assistant_page_local_tools_show_card_title,
+                description = R.string.assistant_page_local_tools_show_card_desc,
+            )
             toolItem(
                 option = LocalToolOption.SystemSettings,
                 icon = HugeIcons.Settings02,

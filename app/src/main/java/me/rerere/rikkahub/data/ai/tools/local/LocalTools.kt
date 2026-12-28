@@ -43,6 +43,9 @@ class LocalTools(
 
     val chartDisplayTool by lazy { buildChartDisplayTool() }
 
+    // MOD #25: 通用结构化卡片
+    val showCardTool by lazy { buildShowCardTool() }
+
     val systemSettingsTool by lazy { buildSystemSettingsTool(context) }
 
     // r11: alarm_reminder 需要知道所在会话并支持 ai_message/note/repeat/preset，按轮创建，见 getTools
@@ -142,6 +145,10 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.ChartDisplay)) {
             tools.add(chartDisplayTool)
+        }
+        // MOD #25: 默认关闭；用户在助手中手动开启后才向模型提供 show_card
+        if (options.contains(LocalToolOption.ShowCard)) {
+            tools.add(showCardTool)
         }
         if (options.contains(LocalToolOption.SystemSettings)) {
             tools.add(systemSettingsTool)
