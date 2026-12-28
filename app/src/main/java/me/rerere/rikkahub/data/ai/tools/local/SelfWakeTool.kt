@@ -16,7 +16,6 @@ import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.uuid.Uuid
 
@@ -286,8 +285,3 @@ private fun cancelSelfWake(
 
 private fun errorJson(message: String): kotlinx.serialization.json.JsonObject =
     buildJsonObject { put("error", message) }
-
-/** 供唤醒提示词使用的时间格式。 */
-internal fun formatSelfWakeTime(triggerAt: Long): String =
-    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm EEEE", Locale.CHINA)
-        .format(Instant.ofEpochMilli(triggerAt).atZone(ZoneId.systemDefault()))

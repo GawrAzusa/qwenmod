@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
-import android.content.Context
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -46,9 +45,6 @@ object RelativeAlarmFastPath {
         if (seconds !in 1..86400) return null
         return Command(seconds, if (suffix.startsWith("后")) "alarm" else "timer")
     }
-
-    fun tryExecute(context: Context, assistant: Assistant, text: String): Result? =
-        tryExecute(assistant, text, Clock.systemDefaultZone(), systemClockLauncher(context))
 
     internal fun tryExecute(
         assistant: Assistant,
