@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/qianqian-logo.jpg" alt="千问大小姐 Logo" width="120" />
   <h1>千问大小姐</h1>
-  <p><strong>把手机AI变成真正住在帮助您的 AI 助手</strong></p>
-  <p>基于 <a href="https://github.com/rikkahub/rikkahub">RikkaHub</a> 的独立增强分支<br/>保留上游多模型聊天、MCP、Skills 等完整能力，重点增加手机操控、主动陪伴、本地工具与运行稳定性。</p>
+  <p><strong>把 RikkaHub 变成真正住在手机里的 AI 助手</strong></p>
+  <p>基于 <a href="https://github.com/rikkahub/rikkahub">RikkaHub</a> 的独立增强分支<br/>保留上游多模型聊天、MCP、Skills 等完整能力，重点增加手机操控、内嵌交互预览、结构化卡片、主动陪伴、本地工具与运行稳定性。</p>
   <p>
     <a href="https://github.com/yunran521/rikkahub-mod/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/yunran521/rikkahub-mod?label=Release&style=flat-square" /></a>
     <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" />
@@ -29,6 +29,8 @@
 | --- | --- |
 | 📱 **手机操控** | 后台虚拟屏、Phone Use 全解锁（多指/分段手势、全套系统按键、节点读取）、截图本地 OCR 辅助识屏 |
 | 🖥️ **虚拟屏体验** | Shizuku 副屏操作不占主屏、悬浮预览窗、任务结束自动销毁/保留、任务挪回主屏后台续页、主屏参数一致建屏、屏幕朝向继承 |
+| 🖼️ **内嵌交互预览** | 聊天正文实时渲染 SVG / HTML / Mermaid，流式更新不重载、高度自适应、对话内全屏查看；内置本地 Chart.js、KaTeX、Mermaid 离线资源；设置可关闭全局自动预览或单块切回源码，预览 WebView 使用隔离 origin 并禁止联网与外部导航 |
+| 🃏 **结构化卡片** | `rikka.card/v1` 原生卡片与 `show_card` 本地工具（默认关闭）：3 个受控模板 × 5 套宿主主题，支持 AI 生成天气/日程/设备状态卡片；普通提醒、闹钟、日历提醒接入卡片通知与点击直达消息，损坏或未知 schema 自动降级纯文本且不丢正文 |
 | 🎙️ **语音与陪伴** | 电源键小窗连续对话、呼出边缘流光、已打开时原地唤起语音、任务中插话、AI 陪看弹幕 |
 | ⏰ **主动唤醒** | 闹钟/提醒/日历到点让 AI 在原会话主动发言、每日早安简报、AI 自主唤醒未来自己 |
 | 🧰 **本地工具** | 设备信息、系统设置、闹钟提醒、通知管理、天气、日历增强、媒体控制、全盘文件索引、相册/文件检索、记忆搜索、技能录制回放、Shizuku Shell |
@@ -37,6 +39,23 @@
 | 🔒 **隐私与系统自由度** | 移除 Firebase/GMS、赞助弹窗与官方更新检查；解除记忆内容审查与容量限制；本地 OCR/文件索引不上传、不写明文路径日志 |
 | 🛡️ **后台与诊断** | 后台保活自检、OEM 电池/自启设置直达、测试通知与测试闹钟、工具审批卡片状态标签、只读 Shell 命令判读与副作用确认 |
 | 🧑‍💻 **极客 / 刷机玩机** | ADB 无线调试或 Root 启动 Shizuku 后解锁后台虚拟屏、受控 Shell、自动化测试/调机流程；无 GMS 的类原生与精简 ROM 也能直接用 |
+
+## 🖼️ 内嵌交互预览与结构化卡片
+
+### 聊天正文内嵌预览
+
+- 聊天消息正文里的 `svg`、`html` / `htm` / `xhtml`、`mermaid` 代码块默认自动渲染为可交互预览；可在「设置 → 对话显示 → 代码块自动预览」全局关闭，也可在单个代码块上切回高亮源码。
+- SVG / HTML 在流式生成期间持续更新：HTML 保留未变化节点的 DOM 身份，围栏闭合后在同一个 WebView 文档中按顺序执行 `<script>`，不整页重载；SVG 只发布已闭合的图形并剥离脚本。
+- 高度由文档内容决定，没有固定小窗口；全屏按钮在对话内打开全屏对话框；内置本地 Chart.js、KaTeX 与 Mermaid 资源，离线也能渲染图表、公式和流程图。
+- 每个预览运行在独立的随机 `rikkahub.local` origin 沙箱中，CSP 与 WebView 配置禁止网络请求、外部导航、文件访问、弹窗和媒体权限；JS 桥只回传内容高度与错误，不暴露应用数据。
+- WebView 仅在聊天正文自动挂载，离开视野后回收；手势从预览内开始时会临时锁定列表滚动与左右滑动，避免拖动组件时误滑会话。
+
+### 原生结构化卡片
+
+- 协议为 `rikka.card/v1`，由宿主固定视觉约束，不执行任意 HTML/CSS/JS，也不使用 WebView；支持 `hero-metric`、`digest`、`alert` 三个模板与 `sunny`、`rain`、`snow`、`night`、`neutral` 五套主题，浅色/深色自动适配。
+- AI 对话内通过 `show_card` 本地工具生成卡片：默认关闭，用户在助手的「本地工具」页手动开启后生效；开启后作为核心工具按需注入，适合天气、早安问候、日历日程、设备状态与服务器告警。
+- 宿主与后台通过 `UIMessagePart.Notice.card` 携带卡片：普通提醒、闹钟、日历提醒到点会发原生卡片；系统通知栏展示卡片摘要，点击可直达对应消息；卡片支持复制、白名单页面跳转、查看原文、重试与删除。
+- 非法字段、非法枚举、超长或超量内容会被校验器明确拒绝；损坏或未知 schema 的历史数据自动降级为纯文本通知，不丢正文。导出 Markdown / 图片时保留卡片摘要。
 
 ## 📱 手机操控与后台虚拟屏
 
