@@ -332,6 +332,7 @@ internal fun setAlarm(
         return setSystemClock(
             time, triggerAt, kind, label, repeat != null, sentAlarms,
             relative = "after_minutes" in args || "delay_seconds" in args,
+            normalizedLabel = userLabel.orEmpty(),
             launcher = launcher,
         )
     }
@@ -376,28 +377,54 @@ private fun alarmDetails(
 private val localSeconds = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss", Locale.ROOT)
 
 internal class SentSystemAlarms {
+    private data class RelativeKey(
+        val delayMillis: Long,
+        val zone: ZoneId,
+        val daily: Boolean,
+        val normalizedLabel: String,
+    )
+
     // A tool can outlive a time-zone change. The same wall minute in another zone is a different alarm.
-    private val sent = mutableMapOf<Pair<ZonedDateTime, Boolean>, JsonObject>()
+    private data class MinuteKey(val minute: ZonedDateTime, val daily: Boolean)
+
+    private val relativeRequests = mutableMapOf<RelativeKey, JsonObject>()
+    private val targets = mutableMapOf<MinuteKey, MutableMap<String, JsonObject>>()
+    private val roundingAliases = mutableMapOf<MinuteKey, MutableMap<String, JsonObject>>()
+
+    private fun Map<String, JsonObject>.matching(label: String) =
+        if (label.isEmpty()) values.firstOrNull() else get(label)
 
     @Synchronized
     fun sendOnce(
         minute: ZonedDateTime,
         daily: Boolean,
+        normalizedLabel: String,
+        delayMillis: Long?,
         rawTruncatedMinute: ZonedDateTime?,
         send: () -> JsonObject,
     ): JsonObject {
-        val key = minute to daily
-        sent[key]?.let { original ->
+        val key = MinuteKey(minute, daily)
+        val relative = delayMillis?.let { RelativeKey(it, minute.zone, daily, normalizedLabel) }
+        // Only an explicit time can be a model's attempt to undo rounding.
+        val original = relative?.let { relativeRequests[it] }
+            ?: targets[key]?.matching(normalizedLabel)
+            ?: if (relative == null) roundingAliases[key]?.matching(normalizedLabel) else null
+        if (original != null) {
             return JsonObject(original + buildJsonObject {
                 put("deduplicated", true)
                 put("note", "Duplicate skipped. ${original.getValue("note").jsonPrimitive.content}")
             })
         }
         val result = send()
-        if ("error" !in result) {
-            sent[key] = result
-            // A model may try to undo rounding after seeing a minute-only current time.
-            if (rawTruncatedMinute != null) sent.putIfAbsent(rawTruncatedMinute to daily, result)
+        if ("error" in result) return result
+        val sentLabel = result.getValue("label").jsonPrimitive.content
+        targets.getOrPut(key) { mutableMapOf() }[sentLabel] = result
+        if (relative != null) {
+            relativeRequests[relative] = result
+            if (rawTruncatedMinute != null) {
+                val alias = MinuteKey(rawTruncatedMinute, daily)
+                roundingAliases.getOrPut(alias) { mutableMapOf() }[sentLabel] = result
+            }
         }
         return result
     }
@@ -412,6 +439,7 @@ internal fun setSystemClock(
     daily: Boolean,
     sentAlarms: SentSystemAlarms = SentSystemAlarms(),
     relative: Boolean = false,
+    normalizedLabel: String = label,
     launcher: SystemClockLauncher,
 ): JsonObject {
     if (kind == "timer") {
@@ -432,15 +460,19 @@ internal fun setSystemClock(
     val truncated = local.truncatedTo(ChronoUnit.MINUTES)
     val rounded = local != truncated
     val minute = if (rounded) truncated.plusMinutes(1) else truncated
-    val effective = try {
-        time.nextOccurrence(minute.hour, minute.minute)
-    } catch (e: IllegalArgumentException) {
-        return alarmError(e.message ?: "Invalid local alarm time")
-    }
-    if (Instant.ofEpochMilli(effective) != minute.toInstant()) {
-        return alarmError("Clock only supports the next occurrence of HH:mm; use target=app")
-    }
-    return sentAlarms.sendOnce(minute, daily, truncated.takeIf { relative && rounded }) {
+    return sentAlarms.sendOnce(
+        minute, daily, normalizedLabel,
+        delayMillis = if (relative) triggerAt - time.now else null,
+        rawTruncatedMinute = truncated.takeIf { rounded },
+    ) {
+        val effective = try {
+            time.nextOccurrence(minute.hour, minute.minute)
+        } catch (e: IllegalArgumentException) {
+            return@sendOnce alarmError(e.message ?: "Invalid local alarm time")
+        }
+        if (Instant.ofEpochMilli(effective) != minute.toInstant()) {
+            return@sendOnce alarmError("Clock only supports the next occurrence of HH:mm; use target=app")
+        }
         val request = SystemClockIntent(
             AlarmClock.ACTION_SET_ALARM,
             mapOf(AlarmClock.EXTRA_HOUR to minute.hour, AlarmClock.EXTRA_MINUTES to minute.minute),

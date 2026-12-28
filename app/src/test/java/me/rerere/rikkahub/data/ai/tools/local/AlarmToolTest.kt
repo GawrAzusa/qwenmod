@@ -75,6 +75,118 @@ class AlarmToolTest {
     }
 
     @Test
+    fun `relative retries across a minute boundary return the first dispatch`() = runTest {
+        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:59Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { launches.add(it) }
+        val relative = """{"action":"set","after_minutes":5}"""
+        val first = tool.runSet(relative)
+        assertEquals("2026-12-29T00:14", first.text("scheduled_local_time"))
+
+        now = Clock.fixed(Instant.parse("2026-12-28T16:09:01Z"), clock.zone)
+        for (spec in listOf(relative, """{"action":"set","delay_seconds":300}""")) {
+            val retry = tool.runSet(spec)
+            assertEquals(1, launches.size)
+            assertEquals(JsonPrimitive(true), retry["deduplicated"])
+            assertEquals(first.text("requested_at_local"), retry.text("requested_at_local"))
+            assertEquals(first.text("scheduled_local_time"), retry.text("scheduled_local_time"))
+            assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
+        }
+    }
+
+    @Test
+    fun `relative retry returns the sent alarm even if recomputing would skip the next occurrence`() = runTest {
+        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:00Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) { launches.add(it) }
+        val spec = """{"action":"set","delay_seconds":86400}"""
+        val first = tool.runSet(spec)
+        assertEquals("2026-12-30T00:08", first.text("scheduled_local_time"))
+
+        now = Clock.fixed(Instant.parse("2026-12-28T16:09:01Z"), clock.zone)
+        val retry = tool.runSet(spec)
+        assertEquals(JsonPrimitive(true), retry["deduplicated"])
+        assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
+        assertEquals(1, launches.size)
+    }
+
+    @Test
+    fun `relative keys require a successful launch and match zone repeat and trimmed label`() = runTest {
+        var now = clock
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clockProvider = { now }) {
+            launches.add(it)
+            launches.size > 1
+        }
+        val spec = """{"action":"set","after_minutes":5,"label":"A"}"""
+        assertEquals("NO_CLOCK_APP", tool.runSet(spec).text("error"))
+        assertEquals("intent_sent", tool.runSet(spec).text("status"))
+        now = Clock.fixed(clock.instant().plusSeconds(60), clock.zone)
+        val retry = tool.runSet("""{"action":"set","delay_seconds":300,"label":" A "}""")
+        assertEquals(JsonPrimitive(true), retry["deduplicated"])
+        tool.runSet("""{"action":"set","after_minutes":5,"label":"B"}""")
+        tool.runSet("""{"action":"set","after_minutes":5,"label":"A","repeat":"daily"}""")
+        now = now.withZone(ZoneId.of("Asia/Tokyo"))
+        assertEquals("2026-12-29T01:05", tool.runSet(spec).text("scheduled_local_time"))
+        assertEquals(listOf("A", "A", "B", "A", "A"), launches.map { it.label })
+        assertEquals(listOf(false, false, false, true, false), launches.map { it.daily })
+    }
+
+    @Test
+    fun `adjacent relative delays never consume rounding aliases in either order`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        for (secondLabel in listOf("B", "A")) {
+            val alarms = listOf(5 to "A", 4 to secondLabel)
+            for (order in listOf(alarms, alarms.reversed())) {
+                val sent = mutableListOf<SystemClockIntent>()
+                val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { sent.add(it) }
+                for ((delay, label) in order) {
+                    tool.runSet("""{"action":"set","after_minutes":$delay,"label":"$label"}""")
+                }
+                assertEquals(order.map { it.second }, sent.map { it.label })
+                val expectedMinutes = if (order == alarms) listOf(14, 13) else listOf(13, 14)
+                assertEquals(expectedMinutes, sent.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+            }
+        }
+    }
+
+    @Test
+    fun `only compatible explicit corrections match a rounded relative alarm`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+        val first = tool.runSet("""{"action":"set","after_minutes":5,"label":"起床"}""")
+        for (spec in listOf(
+            """{"action":"set","hour":0,"minute":13}""",
+            """{"action":"set","hour":0,"minute":13,"label":"起床"}""",
+            """{"action":"set","local_datetime":"2026-12-29T00:13","label":" 起床 "}""",
+            """{"action":"set","kind":"alarm","trigger_at":${Instant.parse("2026-12-28T16:13:00Z").toEpochMilli()}}""",
+        )) {
+            val retry = tool.runSet(spec)
+            assertEquals(JsonPrimitive(true), retry["deduplicated"])
+            assertEquals(first.text("trigger_at"), retry.text("trigger_at"))
+            assertEquals("起床", retry.text("label"))
+        }
+        assertEquals(1, launches.size)
+        val other = tool.runSet("""{"action":"set","hour":0,"minute":13,"label":"吃药"}""")
+        assertFalse("deduplicated" in other)
+        assertEquals(listOf("起床", "吃药"), launches.map { it.label })
+        assertEquals(listOf(14, 13), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        val retry = tool.runSet("""{"action":"set","hour":0,"minute":13}""")
+        assertEquals("吃药", retry.text("label"))
+        assertEquals(2, launches.size)
+    }
+
+    @Test
+    fun `different labels at one real minute retain both dispatches for retries`() = runTest {
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+        val a = """{"action":"set","hour":7,"label":"A"}"""
+        val b = """{"action":"set","hour":7,"label":"B"}"""
+        tool.runSet(a)
+        tool.runSet(b)
+        assertEquals("A", tool.runSet(a).text("label"))
+        assertEquals("B", tool.runSet(b).text("label"))
+        assertEquals(JsonPrimitive(true), tool.runSet("""{"action":"set","hour":7}""")["deduplicated"])
+        assertEquals(listOf("A", "B"), launches.map { it.label })
+    }
+
+    @Test
     fun `adjacent explicit minutes and different repeat schedules stay distinct`() = runTest {
         val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
         val first = tool.runSet("""{"action":"set","hour":7,"minute":0}""")
