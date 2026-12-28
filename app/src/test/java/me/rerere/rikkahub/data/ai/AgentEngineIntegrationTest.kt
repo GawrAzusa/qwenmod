@@ -37,6 +37,7 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
+import me.rerere.rikkahub.data.ai.tools.withOutputTruncation
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockIntent
 import me.rerere.rikkahub.data.ai.tools.local.buildAlarmTool
@@ -74,7 +75,9 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class AgentEngineIntegrationTest {
     private val clock = Clock.fixed(Instant.parse("2026-12-28T02:07:00Z"), ZoneId.of("Asia/Shanghai"))
@@ -317,17 +320,93 @@ class AgentEngineIntegrationTest {
         assertTrue(latency.snapshots().isEmpty())
     }
 
+    @get:Rule val outputFolder = TemporaryFolder()
+    private val stdout = "private-output-".padEnd(40_000, 'x')
+
     @Test
-    fun systemAlarmDeduplicationSurvivesApprovalContextRebuildAndResetsOnNewUserTurn() = runTest {
-        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
-        val launches = mutableListOf<SystemClockIntent>()
-        val shellRuns = mutableListOf<String>()
-        val selectionState = ToolSelectionSessionState()
-        val specs = listOf(
-            BuiltInToolRouting.specByName.getValue(ALARM_TOOL_NAME).copy(core = true),
-            ToolRoutingSpec(name = "shizuku_shell", domain = "shell", core = true),
+    fun truncatedShellSuccessConfirmsCompletion() = runTest {
+        verifyTruncated("workspace_shell", """{"exitCode":0,"stdout":"$stdout","stderr":"","timedOut":false}""", true)
+    }
+
+    @Test
+    fun truncatedShellFailureNeverConfirmsCompletion() = runTest {
+        verifyTruncated("workspace_shell", """{"exitCode":1,"stdout":"$stdout","stderr":"","timedOut":false}""", false)
+    }
+
+    @Test
+    fun truncatedShellTrailingExitCodeNeverConfirmsCompletion() = runTest {
+        verifyTruncated("workspace_shell", """{"stdout":"$stdout","stderr":"","exitCode":1,"timedOut":false}""", false)
+    }
+
+    @Test
+    fun truncatedShellTimeoutNeverConfirmsCompletion() = runTest {
+        verifyTruncated("workspace_shell", """{"exitCode":0,"stdout":"$stdout","stderr":"","timedOut":true}""", false)
+    }
+
+    @Test
+    fun truncatedLocalAndMcpErrorsKeepTheirOutcome() = runTest {
+        verifyTruncated("shizuku_shell", """{"error":"denied","data":"$stdout"}""", false)
+        verifyTruncated("demo__read", """{"data":"$stdout","error":"denied"}""", false)
+        verifyTruncated("demo__read", "Failed to execute MCP tool: $stdout", false)
+        verifyTruncated("demo__read", """{"data":"$stdout","error":null}""", true)
+    }
+
+    private suspend fun verifyTruncated(name: String, payload: String, success: Boolean) {
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir() = outputFolder.root
+        }
+        val raw = Tool(name, "") { listOf(UIMessagePart.Text(payload)) }
+        val tool = raw.withOutputTruncation(context).withChatExecutionPolicy(isMcp = "__" in name)
+        val user = UIMessage.user("private-prompt")
+        val trace = latency.start(voice = false).also { it.enqueued(user.id) }
+        val provider = scriptedProvider().apply { call(name to "{}") }
+        val request = AgentRequest(
+            provider = provider,
+            providerSetting = ProviderSetting.OpenAI(),
+            messages = listOf(user),
+            tools = { listOf(tool).map(trace::instrument) },
         )
-        val provider = object : Provider<ProviderSetting> {
+        val hooks = object : AgentHooks {
+            override suspend fun prepareStep(messages: List<UIMessage>) =
+                StepRequest(messages, TextGenerationParams(model = Model(modelId = "m")))
+
+            override suspend fun shouldPause(message: UIMessage) = true
+        }
+        val reply = (runAgent(request, hooks).toList().last() as AgentEvent.Finished).message
+        val preview = (reply.getTools().single().output.single() as UIMessagePart.Text).text
+        assertTrue(preview.startsWith("[Tool output truncated:") && preview.length < 32_768)
+        assertTrue(preview.endsWith(payload.take(4096)))
+
+        fun digest(message: UIMessage): OrbReplyDigest {
+            val history = Conversation.ofId(Uuid.random()).copy(
+                messageNodes = listOf(user.toMessageNode(), message.toMessageNode()),
+            )
+            val state = history.assistantState(message.id, generating = true)
+            return checkNotNull(orbReplyDigest(state, clock.zone) { _, _ -> "approval" })
+        }
+        val bubble = digest(reply)
+        bubble.stage?.let { trace.bubbleVisible(it) }
+        trace.finish()
+        val events = trace.snapshot().events
+        assertFalse(events.any { "private-output" in it || user.toText() in it })
+        assertEquals(listOf(success, success, success, success), listOf(
+            events.single { "event=tool_end" in it }.endsWith("ok=true"),
+            bubble.kind == OrbReplyDigest.Kind.DONE,
+            bubble.stage == OrbStage.TOOL_DONE,
+            events.any { "stage=tool_done" in it },
+        ))
+        assertTrue(events.single { "event=tool_end" in it }.endsWith("ok=$success"))
+        assertEquals(if (success) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.ERROR, bubble.kind)
+        assertEquals(!success, events.last().endsWith("confirm_visible_ms=-1"))
+        val restored = Json.decodeFromString<UIMessage>(Json.encodeToString(reply))
+        val offloaded = ContextOffloadPolicy.apply(listOf(restored) + List(4) { UIMessage.user("later") }).first()
+        assertNotEquals(restored, offloaded)
+        assertEquals(bubble, digest(restored))
+        assertEquals(bubble, digest(offloaded))
+    }
+
+    private fun scriptedProvider() =
+        object : Provider<ProviderSetting> {
             private val responses = ArrayDeque<List<StreamChunk>>()
             private var seq = 0
 
@@ -370,6 +449,18 @@ class AgentEngineIntegrationTest {
                 return flow { chunks.forEach { emit(it) } }
             }
         }
+
+    @Test
+    fun systemAlarmDeduplicationSurvivesApprovalContextRebuildAndResetsOnNewUserTurn() = runTest {
+        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val launches = mutableListOf<SystemClockIntent>()
+        val shellRuns = mutableListOf<String>()
+        val selectionState = ToolSelectionSessionState()
+        val specs = listOf(
+            BuiltInToolRouting.specByName.getValue(ALARM_TOOL_NAME).copy(core = true),
+            ToolRoutingSpec(name = "shizuku_shell", domain = "shell", core = true),
+        )
+        val provider = scriptedProvider()
 
         suspend fun executeTurn(
             conversation: Conversation,

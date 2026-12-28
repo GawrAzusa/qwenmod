@@ -7,7 +7,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
@@ -216,10 +219,18 @@ private fun String.isToolFailure(toolName: String): Boolean {
     }
 }
 
+// The preview is not a result envelope. Keep the original outcome local to the message, not in the prompt.
+internal const val TOOL_OUTPUT_FAILED = "rikkahub.toolOutputFailed"
+
+internal fun toolPreviewMetadata(toolName: String, output: List<UIMessagePart>) = buildJsonObject {
+    put(TOOL_OUTPUT_FAILED, !toolOutputSucceeded(toolName, output))
+}
+
 internal fun toolOutputSucceeded(toolName: String, output: List<UIMessagePart>): Boolean =
     output.isNotEmpty() && output.none { part ->
         when (part) {
-            is UIMessagePart.Text -> part.text.isToolFailure(toolName)
+            is UIMessagePart.Text -> (part.metadata?.get(TOOL_OUTPUT_FAILED) as? JsonPrimitive)?.booleanOrNull
+                ?: part.text.isToolFailure(toolName)
             is UIMessagePart.ServerTool -> part.status != ServerToolStatus.COMPLETED
             is UIMessagePart.ToolResult -> when (val content = part.content) {
                 is JsonObject -> content.indicatesToolFailure(toolName)

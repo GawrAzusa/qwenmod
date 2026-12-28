@@ -7,6 +7,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.toolPreviewMetadata
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
@@ -161,7 +162,7 @@ class ChatToolFactory(
         val canReadToolOutputs = workspaceTools.isNotEmpty() &&
             assistant.workspaceId?.let { workspaceRepository.getById(it.toString()) }?.capabilities()?.rootfs == true
         val finalPhysical = if (canReadToolOutputs) {
-            physical.map { it.copy(tool = withOutputTruncation(it.tool)) }
+            physical.map { it.copy(tool = it.tool.withOutputTruncation(context)) }
         } else {
             physical
         }
@@ -272,37 +273,6 @@ class ChatToolFactory(
             .map { me.rerere.rikkahub.data.ai.tools.selector.ToolKeyword(it, 1) },
     )
 
-    private fun withOutputTruncation(tool: Tool): Tool {
-        if (tool.name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return tool
-        val execute = tool.execute
-        return tool.copy(execute = { truncateOutput(execute(it)) })
-    }
-
-    private fun truncateOutput(output: List<UIMessagePart>): List<UIMessagePart> {
-        val textParts = output.filterIsInstance<UIMessagePart.Text>()
-        val totalChars = textParts.sumOf { it.text.length }
-        if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
-
-        val fileName = "${Uuid.random()}.txt"
-        Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
-        val fullText = textParts.joinToString("\n") { it.text }
-        val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
-        File(outputDir, fileName).writeText(fullText)
-
-        return listOf(
-            UIMessagePart.Text(
-                buildString {
-                    appendLine("[Tool output truncated: $totalChars characters total]")
-                    appendLine("Full output saved to: /tool_outputs/$fileName")
-                    appendLine("Use shell to read: `cat /tool_outputs/$fileName`")
-                    appendLine("Use shell to search: `grep \"pattern\" /tool_outputs/$fileName`")
-                    appendLine()
-                    append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
-                }
-            )
-        ) + output.filter { it !is UIMessagePart.Text }
-    }
-
     private suspend fun createWorkspaceToolsIfReady(
         workspaceId: String?,
         cwd: String?,
@@ -319,4 +289,37 @@ class ChatToolFactory(
         }
         return createWorkspaceTools(workspaceId, workspaceRepository, cwd, conversationId, backgroundShellManager)
     }
+}
+
+internal fun Tool.withOutputTruncation(context: Context): Tool {
+    if (name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return this
+    val original = execute
+    return copy(execute = { truncateOutput(context, name, original(it)) })
+}
+
+private fun truncateOutput(context: Context, toolName: String, output: List<UIMessagePart>): List<UIMessagePart> {
+    val textParts = output.filterIsInstance<UIMessagePart.Text>()
+    val totalChars = textParts.sumOf { it.text.length }
+    if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
+
+    val outcome = toolPreviewMetadata(toolName, output)
+    val fileName = "${Uuid.random()}.txt"
+    Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
+    val fullText = textParts.joinToString("\n") { it.text }
+    val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+    File(outputDir, fileName).writeText(fullText)
+
+    return listOf(
+        UIMessagePart.Text(
+            text = buildString {
+                appendLine("[Tool output truncated: $totalChars characters total]")
+                appendLine("Full output saved to: /tool_outputs/$fileName")
+                appendLine("Use shell to read: `cat /tool_outputs/$fileName`")
+                appendLine("Use shell to search: `grep \"pattern\" /tool_outputs/$fileName`")
+                appendLine()
+                append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
+            },
+            metadata = outcome,
+        )
+    ) + output.filter { it !is UIMessagePart.Text }
 }
