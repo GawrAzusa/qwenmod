@@ -15,6 +15,22 @@ class ContextOffloadPolicyTest {
     private fun message(vararg parts: UIMessagePart) = UIMessage.assistant("").copy(parts = parts.toList())
 
     @Test
+    fun oversizedImageClosesRemainingBudgetEvenForAnOlderSmallImage() {
+        val photos = listOf("small", "large", "newest").map { message(UIMessagePart.Image(it)) }
+        val checked = mutableListOf<String>()
+        val result = ContextOffloadPolicy.apply(photos) { url ->
+            checked.add(url)
+            when (url) {
+                "newest" -> 12L * 1024 * 1024
+                "large" -> 9L * 1024 * 1024
+                else -> 1L
+            }
+        }
+        assertEquals(listOf("newest", "large"), checked)
+        assertTrue(result.take(2).all { it.parts.single() is UIMessagePart.Text })
+        assertEquals(photos.last(), result.last())
+    }
+    @Test
     fun onlyRequestCopiesLoseOldScreenshotsAndLargeOutputs() {
         val output = tool(UIMessagePart.Text("a".repeat(70)), image, UIMessagePart.Text("b".repeat(1131)))
         val old = message(output)
