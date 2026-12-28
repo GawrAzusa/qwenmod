@@ -1,8 +1,10 @@
 package me.rerere.rikkahub.data.ai
 
+import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.assistant.outcome
+import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import java.io.File
 import java.net.URI
 import java.net.URISyntaxException
@@ -72,7 +74,9 @@ internal object ContextOffloadPolicy {
                 part !is UIMessagePart.Text -> part
                 index == firstText -> UIMessagePart.Text(
                     "[Tool output offloaded: tool=${tool.toolName}, chars=$length] $preview",
-                    metadata = tool.outcome().previewMetadata(),
+                    metadata = toolPreviewMetadata(
+                        tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null, tool.output,
+                    ),
                 )
                 else -> null
             }

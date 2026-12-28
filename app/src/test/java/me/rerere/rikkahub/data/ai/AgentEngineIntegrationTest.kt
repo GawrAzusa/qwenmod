@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import android.provider.AlarmClock
 import android.content.ContextWrapper
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -60,6 +61,8 @@ import me.rerere.rikkahub.data.ai.tools.local.withLocalExecutionPolicy
 import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
 import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
 import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
+import me.rerere.rikkahub.data.ai.tools.selector.ToolInjectionMode
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionInput
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.transformers.applyTimeReminder
@@ -632,6 +635,85 @@ class AgentEngineIntegrationTest {
                 return flow { chunks.forEach { emit(it) } }
             }
         }
+
+    @Test
+    fun truncatedSystemAlarmSurvivesApprovalAndOffload() = runTest {
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir() = outputFolder.root
+        }
+        var now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val launches = mutableListOf<SystemClockIntent>()
+        val provider = scriptedProvider()
+        val label = "a".repeat(33_000)
+        fun relative(name: String) = """{"action":"set","after_minutes":5,"label":"$name"}"""
+        val input = relative(label)
+        val user = UIMessage.user("5分钟后叫我，并检查后台")
+        val results = mutableListOf<UIMessagePart.Text>()
+
+        suspend fun run(history: List<UIMessage>): AgentEvent.Finished {
+            val alarm = buildAlarmTool(context, clockProvider = { now }) { launches.add(it) }
+            // Observe the actual duplicate response before the wrapper truncates its label again.
+            val observed = alarm.copy(execute = { args ->
+                alarm.execute(args).also { results += it.single() as UIMessagePart.Text }
+            }).withLocalExecutionPolicy().withOutputTruncation(context).withChatExecutionPolicy(false)
+            val shell = Tool("shizuku_shell", "shell", needsApproval = { true }) { listOf(UIMessagePart.Text("ok")) }
+            val tools = TurnToolSet(
+                selection = ToolSelectionResult(listOf(alarm.name, shell.name), ToolInjectionMode.ROUTER),
+                allTools = listOf(observed, shell), availableSpecs = emptyList(),
+                onInjected = { _, _, _ -> }, onRequested = { _, _, _ -> },
+            )
+            tools.restoreTurnState(history)
+            val request = AgentRequest(
+                provider = provider, providerSetting = ProviderSetting.OpenAI(),
+                messages = history, tools = { tools.tools },
+            )
+            return runAgent(request, object : AgentHooks {
+                override suspend fun prepareStep(messages: List<UIMessage>) =
+                    StepRequest(messages, TextGenerationParams(model = Model(modelId = "m")))
+            }).toList().last() as AgentEvent.Finished
+        }
+
+        provider.call(ALARM_TOOL_NAME to input)
+        provider.call("shizuku_shell" to "{}", ALARM_TOOL_NAME to input)
+        val paused = run(listOf(user))
+        assertTrue(paused.reason is AgentFinishReason.AwaitingApproval)
+        assertEquals(AlarmClock.ACTION_SET_ALARM, launches.single().action)
+        assertEquals(0, launches.single().numbers[AlarmClock.EXTRA_HOUR])
+        assertEquals(14, launches.single().numbers[AlarmClock.EXTRA_MINUTES])
+        val history = Json.decodeFromString<List<UIMessage>>(Json.encodeToString(listOf(user, paused.message)))
+        fun preview(message: UIMessage) = message.getTools().first().output.single() as UIMessagePart.Text
+        val truncated = preview(history.last())
+        assertTrue(truncated.text.startsWith("[Tool output truncated:"))
+        val metadata = requireNotNull(truncated.metadata).toString()
+        assertTrue(metadata.encodeToByteArray().size < 1024 && label !in metadata)
+        // Age the result past the four recent messages, then resume the original branch.
+        val projected = ContextOffloadPolicy.apply(history + List(4) { UIMessage.user("later") }).take(history.size)
+        assertTrue(preview(projected.last()).text.startsWith("[Tool output offloaded:"))
+        assertEquals(truncated.metadata, preview(projected.last()).metadata)
+        val approved = projected.last().copy(parts = projected.last().parts.map {
+            if (it is UIMessagePart.Tool && it.isPending) it.copy(approvalState = ToolApprovalState.Approved) else it
+        })
+        now = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
+        provider.reply("完成")
+        val finished = run(listOf(projected.first(), approved))
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(listOf(14), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        val retry = Json.parseToJsonElement(results.last().text).jsonObject
+        assertEquals(JsonPrimitive(true), retry["deduplicated"])
+        assertEquals(JsonPrimitive("2026-12-29T00:14"), retry["scheduled_local_time"])
+        assertTrue(retry["label"]?.jsonPrimitive?.content == label)
+
+        provider.call(ALARM_TOOL_NAME to relative(label.dropLast(1) + "b"))
+        provider.reply("另设一个")
+        run(listOf(projected.first(), approved))
+        assertEquals(2, launches.size)
+        assertTrue(launches.last().label == label.dropLast(1) + "b")
+        provider.call(ALARM_TOOL_NAME to input)
+        provider.reply("新的闹钟")
+        run(listOf(user, finished.message, UIMessage.user("再来一个")))
+        assertEquals(3, launches.size)
+        assertTrue(launches.last().label == label)
+    }
 
     @Test
     fun systemAlarmDeduplicationSurvivesApprovalContextRebuildAndResetsOnNewUserTurn() = runTest {

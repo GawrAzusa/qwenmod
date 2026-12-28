@@ -16,6 +16,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -157,6 +158,59 @@ class AlarmToolTest {
         val restored = SentSystemAlarms().apply { restoreFromTurnMessages(history) }
         return buildAlarmTool(ContextWrapper(null), conversation, clock.withZone(zone)) { launches.add(it) }
             .withSentSystemAlarms(restored)
+    }
+
+    @Test
+    fun `offloaded system alarm restores its trimmed label only from matching input and valid receipt`() = runTest {
+        val label = "a".repeat(33_000)
+        val input = """{"action":"set","after_minutes":5,"label":"  $label  "}"""
+        val first = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        val result = schedule(input, first)
+        val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, input, listOf(UIMessagePart.Text(result.toString())))
+        val message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
+        val compact = ContextOffloadPolicy.apply(listOf(message) + List(4) { UIMessage.user("later") }).first()
+        val preview = compact.getTools().single().output.single() as UIMessagePart.Text
+        val metadata = requireNotNull(preview.metadata)
+        assertTrue(metadata.toString().encodeToByteArray().size < 1024)
+        val resume = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
+        fun restore(args: String = input, meta: JsonObject = metadata): Tool {
+            val prior = call.copy(input = args, output = listOf(preview.copy(metadata = meta)))
+            val restored = SentSystemAlarms().apply {
+                restoreFromTurnMessages(listOf(UIMessage.user("wake"), message.copy(parts = listOf(prior))))
+            }
+            return buildAlarmTool(ContextWrapper(null), conversation, resume) { launches.add(it) }
+                .withSentSystemAlarms(restored)
+        }
+        val correction = restore().runSet("""{"action":"set","hour":0,"minute":13}""")
+        assertEquals(1, launches.size)
+        assertEquals(JsonPrimitive(true), correction["deduplicated"])
+        assertTrue(correction.text("label") == label)
+        assertEquals(result["trigger_at"], correction["trigger_at"])
+        assertEquals(result["exact_target_local"], correction["exact_target_local"])
+        assertEquals("Duplicate skipped. ${result.text("note")}", correction.text("note"))
+
+        val receipt = metadata.getValue("rikkahub.systemAlarm").jsonObject
+        assertTrue(receipt.text("label_sha256").matches(Regex("[a-f0-9]{64}")))
+        for ((key, invalid) in mapOf(
+            "label_sha256" to JsonPrimitive("0".repeat(64)),
+            "scheduled_zone_id" to JsonPrimitive("Bad/Zone"),
+            "status" to JsonPrimitive("scheduled"),
+            "kind" to JsonPrimitive("timer"),
+            "trigger_at" to JsonPrimitive(0),
+            "exact_target_local" to JsonPrimitive("not a date"),
+            "rounded_up_to_whole_minute" to JsonPrimitive("true"),
+            "daily" to JsonPrimitive(true),
+        )) {
+            val tampered = JsonObject(receipt + (key to invalid))
+            val meta = JsonObject(metadata + ("rikkahub.systemAlarm" to tampered))
+            assertFalse(key, "deduplicated" in restore(meta = meta).runSet(input))
+        }
+        val missingHash = JsonObject(receipt - "label_sha256")
+        val incomplete = JsonObject(metadata + ("rikkahub.systemAlarm" to missingHash))
+        assertFalse("deduplicated" in restore(meta = incomplete).runSet(input))
+        for (args in listOf("{}", input.replace(label, "other"), input.replace("5,", "6,"))) {
+            assertFalse("deduplicated" in restore(args).runSet(input))
+        }
     }
 
     @Test
