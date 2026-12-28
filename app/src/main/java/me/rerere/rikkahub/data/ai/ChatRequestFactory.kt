@@ -260,7 +260,7 @@ class ChatRequestFactory(
             provider = if (trace == null) provider else TimedAssistantProvider(provider, trace),
             providerSetting = turn.providerSetting,
             messages = messages,
-            tools = { if (trace == null) turn.tools else turn.tools.map(trace::instrument) },
+            tools = { turn.tools.withToolLatency(trace) },
             stream = turn.assistant.streamOutput,
             retry = turn.settings.retryPolicy(),
         )
@@ -502,6 +502,9 @@ internal fun StringBuilder.appendChatSystemPrompt(
         append(toolSet.manifest.text)
     }
 }
+
+internal fun List<Tool>.withToolLatency(trace: AssistantStageLatencyLogger.Turn?): List<Tool> =
+    if (trace == null) this else map(trace::instrument)
 
 internal fun Tool.withChatExecutionPolicy(isMcp: Boolean): Tool = when {
     // MCP owns its request deadline. A remote name never grants read-only privileges.

@@ -1,5 +1,14 @@
 package me.rerere.rikkahub.data.ai
 
+import io.modelcontextprotocol.kotlin.sdk.types.AudioContent
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
+import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
+import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
+import me.rerere.rikkahub.ui.assistant.orbProgressKind
+import me.rerere.rikkahub.data.ai.mcp.toToolOutput
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -351,20 +360,117 @@ class AgentEngineIntegrationTest {
         verifyTruncated("demo__read", """{"data":"$stdout","error":null}""", true)
     }
 
-    private suspend fun verifyTruncated(name: String, payload: String, success: Boolean) {
-        val context = object : ContextWrapper(null) {
-            override fun getFilesDir() = outputFolder.root
+    private suspend fun sdkParts(result: CallToolResult) = result.toToolOutput { UIMessagePart.Image("file:///test.png") }
+
+    @Test
+    fun sdkMultipleAndNonTextFailuresRetainTheProtocolFlag() = runTest {
+        for (content in listOf(
+            listOf(TextContent("first"), TextContent(stdout)),
+            listOf(ImageContent(data = "", mimeType = "image/png")),
+            listOf(AudioContent(data = "", mimeType = "audio/wav")),
+        )) {
+            val parts = sdkParts(CallToolResult(content = content, isError = true))
+            val texts = parts.filterIsInstance<UIMessagePart.Text>()
+            assertTrue(texts.isNotEmpty() && texts.all { it.metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true) })
+            if (content.first() is ImageContent) assertTrue(parts.any { it is UIMessagePart.Image })
+            verifyOutput("demo__read", parts, false)
         }
-        val raw = Tool(name, "") { listOf(UIMessagePart.Text(payload)) }
-        val tool = raw.withOutputTruncation(context).withChatExecutionPolicy(isMcp = "__" in name)
-        val user = UIMessage.user("private-prompt")
-        val trace = latency.start(voice = false).also { it.enqueued(user.id) }
-        val provider = scriptedProvider().apply { call(name to "{}") }
+    }
+
+    @Test
+    fun sdkProtocolErrorSurvivesTruncation() = runTest {
+        val result = CallToolResult(content = listOf(TextContent("quota exhausted: " + "x".repeat(40_000))), isError = true)
+        verifyOutput("demo__read", sdkParts(result), false)
+    }
+
+    @Test
+    fun sdkShortDiagnosticIsNotSuccess() = runTest {
+        val result = CallToolResult(content = listOf(TextContent("""{"detail":"rate_limited"}""")), isError = true)
+        verifyOutput("demo__read", sdkParts(result), false)
+    }
+
+    @Test
+    fun sdkEmptyFailureCarriesItsOutcome() = runTest {
+        val parts = sdkParts(CallToolResult(content = emptyList(), isError = true))
+        assertTrue(parts.isNotEmpty())
+        verifyOutput("demo__read", parts, false)
+        assertEquals(JsonPrimitive(true), (parts.single() as UIMessagePart.Text).metadata?.get(TOOL_OUTPUT_FAILED))
+    }
+
+    @Test
+    fun sdkSuccessFlagDoesNotOverridePayloadErrors() = runTest {
+        for (flag in listOf(false, null)) {
+            val clean = CallToolResult(content = listOf(TextContent("result: " + "x".repeat(40_000))), isError = flag)
+            verifyOutput("demo__read", sdkParts(clean), true)
+            val failed = CallToolResult(content = listOf(TextContent("""{"error":"denied"}""")), isError = flag)
+            verifyOutput("demo__read", sdkParts(failed), false)
+        }
+    }
+
+    private suspend fun verifyClock(name: String, action: String, fields: String, res: Int, argument: String = "") {
+        val payload = """{"note":"$stdout","prompt":"private-output",$fields}"""
+        verifyOutput(name, listOf(UIMessagePart.Text(payload)), true, action, res, argument)
+    }
+
+    @Test
+    fun overlongManagementResultsKeepLocalizedConfirmation() = runTest {
+        for (name in listOf(ALARM_TOOL_NAME, SELF_WAKE_TOOL_NAME)) {
+            verifyClock(name, "list", """"entries":[{"label":"$stdout"}]""", R.string.assistant_orb_tasks_listed)
+            verifyClock(name, "cancel", """"cancelled":7""", R.string.assistant_orb_task_cancelled)
+        }
+        verifyClock(ALARM_TOOL_NAME, "open_system_alarms", """"status":"intent_sent"""", R.string.assistant_orb_clock_requested)
+    }
+
+    @Test
+    fun overlongScheduledResultsKeepLocalizedConfirmation() = runTest {
+        val scheduled = """"status":"scheduled","trigger_at":"2026-12-28T02:07:00Z","label":"$stdout""""
+        verifyClock(SELF_WAKE_TOOL_NAME, "set", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
+        verifyClock(SELF_WAKE_TOOL_NAME, "schedule", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
+        verifyClock(ALARM_TOOL_NAME, "set", scheduled, R.string.assistant_orb_alarm_done_at, "10:07")
+        verifyClock(ALARM_TOOL_NAME, "set", """$scheduled,"kind":"reminder"""", R.string.assistant_orb_reminder_done_at, "10:07")
+        verifyClock(ALARM_TOOL_NAME, "set", """"status":"intent_sent","hour":7,"minute":1""",
+            R.string.assistant_orb_alarm_sent_at, "07:01")
+        verifyClock(ALARM_TOOL_NAME, "set_timer", """"status":"intent_sent","duration_seconds":120""",
+            R.string.assistant_orb_timer_sent_minutes, "2")
+        verifyClock(ALARM_TOOL_NAME, "set", """"status":"intent_sent","kind":"timer","duration_seconds":25""",
+            R.string.assistant_orb_timer_sent_seconds, "25")
+    }
+
+    @Test
+    fun unverifiedClockResultsFailClosed() = runTest {
+        for (payload in listOf("", "{", "{}", """{"entries":42}""", """{"note":"$stdout"}""", """{"entries":[],"note":"$stdout"""")) {
+            verifyOutput(ALARM_TOOL_NAME, listOf(UIMessagePart.Text(payload)), false, "list")
+        }
+        verifyOutput(ALARM_TOOL_NAME, listOf(UIMessagePart.Text("""{"entries":[],"note":"$stdout"}""")), false, "set")
+    }
+
+    @Test
+    fun skillReplayRejectionsAndPhoneFailuresSurviveCompaction() = runTest {
+        for (status in listOf("blocked", "diverged", "error")) {
+            verifyTruncated("skill_manager", """{"message":"$stdout","status":"$status"}""", false)
+        }
+        verifyTruncated("skill_manager", """{"message":"$stdout","status":"completed"}""", true)
+        verifyTruncated("use_skill", stdout, true)
+        verifyTruncated("phone_use", "tap failed: $stdout", false)
+        verifyTruncated("phone_use", "tap done. $stdout", true)
+    }
+
+    private suspend fun verifyTruncated(name: String, payload: String, success: Boolean) =
+        verifyOutput(name, listOf(UIMessagePart.Text(payload)), success)
+
+    private suspend fun runTool(
+        tool: Tool,
+        input: String,
+        user: UIMessage,
+        trace: AssistantStageLatencyLogger.Turn,
+        reason: String = "tool_calls",
+    ): UIMessage {
+        val provider = scriptedProvider().apply { call(tool.name to input, reason = reason) }
         val request = AgentRequest(
             provider = provider,
             providerSetting = ProviderSetting.OpenAI(),
             messages = listOf(user),
-            tools = { listOf(tool).map(trace::instrument) },
+            tools = { listOf(tool).withToolLatency(trace) },
         )
         val hooks = object : AgentHooks {
             override suspend fun prepareStep(messages: List<UIMessage>) =
@@ -372,37 +478,114 @@ class AgentEngineIntegrationTest {
 
             override suspend fun shouldPause(message: UIMessage) = true
         }
-        val reply = (runAgent(request, hooks).toList().last() as AgentEvent.Finished).message
-        val preview = (reply.getTools().single().output.single() as UIMessagePart.Text).text
-        assertTrue(preview.startsWith("[Tool output truncated:") && preview.length < 32_768)
-        assertTrue(preview.endsWith(payload.take(4096)))
+        return (runAgent(request, hooks).toList().last() as AgentEvent.Finished).message
+    }
 
-        fun digest(message: UIMessage): OrbReplyDigest {
+    @Test
+    fun agentTimeoutExceptionAndTruncatedWriteNeverConfirm() = runTest {
+        for (name in listOf("use_skill", "weather", "workspace_write_file")) {
+            val truncated = name == "workspace_write_file"
+            val tool = Tool(name, "", timeoutMillis = 100L) {
+                if (name == "weather") kotlinx.coroutines.awaitCancellation()
+                error("execution failed")
+            }.withChatExecutionPolicy(isMcp = false)
+            val user = UIMessage.user("test")
+            val trace = latency.start(voice = false).also { it.enqueued(user.id) }
+            val reply = runTool(tool, "{}", user, trace, if (truncated) "length" else "tool_calls")
+            val output = reply.getTools().single().output.single() as UIMessagePart.Text
+            assertTrue("\"error\"" in output.text)
+            if (name == "weather") assertTrue("tool timed out" in output.text)
+            val projected = ContextOffloadPolicy.apply(listOf(reply) + List(4) { UIMessage.user("later") }).first()
+            for (message in listOf(reply, Json.decodeFromString<UIMessage>(Json.encodeToString(projected)))) {
+                val state = Conversation.ofId(Uuid.random()).copy(
+                    messageNodes = listOf(user.toMessageNode(), message.toMessageNode()),
+                ).assistantState(message.id, generating = true)
+                assertEquals(OrbReplyDigest.Kind.ERROR, state.currentOrbTool()?.orbProgressKind())
+                val bubble = orbReplyDigest(state, clock.zone) { _, _ -> "approval" }
+                assertEquals(OrbReplyDigest.Kind.ERROR, bubble?.kind)
+                bubble?.stage?.let { trace.bubbleVisible(it) }
+            }
+            trace.finish()
+            val events = trace.snapshot().events
+            assertFalse(events.any { "stage=tool_done" in it })
+            val ends = events.filter { "event=tool_end" in it }
+            if (truncated) assertTrue(ends.isEmpty()) else assertTrue(ends.single().endsWith("ok=false"))
+        }
+    }
+
+    private suspend fun verifyOutput(
+        name: String,
+        parts: List<UIMessagePart>,
+        success: Boolean,
+        action: String? = null,
+        res: Int? = null,
+        argument: String = "",
+    ) {
+        val input = if (action == null) "{}" else """{"action":"$action"}"""
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir() = outputFolder.root
+        }
+        val raw = Tool(name, "") { parts }
+        val tool = raw.withOutputTruncation(context).withChatExecutionPolicy(isMcp = "__" in name)
+        val user = UIMessage.user("private-prompt")
+        val trace = latency.start(voice = false).also { it.enqueued(user.id) }
+        val reply = runTool(tool, input, user, trace)
+        val call = reply.getTools().single()
+        val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        if (text.length > 32_768) {
+            val preview = call.output.filterIsInstance<UIMessagePart.Text>().single()
+            assertTrue(preview.text.startsWith("[Tool output truncated:") && preview.text.length < 32_768)
+            assertTrue(preview.text.endsWith(text.take(4096)))
+            assertEquals(JsonPrimitive(!success), preview.metadata?.get(TOOL_OUTPUT_FAILED))
+        }
+
+        fun digest(message: UIMessage): OrbReplyDigest? {
             val history = Conversation.ofId(Uuid.random()).copy(
                 messageNodes = listOf(user.toMessageNode(), message.toMessageNode()),
             )
             val state = history.assistantState(message.id, generating = true)
-            return checkNotNull(orbReplyDigest(state, clock.zone) { _, _ -> "approval" })
+            val current = requireNotNull(state.currentOrbTool())
+            val expected = if (success) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.ERROR
+            assertEquals(expected, current.orbProgressKind())
+            val bubble = orbReplyDigest(state, clock.zone) { _, _ -> "approval" }
+            if (success || action == null) assertEquals(expected, bubble?.kind)
+            assertEquals(success, bubble?.stage == OrbStage.TOOL_DONE)
+            if (success) assertNotNull(bubble?.stringRes)
+            if (success && name == "demo__read") {
+                assertEquals(R.string.assistant_orb_call_done, bubble?.stringRes)
+                assertEquals("read", bubble?.text)
+            }
+            if (res != null) {
+                assertEquals(res, bubble?.stringRes)
+                assertEquals(argument, bubble?.text)
+            }
+            for (part in current.output.filterIsInstance<UIMessagePart.Text>()) {
+                val metadata = part.metadata ?: continue
+                assertTrue(metadata.toString().length < 256)
+                assertFalse("private-output" in metadata.toString())
+                if (!success) assertEquals(setOf(TOOL_OUTPUT_FAILED), metadata.keys)
+            }
+            return bubble
         }
         val bubble = digest(reply)
-        bubble.stage?.let { trace.bubbleVisible(it) }
+        bubble?.stage?.let { trace.bubbleVisible(it) }
         trace.finish()
         val events = trace.snapshot().events
         assertFalse(events.any { "private-output" in it || user.toText() in it })
-        assertEquals(listOf(success, success, success, success), listOf(
-            events.single { "event=tool_end" in it }.endsWith("ok=true"),
-            bubble.kind == OrbReplyDigest.Kind.DONE,
-            bubble.stage == OrbStage.TOOL_DONE,
-            events.any { "stage=tool_done" in it },
-        ))
+        assertEquals(success, events.any { "stage=tool_done" in it })
         assertTrue(events.single { "event=tool_end" in it }.endsWith("ok=$success"))
-        assertEquals(if (success) OrbReplyDigest.Kind.DONE else OrbReplyDigest.Kind.ERROR, bubble.kind)
         assertEquals(!success, events.last().endsWith("confirm_visible_ms=-1"))
         val restored = Json.decodeFromString<UIMessage>(Json.encodeToString(reply))
-        val offloaded = ContextOffloadPolicy.apply(listOf(restored) + List(4) { UIMessage.user("later") }).first()
-        assertNotEquals(restored, offloaded)
         assertEquals(bubble, digest(restored))
-        assertEquals(bubble, digest(offloaded))
+        val rawReply = reply.copy(parts = listOf(call.copy(output = parts)))
+        for (message in listOf(restored, rawReply)) {
+            val original = digest(message)
+            if (success || action == null) assertEquals(bubble, original)
+            val offloaded = ContextOffloadPolicy.apply(listOf(message) + List(4) { UIMessage.user("later") }).first()
+            if (text.length > 1200) assertNotEquals(message, offloaded)
+            val projected = digest(Json.decodeFromString<UIMessage>(Json.encodeToString(offloaded)))
+            if (success || action == null) assertEquals(bubble, projected)
+        }
     }
 
     private fun scriptedProvider() =
@@ -410,7 +593,7 @@ class AgentEngineIntegrationTest {
             private val responses = ArrayDeque<List<StreamChunk>>()
             private var seq = 0
 
-            fun call(vararg calls: Pair<String, String>) {
+            fun call(vararg calls: Pair<String, String>, reason: String = "tool_calls") {
                 val chunks = buildList {
                     for ((name, input) in calls) {
                         val id = "call-${seq++}"
@@ -418,7 +601,7 @@ class AgentEngineIntegrationTest {
                         add(StreamChunk.ToolCallDelta(id, inputDelta = input))
                         add(StreamChunk.ToolCallEnd(id))
                     }
-                    add(StreamChunk.Finish("tool_calls"))
+                    add(StreamChunk.Finish(reason))
                 }
                 responses += chunks
             }

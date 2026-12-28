@@ -113,7 +113,7 @@ internal class AssistantStageLatencyLogger(
         }
 
         fun instrument(tool: Tool): Tool = tool.copy(execute = { args ->
-            measureTool(tool.name, { toolOutputSucceeded(tool.name, it) }) { tool.execute(args) }
+            measureTool(tool.name, { toolOutcome(tool.name, args as? JsonObject, it).succeeded }) { tool.execute(args) }
         })
 
         suspend fun <T> measureTool(toolName: String, succeeded: (T) -> Boolean, execute: suspend () -> T): T {
@@ -177,6 +177,7 @@ internal fun JsonObject.indicatesToolFailure(toolName: String): Boolean {
     if (field("ok") == "false" || field("success") == "false" || failureFlags.any { field(it) == "true" }) return true
     val status = field("status")?.lowercase()
     if (status in failureStatuses) return true
+    if (toolName == "skill_manager" && (status == "blocked" || status == "diverged")) return true
     // workspace_shell reports the command's exit status, not a dedicated grep/no-matches result.
     // workspace_shell_kill, in contrast, returns the terminated task as its successful result.
     if (toolName == "workspace_shell" || toolName == "workspace_shell_output") {
@@ -222,11 +223,28 @@ private fun String.isToolFailure(toolName: String): Boolean {
 // The preview is not a result envelope. Keep the original outcome local to the message, not in the prompt.
 internal const val TOOL_OUTPUT_FAILED = "rikkahub.toolOutputFailed"
 
-internal fun toolPreviewMetadata(toolName: String, output: List<UIMessagePart>) = buildJsonObject {
-    put(TOOL_OUTPUT_FAILED, !toolOutputSucceeded(toolName, output))
+internal sealed class ToolOutcome(val succeeded: Boolean, val clock: JsonObject? = null) {
+    data object Success : ToolOutcome(true)
+    data object Failure : ToolOutcome(false)
+    data object Unconfirmed : ToolOutcome(false)
+    class Confirmed(clock: JsonObject) : ToolOutcome(true, clock)
+
+    fun previewMetadata() = buildJsonObject {
+        put(TOOL_OUTPUT_FAILED, !succeeded)
+        if (clock != null) put(CLOCK_CONFIRMATION, clock)
+    }
 }
 
-internal fun toolOutputSucceeded(toolName: String, output: List<UIMessagePart>): Boolean =
+internal fun UIMessagePart.Tool.outcome() = toolOutcome(
+    toolName, if (isClockTool(toolName)) inputAsJson() as? JsonObject else null, output,
+)
+
+internal fun toolOutcome(toolName: String, args: JsonObject?, output: List<UIMessagePart>): ToolOutcome {
+    if (isClockTool(toolName)) return clockOutcome(toolName, args, output)
+    return if (toolOutputSucceeded(toolName, output)) ToolOutcome.Success else ToolOutcome.Failure
+}
+
+private fun toolOutputSucceeded(toolName: String, output: List<UIMessagePart>): Boolean =
     output.isNotEmpty() && output.none { part ->
         when (part) {
             is UIMessagePart.Text -> (part.metadata?.get(TOOL_OUTPUT_FAILED) as? JsonPrimitive)?.booleanOrNull

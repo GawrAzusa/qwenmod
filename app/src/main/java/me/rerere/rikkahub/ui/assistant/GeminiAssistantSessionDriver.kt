@@ -33,7 +33,8 @@ import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenTurnResult
-import me.rerere.rikkahub.assistant.toolOutputSucceeded
+import me.rerere.rikkahub.assistant.ToolOutcome
+import me.rerere.rikkahub.assistant.outcome
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.pendingToolCalls
 import me.rerere.rikkahub.service.ChatError
@@ -506,9 +507,9 @@ internal fun GeminiAssistantUiState.currentOrbTool(): UIMessagePart.Tool? {
     }
 }
 
-internal fun UIMessagePart.Tool.orbProgressKind() = when {
+internal fun UIMessagePart.Tool.orbProgressKind(result: ToolOutcome = outcome()) = when {
     !isExecuted -> OrbReplyDigest.Kind.RUNNING
-    toolOutputSucceeded(toolName, output) -> OrbReplyDigest.Kind.DONE
+    result.succeeded -> OrbReplyDigest.Kind.DONE
     else -> OrbReplyDigest.Kind.ERROR
 }
 

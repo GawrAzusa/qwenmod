@@ -2,7 +2,7 @@ package me.rerere.rikkahub.data.ai
 
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.outcome
 import java.io.File
 import java.net.URI
 import java.net.URISyntaxException
@@ -72,7 +72,7 @@ internal object ContextOffloadPolicy {
                 part !is UIMessagePart.Text -> part
                 index == firstText -> UIMessagePart.Text(
                     "[Tool output offloaded: tool=${tool.toolName}, chars=$length] $preview",
-                    metadata = part.metadata?.takeIf { TOOL_OUTPUT_FAILED in it },
+                    metadata = tool.outcome().previewMetadata(),
                 )
                 else -> null
             }

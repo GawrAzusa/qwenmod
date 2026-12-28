@@ -50,21 +50,18 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.OrbStage
-import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.assistant.ToolOutcome
+import me.rerere.rikkahub.assistant.clockAction
+import me.rerere.rikkahub.assistant.clockFields
+import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.assistant.outcome
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
-import java.time.DateTimeException
-import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sign
 
@@ -102,38 +99,14 @@ internal data class OrbReplyDigest(
     }
 }
 
-private fun String.toolObject(): JsonObject? = try {
-    Json.parseToJsonElement(this) as? JsonObject
-} catch (_: IllegalArgumentException) {
-    null
-}
-
-private fun JsonObject?.field(key: String) = (this?.get(key) as? JsonPrimitive)?.contentOrNull
-
-private val clockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
-
-private fun JsonObject?.clockTime(zone: ZoneId): String? {
-    val hour = field("hour")?.toIntOrNull()
-    val minute = field("minute")?.toIntOrNull()
-    if (hour != null && hour in 0..23 && minute != null && minute in 0..59) {
-        return "%02d:%02d".format(Locale.ROOT, hour, minute)
-    }
-    val trigger = field("trigger_at") ?: return null
-    return try {
-        val instant = trigger.toLongOrNull()?.let { Instant.ofEpochMilli(it) } ?: Instant.parse(trigger)
-        clockFormat.format(instant.atZone(zone))
-    } catch (_: DateTimeException) {
-        null
-    }
-}
-
 private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbReplyDigest? {
-    val kind = orbProgressKind()
+    val result = outcome()
+    val kind = orbProgressKind(result)
     fun status(res: Int, arg: String = "") = OrbReplyDigest(kind, arg, "${kind.name}:$turn$toolCallId", res)
 
     fun failed() = OrbReplyDigest(OrbReplyDigest.Kind.ERROR, "", "err:$turn$toolCallId", R.string.assistant_orb_call_failed)
     val wake = toolName == SELF_WAKE_TOOL_NAME
-    if (!wake && toolName != ALARM_TOOL_NAME) {
+    if (!isClockTool(toolName)) {
         val name = toolName.substringAfterLast("__").replace('_', ' ').take(48)
         if (isExecuted) return when {
             kind == OrbReplyDigest.Kind.ERROR -> failed()
@@ -151,32 +124,27 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
         }
     }
 
-    val args = input.toolObject()
-    val action = args.field("action") ?: "set"
+    val args = inputAsJson() as? JsonObject
+    val action = args.clockAction(wake)
     if (action != "set" && (wake || action != "set_timer")) {
         if (!isExecuted) return status(R.string.assistant_orb_manage)
-        val result = (output.singleOrNull() as? UIMessagePart.Text)?.text?.toolObject() ?: return null
-        return when {
-            kind == OrbReplyDigest.Kind.ERROR -> failed()
-            action == "list" && result["entries"] is JsonArray -> status(R.string.assistant_orb_tasks_listed)
-            action == "cancel" && result.field("cancelled")?.toIntOrNull() != null -> status(R.string.assistant_orb_task_cancelled)
-            action == "open_system_alarms" && result.field("status") == "intent_sent" -> status(R.string.assistant_orb_clock_requested)
+        if (result == ToolOutcome.Failure) return failed()
+        if (result == ToolOutcome.Unconfirmed) return null
+        return when (action) {
+            "list" -> status(R.string.assistant_orb_tasks_listed)
+            "cancel" -> status(R.string.assistant_orb_task_cancelled)
+            "open_system_alarms" -> status(R.string.assistant_orb_clock_requested)
             else -> null
         }
     }
-    // Only the local result, never a proposed argument or model text, may confirm an action.
-    val data = if (isExecuted) {
-        val result = (output.singleOrNull() as? UIMessagePart.Text)?.text?.toolObject() ?: return null
-        if (kind == OrbReplyDigest.Kind.ERROR || "entries" in result || "cancelled" in result) return null
-        result
-    } else args
-    val clockKind = data.field("kind") ?: if (action == "set_timer") "timer" else args.field("kind")
-    val reminder = clockKind == "reminder"
-    val timer = clockKind == "timer"
-    val at = if (timer) null else data.clockTime(zone)
-    val seconds = (data.field("duration_seconds") ?: data.field("delay_seconds"))?.toIntOrNull()?.takeIf { it > 0 }
-    val minutes = data.field("after_minutes")?.toIntOrNull()?.takeIf { it > 0 }
-        ?: seconds?.takeIf { it % 60 == 0 }?.div(60)
+    // Proposed arguments may describe progress but cannot confirm a schedule.
+    val data = if (isExecuted) result.clock ?: return null else args
+    val fields = data.clockFields(action)
+    val reminder = fields.kind == "reminder"
+    val timer = fields.kind == "timer"
+    val at = fields.clockTime(zone)
+    val seconds = fields.seconds
+    val minutes = fields.minutes
     if (!isExecuted) return when {
         wake -> status(R.string.assistant_orb_wake)
         timer -> status(R.string.assistant_orb_timer)
@@ -186,22 +154,19 @@ private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbRe
         at != null -> status(R.string.assistant_orb_alarm_at, at)
         else -> status(R.string.assistant_orb_alarm)
     }
-    val outcome = data.field("status")
-    if (outcome == "intent_sent") return when {
+    if (data?.get("status") == JsonPrimitive("intent_sent")) return when {
         timer && minutes != null -> status(R.string.assistant_orb_timer_sent_minutes, minutes.toString())
         timer && seconds != null -> status(R.string.assistant_orb_timer_sent_seconds, seconds.toString())
         !timer && !reminder && at != null -> status(R.string.assistant_orb_alarm_sent_at, at)
         else -> null
     }
-    if (data.field("target") == "system_clock" || (outcome != null && outcome != "scheduled")) return null
-    if (at == null && minutes == null && seconds == null && data.field("label").isNullOrBlank()) return null
     return when {
         wake && at != null -> status(R.string.assistant_orb_wake_done_at, at)
         wake -> status(R.string.assistant_orb_wake_done)
         reminder && at != null -> status(R.string.assistant_orb_reminder_done_at, at)
         reminder -> status(R.string.assistant_orb_reminder_done)
         at != null -> status(R.string.assistant_orb_alarm_done_at, at)
-        clockKind == "alarm" -> status(R.string.assistant_orb_alarm_done)
+        fields.kind == "alarm" -> status(R.string.assistant_orb_alarm_done)
         minutes != null -> status(R.string.assistant_orb_timer_done_minutes, minutes.toString())
         seconds != null -> status(R.string.assistant_orb_timer_done_seconds, seconds.toString())
         timer -> null

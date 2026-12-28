@@ -7,6 +7,7 @@ import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.serialization.kotlinx.json.json
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
@@ -17,11 +18,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.ai.tools.selector.McpToolRouting
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterLogger
@@ -168,13 +172,7 @@ class McpManager(
         } catch (e: McpClientUnavailableException) {
             return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
         }
-        return result.content.map { content ->
-            when (content) {
-                is TextContent -> UIMessagePart.Text(content.text)
-                is ImageContent -> convertImageContentToFilePart(content)
-                else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
-            }
-        }
+        return result.toToolOutput(::convertImageContentToFilePart)
     }
 
     suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
@@ -207,4 +205,21 @@ class McpManager(
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
     }
+}
+
+internal suspend fun CallToolResult.toToolOutput(
+    imagePart: suspend (ImageContent) -> UIMessagePart.Image,
+): List<UIMessagePart> {
+    // Protocol failure is independent of the payload. A false/null flag still allows payload classification.
+    val failure = if (isError == true) buildJsonObject { put(TOOL_OUTPUT_FAILED, true) } else null
+    val parts = content.map { block ->
+        when (block) {
+            is TextContent -> UIMessagePart.Text(block.text, failure)
+            is ImageContent -> imagePart(block)
+            else -> UIMessagePart.Text(JsonInstant.encodeToString(block), failure)
+        }
+    }
+    return if (failure != null && parts.none { it is UIMessagePart.Text }) {
+        parts + UIMessagePart.Text("MCP tool failed", failure)
+    } else parts
 }

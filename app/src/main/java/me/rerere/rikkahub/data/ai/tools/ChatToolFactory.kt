@@ -2,12 +2,13 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.assistant.toolPreviewMetadata
+import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
@@ -294,15 +295,20 @@ class ChatToolFactory(
 internal fun Tool.withOutputTruncation(context: Context): Tool {
     if (name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return this
     val original = execute
-    return copy(execute = { truncateOutput(context, name, original(it)) })
+    return copy(execute = { truncateOutput(context, name, it as? JsonObject, original(it)) })
 }
 
-private fun truncateOutput(context: Context, toolName: String, output: List<UIMessagePart>): List<UIMessagePart> {
+private fun truncateOutput(
+    context: Context,
+    toolName: String,
+    args: JsonObject?,
+    output: List<UIMessagePart>,
+): List<UIMessagePart> {
     val textParts = output.filterIsInstance<UIMessagePart.Text>()
     val totalChars = textParts.sumOf { it.text.length }
     if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
 
-    val outcome = toolPreviewMetadata(toolName, output)
+    val outcome = toolOutcome(toolName, args, output).previewMetadata()
     val fileName = "${Uuid.random()}.txt"
     Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
     val fullText = textParts.joinToString("\n") { it.text }
