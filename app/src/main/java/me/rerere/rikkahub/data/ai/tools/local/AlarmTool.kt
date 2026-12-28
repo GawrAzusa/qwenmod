@@ -557,7 +557,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                     val parsedArgs = Json.parseToJsonElement(part.input) as? JsonObject ?: continue
                     val metadata = output.metadata
                     val parsedResult = if (metadata != null && SYSTEM_ALARM_RECEIPT in metadata) {
-                        if (part.toolCallId.isBlank()) continue
+                        // Each Tool owns its input and receipt, even when the provider omits or reuses IDs.
                         SystemAlarmReceipt.restore(parsedArgs, metadata) ?: continue
                     } else {
                         Json.parseToJsonElement(output.text) as? JsonObject ?: continue

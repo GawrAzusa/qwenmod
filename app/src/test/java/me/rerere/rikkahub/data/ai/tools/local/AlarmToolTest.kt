@@ -214,6 +214,37 @@ class AlarmToolTest {
     }
 
     @Test
+    fun `same id alarm previews restore each matching receipt but reject mismatched input`() = runTest {
+        val calls = listOf("a", "b").map { prefix ->
+            val input = """{"action":"set","after_minutes":5,"label":"${prefix.repeat(33_000)}"}"""
+            UIMessagePart.Tool("", ALARM_TOOL_NAME, input, listOf(UIMessagePart.Text(schedule(input).toString())))
+        }
+        val message = UIMessage(role = MessageRole.ASSISTANT, parts = calls)
+        val previews = ContextOffloadPolicy.apply(listOf(message) + List(4) { UIMessage.user("later") }).first().getTools()
+        for (preview in previews) {
+            val text = preview.output.single() as UIMessagePart.Text
+            assertTrue(SYSTEM_ALARM_RECEIPT in requireNotNull(text.metadata))
+        }
+        fun restore(parts: List<UIMessagePart.Tool>): Tool {
+            val restored = SentSystemAlarms().apply {
+                restoreFromTurnMessages(listOf(UIMessage.user("wake"), message.copy(parts = parts)))
+            }
+            return buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+                .withSentSystemAlarms(restored)
+        }
+        for (id in listOf("", "  ", "reused")) {
+            val tool = restore(previews.map { it.copy(toolCallId = id) })
+            for (call in calls) assertEquals(JsonPrimitive(true), tool.runSet(call.input)["deduplicated"])
+        }
+        assertEquals(2, launches.size)
+        val mismatched = previews.first().copy(input = calls.first().input.replace("5,", "6,"))
+        val tool = restore(listOf(mismatched, previews.last()))
+        assertFalse("deduplicated" in tool.runSet(mismatched.input))
+        assertEquals(JsonPrimitive(true), tool.runSet(calls.last().input)["deduplicated"])
+        assertEquals(3, launches.size)
+    }
+
+    @Test
     fun `approval rebuild distinguishes zone IDs even at the same offset`() = runTest {
         val sent = schedule(relativeWake)
         assertEquals(JsonPrimitive(true), rebuild(sent).runSet(relativeWake)["deduplicated"])

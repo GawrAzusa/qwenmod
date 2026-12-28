@@ -594,6 +594,7 @@ class AgentEngineIntegrationTest {
     private fun scriptedProvider() =
         object : Provider<ProviderSetting> {
             private val responses = ArrayDeque<List<StreamChunk>>()
+            val generated = ArrayDeque<UIMessage>()
             private var seq = 0
 
             fun call(vararg calls: Pair<String, String>, reason: String = "tool_calls") {
@@ -624,7 +625,7 @@ class AgentEngineIntegrationTest {
                 providerSetting: ProviderSetting,
                 messages: List<UIMessage>,
                 params: TextGenerationParams,
-            ): TextGenerationResult = error("not used")
+            ): TextGenerationResult = TextGenerationResult("step", params.model.modelId, generated.removeFirst())
 
             override suspend fun streamText(
                 providerSetting: ProviderSetting,
@@ -638,6 +639,20 @@ class AgentEngineIntegrationTest {
 
     @Test
     fun truncatedSystemAlarmSurvivesApprovalAndOffload() = runTest {
+        verifyAlarmResume()
+    }
+
+    @Test
+    fun nonStreamingEmptyAlarmIdSurvivesApprovalWithEmptyRetryId() = runTest {
+        verifyAlarmResume(retryId = "")
+    }
+
+    @Test
+    fun nonStreamingEmptyAlarmIdSurvivesApprovalWithNewRetryId() = runTest {
+        verifyAlarmResume(retryId = "retry")
+    }
+
+    private suspend fun verifyAlarmResume(retryId: String? = null) {
         val context = object : ContextWrapper(null) {
             override fun getFilesDir() = outputFolder.root
         }
@@ -665,7 +680,7 @@ class AgentEngineIntegrationTest {
             tools.restoreTurnState(history)
             val request = AgentRequest(
                 provider = provider, providerSetting = ProviderSetting.OpenAI(),
-                messages = history, tools = { tools.tools },
+                messages = history, tools = { tools.tools }, stream = retryId == null,
             )
             return runAgent(request, object : AgentHooks {
                 override suspend fun prepareStep(messages: List<UIMessage>) =
@@ -673,8 +688,17 @@ class AgentEngineIntegrationTest {
             }).toList().last() as AgentEvent.Finished
         }
 
-        provider.call(ALARM_TOOL_NAME to input)
-        provider.call("shizuku_shell" to "{}", ALARM_TOOL_NAME to input)
+        if (retryId == null) {
+            provider.call(ALARM_TOOL_NAME to input)
+            provider.call("shizuku_shell" to "{}", ALARM_TOOL_NAME to input)
+            provider.reply("完成")
+        } else {
+            val alarm = UIMessagePart.Tool("", ALARM_TOOL_NAME, input)
+            val shell = UIMessagePart.Tool("approval", "shizuku_shell", "{}")
+            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(alarm))
+            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(shell, alarm.copy(toolCallId = retryId)))
+            provider.generated += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("完成")))
+        }
         val paused = run(listOf(user))
         assertTrue(paused.reason is AgentFinishReason.AwaitingApproval)
         assertEquals(AlarmClock.ACTION_SET_ALARM, launches.single().action)
@@ -694,14 +718,15 @@ class AgentEngineIntegrationTest {
             if (it is UIMessagePart.Tool && it.isPending) it.copy(approvalState = ToolApprovalState.Approved) else it
         })
         now = Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone)
-        provider.reply("完成")
         val finished = run(listOf(projected.first(), approved))
         assertEquals(AgentFinishReason.Completed, finished.reason)
         assertEquals(listOf(14), launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
+        assertEquals(2, results.size)
         val retry = Json.parseToJsonElement(results.last().text).jsonObject
         assertEquals(JsonPrimitive(true), retry["deduplicated"])
         assertEquals(JsonPrimitive("2026-12-29T00:14"), retry["scheduled_local_time"])
         assertTrue(retry["label"]?.jsonPrimitive?.content == label)
+        if (retryId != null) return
 
         provider.call(ALARM_TOOL_NAME to relative(label.dropLast(1) + "b"))
         provider.reply("另设一个")
