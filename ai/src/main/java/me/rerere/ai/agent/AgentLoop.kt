@@ -1,18 +1,27 @@
 package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeout
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.sum
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -27,6 +36,8 @@ import kotlin.time.TimeSource
 
 // 输出为空的工具会被当成没执行过，之后每一步都会再执行一次，所以换成占位文本
 private const val EMPTY_TOOL_OUTPUT = "(no output)"
+private const val TRUNCATED_INPUT = "agent.truncatedInput"
+private const val TRUNCATED_ERROR = "工具参数可能因输出长度限制被截断，已拒绝写入。请缩小单次写入规模或分段重试，并确保每次都提供完整的 JSON。"
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
@@ -34,6 +45,7 @@ internal class AgentLoop(
     private val request: AgentRequest,
     private val hooks: AgentHooks,
     private val events: FlowCollector<AgentEvent>,
+    private val defaultToolTimeoutMillis: Long = 60_000L,
 ) {
     private val history: List<UIMessage>
 
@@ -91,10 +103,20 @@ internal class AgentLoop(
     private suspend fun requestApprovals(current: UIMessage): Set<String> {
         val updated = current.copy(
             parts = current.parts.map { part ->
-                if (part is UIMessagePart.Tool && !part.isExecuted &&
-                    part.approvalState == ToolApprovalState.Auto &&
-                    findTool(part.toolName)?.needsApproval?.invoke(part.inputAsJson()) == true
-                ) {
+                if (part !is UIMessagePart.Tool || part.isExecuted || !part.canRun()) return@map part
+                val definition = findTool(part.toolName) ?: return@map part
+                // 普通工具沿用 inputAsJson 的空对象回退；写入工具不允许用它掩盖残缺参数。
+                val args = if (definition.requiresCompleteOutput()) {
+                    if (part.isTruncated()) return@map part
+                    try {
+                        json.parseToJsonElement(part.input)
+                    } catch (_: IllegalArgumentException) {
+                        return@map part.markTruncated()
+                    }
+                } else {
+                    part.inputAsJson()
+                }
+                if (part.approvalState == ToolApprovalState.Auto && definition.needsApproval(args)) {
                     part.copy(approvalState = ToolApprovalState.Pending)
                 } else {
                     part
@@ -183,6 +205,9 @@ var recoveryAttempts = 0
                             try {
                                 val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
                                 attempt = handler.handle(listOf(attempt), chunk).single()
+                                if (chunk is StreamChunk.Finish) {
+                                    attempt = attempt.guardOutputLimit(chunk.finishReason, base.parts.size)
+                                }
                                 latest = attempt
                                 preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
                             } catch (e: CancellationException) {
@@ -235,7 +260,7 @@ var recoveryAttempts = 0
                     annotations = result.message.annotations.ifEmpty { base.annotations },
                     modelId = params.model.id,
                     usage = result.usage,
-                ).finishReasoning().withStepStats(base, requestTime)
+                ).guardOutputLimit(result.finishReason, base.parts.size).finishReasoning().withStepStats(base, requestTime)
                 latest = generated
                 preview(generated, newPartsFrom = base.parts.size)
             }
@@ -253,11 +278,49 @@ var recoveryAttempts = 0
         return latest to interrupted
     }
 
-    // 按调用顺序逐个执行，每执行完一个就更新一次，中途取消时已经执行的结果不会丢
-    private suspend fun executeTools() {
+    // UIMessage 本身不保存结束原因。将标记随本步调用保存，等待审批后重建循环也不会漏掉。
+    private fun UIMessage.guardOutputLimit(reason: String?, from: Int): UIMessage {
+        when (reason?.lowercase()) {
+            "length", "max_tokens", "max_output_tokens", "incomplete:max_output_tokens", "incomplete" -> Unit
+            else -> return this
+        }
+        return copy(parts = parts.mapIndexed { index, part ->
+            if (index >= from && part is UIMessagePart.Tool && !part.isExecuted &&
+                findTool(part.toolName)?.requiresCompleteOutput() == true
+            ) part.markTruncated() else part
+        })
+    }
+
+    // 只有执行本身在子协程中进行。按原顺序判断重复调用、发布结果和通知，非只读调用前先清空队列。
+    private suspend fun executeTools() = coroutineScope {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
+        val permits = Semaphore(4)
+        val reads = ArrayDeque<Pair<Int, Deferred<UIMessagePart.Tool>>>()
         var guardNoticeAdded = false
+
+        suspend fun publish(completed: UIMessagePart.Tool, streak: Int) {
+            updateTool(completed.toolCallId) { completed }
+            if (streak == 3 && !guardNoticeAdded) {
+                guardNoticeAdded = true
+                appendGuardNotice(
+                    "进度提醒",
+                    "你已经连续 3 次用相同参数调用同一个工具，看起来没有进展。" +
+                        "下一步请重新读屏/检查上一步结果，换一种做法；如果确实卡住或信息不足，直接向用户说明并询问，不要继续重复同样的操作。",
+                )
+            }
+        }
+
+        suspend fun drainReads(readyOnly: Boolean = false) {
+            while (reads.isNotEmpty()) {
+                val (streak, result) = reads.first()
+                if (readyOnly && !result.isCompleted) break
+                publish(result.await(), streak)
+                reads.removeFirst()
+            }
+        }
+
         for (tool in tools) {
+            currentCoroutineContext().ensureActive()
             val fingerprint = "${tool.toolName}\n${tool.input}"
             if (fingerprint == lastToolFingerprint) {
                 sameToolStreak++
@@ -266,8 +329,16 @@ var recoveryAttempts = 0
                 sameToolStreak = 1
             }
 
+            val runs = tool.canRun()
+            val parallel = runs && !tool.isTruncated() && sameToolStreak < 6 && findTool(tool.toolName)?.readOnly == true
+            // 在父协程取许可，排队期间不计时，拿到许可后再检查是否有插话。
+            if (parallel) permits.acquire()
+            drainReads(readyOnly = parallel)
+
             // MOD r14: 用户刚插话：不再执行旧计划里的工具，标记为跳过，让模型下一步重新决策
             if (hooks.hasPendingInput()) {
+                if (parallel) permits.release()
+                drainReads()
                 markSkipped(
                     tool,
                     "用户刚插入新消息，这一步按旧计划跳过了；请先按用户的新要求重新判断下一步，不要重复旧步骤。",
@@ -294,23 +365,31 @@ var recoveryAttempts = 0
                 continue
             }
 
-            // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
-            val runs = tool.approvalState == ToolApprovalState.Auto || tool.approvalState == ToolApprovalState.Approved
-            if (runs) updateTool(tool.toolCallId) { it.copy(startedAt = Clock.System.now(), finishedAt = null) }
-            val output = execute(tool)
-            updateTool(tool.toolCallId) {
-                it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt)
+            if (runs && tool.isTruncated()) {
+                publish(tool.copy(output = errorOutput(TRUNCATED_ERROR), finishedAt = Clock.System.now()), sameToolStreak)
+                continue
             }
 
-            if (sameToolStreak == 3 && !guardNoticeAdded) {
-                guardNoticeAdded = true
-                appendGuardNotice(
-                    "进度提醒",
-                    "你已经连续 3 次用相同参数调用同一个工具，看起来没有进展。" +
-                        "下一步请重新读屏/检查上一步结果，换一种做法；如果确实卡住或信息不足，直接向用户说明并询问，不要继续重复同样的操作。",
-                )
+            // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
+            val started = if (runs) tool.copy(startedAt = Clock.System.now(), finishedAt = null) else tool
+            if (runs) updateTool(tool.toolCallId) { started }
+            suspend fun complete(): UIMessagePart.Tool {
+                val output = execute(started)
+                return started.copy(output = output, finishedAt = if (runs) Clock.System.now() else started.finishedAt)
+            }
+            if (parallel) {
+                reads.addLast(sameToolStreak to async {
+                    try {
+                        complete()
+                    } finally {
+                        permits.release()
+                    }
+                })
+            } else {
+                publish(complete(), sameToolStreak)
             }
         }
+        drainReads()
     }
 
     private suspend fun markSkipped(tool: UIMessagePart.Tool, reason: String) {
@@ -368,11 +447,24 @@ var recoveryAttempts = 0
         }
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
-        definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+        val timeout = definition.timeoutMillis ?: defaultToolTimeoutMillis
+        currentCoroutineContext().ensureActive()
+        val output = if (timeout > 0) {
+            withTimeout(timeout) { definition.execute(args) }
+        } else {
+            definition.execute(args)
+        }
+        currentCoroutineContext().ensureActive()
+        output.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+    } catch (e: TimeoutCancellationException) {
+        // 父任务的超时也是 TimeoutCancellationException，只有当前协程仍活跃时才是工具自身超时。
+        currentCoroutineContext().ensureActive()
+        errorOutput("工具执行超时 (tool timed out)。请检查执行结果后再决定是否重试。")
     } catch (e: CancellationException) {
         // 取消必须向上传播，否则停止生成会被误报为工具执行错误
         throw e
     } catch (e: Throwable) {
+        currentCoroutineContext().ensureActive()
         // 工具结果会发给模型并存进会话，异常里 URL 带的 key、OkHttp 报出的非法头值都要先遮掉
         errorOutput(CredentialRedactor.redactText("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}"))
     }
@@ -397,6 +489,17 @@ var recoveryAttempts = 0
         events.emit(AgentEvent.Finished(checkNotNull(message), reason))
     }
 }
+
+private fun Tool.requiresCompleteOutput() = rejectOnTruncatedOutput || name == "file_write" || name == "file_edit" ||
+    name.endsWith("_write_file") || name.endsWith("_edit_file")
+
+private fun UIMessagePart.Tool.canRun() =
+    approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved
+
+private fun UIMessagePart.Tool.markTruncated() =
+    copy(metadata = JsonObject(metadata.orEmpty() + (TRUNCATED_INPUT to JsonPrimitive(true))))
+
+private fun UIMessagePart.Tool.isTruncated() = metadata?.get(TRUNCATED_INPUT) == JsonPrimitive(true)
 
 private fun UIMessagePart?.isModelsTurn() =
     (this is UIMessagePart.Tool && isExecuted) || this is UIMessagePart.Notice
