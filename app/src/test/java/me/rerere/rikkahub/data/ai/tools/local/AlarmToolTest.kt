@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import android.content.ContextWrapper
 import android.content.Intent
 import android.provider.AlarmClock
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -9,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -34,6 +37,116 @@ class AlarmToolTest {
     }
 
     private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
+
+    @Test
+    fun `reused alarm samples the current zone once per set`() = runTest {
+        var current = clock
+        var samples = 0
+        val tool = buildAlarmTool(
+            ContextWrapper(null), conversation,
+            clockProvider = { samples++; current },
+            launcher = { launches.add(it) },
+        )
+        val pastDaily = Instant.parse("2026-12-27T23:03:00Z").toEpochMilli()
+        assertEquals(0, samples)
+        suspend fun runSet(spec: String): JsonObject {
+            val before = samples
+            val output = tool.execute(Json.parseToJsonElement(spec)).single() as UIMessagePart.Text
+            assertEquals(before + 1, samples)
+            return Json.parseToJsonElement(output.text).jsonObject
+        }
+        suspend fun checkZone(
+            nextHourTrigger: String,
+            nextHourFormatted: String,
+            localTrigger: String,
+            localFormatted: String,
+            dailyEpochFormatted: String,
+            dailyEpochHour: Int,
+        ) {
+            for (spec in listOf(
+                """{"action":"set","hour":0,"minute":30}""",
+                """{"action":"set","hour":0,"minute":30,"repeat":"daily"}""",
+            )) {
+                val result = runSet(spec)
+                assertEquals(spec, nextHourTrigger, result.text("trigger_at"))
+                assertEquals(spec, nextHourFormatted, result.text("formatted_time"))
+            }
+            assertTrue(launches.last().daily)
+            val local = runSet("""{"action":"set","local_datetime":"2026-12-29T07:03"}""")
+            assertEquals(localTrigger, local.text("trigger_at"))
+            assertEquals(localFormatted, local.text("formatted_time"))
+            val dailyEpoch = runSet(
+                """{"action":"set","target":"system_clock","kind":"alarm","trigger_at":$pastDaily,"repeat":"daily"}""",
+            )
+            assertEquals("2026-12-28T23:03:00Z", dailyEpoch.text("trigger_at"))
+            assertEquals(dailyEpochFormatted, dailyEpoch.text("formatted_time"))
+            assertEquals(dailyEpochHour, launches.last().numbers[AlarmClock.EXTRA_HOUR])
+            assertTrue(launches.last().daily)
+        }
+        checkZone(
+            nextHourTrigger = "2026-12-28T16:30:00Z",
+            nextHourFormatted = "2026-12-29 00:30:00 +08:00",
+            localTrigger = "2026-12-28T23:03:00Z",
+            localFormatted = "2026-12-29 07:03:00 +08:00",
+            dailyEpochFormatted = "2026-12-29 07:03:00 +08:00",
+            dailyEpochHour = 7,
+        )
+        current = current.withZone(ZoneId.of("Asia/Tokyo"))
+        checkZone(
+            nextHourTrigger = "2026-12-29T15:30:00Z",
+            nextHourFormatted = "2026-12-30 00:30:00 +09:00",
+            localTrigger = "2026-12-28T22:03:00Z",
+            localFormatted = "2026-12-29 07:03:00 +09:00",
+            dailyEpochFormatted = "2026-12-29 08:03:00 +09:00",
+            dailyEpochHour = 8,
+        )
+        assertEquals(8, launches.size)
+
+        val fixedTool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+        val savedZone = java.util.TimeZone.getDefault()
+        try {
+            val targetLocal = Instant.now().atZone(ZoneId.of("Asia/Tokyo"))
+                .plusHours(3).withSecond(0).withNano(0).toLocalDateTime()
+            val defaultSpec = """{"action":"set","local_datetime":"$targetLocal"}"""
+            val defaultTool = buildAlarmTool(ContextWrapper(null), conversation) { launches.add(it) }
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            val shanghai = Json.parseToJsonElement(
+                (defaultTool.execute(Json.parseToJsonElement(defaultSpec)).single() as UIMessagePart.Text).text,
+            ).jsonObject
+            val expectedShanghai = targetLocal.atZone(ZoneId.of("Asia/Shanghai")).toInstant()
+            assertEquals(expectedShanghai.toString(), shanghai.text("trigger_at"))
+            assertTrue(shanghai.text("formatted_time").endsWith(" +08:00"))
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+            val tokyo = Json.parseToJsonElement(
+                (defaultTool.execute(Json.parseToJsonElement(defaultSpec)).single() as UIMessagePart.Text).text,
+            ).jsonObject
+            assertEquals(expectedShanghai.minusSeconds(3600).toString(), tokyo.text("trigger_at"))
+            assertTrue(tokyo.text("formatted_time").endsWith(" +09:00"))
+
+            val fixed = Json.parseToJsonElement(
+                (fixedTool.execute(Json.parseToJsonElement("""{"action":"set","local_datetime":"2026-12-29T07:03"}""")).single() as UIMessagePart.Text).text,
+            ).jsonObject
+            assertEquals("2026-12-28T23:03:00Z", fixed.text("trigger_at"))
+        } finally {
+            java.util.TimeZone.setDefault(savedZone)
+        }
+    }
+
+    @Test
+    fun `daily alarm already passed today rolls to tomorrow across spring DST`() {
+        val ny = Clock.fixed(Instant.parse("2027-03-13T14:00:00Z"), ZoneId.of("America/New_York"))
+        val dailyHour = schedule("""{"action":"set","hour":8,"minute":0,"repeat":"daily"}""", ny)
+        assertEquals("2027-03-14T12:00:00Z", dailyHour.text("trigger_at"))
+        assertEquals("2027-03-14 08:00:00 -04:00", dailyHour.text("formatted_time"))
+        assertTrue(launches.single().daily)
+        val past = Instant.parse("2027-03-13T13:00:12.345Z").toEpochMilli()
+        val dailyEpoch = schedule("""{"trigger_at":$past,"repeat":"daily"}""", ny)
+        assertEquals("2027-03-14T12:00:12.345Z", dailyEpoch.text("trigger_at"))
+        assertEquals("2027-03-14 08:00:12 -04:00", dailyEpoch.text("formatted_time"))
+        assertEquals("daily", scheduled.single().repeat)
+    }
 
     @Test
     fun `clock activity disappearing between resolution and start is not a success`() {

@@ -30,6 +30,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -62,6 +64,7 @@ import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.RelativeAlarmFastPath
+import me.rerere.rikkahub.data.ai.tools.local.SystemClockLauncher
 import me.rerere.rikkahub.data.ai.tools.local.systemClockLauncher
 import me.rerere.rikkahub.data.ai.tools.selector.ExplicitToolCommand
 import me.rerere.rikkahub.data.ai.tools.selector.ToolCommandParser
@@ -247,7 +250,8 @@ internal suspend fun ConversationSession.tryRelativeAlarmTurn(
     assistant: Assistant,
     latency: AssistantStageLatencyLogger = AssistantStageLatencyLogger.shared,
     hasToolOverride: Boolean = false,
-    execute: (RelativeAlarmFastPath.Command) -> RelativeAlarmFastPath.Result,
+    clock: java.time.Clock = java.time.Clock.systemDefaultZone(),
+    launcher: SystemClockLauncher,
 ): UIMessage? {
     if (hasToolOverride || !queued.answer || queued.isEditing || queued.queueHint == QueueHint.STEER_FALLBACK) return null
     val text = (queued.parts.singleOrNull() as? UIMessagePart.Text)?.text ?: return null
@@ -266,28 +270,30 @@ internal suspend fun ConversationSession.tryRelativeAlarmTurn(
     val existing = latency.find(queued.id)
     val trace = existing ?: latency.start(voice = false).also { it.enqueued(queued.id) }
     try {
-        val start = kotlin.time.Clock.System.now()
-        val result = trace.measureTool(ALARM_TOOL_NAME, { it.error == null }) { execute(command) }
+        val nodeId = Uuid.random()
         val tool = UIMessagePart.Tool(
             toolCallId = Uuid.random().toString(),
-            toolName = result.toolName,
-            input = buildJsonObject {
-                put("action", "set")
-                put("target", result.target)
-                put("kind", result.kind)
-                put("delay_seconds", command.seconds)
-            }.toString(),
-            output = listOf(UIMessagePart.Text(result.payload.toString())),
-            startedAt = start,
-            finishedAt = kotlin.time.Clock.System.now(),
+            toolName = ALARM_TOOL_NAME,
+            input = command.input.toString(),
+            startedAt = kotlin.time.Clock.System.now(),
         )
-        val message = UIMessage(
-            role = MessageRole.ASSISTANT,
-            parts = listOf(tool, UIMessagePart.Text(result.confirmationText)),
-            stepCount = 0,
-        ).let { it.copy(finishedAt = it.createdAt) }
+        val running = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool), stepCount = 0)
+        val result = trace.measureTool(ALARM_TOOL_NAME, { it.error == null }) {
+            RelativeAlarmFastPath.tryExecute(command, clock, launcher) {
+                publishReply(job, nodeId, running)
+            }
+        }
+        val finishedAt = kotlin.time.Clock.System.now()
+        val completed = tool.copy(
+            output = listOf(UIMessagePart.Text(result.payload.toString())),
+            finishedAt = finishedAt,
+        )
+        val message = running.copy(
+            parts = listOf(completed, UIMessagePart.Text(result.confirmationText)),
+            finishedAt = finishedAt.toLocalDateTime(TimeZone.currentSystemDefault()),
+        )
         update { it.copy(chatSuggestions = emptyList()) }
-        publishReply(job, Uuid.random(), message)
+        publishReply(job, nodeId, message)
         finishGeneration()
         return message
     } finally {
@@ -1089,9 +1095,9 @@ class ChatService(
 
                 val hasOverride = nextTurnTools.bind(conversationId, queued, parsedToolCommand?.command)
                 val localReply = if (notices.isEmpty() && resumeNotice == null) {
-                    session.tryRelativeAlarmTurn(queued, assistant, hasToolOverride = hasOverride) { command ->
-                        RelativeAlarmFastPath.tryExecute(command, java.time.Clock.systemDefaultZone(), systemClockLauncher(context))
-                    }
+                    session.tryRelativeAlarmTurn(
+                        queued, assistant, hasToolOverride = hasOverride, launcher = systemClockLauncher(context),
+                    )
                 } else null
                 val result = when {
                     !queued.answer -> null

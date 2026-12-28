@@ -168,7 +168,14 @@ private fun launchClock(launcher: SystemClockLauncher, request: SystemClockInten
 internal fun buildAlarmTool(
     context: Context,
     conversationId: Uuid? = null,
-    clock: Clock = Clock.systemDefaultZone(),
+    clock: Clock,
+    launcher: SystemClockLauncher = systemClockLauncher(context),
+): Tool = buildAlarmTool(context, conversationId, { clock }, launcher)
+
+internal fun buildAlarmTool(
+    context: Context,
+    conversationId: Uuid? = null,
+    clockProvider: () -> Clock = { Clock.systemDefaultZone() },
     launcher: SystemClockLauncher = systemClockLauncher(context),
 ): Tool = Tool(
     name = ALARM_TOOL_NAME,
@@ -225,6 +232,7 @@ internal fun buildAlarmTool(
         )
     },
     execute = { args ->
+        val clock = clockProvider()
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
         val target = args.jsonObject["target"]?.jsonPrimitive?.contentOrNull
         val payload = if (action in listOf("list", "cancel") && target != null && target != "app") {

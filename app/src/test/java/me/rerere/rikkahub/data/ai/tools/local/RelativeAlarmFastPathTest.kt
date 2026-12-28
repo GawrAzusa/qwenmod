@@ -60,7 +60,15 @@ class RelativeAlarmFastPathTest {
 
     @Test
     fun `failed dispatch reports failure without retrying through the model`() {
-        val result = checkNotNull(RelativeAlarmFastPath.tryExecute(assistant, "5分钟后叫我", clock) { false })
+        val events = mutableListOf<String>()
+        val command = checkNotNull(RelativeAlarmFastPath.match(assistant, "5分钟后叫我"))
+        val result = RelativeAlarmFastPath.tryExecute(
+            command,
+            clock,
+            launcher = { events += "launch"; false },
+            onBeforeLaunch = { events += "before_launch" },
+        )
+        assertEquals(listOf("before_launch", "launch"), events)
         assertEquals("NO_CLOCK_APP", result.error)
         assertTrue(result.confirmationText.contains("未设置"))
         assertNull(result.triggerAtMillis)

@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -14,6 +17,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Proxy
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -36,6 +40,68 @@ class SelfWakeToolTest {
         put("action", "set")
         put("reason", "跟进")
         Json.parseToJsonElement(spec).jsonObject.forEach { (key, value) -> put(key, value) }
+    }
+
+    @Test
+    fun `reused self wake samples the current zone once per set`() = runTest {
+        val context = object : ContextWrapper(null) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, _ ->
+                    check(method.name == "getBoolean")
+                    true
+                } as SharedPreferences
+        }
+        var current = Clock.fixed(Instant.parse("2026-12-28T15:58:30Z"), ZoneId.of("Asia/Shanghai"))
+        var samples = 0
+        val registered = mutableListOf<AlarmEntry>()
+        val tool = buildSelfWakeTool(
+            context, conversation,
+            clockProvider = { samples++; current },
+            register = { snapshot, entry ->
+                assertEquals(current.zone, snapshot.zone)
+                registered += entry
+                buildJsonObject { put("id", registered.size) }
+            },
+        )
+        assertEquals(0, samples)
+        suspend fun checkZone(hourRolloverTrigger: String, localTrigger: String) {
+            for ((spec, trigger) in listOf(
+                """{"hour":0,"minute":30}""" to hourRolloverTrigger,
+                """{"local_datetime":"2026-12-29T07:03"}""" to localTrigger,
+            )) {
+                val before = samples
+                assertEquals(1, tool.execute(setArgs(spec)).size)
+                assertEquals(before + 1, samples)
+                assertEquals(samples, registered.size)
+                assertEquals(spec, Instant.parse(trigger).toEpochMilli(), registered.last().triggerAt)
+            }
+        }
+        checkZone(hourRolloverTrigger = "2026-12-28T16:30:00Z", localTrigger = "2026-12-28T23:03:00Z")
+        current = current.withZone(ZoneId.of("Asia/Tokyo"))
+        checkZone(hourRolloverTrigger = "2026-12-29T15:30:00Z", localTrigger = "2026-12-28T22:03:00Z")
+
+        val savedZone = java.util.TimeZone.getDefault()
+        try {
+            val defaultZones = mutableListOf<ZoneId>()
+            val defaultTool = buildSelfWakeTool(
+                context, conversation,
+                register = { snapshot, entry ->
+                    defaultZones += snapshot.zone
+                    registered += entry
+                    buildJsonObject { put("id", registered.size) }
+                },
+            )
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            assertEquals(1, defaultTool.execute(setArgs("""{"local_datetime":"2030-06-15T07:03"}""")).size)
+            assertEquals(Instant.parse("2030-06-14T23:03:00Z").toEpochMilli(), registered.last().triggerAt)
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+            assertEquals(1, defaultTool.execute(setArgs("""{"local_datetime":"2030-06-15T07:03"}""")).size)
+            assertEquals(Instant.parse("2030-06-14T22:03:00Z").toEpochMilli(), registered.last().triggerAt)
+            assertEquals(listOf(ZoneId.of("Asia/Shanghai"), ZoneId.of("Asia/Tokyo")), defaultZones)
+        } finally {
+            java.util.TimeZone.setDefault(savedZone)
+        }
     }
 
     @Test

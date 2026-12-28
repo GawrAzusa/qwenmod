@@ -21,7 +21,14 @@ object RelativeAlarmFastPath {
         val error: String? = null,
     )
 
-    internal data class Command(val seconds: Int, val kind: String)
+    internal data class Command(val seconds: Int, val kind: String) {
+        val input = buildJsonObject {
+            put("action", "set")
+            put("target", SYSTEM_CLOCK)
+            put("kind", kind)
+            put("delay_seconds", seconds)
+        }
+    }
 
     // Match the entire sentence. Questions, negation, recurrence, AI requests and extra clauses cannot match.
     private val command = Regex(
@@ -57,11 +64,19 @@ object RelativeAlarmFastPath {
     internal fun match(assistant: Assistant, text: String): Command? =
         if (assistant.systemPrompt.isBlank() && LocalToolOption.Alarms in assistant.localTools) parse(text) else null
 
-    internal fun tryExecute(command: Command, clock: Clock, launcher: SystemClockLauncher): Result {
+    internal fun tryExecute(
+        command: Command,
+        clock: Clock,
+        launcher: SystemClockLauncher,
+        onBeforeLaunch: () -> Unit = {},
+    ): Result {
         val time = TimeSpecResolver(clock)
-        val trigger = time.resolve(buildJsonObject { put("delay_seconds", command.seconds) })
+        val trigger = time.resolve(command.input)
         val label = if (command.kind == "timer") DEFAULT_TIMER_LABEL else DEFAULT_ALARM_LABEL
-        val payload = setSystemClock(time, trigger, command.kind, label, daily = false, launcher = launcher)
+        val payload = setSystemClock(time, trigger, command.kind, label, daily = false) { request ->
+            onBeforeLaunch()
+            launcher.launch(request)
+        }
         val error = payload["error"]?.jsonPrimitive?.content
         val formatted = payload["formatted_time"]?.jsonPrimitive?.content
         val confirmation = when (error) {

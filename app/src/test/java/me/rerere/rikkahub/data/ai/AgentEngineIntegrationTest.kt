@@ -17,7 +17,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
-import me.rerere.rikkahub.data.ai.tools.local.RelativeAlarmFastPath
+import me.rerere.rikkahub.assistant.OrbStage
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockLauncher
 import me.rerere.rikkahub.data.ai.tools.local.withLocalExecutionPolicy
 import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
@@ -37,9 +37,9 @@ import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.service.TurnResult
 import me.rerere.rikkahub.service.deliverTurnResult
 import me.rerere.rikkahub.service.tryRelativeAlarmTurn
-import me.rerere.rikkahub.ui.assistant.AssistantPhase
-import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
 import me.rerere.rikkahub.ui.assistant.OrbReplyDigest
+import me.rerere.rikkahub.ui.assistant.assistantState
+import me.rerere.rikkahub.ui.assistant.currentOrbTool
 import me.rerere.rikkahub.ui.assistant.orbReplyDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -72,18 +72,22 @@ class AgentEngineIntegrationTest {
         var local: UIMessage? = null
         val job = launch(start = CoroutineStart.LAZY) {
             val bound = overrides?.bind(session.id, queued, null) == true
-            local = session.tryRelativeAlarmTurn(queued, assistant, latency, bound) {
-                RelativeAlarmFastPath.tryExecute(it, clock, launcher)
-            }
+            local = session.tryRelativeAlarmTurn(queued, assistant, latency, bound, clock, launcher)
         }
         session.setJob(job, message = queued)
         job.join()
-        if (local != null) assertEquals(local, checkNotNull(store.persisted).currentMessages.last())
+        if (local != null) {
+            assertEquals(local, checkNotNull(store.persisted).currentMessages.last())
+        } else {
+            assertNull(session.replyMessageId.value)
+            assertEquals(listOf(user), session.state.value.currentMessages)
+        }
         return local
     }
 
     @Test
-    fun customInstructionsAlwaysGoThroughTheModel() = runTest {
+    fun disabledAlarmsAndCustomInstructionsAlwaysGoThroughTheModel() = runTest {
+        assertNull(alarmTurn(Assistant(localTools = emptyList())))
         assertNull(alarmTurn(Assistant(systemPrompt = "Ask before setting alarms")))
         assertNull(alarmTurn(Assistant(allowConversationSystemPrompt = true), "Never use the clock"))
         assertTrue(latency.snapshots().isEmpty())
@@ -198,13 +202,27 @@ class AgentEngineIntegrationTest {
         val reply = CompletableDeferred<String?>()
         val queued = QueuedMessage(id = user.id, parts = user.parts, assistantOwned = true, reply = reply)
         val trace = latency.start(voice = true).also { it.enqueued(user.id) }
+        fun driverState() = session.state.value.assistantState(session.replyMessageId.value, session.getJob() != null)
+        fun digest() = orbReplyDigest(driverState(), clock.zone) { _, _ -> "approval" }
+        lateinit var running: UIMessage
+        var completedStage: OrbStage? = null
         var launches = 0
         val job = launch(start = CoroutineStart.LAZY) {
             session.update { it.copy(messageNodes = it.messageNodes + user.toMessageNode()) }
             session.flush()
-            checkNotNull(session.tryRelativeAlarmTurn(queued, Assistant(), latency) { command ->
-                RelativeAlarmFastPath.tryExecute(command, clock) { launches++; true }
+            checkNotNull(session.tryRelativeAlarmTurn(queued, Assistant(), latency, clock = clock) {
+                launches++
+                running = session.state.value.currentMessages.last()
+                assertEquals(MessageRole.ASSISTANT, running.role)
+                assertNull(running.finishedAt)
+                val tool = checkNotNull(driverState().currentOrbTool())
+                assertNotNull(tool.startedAt)
+                assertNull(tool.finishedAt)
+                assertTrue(tool.output.isEmpty())
+                assertEquals(OrbStage.TOOL_RUNNING, digest()?.stage)
+                true
             })
+            completedStage = digest()?.stage
             session.deliverTurnResult(queued, TurnResult.Finished(AgentFinishReason.Completed), MutableSharedFlow())
         }
         session.setJob(job, message = queued)
@@ -222,10 +240,12 @@ class AgentEngineIntegrationTest {
         assertTrue((tool.output.single() as UIMessagePart.Text).text.contains("trigger_at"))
         val confirmation = (message.parts.last() as UIMessagePart.Text).text
         assertEquals(confirmation, reply.await())
-        val streaming = GeminiAssistantUiState(phase = AssistantPhase.STREAMING, userMessageId = user.id, reply = message.parts)
-        fun digest(state: GeminiAssistantUiState) = orbReplyDigest(state, clock.zone) { _, _ -> "approval" }
-        assertEquals(OrbReplyDigest.Kind.DONE, digest(streaming)?.kind)
-        assertEquals(OrbReplyDigest.Kind.REPLY, digest(streaming.copy(phase = AssistantPhase.IDLE))?.kind)
+        assertEquals(running.id, message.id)
+        val started = running.getTools().single()
+        assertEquals(started.toolCallId, tool.toolCallId)
+        assertEquals(started.startedAt, tool.startedAt)
+        assertEquals(OrbStage.TOOL_DONE, completedStage)
+        assertEquals(OrbReplyDigest.Kind.REPLY, digest()?.kind)
         assertFalse(trace.snapshot().finished)
         trace.firstAudio()
         trace.finish()
@@ -245,11 +265,15 @@ class AgentEngineIntegrationTest {
         val job = launch(start = CoroutineStart.LAZY) {
             for (queued in listOf(plain.copy(parts = plain.parts + UIMessagePart.Image("file:///photo.jpg")),
                 plain.copy(isEditing = true), plain.copy(answer = false), plain.copy(queueHint = QueueHint.STEER_FALLBACK),
+                plain.copy(parts = listOf(UIMessagePart.Text("你好"))),
+                plain.copy(parts = listOf(UIMessagePart.Text("25小时后叫我"))),
                 plain.copy(parts = listOf(UIMessagePart.Text("5分钟后叫我可以吗？"))),
                 plain.copy(parts = listOf(UIMessagePart.Text("5分钟后叫我，然后查天气"))))) {
                 val user = UIMessage(id = queued.id, role = MessageRole.USER, parts = queued.parts)
                 session.update { it.copy(messageNodes = listOf(user.toMessageNode())) }
                 assertNull(session.tryRelativeAlarmTurn(queued, Assistant(), latency) { error("unexpected dispatch") })
+                assertEquals(listOf(user), session.state.value.currentMessages)
+                assertNull(session.replyMessageId.value)
                 assertTrue(session.steerGateOpen.value)
             }
         }

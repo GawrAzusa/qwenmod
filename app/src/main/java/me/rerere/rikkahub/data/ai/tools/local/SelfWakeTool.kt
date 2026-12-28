@@ -125,7 +125,16 @@ internal fun buildSelfWakeTool(
     context: Context,
     conversationId: Uuid?,
     assistantId: String? = null,
-    clock: Clock = Clock.systemDefaultZone(),
+    clock: Clock,
+    assistantEnabled: () -> Boolean = { true },
+): Tool = buildSelfWakeTool(context, conversationId, assistantId, { clock }, assistantEnabled = assistantEnabled)
+
+internal fun buildSelfWakeTool(
+    context: Context,
+    conversationId: Uuid?,
+    assistantId: String? = null,
+    clockProvider: () -> Clock = { Clock.systemDefaultZone() },
+    register: (TimeSpecResolver, AlarmEntry) -> JsonObject = { time, entry -> registerSelfWake(context, time, entry) },
     assistantEnabled: () -> Boolean = { true },
 ): Tool = Tool(
     name = SELF_WAKE_TOOL_NAME,
@@ -162,10 +171,11 @@ internal fun buildSelfWakeTool(
         )
     },
     execute = { args ->
+        val clock = clockProvider()
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: "set"
         val payload = when (action) {
-            "set" -> createSelfWake(context, args.jsonObject, conversationId, assistantId, assistantEnabled, clock)
-            "list" -> listSelfWakes(context, conversationId)
+            "set" -> createSelfWake(context, args.jsonObject, conversationId, assistantId, assistantEnabled, clock, register)
+            "list" -> listSelfWakes(context, conversationId, clock.millis())
             "cancel" -> cancelSelfWake(context, args.jsonObject)
             else -> errorJson("unknown action: $action")
         }
@@ -186,6 +196,7 @@ private fun createSelfWake(
     assistantId: String?,
     assistantEnabled: () -> Boolean,
     clock: Clock,
+    register: (TimeSpecResolver, AlarmEntry) -> JsonObject,
 ): kotlinx.serialization.json.JsonObject {
     if (conversationId == null) return errorJson("NO_CONVERSATION: self-wake needs a bound conversation")
     if (!assistantEnabled()) return errorJson("SELF_WAKE_DISABLED: user turned off AI self-wake for this assistant")
@@ -193,7 +204,7 @@ private fun createSelfWake(
         return errorJson("AI_MESSAGE_DISABLED: user turned off the global 'Let AI speak when a reminder fires' gate")
     }
     val time = TimeSpecResolver(clock)
-    return setSelfWake(args, time, conversationId, assistantId) { registerSelfWake(context, time, it) }
+    return setSelfWake(args, time, conversationId, assistantId) { register(time, it) }
 }
 
 internal fun setSelfWake(
@@ -261,9 +272,8 @@ private fun registerSelfWake(context: Context, time: TimeSpecResolver, draft: Al
     }
 }
 
-private fun listSelfWakes(context: Context, conversationId: Uuid?): kotlinx.serialization.json.JsonObject {
+private fun listSelfWakes(context: Context, conversationId: Uuid?, now: Long): kotlinx.serialization.json.JsonObject {
     val convId = conversationId?.toString()
-    val now = System.currentTimeMillis()
     SelfWakeRegistry.pruneExpired(context, now)
     val entries = AlarmRegistry.load(context)
         .filter { it.selfWake && convId != null && it.conversationId == convId }
