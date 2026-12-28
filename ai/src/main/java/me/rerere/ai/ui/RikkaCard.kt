@@ -1,9 +1,17 @@
 package me.rerere.ai.ui
 
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -154,6 +162,32 @@ data class RikkaCardValidation(
     val errors: List<String>,
 ) {
     val isValid: Boolean get() = card != null && errors.isEmpty()
+}
+
+/**
+ * Notice.card 的容错序列化器：正常卡片按 rikka.card/v1 存储；
+ * 旧数据没有该字段时为 null；损坏/未知 schema 的卡片解码为 null，不让整段会话加载失败。
+ */
+object RikkaCardJsonSerializer : KSerializer<RikkaCard?> {
+    private val cardJson = Json { encodeDefaults = true }
+
+    override val descriptor: SerialDescriptor = JsonElement.serializer().descriptor
+
+    override fun serialize(encoder: Encoder, value: RikkaCard?) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("RikkaCardJsonSerializer only supports JSON")
+        if (value == null) {
+            jsonEncoder.encodeJsonElement(JsonNull)
+        } else {
+            jsonEncoder.encodeJsonElement(cardJson.encodeToJsonElement(RikkaCard.serializer(), value))
+        }
+    }
+
+    override fun deserialize(decoder: Decoder): RikkaCard? {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("RikkaCardJsonSerializer only supports JSON")
+        return RikkaCardValidator.parseOrNull(jsonDecoder.decodeJsonElement(), strict = false)
+    }
 }
 
 object RikkaCardValidator {
@@ -479,6 +513,30 @@ object RikkaCardValidator {
             return null
         }
         return icon
+    }
+}
+
+/** 系统通知摘要：标题单独用 notice.title，这里给“核心数值 + 一句话”，保持短而可扫读。 */
+fun RikkaCard.toNotificationSummary(maxLength: Int = 120): String {
+    val parts = buildList {
+        hero?.let { hero ->
+            val value = buildString {
+                if (!hero.label.isNullOrBlank()) append(hero.label).append(' ')
+                append(hero.value)
+                if (!hero.unit.isNullOrBlank()) append(hero.unit)
+                if (!hero.badge.isNullOrBlank()) append(" · ").append(hero.badge)
+            }
+            add(value)
+        }
+        metrics.take(2).forEach { add("${it.label} ${it.value}") }
+        val line = body?.takeIf { it.isNotBlank() }
+            ?: listItems.firstOrNull()?.let { item ->
+                if (!item.value.isNullOrBlank()) "${item.label} ${item.value}" else item.label
+            }
+        if (line != null) add(line)
+    }
+    return parts.joinToString(" · ").ifBlank { header.title }.let { text ->
+        if (text.length <= maxLength) text else text.take(maxLength - 1).trimEnd() + "…"
     }
 }
 

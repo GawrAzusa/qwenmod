@@ -398,7 +398,10 @@ private fun buildMarkdownExport(
     append("# ${conversation.title}\n\n")
     append("*Exported on ${LocalDateTime.now().toLocalString()}*\n\n")
 
-    messages.filterNot { it.isNoticeOnly }.forEach { message ->
+    messages.filterNot { message ->
+        // #25: 带卡片的 Notice 不再直接丢掉，导出为文本摘要
+        message.isNoticeOnly && message.parts.filterIsInstance<UIMessagePart.Notice>().none { it.card != null }
+    }.forEach { message ->
         val role = if (message.role == MessageRole.USER) "**User**" else "**Assistant**"
         append("$role · *${message.createdAt.toJavaLocalDateTime().toLocalString()}*:\n\n")
         message.parts.forEach { part ->
@@ -422,6 +425,15 @@ private fun buildMarkdownExport(
                             appendLine()
                         }
                     appendLine()
+                }
+
+                is UIMessagePart.Notice -> {
+                    val card = part.card
+                    if (card != null) {
+                        append(card.toPlainTextSummary())
+                        appendLine()
+                        appendLine()
+                    }
                 }
 
                 is UIMessagePart.Tool -> {
@@ -636,13 +648,16 @@ private fun ExportedChatMessage(
     prevMessage: UIMessage? = null,
     options: ExportOptions = ExportOptions()
 ) {
-    // 通知是发给模型的运行时事件，不导出
+    // 普通通知是发给模型的运行时事件，不导出；带卡片的 Notice 保留并渲染为卡片
+    val noticeCards = remember(message.parts) {
+        message.parts.mapNotNull { (it as? UIMessagePart.Notice)?.card }
+    }
     val parts = remember(message.parts, options.includeReasoning) {
         message.parts.filterNot {
             it is UIMessagePart.Notice || (!options.includeReasoning && it is UIMessagePart.Reasoning)
         }
     }
-    if (parts.isEmptyUIMessage()) return
+    if (parts.isEmptyUIMessage() && noticeCards.isEmpty()) return
     val context = LocalContext.current
     val settings = LocalSettings.current
     val model = message.modelId?.let { settings.findModelById(it) } ?: message.snapshotModel()
@@ -671,6 +686,9 @@ private fun ExportedChatMessage(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start
         ) {
+            noticeCards.forEach { card ->
+                RikkaCardView(card = card, actionsEnabled = false)
+            }
             groupedParts.forEach { block ->
                 when (block) {
                     is MessagePartBlock.ThinkingBlock -> {

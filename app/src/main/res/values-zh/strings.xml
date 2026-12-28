@@ -1425,6 +1425,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_message_tool_show_card">展示卡片</string>
   <string name="chat_message_tool_show_card_with_title">展示卡片：%1$s</string>
   <string name="rikka_card_copied">已复制</string>
+  <string name="chat_notice_show_details">查看原文</string>
+  <string name="chat_notice_hide_details">收起原文</string>
   <string name="error_fast_model_not_found">未找到快速模型。请在设置中选择一个。</string>
   <string name="error_fast_model_provider_not_found">未找到快速模型的提供商</string>
   <string name="assistant_page_clone_with_memories">同时复制记忆</string>

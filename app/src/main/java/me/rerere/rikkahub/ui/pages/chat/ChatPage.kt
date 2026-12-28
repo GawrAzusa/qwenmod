@@ -178,16 +178,21 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
     }
 
     val chatListState = rememberLazyListState()
+    // 通知深链的 nodeId 可能在页面已经初始化后才到达，单独记录已滚动过的目标
+    var scrolledNodeId by remember { mutableStateOf<Uuid?>(null) }
     LaunchedEffect(nodeId, conversation.messageNodes.size) {
-        if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
-            if (nodeId != null) {
+        if (conversation.messageNodes.isEmpty()) return@LaunchedEffect
+        if (nodeId != null) {
+            if (scrolledNodeId != nodeId) {
                 val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
                 if (index >= 0) {
                     chatListState.scrollToItem(index)
+                    scrolledNodeId = nodeId
                 }
-            } else {
-                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                vm.chatListInitialized = true
             }
+        } else if (!vm.chatListInitialized) {
+            chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
             vm.chatListInitialized = true
         }
     }

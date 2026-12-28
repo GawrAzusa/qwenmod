@@ -1,8 +1,10 @@
 package me.rerere.rikkahub.service
 
 import android.app.Application
+import android.app.PendingIntent
 import android.util.Log
 import androidx.annotation.StringRes
+import androidx.core.app.NotificationCompat
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
@@ -30,8 +32,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.agent.AgentEvent
@@ -43,14 +47,21 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.ui.RikkaCard
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
+import me.rerere.ai.ui.toNotificationSummary
+import me.rerere.ai.ui.toPlainTextSummary
 import me.rerere.common.android.Logging
 import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.conversationIntent
+import me.rerere.rikkahub.utils.NotificationUtil
+import me.rerere.rikkahub.utils.sendNotification
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
@@ -875,6 +886,39 @@ class ChatService(
     }
 
     /**
+     * #25: 宿主/提醒/后台发带原生卡片的 Notice。
+     * [text] 是发给模型与降级展示的摘要；卡片进入聊天后由 ChatMessageNotices 渲染，
+     * 送达时发一条系统通知摘要并可深链定位到这条消息。AI 对话内 show_card 不走此入口。
+     */
+    fun postCard(
+        conversationId: Uuid,
+        key: String,
+        title: String,
+        card: RikkaCard,
+        text: String = card.toPlainTextSummary(),
+        wakeWhenPaused: Boolean = false,
+        metadata: JsonObject? = null,
+        replaceNotificationId: Int? = null,
+    ) {
+        val noticeMetadata = buildJsonObject {
+            metadata?.forEach { (name, value) -> put(name, value) }
+            if (metadata == null) put("card_notice", "true")
+            replaceNotificationId?.let { put("replace_notification_id", it) }
+        }
+        postNotice(
+            conversationId = conversationId,
+            key = key,
+            notice = UIMessagePart.Notice(
+                title = title,
+                text = text,
+                card = card,
+                metadata = noticeMetadata,
+            ),
+            wakeWhenPaused = wakeWhenPaused,
+        )
+    }
+
+    /**
      * MOD r17: 陪看结束后把总结作为一条助手消息直接写进对话（不触发新一轮模型生成）。
      * 会话不存在时按当前助手新建，首次写入同时补上标题。
      */
@@ -1051,8 +1095,25 @@ class ChatService(
                 if (notices.isEmpty()) return@launchGenerationJob
                 if (notices.any { it.isMorningBriefNotice() }) session.pendingMorningCompanion = true
                 // 存成 user 节点：重新生成和分支都和普通消息一样
-                session.update { it.copy(messageNodes = it.messageNodes + notices.toNoticeNode()) }
+                val noticeNode = notices.toNoticeNode()
+                session.update { it.copy(messageNodes = it.messageNodes + noticeNode) }
                 session.flush()
+                // #25: 带卡片 Notice 在消息落库后发系统通知摘要，messageId 用于点击直达卡片所在消息
+                notices.forEach { notice ->
+                    val card = notice.card
+                    if (card != null) {
+                        postCardSummaryNotification(
+                            conversationId = conversationId,
+                            messageId = noticeNode.id,
+                            title = notice.title,
+                            summary = card.toNotificationSummary(),
+                            replaceNotificationId = notice.metadata
+                                ?.get("replace_notification_id")
+                                ?.jsonPrimitive
+                                ?.intOrNull,
+                        )
+                    }
+                }
                 runTurn(session)
                 _generationDoneFlow.emit(conversationId)
             } catch (e: NotFoundException) {
@@ -1068,6 +1129,38 @@ class ChatService(
 
     private fun List<UIMessagePart.Notice>.toNoticeNode() =
         UIMessage(role = MessageRole.USER, parts = this).toMessageNode()
+
+    /** #25: 宿主/提醒/后台带卡片 Notice 的系统通知摘要，点击直达具体卡片消息 */
+    private fun postCardSummaryNotification(
+        conversationId: Uuid,
+        messageId: Uuid,
+        title: String,
+        summary: String,
+        replaceNotificationId: Int? = null,
+    ) {
+        val notificationId = 40_000 + (messageId.toString().hashCode() and 0x3FFF)
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notificationId,
+            conversationIntent(context, conversationId.toString(), messageId.toString()),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val posted = context.sendNotification(
+            channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
+            notificationId = notificationId,
+        ) {
+            this.title = title
+            content = summary
+            autoCancel = true
+            useDefaults = true
+            useBigTextStyle = true
+            category = NotificationCompat.CATEGORY_MESSAGE
+            contentIntent = pendingIntent
+        }
+        if (posted && replaceNotificationId != null) {
+            NotificationUtil.cancel(context, replaceNotificationId)
+        }
+    }
 
     private fun UIMessagePart.Notice.isMorningBriefNotice(): Boolean =
         metadata?.get("morning_brief")?.jsonPrimitive?.contentOrNull == "true"

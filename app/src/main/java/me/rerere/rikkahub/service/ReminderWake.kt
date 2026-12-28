@@ -6,6 +6,12 @@ import android.provider.CalendarContract
 import android.util.Log
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.RikkaCard
+import me.rerere.ai.ui.RikkaCardHeader
+import me.rerere.ai.ui.RikkaCardHero
+import me.rerere.ai.ui.RikkaCardProtocol
+import me.rerere.ai.ui.RikkaCardTemplate
+import me.rerere.ai.ui.RikkaCardTheme
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.data.WakePrefs
@@ -119,21 +125,36 @@ object ReminderWake {
         }
         try {
             val chatService = KoinJavaComponent.getKoin().get<ChatService>()
-            chatService.postNotice(
-                conversationId = conversationId,
-                key = "reminder-${entry.id}-${System.currentTimeMillis()}",
-                notice = UIMessagePart.Notice(
+            val now = ZonedDateTime.now()
+            // #25 阶段 2：普通提醒/闹钟由宿主直接携带卡片；早安简报和 self-wake 仍保持原文本触发，
+            // 早安简报的天气/日程卡片继续由模型调用 show_card 生成
+            if (!entry.selfWake && entry.preset != ReminderPreset.MORNING_BRIEF) {
+                chatService.postCard(
+                    conversationId = conversationId,
+                    key = "reminder-${entry.id}-${System.currentTimeMillis()}",
                     title = title,
+                    card = buildReminderCard(entry, now),
                     text = text,
-                    metadata = when {
-                        entry.selfWake -> buildJsonObject { put("self_wake", "true") }
-                        entry.preset == ReminderPreset.MORNING_BRIEF -> buildJsonObject { put("morning_brief", "true") }
-                        else -> null
-                    },
-                ),
-                // MOD r12: 会话收件箱暂停时（上次生成出错或被停止）也要按时发出提醒
-                wakeWhenPaused = true,
-            )
+                    wakeWhenPaused = true,
+                    replaceNotificationId = ALARM_NOTIFICATION_ID_BASE + entry.id,
+                )
+            } else {
+                chatService.postNotice(
+                    conversationId = conversationId,
+                    key = "reminder-${entry.id}-${System.currentTimeMillis()}",
+                    notice = UIMessagePart.Notice(
+                        title = title,
+                        text = text,
+                        metadata = when {
+                            entry.selfWake -> buildJsonObject { put("self_wake", "true") }
+                            entry.preset == ReminderPreset.MORNING_BRIEF -> buildJsonObject { put("morning_brief", "true") }
+                            else -> null
+                        },
+                    ),
+                    // MOD r12: 会话收件箱暂停时（上次生成出错或被停止）也要按时发出提醒
+                    wakeWhenPaused = true,
+                )
+            }
             Log.i(TAG, "wake posted for alarm #${entry.id} -> conversation $conversationId")
             if (entry.selfWake) {
                 runCatching { SelfWakeRegistry.recordTriggered(context) }
@@ -200,6 +221,48 @@ object ReminderWake {
             appendLine()
             append("不要复述这段说明，也不要重新设置提醒。")
         }
+    }
+
+    /** 普通提醒/闹钟到点后宿主直接发送的卡片；字段严格按 rikka.card/v1 上限裁剪 */
+    internal fun buildReminderCard(entry: AlarmEntry, now: ZonedDateTime): RikkaCard {
+        val isAlarm = entry.kind == "alarm"
+        val isCalendar = entry.eventId != null
+        val time = now.format(DateTimeFormatter.ofPattern("HH:mm", Locale.CHINA))
+        val title = entry.label.trim().ifBlank { if (isAlarm) "闹钟" else "提醒" }
+            .take(RikkaCardProtocol.MAX_TITLE)
+        val subtitle = when {
+            isCalendar -> "日历日程"
+            isAlarm -> "闹钟响了"
+            else -> "定时提醒"
+        }
+        val body = when {
+            isCalendar -> entry.eventSnapshot
+            else -> entry.note
+        }?.trim()?.takeIf { it.isNotEmpty() }?.take(RikkaCardProtocol.MAX_BODY)
+        val badge = when {
+            isCalendar -> "日程"
+            isAlarm -> "闹钟"
+            else -> "提醒"
+        }.take(RikkaCardProtocol.MAX_HERO_BADGE)
+        return RikkaCard(
+            template = if (isAlarm) RikkaCardTemplate.Alert else RikkaCardTemplate.Digest,
+            theme = RikkaCardTheme.Neutral,
+            header = RikkaCardHeader(
+                title = title,
+                subtitle = subtitle.take(RikkaCardProtocol.MAX_SUBTITLE),
+                icon = when {
+                    isCalendar -> "calendar"
+                    isAlarm -> "bell"
+                    else -> "clock"
+                },
+            ),
+            hero = RikkaCardHero(
+                label = "时间",
+                value = time.take(RikkaCardProtocol.MAX_HERO_VALUE),
+                badge = badge,
+            ),
+            body = body,
+        )
     }
 
     private fun reminderPrompt(context: Context, entry: AlarmEntry, timeText: String): String? {
