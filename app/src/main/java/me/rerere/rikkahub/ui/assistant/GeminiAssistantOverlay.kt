@@ -76,6 +76,7 @@ import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.ui.assistant.AssistantAttachmentBridge.Mode
@@ -464,11 +465,18 @@ internal fun GeminiAssistantOverlay(
                 }
             }
         }
-        if (bubble != null) key(bubble.key) {
+        if (bubble != null) key(state.userMessageId) {
             AssistantOrbReplyBubble(
                 digest = bubble,
                 layout = bubbleLayout,
                 onTouchableBoundsChanged = onTouchableBoundsChanged,
+                onVisible = {
+                    val stage = bubble.stage
+                    val id = state.userMessageId
+                    if (stage != null && id != null) {
+                        AssistantStageLatencyLogger.shared.find(id)?.bubbleVisible(stage, bubble.key.hashCode())
+                    }
+                },
                 onDismiss = { orbReplies = orbReplies.dismiss(bubble) },
                 onExpand = {
                     orbReplies = orbReplies.dismiss(bubble)

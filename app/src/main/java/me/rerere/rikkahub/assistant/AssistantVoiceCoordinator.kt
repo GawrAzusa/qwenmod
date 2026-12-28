@@ -36,6 +36,7 @@ import me.rerere.rikkahub.utils.extractQuotedContentAsText
 import me.rerere.rikkahub.utils.removeBracketedContent
 import me.rerere.rikkahub.utils.stripMarkdown
 import me.rerere.tts.controller.TtsController
+import me.rerere.tts.model.PlaybackStatus
 import me.rerere.tts.provider.TTSManager
 import okhttp3.OkHttpClient
 import java.io.Closeable
@@ -61,8 +62,9 @@ class AssistantVoiceCoordinator internal constructor(
     private val strings: (Int) -> String,
     private val createCapture: suspend () -> AssistantCapture,
     private val screenContextSupplier: suspend () -> AssistantTurnContext?,
-    private val send: (List<UIMessagePart>) -> VoiceTurnHandle?,
-    private val speak: (suspend (String) -> Unit)? = null,
+    private val send: AssistantStageLatencyLogger.Turn?.(List<UIMessagePart>) -> VoiceTurnHandle?,
+    private val speak: (suspend AssistantStageLatencyLogger.Turn?.(String) -> Unit)? = null,
+    private val latency: AssistantStageLatencyLogger? = null,
     private val noSpeechTimeoutMs: Long,
     private val checkAdmission: () -> Unit = {},
     private val autoPlay: () -> Boolean = { false },
@@ -114,8 +116,10 @@ class AssistantVoiceCoordinator internal constructor(
             FloatingWakePrefs.setContinuousVoiceEnabled(context.applicationContext, enabled)
         },
         checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
-        send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts) },
+        latency = AssistantStageLatencyLogger.shared,
+        send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts, trace = this) },
         speak = { reply ->
+            val trace = this
             val settings = settingsStore.awaitLoaded()
             val provider = settings.getSelectedTTSProvider()
             var text = reply
@@ -128,8 +132,10 @@ class AssistantVoiceCoordinator internal constructor(
                     player.setProvider(provider)
                     player.setSpeed(settings.defaultTTSPlaybackSpeed)
                     player.speak(text)
-                    combine(player.isSpeaking, player.error) { speaking, error ->
+                    combine(player.isSpeaking, player.error, player.playbackState) { speaking, error, playback ->
                         check(error == null) { error.orEmpty() }
+                        // speak() also covers synthesis/buffering; wait for the playback signal.
+                        if (playback.status == PlaybackStatus.Playing) trace?.firstAudio()
                         !speaking
                     }.first { it }
                 } finally {
@@ -303,28 +309,39 @@ class AssistantVoiceCoordinator internal constructor(
                     if (typed == null && text.isEmpty()) break
                     phase.value = AssistantVoicePhase.THINKING_STREAMING
                     last.value = text
-                    val handle = enqueue(text) ?: break
-                    submitted.value = handle.turnId
-                    onSent()
-                    val reply = try {
-                        handle.completion.await()
-                    } catch (e: CancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        break // Only the owned generation was cancelled, not the wake scope.
-                    } catch (e: Exception) {
-                        currentCoroutineContext().ensureActive()
-                        failedReplyTurnId = handle.turnId
-                        failure.value = localizeGenerationFailure(e)
-                        phase.value = AssistantVoicePhase.ERROR
-                        return@launch
-                    }
-                    currentCoroutineContext().ensureActive()
-                    if (reply == null) break // Withdrawn or handed off; a blank reply is still a completed turn.
+                    val trace = latency?.start(voice = typed == null)
+                    var submittedHandle: VoiceTurnHandle? = null
                     var spoke = false
-                    if (speak != null && reply.isNotBlank() && speaker.value && (typed == null || autoPlay())) {
-                        phase.value = AssistantVoicePhase.SPEAKING_TTS
-                        speak(reply)
-                        spoke = true
+                    try {
+                        val handle = enqueue(text, trace) ?: break
+                        submittedHandle = handle
+                        submitted.value = handle.turnId
+                        onSent()
+                        val reply = try {
+                            handle.completion.await()
+                        } catch (e: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            break // Only the owned generation was cancelled, not the wake scope.
+                        } catch (e: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            failedReplyTurnId = handle.turnId
+                            failure.value = localizeGenerationFailure(e)
+                            phase.value = AssistantVoicePhase.ERROR
+                            return@launch
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (reply == null) break // Withdrawn or handed off; a blank reply is still a completed turn.
+                        if (speak != null && reply.isNotBlank() && speaker.value && (typed == null || autoPlay())) {
+                            phase.value = AssistantVoicePhase.SPEAKING_TTS
+                            speak(trace, reply)
+                            spoke = true
+                        }
+                    } finally {
+                        // A hardware wake may detach the waiter while the owned generation continues.
+                        if (trace != null) {
+                            val completion = submittedHandle?.completion
+                            if (completion == null) trace.finish() else completion.invokeOnCompletion { trace.finish() }
+                        }
                     }
                     currentCoroutineContext().ensureActive()
                     if (typed != null || !canContinueListening()) break
@@ -361,13 +378,13 @@ class AssistantVoiceCoordinator internal constructor(
         }
     }
 
-    private suspend fun enqueue(text: String): VoiceTurnHandle? {
+    private suspend fun enqueue(text: String, trace: AssistantStageLatencyLogger.Turn?): VoiceTurnHandle? {
         checkAdmission()
         val screen = when (val context = screenContextSupplier()) {
             AssistantTurnContext.TextOnly -> {
                 if (text.isBlank()) return null
                 currentCoroutineContext().ensureActive()
-                return send(listOf(UIMessagePart.Text(text)))
+                return send(trace, listOf(UIMessagePart.Text(text)))
             }
             is AssistantScreenPayload -> context
             null -> null
@@ -376,7 +393,7 @@ class AssistantVoiceCoordinator internal constructor(
         val handle = try {
             currentCoroutineContext().ensureActive()
             val parts = attachments + listOfNotNull(screen?.part, text.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Text(it) })
-            if (parts.isEmpty()) null else send(parts)
+            if (parts.isEmpty()) null else send(trace, parts)
         } catch (e: Exception) {
             screen?.rollback?.invoke()
             throw e

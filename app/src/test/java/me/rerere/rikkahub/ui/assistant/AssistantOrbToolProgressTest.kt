@@ -1,0 +1,117 @@
+package me.rerere.rikkahub.ui.assistant
+
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import java.time.ZoneId
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
+
+class AssistantOrbToolProgressTest {
+    private val tool = UIMessagePart.Tool(
+        "call", "alarm_reminder", """{"action":"set","after_minutes":5}""",
+        startedAt = Instant.fromEpochMilliseconds(1),
+    )
+    private val done = tool.copy(output = listOf(UIMessagePart.Text(
+        """{"id":1,"trigger_at":"2026-01-01T11:55:00Z","label":"wake","kind":"alarm"}""",
+    )))
+    private val running = GeminiAssistantUiState(
+        phase = AssistantPhase.STREAMING, userMessageId = Uuid.random(), reply = listOf(tool),
+    )
+    private val completed = running.copy(reply = listOf(done))
+    private val final = completed.copy(phase = AssistantPhase.IDLE, reply = listOf(done, UIMessagePart.Text("**Done**")))
+    private fun digest(state: GeminiAssistantUiState) = orbReplyDigest(state, ZoneId.of("Asia/Shanghai")) { _, _ -> "approval" }
+    private fun OrbReplyState.step(state: GeminiAssistantUiState, pill: Boolean = true) = advance(pill, state, digest(state))
+
+    @Test
+    fun runningToConfirmedToFinalUsesDistinctStableKeys() {
+        val start = requireNotNull(digest(running))
+        val confirm = requireNotNull(digest(completed))
+        assertEquals(R.string.assistant_orb_alarm_minutes, start.stringRes)
+        assertEquals("5", start.text)
+        assertEquals(R.string.assistant_orb_alarm_done_at, confirm.stringRes)
+        assertEquals("19:55", confirm.text)
+        assertNotEquals(start.key, confirm.key)
+        assertEquals(confirm, digest(completed.copy(reply = listOf(done, UIMessagePart.Text("partial")))))
+        assertEquals(confirm, digest(completed.copy(phase = AssistantPhase.IDLE)))
+        assertEquals("Done", digest(final)?.text)
+        assertNotEquals(confirm.key, digest(final)?.key)
+    }
+
+    @Test
+    fun swipeAndExpandedBaselineSuppressOnlySeenFeedback() {
+        val start = requireNotNull(digest(running))
+        val confirm = requireNotNull(digest(completed))
+        val dismissed = OrbReplyState().step(running).dismiss(start)
+        assertNull(dismissed.step(running).active(start))
+        assertEquals(confirm, dismissed.step(completed).active(confirm))
+        assertEquals(digest(final), dismissed.step(final).active(digest(final)))
+        val hidden = dismissed.step(completed).dismiss(confirm)
+        assertNull(hidden.step(completed).active(confirm))
+        assertNull(hidden.step(completed.copy(phase = AssistantPhase.IDLE)).active(confirm))
+        assertNull(hidden.step(completed, false).step(completed).active(confirm))
+        val next = completed.copy(userMessageId = Uuid.random())
+        assertEquals(digest(next), hidden.step(next).active(digest(next)))
+        val expanded = OrbReplyState().step(running, false)
+        assertNull(expanded.step(running).active(start))
+        assertEquals(confirm, expanded.step(completed).active(confirm))
+    }
+
+    @Test
+    fun approvalWinsAndUnstartedDeniedOrFailedToolsNeverConfirm() {
+        val pending = tool.copy(approvalState = ToolApprovalState.Pending)
+        assertEquals("approval", digest(completed.copy(pendingTools = listOf(pending)))?.text)
+        assertNull(digest(running.copy(reply = listOf(tool.copy(startedAt = null)))))
+        assertNull(digest(running.copy(reply = listOf(done.copy(approvalState = ToolApprovalState.Denied())))))
+        for (bad in listOf("{}", "invalid", "[]", """{"error":"no","label":"bad"}""",
+            """{"success":false,"label":"bad"}""", """{"entries":[]}""", """{"cancelled":1}""")) {
+            assertNull(bad, digest(running.copy(reply = listOf(tool.copy(output = listOf(UIMessagePart.Text(bad)))))))
+        }
+        assertNull(digest(running.copy(reply = listOf(done.copy(input = """{"action":"list"}""")))))
+    }
+
+    @Test
+    fun sameStageDoesNotReplayAcrossGapsButNewCallDoes() {
+        val first = requireNotNull(digest(running))
+        val gap = running.copy(reply = emptyList())
+        val hidden = OrbReplyState().step(running).dismiss(first).step(gap)
+        assertNull(hidden.step(running).active(first))
+        val next = running.copy(reply = listOf(done, tool.copy(toolCallId = "second")))
+        assertNotEquals(first.key, digest(next)?.key)
+        assertEquals(digest(next), hidden.step(next).active(digest(next)))
+        val confirmed = requireNotNull(digest(completed))
+        val dismissed = hidden.step(completed).dismiss(confirmed).step(gap)
+        assertNull(dismissed.step(completed).active(confirmed))
+        assertEquals(digest(final), dismissed.step(final).active(digest(final)))
+    }
+
+    @Test
+    fun confirmsOnlyTheReturnedTimeAndDropsPreToolCommentary() {
+        fun result(json: String) = digest(completed.copy(reply = listOf(tool.copy(output = listOf(UIMessagePart.Text(json))))))
+        assertEquals("3", result("""{"delay_seconds":180}""")?.text)
+        assertEquals(R.string.assistant_orb_timer_done_seconds, result("""{"delay_seconds":25}""")?.stringRes)
+        assertEquals(R.string.assistant_orb_reminder_done, result("""{"label":"x","kind":"reminder"}""")?.stringRes)
+        assertNull(result("""{"ok":false,"trigger_at":12345}"""))
+        assertNull(result("""{"trigger_at":"not a timestamp"}"""))
+        val preamble = UIMessagePart.Text("I will do it")
+        assertEquals(digest(completed), digest(final.copy(reply = listOf(preamble, done))))
+        assertEquals(digest(final), digest(final.copy(reply = listOf(preamble) + final.reply)))
+    }
+
+    @Test
+    fun formatsDelayClockAndOtherToolsWithoutShowingRawArguments() {
+        fun progress(name: String, args: String = "{}") = digest(running.copy(reply = listOf(tool.copy(toolName = name, input = args))))
+        assertEquals("5", progress("alarm_reminder", """{"delay_seconds":300}""")?.text)
+        assertEquals("07:30", progress("alarm_reminder", """{"hour":7,"minute":30}""")?.text)
+        assertEquals(R.string.assistant_orb_alarm, progress("alarm_reminder", "invalid")?.stringRes)
+        assertEquals(R.string.assistant_orb_time, progress("get_time_info")?.stringRes)
+        assertEquals(R.string.assistant_orb_search, progress("search_web")?.stringRes)
+        assertEquals("read file", progress("read_file", "secret")?.text)
+        val wake = done.copy(toolName = "schedule_self_wake")
+        assertEquals(R.string.assistant_orb_wake_done_at, digest(running.copy(reply = listOf(wake)))?.stringRes)
+    }
+}
