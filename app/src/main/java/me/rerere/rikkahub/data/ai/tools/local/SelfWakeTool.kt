@@ -12,6 +12,7 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.WakePrefs
+import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -124,6 +125,7 @@ internal fun buildSelfWakeTool(
     context: Context,
     conversationId: Uuid?,
     assistantId: String? = null,
+    clock: Clock = Clock.systemDefaultZone(),
     assistantEnabled: () -> Boolean = { true },
 ): Tool = Tool(
     name = SELF_WAKE_TOOL_NAME,
@@ -131,7 +133,7 @@ internal fun buildSelfWakeTool(
         Schedule a future moment when the assistant itself decides to speak again in this conversation
         (only available when the user enabled "AI self-wake" for this assistant and the global AI-speak gate is on).
         Use action=set with:
-        - trigger_at: epoch milliseconds, at least ${SELF_WAKE_MIN_LEAD_MS / 60_000} minutes in the future; single fire, no repeat.
+        - $TIME_SPEC_DESCRIPTION At least ${SELF_WAKE_MIN_LEAD_MS / 60_000} minutes in the future; single fire, no repeat.
         - reason: required natural-language note for your future self explaining why you wanted to reach out at that time
           (what to check back on, what the user said they would do, a mood/commitment to follow up).
         - label: optional short title shown in the notification.
@@ -148,7 +150,7 @@ internal fun buildSelfWakeTool(
                     put("type", "string")
                     put("enum", JsonArray(listOf(JsonPrimitive("set"), JsonPrimitive("list"), JsonPrimitive("cancel"))))
                 })
-                put("trigger_at", buildJsonObject { put("type", "integer") })
+                timeSpecProperties()
                 put("reason", buildJsonObject {
                     put("type", "string")
                     put("description", "Required for set: why future-you should speak at that time (natural language).")
@@ -162,7 +164,7 @@ internal fun buildSelfWakeTool(
     execute = { args ->
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: "set"
         val payload = when (action) {
-            "set" -> createSelfWake(context, args.jsonObject, conversationId, assistantId, assistantEnabled)
+            "set" -> createSelfWake(context, args.jsonObject, conversationId, assistantId, assistantEnabled, clock)
             "list" -> listSelfWakes(context, conversationId)
             "cancel" -> cancelSelfWake(context, args.jsonObject)
             else -> errorJson("unknown action: $action")
@@ -171,22 +173,32 @@ internal fun buildSelfWakeTool(
     },
 )
 
+internal fun resolveSelfWakeTime(args: kotlinx.serialization.json.JsonObject, time: TimeSpecResolver): Long {
+    val triggerAt = time.resolve(args)
+    validateSelfWakeTriggerAt(triggerAt, time.now)?.let { throw IllegalArgumentException(it) }
+    return triggerAt
+}
+
 private fun createSelfWake(
     context: Context,
     args: kotlinx.serialization.json.JsonObject,
     conversationId: Uuid?,
     assistantId: String?,
     assistantEnabled: () -> Boolean,
+    clock: Clock,
 ): kotlinx.serialization.json.JsonObject {
     if (conversationId == null) return errorJson("NO_CONVERSATION: self-wake needs a bound conversation")
     if (!assistantEnabled()) return errorJson("SELF_WAKE_DISABLED: user turned off AI self-wake for this assistant")
     if (!WakePrefs.aiMessageEnabled(context)) {
         return errorJson("AI_MESSAGE_DISABLED: user turned off the global 'Let AI speak when a reminder fires' gate")
     }
-    val now = System.currentTimeMillis()
-    val triggerAt = args["trigger_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-        ?: return errorJson("trigger_at (epoch milliseconds) is required")
-    validateSelfWakeTriggerAt(triggerAt, now)?.let { return errorJson(it) }
+    val time = TimeSpecResolver(clock)
+    val now = time.now
+    val triggerAt = try {
+        resolveSelfWakeTime(args, time)
+    } catch (e: IllegalArgumentException) {
+        return errorJson(e.message ?: "Invalid self-wake time")
+    }
     val reason = args["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
     if (reason.isBlank()) return errorJson("reason is required and must explain why future-you should speak")
     val label = args["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
@@ -202,7 +214,7 @@ private fun createSelfWake(
     if (isDuplicateSelfWake(existing, convId, triggerAt, reason)) {
         return errorJson("SELF_WAKE_DUPLICATE: a similar self-wake already exists near that time")
     }
-    val zone = ZoneId.systemDefault()
+    val zone = time.zone
     val targetDay = Instant.ofEpochMilli(triggerAt).atZone(zone).toLocalDate()
     if (SelfWakeRegistry.countForDay(context, targetDay, now, zone) >= SELF_WAKE_MAX_PER_DAY) {
         return errorJson("SELF_WAKE_DAILY_LIMIT: at most $SELF_WAKE_MAX_PER_DAY self-wakes can fire per day")

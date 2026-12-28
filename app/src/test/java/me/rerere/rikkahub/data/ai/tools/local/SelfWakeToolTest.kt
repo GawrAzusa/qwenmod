@@ -3,14 +3,34 @@ package me.rerere.rikkahub.data.ai.tools.local
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
 
 class SelfWakeToolTest {
+    @Test
+    fun `relative local and legacy inputs use the same five minute gate`() {
+        val time = TimeSpecResolver(Clock.fixed(Instant.parse("2026-12-27T16:00:00Z"), ZoneId.of("Asia/Shanghai")))
+        fun resolve(raw: String) = resolveSelfWakeTime(Json.parseToJsonElement(raw).jsonObject, time)
+        val expected = time.now + SELF_WAKE_MIN_LEAD_MS
+        assertEquals(expected, resolve("""{"after_minutes":5}"""))
+        assertEquals(expected, resolve("""{"delay_seconds":300}"""))
+        assertEquals(expected, resolve("""{"local_datetime":"2026-12-28T00:05"}"""))
+        assertEquals(expected, resolve("""{"trigger_at":$expected}"""))
+        assertEquals(expected, resolve("""{"hour":0,"minute":5}"""))
+        val failure = assertThrows(IllegalArgumentException::class.java) { resolve("""{"after_minutes":4.99}""") }
+        assertTrue(failure.message!!.startsWith("SELF_WAKE_TOO_SOON"))
+        assertThrows(IllegalArgumentException::class.java) { resolve("""{"after_minutes":5,"delay_seconds":300}""") }
+    }
+
     @Test
     fun `validate trigger requires future and at least five minutes lead`() {
         val now = 1_000_000L

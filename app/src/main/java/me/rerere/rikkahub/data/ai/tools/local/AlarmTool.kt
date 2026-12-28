@@ -2,10 +2,12 @@ package me.rerere.rikkahub.data.ai.tools.local
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.AlarmClock
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import kotlinx.serialization.Serializable
@@ -13,6 +15,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -23,8 +26,13 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.service.AlarmReceiver
+import java.time.Clock
 import java.time.Instant
+import java.time.format.DateTimeFormatter
+import java.util.Calendar
+import java.util.Locale
 import kotlin.uuid.Uuid
 
 /** r11: 到点 AI 发言的预设类型 */
@@ -99,39 +107,98 @@ object AlarmRegistry {
     fun find(context: Context, id: Int): AlarmEntry? = load(context).firstOrNull { it.id == id }
 }
 
-/**
- * 精确闹钟与提醒工具。Android 12+ 需要 "闹钟和提醒" 特殊权限；
- * alarm 走 setAlarmClock（状态栏显示闹钟图标、最不容易被系统推迟），
- * reminder 走 setExactAndAllowWhileIdle（Doze 下也触发）。
- */
-internal fun buildAlarmTool(context: Context, conversationId: Uuid? = null): Tool = Tool(
-    name = "alarm_reminder",
+internal const val ALARM_TOOL_NAME = "alarm_reminder"
+internal const val SYSTEM_CLOCK = "system_clock"
+
+/** Plain values keep Android's minute/second Intent contract testable on the JVM. */
+internal data class SystemClockIntent(
+    val action: String,
+    val numbers: Map<String, Int> = emptyMap(),
+    val label: String? = null,
+    val daily: Boolean = false,
+) {
+    val flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    val skipUi = label != null
+
+    fun toIntent() = Intent(action).addFlags(flags).apply {
+        numbers.forEach { (key, value) -> putExtra(key, value) }
+        if (label != null) {
+            putExtra(AlarmClock.EXTRA_MESSAGE, label)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+        }
+        if (daily) {
+            putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, ArrayList((Calendar.SUNDAY..Calendar.SATURDAY).toList()))
+        }
+    }
+}
+
+internal fun interface SystemClockLauncher {
+    /** Returns false when no visible activity handles the request. */
+    fun launch(request: SystemClockIntent): Boolean
+}
+
+internal fun systemClockLauncher(context: Context) = SystemClockLauncher { request ->
+    val intent = request.toIntent()
+    if (intent.resolveActivity(context.packageManager) == null) false else {
+        context.startActivity(intent)
+        true
+    }
+}
+
+private fun alarmError(message: String) = buildJsonObject { put("error", message) }
+
+private fun launchClock(launcher: SystemClockLauncher, request: SystemClockIntent): JsonObject {
+    val error = try {
+        if (launcher.launch(request)) null else "NO_CLOCK_APP"
+    } catch (_: ActivityNotFoundException) {
+        "NO_CLOCK_APP"
+    } catch (_: SecurityException) {
+        "CLOCK_PERMISSION_DENIED"
+    }
+    return buildJsonObject {
+        put("target", SYSTEM_CLOCK)
+        put("intent_action", request.action)
+        if (error != null) put("error", error) else put("status", "intent_sent")
+    }
+}
+
+internal fun buildAlarmTool(
+    context: Context,
+    conversationId: Uuid? = null,
+    clock: Clock = Clock.systemDefaultZone(),
+    launcher: SystemClockLauncher = systemClockLauncher(context),
+): Tool = Tool(
+    name = ALARM_TOOL_NAME,
     description = """
-        Set, list or cancel exact alarms and reminders that fire even in Doze.
-        action=set: trigger_at (epoch milliseconds; must be in the future unless repeat=daily), label (shown on the notification),
-        kind=alarm (exact alarm scheduled via AlarmManager; plays the alarm ringtone/vibrates as a high-priority notification AND wakes the assistant to speak a reminder in the bound conversation; it is NOT added to the system Clock app's alarm list) or reminder (high priority notification, default).
-        Optional for reminders:
-        - note: what the user asked to be reminded of and any useful context (the user's own words); at trigger time the assistant reads it back.
-        - ai_message=true: at trigger time, in addition to the notification, the assistant itself sends a message in this conversation (natural persona phrasing based on note). Alarms always do this (ai_message=true) when bound to a conversation; for reminders use true whenever the user expects the assistant to "tell me / remind me / message me" at that time, false for a plain silent notification.
-        - repeat=daily: fires every day at the same time of day.
-        - preset=morning_brief: daily morning briefing at the trigger time that makes the assistant fetch today's weather and calendar by itself, then greet the user in persona and ask if they are up. preset=morning_brief always forces repeat=daily and ai_message=true; use kind=reminder, label "早安简报", trigger_at the next 08:00 local time.
-        action=list returns pending entries (including conversation/note/ai_message/repeat/preset flags); action=cancel takes id.
-        On Android 12+ the special access "Alarms & reminders" is required; when missing the tool opens
-        the grant page and returns an error explaining what to ask the user.
-        Alarms are rescheduled automatically after the device reboots.
+        Set alarms, countdowns and reminders. action=set: $TIME_SPEC_DESCRIPTION
+        For ordinary alarms use kind=alarm, target=system_clock (default); users can see and dismiss them in Clock.
+        Clock accepts the next HH:mm only (rounded UP to the next minute if necessary); for a precise countdown
+        use action=set_timer or kind=timer (system_clock, 1..86400 seconds, no repeat). A sent intent is not proof of ringing.
+        For an exact date, in-app list/cancel, AI speech or morning brief, use target=app. kind=alarm rings and
+        requests AI speech in the bound conversation; kind=reminder notifies, with ai_message=true for AI speech.
+        Save the user's own words in note. preset=morning_brief forces daily AI weather and calendar briefing;
+        use kind=reminder, label=早安简报 and hour=8. repeat=daily repeats at the same time of day.
+        action=list and cancel (id required) only manage app entries; open_system_alarms opens the system Clock.
+        App schedules need exact alarm permission on Android 12+. Never claim success on an error.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("action", buildJsonObject {
                     put("type", "string")
-                    put("enum", JsonArray(listOf(JsonPrimitive("set"), JsonPrimitive("list"), JsonPrimitive("cancel"))))
+                    val actions = listOf("set", "set_timer", "list", "cancel", "open_system_alarms")
+                    put("enum", JsonArray(actions.map { JsonPrimitive(it) }))
                 })
-                put("trigger_at", buildJsonObject { put("type", "integer") })
+                timeSpecProperties()
+                put("target", buildJsonObject {
+                    put("type", "string")
+                    put("enum", JsonArray(listOf(JsonPrimitive(SYSTEM_CLOCK), JsonPrimitive("app"))))
+                    put("description", "system_clock for normal alarms/timers; app for AI speech or list/cancel")
+                })
                 put("label", buildJsonObject { put("type", "string") })
                 put("kind", buildJsonObject {
                     put("type", "string")
-                    put("enum", JsonArray(listOf(JsonPrimitive("alarm"), JsonPrimitive("reminder"))))
+                    put("enum", JsonArray(listOf(JsonPrimitive("alarm"), JsonPrimitive("timer"), JsonPrimitive("reminder"))))
                 })
                 put("note", buildJsonObject {
                     put("type", "string")
@@ -139,7 +206,7 @@ internal fun buildAlarmTool(context: Context, conversationId: Uuid? = null): Too
                 })
                 put("ai_message", buildJsonObject {
                     put("type", "boolean")
-                    put("description", "Let the assistant speak in this conversation at trigger time (default false unless preset is set).")
+                    put("description", "Request AI speech for app reminders; implied by app alarms and morning brief.")
                 })
                 put("repeat", buildJsonObject {
                     put("type", "string")
@@ -156,8 +223,14 @@ internal fun buildAlarmTool(context: Context, conversationId: Uuid? = null): Too
     },
     execute = { args ->
         val action = args.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
-        val payload = when (action) {
-            "set" -> setAlarm(context, args.jsonObject, conversationId)
+        val target = args.jsonObject["target"]?.jsonPrimitive?.contentOrNull
+        val payload = if (action in listOf("list", "cancel") && target != null && target != "app") {
+            alarmError("Use open_system_alarms to manage system alarms")
+        } else when (action) {
+            "set", "set_timer" -> setAlarm(args.jsonObject, TimeSpecResolver(clock), launcher, conversationId) {
+                registerAppAlarm(context, it)
+            }
+            "open_system_alarms" -> launchClock(launcher, SystemClockIntent(AlarmClock.ACTION_SHOW_ALARMS))
             "list" -> buildJsonObject {
                 put("entries", JsonArray(AlarmRegistry.load(context).sortedBy { it.triggerAt }.map { entry ->
                     buildJsonObject {
@@ -183,93 +256,156 @@ internal fun buildAlarmTool(context: Context, conversationId: Uuid? = null): Too
     },
 )
 
-private fun setAlarm(
-    context: Context,
-    args: kotlinx.serialization.json.JsonObject,
+internal fun setAlarm(
+    args: JsonObject,
+    time: TimeSpecResolver,
+    launcher: SystemClockLauncher,
     conversationId: Uuid?,
-): kotlinx.serialization.json.JsonObject {
-    val now = System.currentTimeMillis()
-    var triggerAt = args["trigger_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-        ?: return buildJsonObject { put("error", "trigger_at (epoch milliseconds) is required") }
-    val kind = args["kind"]?.jsonPrimitive?.contentOrNull ?: "reminder"
-    if (kind != "alarm" && kind != "reminder") {
-        return buildJsonObject { put("error", "kind must be alarm or reminder") }
+    registerApp: (AlarmEntry) -> JsonObject,
+): JsonObject {
+    val triggerAt = try {
+        time.resolve(args)
+    } catch (e: IllegalArgumentException) {
+        return alarmError(e.message ?: "Invalid alarm time")
     }
-    val label = args["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: "提醒"
-
-    val repeatRaw = args["repeat"]?.jsonPrimitive?.contentOrNull?.lowercase()
-    val presetRaw = args["preset"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-    if (presetRaw != null && presetRaw != ReminderPreset.MORNING_BRIEF) {
-        return buildJsonObject { put("error", "unknown preset: $presetRaw") }
+    val requestedTarget = args["target"]?.jsonPrimitive?.contentOrNull
+    if (requestedTarget != null && requestedTarget !in listOf(SYSTEM_CLOCK, "app")) {
+        return alarmError("target must be system_clock or app")
     }
-    // r12: morning_brief 本身就是每日简报，模型漏传 repeat/传错时也强制 daily
-    val repeat = if (presetRaw == ReminderPreset.MORNING_BRIEF) {
-        ReminderRepeat.DAILY
-    } else {
-        when (repeatRaw) {
-            null, "none", "" -> null
-            ReminderRepeat.DAILY -> ReminderRepeat.DAILY
-            else -> return buildJsonObject { put("error", "repeat must be none or daily") }
-        }
+    val preset = args["preset"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+    if (preset != null && preset != ReminderPreset.MORNING_BRIEF) return alarmError("unknown preset: $preset")
+    val repeat = if (preset != null) ReminderRepeat.DAILY else when (args["repeat"]?.jsonPrimitive?.contentOrNull) {
+        null, "none", "" -> null
+        ReminderRepeat.DAILY -> ReminderRepeat.DAILY
+        else -> return alarmError("repeat must be none or daily")
     }
-    if (repeat == ReminderRepeat.DAILY && triggerAt <= now) {
-        // 每天同一时刻：给的是今天已过的时间，顺延到下一个未来的同一时刻
-        while (triggerAt <= now) triggerAt += DAY_MS
+    val wantsAi = args["ai_message"]?.jsonPrimitive?.booleanOrNull == true || preset != null
+    val userLabel = args["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+    val requestedKind = args["kind"]?.jsonPrimitive?.contentOrNull
+    val timer = args["action"]?.jsonPrimitive?.contentOrNull == "set_timer" || requestedKind == "timer"
+    val alarmLabel = userLabel != null && ("闹钟" in userLabel || "起床" in userLabel || userLabel.contains("alarm", true))
+    val kind = when {
+        timer -> "timer"
+        requestedKind == "alarm" || requestedKind == "reminder" -> requestedKind
+        requestedKind != null -> return alarmError("unknown kind: $requestedKind")
+        requestedTarget == SYSTEM_CLOCK || "hour" in args || alarmLabel -> "alarm"
+        wantsAi || "trigger_at" in args -> "reminder" // legacy epoch-only notification
+        else -> "alarm"
     }
-    if (triggerAt <= now) {
-        return buildJsonObject { put("error", "trigger_at must be in the future") }
+    val label = userLabel ?: when (kind) {
+        "timer" -> "倒计时"
+        "alarm" -> "闹钟"
+        else -> "提醒"
     }
-    val note = args["note"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-    // r18.6: 闹钟响的同时必须唤醒 AI 发言（绑定会话时忽略 ai_message=false）；普通提醒仍看 ai_message（默认 false）
-    val aiMessage = when {
-        presetRaw != null -> true
-        kind == "alarm" -> true
-        else -> args["ai_message"]?.jsonPrimitive?.booleanOrNull ?: false
+    if (timer && (requestedTarget == "app" || repeat != null || wantsAi)) {
+        return alarmError("Timers require system_clock without repeat or AI speech")
     }
-
-    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        ?: return buildJsonObject { put("error", "alarm service unavailable") }
-    if (!hasExactAlarmPermission(context)) {
-        openExactAlarmSettings(context)
-        return buildJsonObject {
-            put(
-                "error",
-                "Permission denied: exact alarms need the special access \"Alarms & reminders\". " +
-                    "The grant page has been opened; ask the user to allow it for this app, then retry."
-            )
-        }
+    if (requestedTarget == SYSTEM_CLOCK && (kind == "reminder" || wantsAi)) {
+        return alarmError("Reminders and AI speech require target=app")
     }
-
-    val id = AlarmRegistry.nextId(context)
+    if (timer || (kind == "alarm" && !wantsAi && requestedTarget != "app")) {
+        return setSystemClock(time, triggerAt, kind, label, repeat != null, launcher)
+    }
     val entry = AlarmEntry(
-        id = id,
+        id = 0, // assigned at registration
         triggerAt = triggerAt,
         label = label,
         kind = kind,
         conversationId = conversationId?.toString(),
-        note = note,
-        aiMessage = aiMessage,
+        note = args["note"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null },
+        aiMessage = wantsAi || kind == "alarm",
         repeat = repeat,
-        preset = presetRaw,
+        preset = preset,
     )
-    if (!scheduleAlarmEntry(context, entry)) {
-        return buildJsonObject { put("error", "failed to schedule alarm") }
+    val registration = registerApp(entry)
+    if ("error" in registration) return registration
+    return JsonObject(registration + alarmDetails(time, triggerAt, "app", kind, label, repeat != null))
+}
+
+private val alarmFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss xxx", Locale.ROOT)
+
+private fun alarmDetails(
+    time: TimeSpecResolver,
+    triggerAt: Long,
+    target: String,
+    kind: String,
+    label: String,
+    daily: Boolean,
+) = buildJsonObject {
+    val instant = Instant.ofEpochMilli(triggerAt)
+    put("target", target)
+    put("kind", kind)
+    put("label", label)
+    put("repeat", if (daily) ReminderRepeat.DAILY else "none")
+    put("trigger_at", instant.toString())
+    put("trigger_at_millis", triggerAt)
+    put("formatted_time", alarmFormat.format(instant.atZone(time.zone)))
+}
+
+/** Clock has no date or seconds fields for alarms. Never send a different day or an earlier minute. */
+internal fun setSystemClock(
+    time: TimeSpecResolver,
+    triggerAt: Long,
+    kind: String,
+    label: String,
+    daily: Boolean,
+    launcher: SystemClockLauncher,
+): JsonObject {
+    val effective: Long
+    val request: SystemClockIntent
+    if (kind == "timer") {
+        val duration = triggerAt - time.now
+        if (duration !in 1_000L..86_400_000L || duration % 1000 != 0L) {
+            return alarmError("Clock timer requires 1..86400 whole seconds")
+        }
+        effective = triggerAt
+        request = SystemClockIntent(
+            AlarmClock.ACTION_SET_TIMER,
+            mapOf(AlarmClock.EXTRA_LENGTH to (duration / 1000).toInt()),
+            label,
+        )
+    } else {
+        val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
+        val minute = if (local.second == 0 && local.nano == 0) local else local.plusMinutes(1).withSecond(0).withNano(0)
+        effective = try {
+            time.nextOccurrence(minute.hour, minute.minute)
+        } catch (e: IllegalArgumentException) {
+            return alarmError(e.message ?: "Invalid local alarm time")
+        }
+        if (Instant.ofEpochMilli(effective) != minute.toInstant()) {
+            return alarmError("Clock only supports the next occurrence of HH:mm; use target=app")
+        }
+        request = SystemClockIntent(
+            AlarmClock.ACTION_SET_ALARM,
+            mapOf(AlarmClock.EXTRA_HOUR to minute.hour, AlarmClock.EXTRA_MINUTES to minute.minute),
+            label,
+            daily,
+        )
     }
+    val result = launchClock(launcher, request)
+    if ("error" in result) return result
+    return JsonObject(result + alarmDetails(time, effective, SYSTEM_CLOCK, kind, label, daily))
+}
+
+private fun registerAppAlarm(context: Context, draft: AlarmEntry): JsonObject {
+    if (!hasExactAlarmPermission(context)) {
+        val opened = openExactAlarmSettings(context)
+        return buildJsonObject {
+            put("error", "Permission denied: grant Alarms & reminders access for this app, then retry")
+            put("settings_opened", opened)
+        }
+    }
+    val entry = draft.copy(id = AlarmRegistry.nextId(context))
+    if (!scheduleAlarmEntry(context, entry)) return alarmError("failed to schedule exact alarm")
     AlarmRegistry.add(context, entry)
-    // MOD r14: 设置了早安简报就同步排期 23:30 的催睡检查
-    if (presetRaw == ReminderPreset.MORNING_BRIEF) {
+    if (entry.preset == ReminderPreset.MORNING_BRIEF) {
         runCatching { me.rerere.rikkahub.service.CompanionAlarmScheduler.sync(context) }
     }
-
     return buildJsonObject {
-        put("id", id)
-        put("trigger_at", Instant.ofEpochMilli(triggerAt).toString())
-        put("label", label)
-        put("kind", kind)
-        put("ai_message", aiMessage && conversationId != null)
-        put("repeat", repeat ?: "none")
-        presetRaw?.let { put("preset", it) }
-        if (note != null) put("note_saved", true)
+        put("id", entry.id)
+        put("ai_message", entry.aiMessage && entry.conversationId != null && WakePrefs.aiMessageEnabled(context))
+        entry.preset?.let { put("preset", it) }
+        if (entry.note != null) put("note_saved", true)
         put("notifications_enabled", NotificationManagerCompat.from(context).areNotificationsEnabled())
     }
 }
