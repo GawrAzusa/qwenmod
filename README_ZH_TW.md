@@ -1,6 +1,6 @@
 <div align="center">
   <img src="docs/qianqian-logo.jpg" alt="千問大小姐 Logo" width="120" />
   <h1>千問大小姐</h1>
-  <p>基於 RikkaHub 的第三方修改版，重點增加手機操控、聊天正文內嵌 SVG / HTML / Mermaid 預覽、原生結構化卡片、主動陪伴、本地工具與動態工具注入。</p>
-  <p>完整介紹與功能對照請參閱 <a href="README.md">简体中文 README</a>。</p>
+  <p>把 RikkaHub 變成住在手機裡、會幫你做事的 AI 助手：可以幫你操作手機 App、主動提醒、把天氣與日程做成好看的卡片，也能在聊天裡直接顯示可互動的圖表、流程圖與小工具。</p>
+  <p>完整介紹、新手教學與功能對照請參閱 <a href="README.md">简体中文 README</a>。</p>
 </div>
