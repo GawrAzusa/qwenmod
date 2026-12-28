@@ -11,9 +11,19 @@ object BuiltInToolRouting {
     /** 多步工作流域：只要命中其中任一工具，就把同域工具整族拉齐，避免只有读没有写/执行。 */
     val FAMILY_DOMAINS: Set<String> = setOf("memory", "calendar")
 
+    // Preload dependencies of enabled families before ranking, including later request_tools activations.
+    internal val timeConsumers = setOf(
+        "alarm_reminder", "schedule_self_wake", "calendar_query", "calendar_create", "calendar_update", "calendar_delete",
+    )
+
+    internal fun dependenciesOf(tools: Collection<String>): Set<String> =
+        if (tools.any { it in timeConsumers }) setOf("get_time_info") else emptySet()
+
+    private val relativeTime = listOf("分钟后", "小时后", "秒后", "半小时", "一刻钟", "倒计时", "计时器", "叫我")
+
     /**
      * 常驻席（不占 K、无条件注入）：
-     * - 屏幕/记忆搜索/网页搜索/闹钟/设备信息 6 席；get_device_info 常驻用于读取当前 app 版本号；
+     * - 屏幕/记忆搜索/网页搜索/闹钟与时间/设备信息；get_device_info 常驻用于读取当前 app 版本号；
      * - 工作区六件是常驻基础设施，涉及落盘/读写/执行就必须可用，不能靠关键词竞争（R38.2 反馈）。
      */
     val CORE_TOOL_NAMES: List<String> = listOf(
@@ -23,6 +33,7 @@ object BuiltInToolRouting {
         "search_web",
         "alarm_reminder",
         "schedule_self_wake",
+        "get_time_info",
         "get_device_info",
         "show_card",
         "workspace_read_file",
@@ -72,7 +83,7 @@ object BuiltInToolRouting {
         "chart_display" to listOf("line chart", "bar chart", "pie chart", "data chart", "visualize data"),
         "show_card" to listOf("show card", "structured card", "rich card", "card message", "display card"),
         "system_settings" to listOf("system settings", "open settings", "adjust brightness", "turn on wifi", "airplane mode", "bluetooth switch"),
-        "alarm_reminder" to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock"),
+        "alarm_reminder" to listOf("set alarm", "set a reminder", "remind me to", "wake me up", "alarm clock", "set a timer", "countdown"),
         "schedule_self_wake" to listOf("reach out later", "check in later", "wake myself", "follow up later", "proactive follow up"),
         "notifications" to listOf("notification bar", "read notifications", "check notifications", "what notifications"),
         "media_control" to listOf("play music", "pause music", "next song", "previous song", "skip song", "resume music"),
@@ -116,7 +127,7 @@ object BuiltInToolRouting {
         ),
         spec(
             "get_time_info", "time",
-            primary = listOf("现在几点", "当前时间", "今天几号", "星期几", "现在时间"),
+            primary = listOf("现在几点", "当前时间", "今天几号", "星期几", "现在时间") + relativeTime,
             secondary = listOf("日期", "几点", "周几", "时间"),
             negative = listOf("时间管理", "一段时间", "没时间", "安排时间"),
         ),
@@ -189,8 +200,8 @@ object BuiltInToolRouting {
         ),
         spec(
             "alarm_reminder", "alarm",
-            primary = listOf("提醒我", "设闹钟", "定闹钟", "叫我起床", "定时提醒", "到点提醒", "闹钟"),
-            secondary = listOf("提醒", "叫我"),
+            primary = listOf("提醒我", "设闹钟", "定闹钟", "叫我起床", "定时提醒", "到点提醒", "闹钟") + relativeTime,
+            secondary = listOf("提醒"),
             negative = listOf("提醒过了", "重新提醒", "取消提醒"),
         ),
         // #23: AI 自主唤醒未来自己（仅助手开启时可用；注册为 core 保证开关开启时不会因关键词漏注入）

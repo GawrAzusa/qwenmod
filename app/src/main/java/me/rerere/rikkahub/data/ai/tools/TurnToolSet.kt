@@ -6,6 +6,7 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolManifestBuilder
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRequest
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
+import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSource
 
 /**
  * 一轮对话当前注入的工具，声明、审批、执行和系统提示词里的未注入清单都读这一份
@@ -32,7 +33,12 @@ class TurnToolSet(
         onRequested = onRequested,
     )
 
-    var manifest: ToolManifest = buildManifest()
+    // 审批恢复时 MID_TURN 标明首轮之后追加的工具，不能让它们改写原来的系统提示词。
+    var manifest: ToolManifest = ToolManifestBuilder.build(
+        selection.mode,
+        availableSpecs,
+        selection.selectedNames - selection.selectedBySource[ToolSelectionSource.MID_TURN].orEmpty().toSet(),
+    )
         private set
 
     /** 按发给模型的顺序；还有工具没注入的普通路由轮，末尾带着 request_tools */
@@ -43,20 +49,23 @@ class TurnToolSet(
     var declaredNames: Set<String> = selection.declaredNames + tools.map { it.name }
         private set
 
-    fun injectAll() = inject(allTools.map { it.name }.distinct())
+    // 自愈显式切换全量模式，保留既有契约：不再向模型声明点菜入口和清单。
+    fun injectAll() {
+        manifest = ToolManifest.EMPTY
+        inject(allTools.map { it.name }.distinct())
+    }
 
     private fun inject(names: List<String>) {
         injectedNames = names
-        manifest = buildManifest()
         tools = buildTools()
         declaredNames = declaredNames + tools.map { it.name }
         onInjected(names, declaredNames)
     }
 
-    private fun buildManifest() = ToolManifestBuilder.build(selection.mode, availableSpecs, injectedNames)
-
     private fun buildTools(): List<Tool> {
         val injected = injectedNames.mapNotNull { toolsByName[it] }
-        return if (manifest.injected) injected + requestTools else injected
+        // The prompt is a snapshot; only the API declaration tracks remaining tools.
+        val hasRemaining = manifest.injected && availableSpecs.any { it.name !in injectedNames && it.name in toolsByName }
+        return if (hasRemaining) injected + requestTools else injected
     }
 }

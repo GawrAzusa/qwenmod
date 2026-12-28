@@ -28,7 +28,11 @@ object ToolSelectionEngine {
         ) {
             val coreNames = orderedCore(available).toSet()
             val hasNonCore = result.selectedNames.any { it !in coreNames }
-            if (!hasNonCore) {
+            // A direct clock request already has a handler. Do not escalate “定时提醒” to the full MCP pool.
+            val clockHit = result.selectedNames.any {
+                it in BuiltInToolRouting.timeConsumers && (result.scores[it] ?: 0) > 0
+            }
+            if (!hasNonCore && !clockHit) {
                 val sources = TaskFallbackDetector.detect(input.userText, input.attachments)
                 if (sources.isNotEmpty()) {
                     return fullEscape(available.map { it.name }, FullEscapeReason.TASK_FALLBACK, overK = false)
@@ -258,7 +262,12 @@ object ToolSelectionEngine {
         val lingeringQueues = lingeringFamilies.map { family ->
             (usedFamilyTools.filter { it in family } + family).distinct().filter { it !in selected }
         }
-        val freeSlots = (k - (selected.size - core.size)).coerceAtLeast(0)
+        // 保留原先时间关键词直接命中时的补位预算；仅随日历等预载的依赖不挤占最近用过的工具。
+        val dynamic = selected - core.toSet()
+        val directDependencies = BuiltInToolRouting.dependenciesOf(dynamic).count {
+            it in core && (scores[it] ?: 0) > 0
+        }
+        val freeSlots = (k - dynamic.size - directDependencies).coerceAtLeast(0)
         val lingering = (0 until freeSlots)
             .flatMap { round -> lingeringQueues.mapNotNull { it.getOrNull(round) } }
             .take(freeSlots)
@@ -325,7 +334,8 @@ object ToolSelectionEngine {
         val byName = availableSpecs.associateBy { it.name }
         if (previousNames.any { it !in byName }) return null
         // 上一轮中途补入过多（比如自愈换成全量）时会超过名额
-        if (previousNames.count { byName[it]?.core != true } > k) return null
+        val core = orderedCore(availableSpecs).toSet()
+        if (previousNames.count { it !in core } > k) return null
         // 工具族补位和 MCP 填空放进多少只看剩几个名额，不算这一轮需要；保留的族只要求基本的都在
         val fillers = listOf(ToolSelectionSource.STICKY_FAMILY, ToolSelectionSource.MCP_FALLBACK)
             .flatMap { routed.selectedBySource[it].orEmpty() }
@@ -347,7 +357,11 @@ object ToolSelectionEngine {
     )
 
     private fun orderedCore(available: List<ToolRoutingSpec>): List<String> {
-        val availableCore = available.filter { it.core }.map { it.name }.toSet()
+        // Also handle caller-supplied specs without the registry's core flag. Never synthesize a disabled tool.
+        val dependencies = BuiltInToolRouting.dependenciesOf(available.filterNot { it.isMcp }.map { it.name })
+        val availableCore = available.filter {
+            it.core || (!it.isMcp && it.name in dependencies)
+        }.mapTo(linkedSetOf()) { it.name }
         val known = BuiltInToolRouting.CORE_TOOL_NAMES.filter { it in availableCore }
         val extra = availableCore.filter { it !in known }.sorted()
         return known + extra

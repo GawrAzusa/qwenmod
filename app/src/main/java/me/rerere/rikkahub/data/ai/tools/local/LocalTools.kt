@@ -48,8 +48,6 @@ class LocalTools(
 
     val systemSettingsTool by lazy { buildSystemSettingsTool(context) }
 
-    // r11: alarm_reminder 需要知道所在会话并支持 ai_message/note/repeat/preset，按轮创建，见 getTools
-
     val notificationTool by lazy { buildNotificationTool(context) }
 
     val weatherTool by lazy { buildWeatherTool(context) }
@@ -153,7 +151,8 @@ class LocalTools(
         if (options.contains(LocalToolOption.SystemSettings)) {
             tools.add(systemSettingsTool)
         }
-        if (options.contains(LocalToolOption.Alarms)) {
+        // 系统时钟和应用内提醒共用一个开关；按轮绑定 AI 提醒的目标会话。
+        if (LocalToolOption.Alarms in options) {
             tools.add(buildAlarmTool(context, conversationId))
         }
         // MOD #23: AI 自主唤醒未来自己（默认关闭，只在助手显式开启时提供）
