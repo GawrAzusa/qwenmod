@@ -36,6 +36,8 @@ import kotlin.time.TimeSource
 
 // 输出为空的工具会被当成没执行过，之后每一步都会再执行一次，所以换成占位文本
 private const val EMPTY_TOOL_OUTPUT = "(no output)"
+private const val DEFAULT_TOOL_TIMEOUT_MILLIS = 60_000L
+private const val MAX_SELF_MANAGED_TOOL_TIMEOUT_MILLIS = 15 * 60_000L
 private const val TRUNCATED_INPUT = "agent.truncatedInput"
 private const val TRUNCATED_ERROR = "工具参数可能因输出长度限制被截断，已拒绝写入。请缩小单次写入规模或分段重试，并确保每次都提供完整的 JSON。"
 
@@ -45,7 +47,7 @@ internal class AgentLoop(
     private val request: AgentRequest,
     private val hooks: AgentHooks,
     private val events: FlowCollector<AgentEvent>,
-    private val defaultToolTimeoutMillis: Long = 60_000L,
+    private val defaultToolTimeoutMillis: Long = DEFAULT_TOOL_TIMEOUT_MILLIS,
 ) {
     private val history: List<UIMessage>
 
@@ -445,13 +447,14 @@ var recoveryAttempts = 0
         }
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
-        val timeout = definition.timeoutMillis ?: defaultToolTimeoutMillis
-        currentCoroutineContext().ensureActive()
-        val output = if (timeout > 0) {
-            withTimeout(timeout) { definition.execute(args) }
-        } else {
-            definition.execute(args)
+        val configured = definition.timeoutMillis
+        val timeout = when {
+            configured == null -> defaultToolTimeoutMillis
+            configured > 0L -> configured
+            else -> MAX_SELF_MANAGED_TOOL_TIMEOUT_MILLIS
         }
+        currentCoroutineContext().ensureActive()
+        val output = withTimeout(timeout) { definition.execute(args) }
         currentCoroutineContext().ensureActive()
         output.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
     } catch (e: TimeoutCancellationException) {
@@ -460,6 +463,7 @@ var recoveryAttempts = 0
         errorOutput("工具执行超时 (tool timed out)。请检查执行结果后再决定是否重试。")
     } catch (e: CancellationException) {
         // 取消必须向上传播，否则停止生成会被误报为工具执行错误
+        currentCoroutineContext().ensureActive()
         throw e
     } catch (e: Throwable) {
         currentCoroutineContext().ensureActive()

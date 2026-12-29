@@ -16,6 +16,7 @@ import java.time.ZoneId
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -194,23 +195,61 @@ class AgentEngineIntegrationTest {
             val tool = Tool(name, "") { emptyList() }.withLocalExecutionPolicy().withChatExecutionPolicy(mcp)
             return trace.instrument(tool)
         }
-        for (name in listOf("get_time_info", "get_device_info", "calendar_query", "search_files", "search_web", "memory_search")) {
+        for (name in listOf("get_time_info", "get_device_info", "calendar_query", "search_files", "weather", "search_web", "memory_search")) {
             assertTrue(name, policy(name).isReadOnlySafe)
         }
         for (name in listOf("alarm_reminder", "phone_use", "calendar", "calendar_create", "calendar_update",
-            "calendar_delete", "weather", "workspace_read_file", "unknown")) {
+            "calendar_delete", "workspace_read_file", "unknown")) {
             assertFalse(name, policy(name).isReadOnlySafe)
         }
         for (name in listOf("workspace_write_file", "workspace_edit_file", "memory_write", "memory_str_replace")) {
             assertTrue(name, policy(name).rejectOnTruncatedOutput)
             assertFalse(name, policy(name).isReadOnlySafe)
         }
-        for (tool in listOf(policy("workspace_shell"), policy("workspace_shell_output"),
-            policy("external__slow", true), policy("get_time_info", true))) {
-            assertEquals(tool.name, 0L, tool.timeoutMillis)
+        for ((tool, timeout) in listOf(
+            policy("shizuku_shell") to 90_000L,
+            policy("generate_image") to 720_000L,
+            policy("workspace_shell") to 660_000L,
+            policy("workspace_shell_output") to 660_000L,
+            policy("external__slow", true) to 660_000L,
+            policy("get_time_info", true) to 660_000L,
+            policy("weather", true) to 660_000L,
+        )) {
+            assertEquals(tool.name, timeout, tool.timeoutMillis)
             assertFalse(tool.name, tool.isReadOnlySafe)
         }
         assertNull(policy("get_time_info").timeoutMillis)
+    }
+
+    @Test
+    fun weatherOverlapsTimeAndDeviceReadsButPublishesInCallOrder() = runTest {
+        val names = listOf("weather", "get_time_info", "get_device_info")
+        val completed = mutableListOf<String>()
+        val tools = names.mapIndexed { index, name ->
+            Tool(name, "") {
+                delay((names.size - index) * 100L)
+                completed += name
+                listOf(UIMessagePart.Text(name))
+            }.withLocalExecutionPolicy().withChatExecutionPolicy(false)
+        }
+        val provider = scriptedProvider().apply {
+            call(*names.map { it to "{}" }.toTypedArray())
+            reply("done")
+        }
+        val request = AgentRequest(
+            provider = provider, providerSetting = ProviderSetting.OpenAI(),
+            messages = listOf(UIMessage.user("test")), tools = { tools },
+        )
+        val events = runAgent(request, object : AgentHooks {
+            override suspend fun prepareStep(messages: List<UIMessage>) =
+                StepRequest(messages, TextGenerationParams(model = Model(modelId = "m")))
+        }).toList()
+        assertEquals(300L, testScheduler.currentTime)
+        assertEquals(names.reversed(), completed)
+        val updates = events.filterIsInstance<AgentEvent.MessageUpdated>().map { event ->
+            event.message.getTools().filter { it.isExecuted }.map { (it.output.single() as UIMessagePart.Text).text }
+        }.distinct()
+        assertEquals((0..names.size).map { names.take(it) }, updates)
     }
 
     @Test

@@ -354,7 +354,7 @@ class AlarmToolTest {
             """{"action":"set","hour":0,"minute":13}""",
             """{"action":"set","hour":0,"minute":13,"label":"起床"}""",
             """{"action":"set","local_datetime":"2026-12-29T00:13","label":" 起床 "}""",
-            """{"action":"set","kind":"alarm","trigger_at":${Instant.parse("2026-12-28T16:13:00Z").toEpochMilli()}}""",
+            """{"action":"set","target":"system_clock","kind":"alarm","trigger_at":${Instant.parse("2026-12-28T16:13:00Z").toEpochMilli()}}""",
         )) {
             val retry = tool.runSet(spec)
             assertEquals(JsonPrimitive(true), retry["deduplicated"])
@@ -496,7 +496,7 @@ class AlarmToolTest {
         val tomorrowEpoch = Instant.parse("2026-12-29T16:13:00Z").toEpochMilli()
         for ((checkName, secondNow, secondSpec) in listOf(
             Triple("explicit_local_datetime_tomorrow", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","local_datetime":"2026-12-30T00:13"}"""),
-            Triple("explicit_trigger_at_tomorrow", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","kind":"alarm","trigger_at":$tomorrowEpoch}"""),
+            Triple("explicit_trigger_at_tomorrow", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","target":"system_clock","kind":"alarm","trigger_at":$tomorrowEpoch}"""),
             Triple("different_explicit_label", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","hour":0,"minute":13,"label":"起床"}"""),
             Triple("different_repeat_daily", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), clock.zone), """{"action":"set","hour":0,"minute":13,"repeat":"daily"}"""),
             Triple("different_zone_tokyo", Clock.fixed(Instant.parse("2026-12-28T16:13:01Z"), ZoneId.of("Asia/Tokyo")), """{"action":"set","hour":0,"minute":13}"""),
@@ -787,7 +787,7 @@ class AlarmToolTest {
     @Test
     fun `alarm defaults use Clock and report the actual rounded minute`() {
         for (input in listOf(
-            """{"action":"set","kind":"alarm","trigger_at":${clock.millis() + 300000}}""",
+            """{"action":"set","target":"system_clock","trigger_at":${clock.millis() + 300000}}""",
             """{"target":"system_clock","after_minutes":5}""",
             """{"delay_seconds":300,"label":"闹钟"}""",
             """{"action":"set","delay_seconds":300}""",
@@ -797,6 +797,7 @@ class AlarmToolTest {
         )) {
             val result = schedule(input)
             assertEquals(AlarmClock.ACTION_SET_ALARM, launches.last().action)
+            assertTrue(launches.last().skipUi)
             assertEquals("intent_sent", result.text("status"))
             assertEquals("system_clock", result.text("target"))
             assertEquals("alarm", result.text("kind"))
@@ -840,13 +841,36 @@ class AlarmToolTest {
     }
 
     @Test
-    fun `legacy reminder and morning brief remain app only`() {
-        schedule("""{"trigger_at":${clock.millis() + 60000}}""")
+    fun `epoch alarms without a system target preserve the exact time and ring in app`() {
+        val epoch = Instant.parse("2027-01-01T08:30:12.345Z").toEpochMilli()
+        for (input in listOf(
+            """{"trigger_at":$epoch}""",
+            """{"target":"app","trigger_at":$epoch}""",
+            """{"kind":"alarm","trigger_at":$epoch}""",
+        )) {
+            val result = schedule(input)
+            assertEquals("app", result.text("target"))
+            assertEquals("scheduled", result.text("status"))
+            assertEquals("alarm", result.text("kind"))
+            assertEquals(epoch, scheduled.last().triggerAt)
+            assertEquals("alarm", scheduled.last().kind)
+            assertTrue(scheduled.last().aiMessage)
+        }
+        assertTrue(launches.isEmpty())
+    }
+
+    @Test
+    fun `explicit reminder and AI reminders remain app only`() {
+        schedule("""{"kind":"reminder","trigger_at":${clock.millis() + 60000}}""")
         assertEquals(clock.millis() + 60000, scheduled.single().triggerAt)
         assertEquals("reminder", scheduled.single().kind)
         assertFalse(scheduled.single().aiMessage)
-        schedule("""{"kind":"reminder","hour":8,"preset":"morning_brief","repeat":"none","note":"早安"}""")
+        schedule("""{"trigger_at":${clock.millis() + 60000},"ai_message":true}""")
+        assertEquals("reminder", scheduled.last().kind)
+        assertTrue(scheduled.last().aiMessage)
+        schedule("""{"hour":8,"preset":"morning_brief","repeat":"none","note":"早安"}""")
         val brief = scheduled.last()
+        assertEquals("reminder", brief.kind)
         assertTrue(brief.aiMessage)
         assertEquals("daily", brief.repeat)
         assertEquals("早安", brief.note)

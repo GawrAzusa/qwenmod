@@ -19,7 +19,7 @@ data class Tool(
     // 本地执行策略不进入序列化协议。
     /** 仅允许可安全并发、没有副作用的工具选择加入。 */
     @Transient val isReadOnlySafe: Boolean = false,
-    /** null 使用循环默认值，非正数由工具自行管理超时。 */
+    /** null 使用循环默认值；正数指定外层超时；非正数由工具自行管理，外层仍限 15 分钟。 */
     @Transient val timeoutMillis: Long? = null,
     /** 输出触顶或参数不完整时拒绝执行，避免部分写入。 */
     @Transient val rejectOnTruncatedOutput: Boolean = false,

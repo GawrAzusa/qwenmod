@@ -507,9 +507,10 @@ internal fun List<Tool>.withToolLatency(trace: AssistantStageLatencyLogger.Turn?
     if (trace == null) this else map(trace::instrument)
 
 internal fun Tool.withChatExecutionPolicy(isMcp: Boolean): Tool = when {
-    // MCP owns its request deadline. A remote name never grants read-only privileges.
-    isMcp -> copy(isReadOnlySafe = false, timeoutMillis = 0L)
-    name == "workspace_shell" || name == "workspace_shell_output" -> copy(timeoutMillis = 0L)
+    // Allow a minute beyond the 10-minute MCP read or shell wait for reconnects and output.
+    // A remote name never grants read-only privileges.
+    isMcp -> copy(isReadOnlySafe = false, timeoutMillis = 660_000L)
+    name == "workspace_shell" || name == "workspace_shell_output" -> copy(timeoutMillis = 660_000L)
     name == "workspace_write_file" || name == "workspace_edit_file" || name in MemoryToolNames.WRITES ->
         copy(rejectOnTruncatedOutput = true)
     // workspace_read_file can also materialize images as new chat attachments.

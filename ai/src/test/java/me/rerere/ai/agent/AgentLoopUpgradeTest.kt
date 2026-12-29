@@ -293,7 +293,7 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
-    fun `default timeout override and opt out are independent and the model continues`() = runTest {
+    fun `default explicit and self managed timeouts are independent and the model continues`() = runTest {
         val tools = listOf(
             Tool("default", "") { delay(61_000); result("late") },
             Tool("short", "", timeoutMillis = 80L) { delay(100); result("late") },
@@ -310,6 +310,21 @@ class AgentLoopUpgradeTest {
         assertEquals(AgentFinishReason.Completed, finished.reason)
         listOf(0, 1, 4).forEach { assertTrue(outputs[it].error().contains("超时")) }
         assertEquals(listOf("long", "own", "ok"), listOf(2, 3, 5).map { outputs[it].text() })
+    }
+
+    @Test
+    fun `hanging tools time out at the default or self managed ceiling and the turn completes`() = runTest {
+        for ((timeout, expected) in listOf(null to 60_000L, 0L to 900_000L, -1L to 900_000L)) {
+            val hanging = Tool("hang", "", timeoutMillis = timeout) { awaitCancellation() }
+            val request = request(listOf(hanging, Tool("next", "") { result("ok") }))
+            val start = currentTime
+            val finished = withTimeout(expected + 1L) { runAgent(request, hooks).toList().finished() }
+            assertEquals(expected, currentTime - start)
+            assertEquals(AgentFinishReason.Completed, finished.reason)
+            val outputs = (request.provider as ToolProvider).lastMessages.last().getTools()
+            assertTrue(outputs.first().error().contains("tool timed out"))
+            assertEquals("ok", outputs.last().text())
+        }
     }
 
     @Test

@@ -336,8 +336,8 @@ internal fun setAlarm(
         timer -> "timer"
         requestedKind == "alarm" || requestedKind == "reminder" -> requestedKind
         requestedKind != null -> return alarmError("unknown kind: $requestedKind")
-        requestedTarget == SYSTEM_CLOCK || "hour" in args || alarmLabel -> "alarm"
-        wantsAi || "trigger_at" in args -> "reminder" // legacy epoch-only notification
+        requestedTarget == SYSTEM_CLOCK || alarmLabel -> "alarm"
+        wantsAi -> "reminder"
         else -> "alarm"
     }
     val label = userLabel ?: when (kind) {
@@ -351,7 +351,10 @@ internal fun setAlarm(
     if (requestedTarget == SYSTEM_CLOCK && (kind == "reminder" || wantsAi)) {
         return alarmError("Reminders and AI speech require target=app")
     }
-    if (timer || (kind == "alarm" && !wantsAi && requestedTarget != "app")) {
+    // Keep legacy epoch timestamps exact unless the caller explicitly selects Clock.
+    val useSystemClock = timer || (kind == "alarm" && !wantsAi &&
+        (requestedTarget == SYSTEM_CLOCK || (requestedTarget == null && "trigger_at" !in args)))
+    if (useSystemClock) {
         return setSystemClock(
             time, triggerAt, kind, label, repeat != null, sentAlarms,
             relative = args.hasRelativeTimeSpec(),
