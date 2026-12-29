@@ -20,9 +20,19 @@ data class Model(
     // 上下文窗口大小(token)
     val contextLength: Int = 1_000_000,
     val serviceTier: ServiceTierPreference = ServiceTierPreference.DEFAULT,
-    // Catalog wire IDs; empty means the provider did not advertise constraints.
+    // Empty for legacy models and providers without an advertised catalog.
     val supportedServiceTiers: List<String> = emptyList(),
 )
+
+fun Model.effectiveServiceTiers(isCodex: Boolean): List<String> {
+    if (supportedServiceTiers.isNotEmpty() || !isCodex) return supportedServiceTiers
+    val id = modelId.lowercase()
+    return if (id.startsWith("gpt-6.2-sol") || id.startsWith("gpt-6.2-astra")) {
+        listOf("priority", "ultrafast")
+    } else {
+        listOf("priority")
+    }
+}
 
 @Serializable
 enum class ServiceTierPreference {

@@ -4,6 +4,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.model.Assistant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,6 +13,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WakeContextEnricherTest {
+    private val tools = listOf(LocalToolOption.Weather, LocalToolOption.Calendar, LocalToolOption.DeviceInfo)
+
+    @Test
+    fun onlyEnabledAssistantToolsAreInvoked() = runTest {
+        for (enabled in tools.map { listOf(it) } + listOf(emptyList(), listOf(LocalToolOption.TimeInfo))) {
+            val assistant = Assistant(localTools = enabled)
+            val calls = mutableListOf<LocalToolOption>()
+            val text = WakeContextEnricher.enrich(
+                prompt = "原提醒",
+                weather = { calls += LocalToolOption.Weather; "晴" },
+                calendar = { calls += LocalToolOption.Calendar; "会议" },
+                battery = { calls += LocalToolOption.DeviceInfo; "电量" },
+                dispatcher = StandardTestDispatcher(testScheduler),
+                localTools = assistant.localTools,
+            )
+            assertEquals(enabled.filter { it in tools }, calls)
+            if (calls.isEmpty()) assertEquals("原提醒", text)
+        }
+    }
+
     @Test
     fun weatherAndBatterySummariesOnlyUseAvailableFacts() {
         val forecast = """{"city":"上海","current":{"temperature_c":18.5,"weather":"阴"}}"""
@@ -25,7 +47,7 @@ class WakeContextEnricherTest {
     fun collectsConcurrentlyInStableOrder() = runTest {
         val result = WakeContextEnricher.enrich(
             "叫我起床", { delay(1_500); "晴" }, { delay(1_200); "08:00 开会" }, { "电量：90%" },
-            StandardTestDispatcher(testScheduler),
+            StandardTestDispatcher(testScheduler), tools,
         )
         assertEquals(1_500L, testScheduler.currentTime)
         assertTrue(result.startsWith("叫我起床\n\n[唤醒实况摘要]"))
@@ -37,7 +59,7 @@ class WakeContextEnricherTest {
         var cancelled = false
         val result = WakeContextEnricher.enrich(
             "提醒", { try { awaitCancellation() } finally { cancelled = true } },
-            { throw SecurityException("denied") }, { "电量：15%" }, StandardTestDispatcher(testScheduler),
+            { throw SecurityException("denied") }, { "电量：15%" }, StandardTestDispatcher(testScheduler), tools,
         )
         assertEquals(1_800L, testScheduler.currentTime)
         testScheduler.runCurrent()
@@ -49,7 +71,7 @@ class WakeContextEnricherTest {
     @Test
     fun noFactsLeavesNoticeUntouched() = runTest {
         assertEquals("原文\n", WakeContextEnricher.enrich(
-            "原文\n", { error("offline") }, { null }, { " " }, StandardTestDispatcher(testScheduler),
+            "原文\n", { error("offline") }, { null }, { " " }, StandardTestDispatcher(testScheduler), tools,
         ))
     }
 }

@@ -77,6 +77,7 @@ class AssistantVoiceCoordinator internal constructor(
     private val onContinuousVoiceEnabledChanged: (Boolean) -> Unit = {},
     private val continuousListenDelayMs: Long = 300L,
     private var userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
+    private val sendSpoken: AssistantStageLatencyLogger.Turn?.(List<UIMessagePart>) -> VoiceTurnHandle? = send,
     private var onUserAttachmentsConsumed: () -> Unit = {},
 ) {
     constructor(
@@ -117,7 +118,8 @@ class AssistantVoiceCoordinator internal constructor(
         },
         checkAdmission = { chatService.checkVoiceAdmission(conversationId) },
         latency = AssistantStageLatencyLogger.shared,
-        send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts, trace = this) },
+        send = { parts -> chatService.enqueueVoiceMessage(conversationId, parts, trace = this, spokenVoice = false) },
+        sendSpoken = { parts -> chatService.enqueueVoiceMessage(conversationId, parts, trace = this, spokenVoice = true) },
         speak = { reply ->
             val trace = this
             val settings = settingsStore.awaitLoaded()
@@ -313,7 +315,7 @@ class AssistantVoiceCoordinator internal constructor(
                     var submittedHandle: VoiceTurnHandle? = null
                     var spoke = false
                     try {
-                        val handle = enqueue(text, trace) ?: break
+                        val handle = enqueue(text, trace, spokenVoice = typed == null) ?: break
                         submittedHandle = handle
                         submitted.value = handle.turnId
                         onSent()
@@ -380,7 +382,8 @@ class AssistantVoiceCoordinator internal constructor(
         }
     }
 
-    private suspend fun enqueue(text: String, trace: AssistantStageLatencyLogger.Turn?): VoiceTurnHandle? {
+    private suspend fun enqueue(text: String, trace: AssistantStageLatencyLogger.Turn?, spokenVoice: Boolean): VoiceTurnHandle? {
+        val send = if (spokenVoice) sendSpoken else this.send
         checkAdmission()
         val screen = when (val context = screenContextSupplier()) {
             AssistantTurnContext.TextOnly -> {

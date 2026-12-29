@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.ai
 
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -21,8 +20,7 @@ import me.rerere.rikkahub.data.model.fillModelSnapshots
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.FakeConversationStore
-import me.rerere.rikkahub.service.QueuedMessage
-import me.rerere.rikkahub.service.isVoiceTurnInput
+import me.rerere.rikkahub.service.replyTargetOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -78,55 +76,117 @@ class SpeedTierAndDualModelTest {
     }
 
     @Test
-    fun `voice routes even for longer speech but unavailable or invalid models keep the primary`() {
+    fun `only short plain speech can use an available secondary chat model`() {
         val long = "x".repeat(81)
-        assertSame(secondary, resolveEffectiveChatModel(assistant, primary, true, false, long) { secondary })
-        assertSame(primary, resolveEffectiveChatModel(assistant, primary, true, false, long) { null })
+        assertSame(primary, resolveEffectiveChatModel(assistant, primary, true, false, long) { secondary })
+        assertSame(primary, resolveEffectiveChatModel(assistant, primary, true, false, "short") { null })
         val invalid = secondary.copy(type = ModelType.EMBEDDING)
         assertSame(primary, resolveEffectiveChatModel(assistant, primary, null, false, "short") { invalid })
         val same = assistant.copy(voiceFastModelId = primary.id)
-        assertSame(primary, resolveEffectiveChatModel(same, primary, true, false, long) { error("keep snapshot") })
+        assertSame(primary, resolveEffectiveChatModel(same, primary, true, false, "short") { error("keep snapshot") })
+    }
+
+    private val configured = assistant.copy(chatModelId = primary.id, shortVoiceLowReasoning = true)
+    private val first = ProviderSetting.OpenAI(models = listOf(primary))
+    private val second = ProviderSetting.Google(models = listOf(secondary))
+    private val settings = Settings(
+        providers = listOf(first, second), assistantId = configured.id, assistants = listOf(configured),
+    )
+
+    private fun chatOf(vararg messages: UIMessage) = Conversation(
+        assistantId = configured.id, messageNodes = messages.map { it.toMessageNode() },
+    ).bindConfig(settings)
+
+    @Test
+    fun regeneratingEarlierImageUsesItsOwnHistoryAndProvider() {
+        val image = UIMessage.user("A").copy(parts = listOf(UIMessagePart.Image("file:///a.jpg"), UIMessagePart.Text("A")))
+        val latest = UIMessage.user("B")
+        val chat = chatOf(image, UIMessage.assistant("answer"), latest)
+        val target = replyTargetOf(chat, chat.messageNodes[1].id)
+        val route = ChatRequestFactory.TurnRoute(settings, chat, false, history = target.history)
+        assertEquals(image.id.toString(), route.snapshot?.userMessageId)
+        assertEquals(primary.id, route.model.id)
+        assertSame(first, route.provider)
+        assertEquals(latest, chat.currentMessages.last())
+        assertEquals(secondary.id, ChatRequestFactory.TurnRoute(settings, chat, false).model.id)
+        assertEquals(primary.id, chat.config?.chatModelId)
     }
 
     @Test
-    fun queuedVoiceTurnsUseOneProviderAndModelForToolsReasoningAndSnapshots() = runTest {
-        val configured = assistant.copy(chatModelId = primary.id, shortVoiceLowReasoning = true)
-        val user = UIMessage.user("读一下").copy(parts = listOf(UIMessagePart.Text("读一下"), UIMessagePart.Image("file:///page.jpg")))
-        val queued = QueuedMessage(id = user.id, parts = user.parts)
-        for (crossProvider in listOf(false, true)) {
-            val first = ProviderSetting.OpenAI(models = if (crossProvider) listOf(primary) else listOf(primary, secondary))
-            val second = ProviderSetting.Google(models = listOf(secondary))
-            val settings = Settings(
-                providers = if (crossProvider) listOf(first, second) else listOf(first),
-                assistantId = configured.id, assistants = listOf(configured),
-            )
-            val chat = Conversation(assistantId = configured.id, messageNodes = listOf(user.toMessageNode())).bindConfig(settings)
+    fun shortVoiceCanUseSecondaryOnTheSameProvider() {
+        val provider = first.copy(models = listOf(primary, secondary))
+        val route = ChatRequestFactory.TurnRoute(
+            settings.copy(providers = listOf(provider)), chatOf(UIMessage.user("你好")),
+            isVoiceTurn = true, allowShortText = false,
+        )
+        assertEquals(secondary.id, route.model.id)
+        assertSame(provider, route.provider)
+    }
+
+    @Test
+    fun typedOverlayAndPageSummaryDoNotUseShortTextRouting() {
+        for (text in listOf("你好", "总结当前页面")) {
+            val chat = chatOf(UIMessage.user(text))
+            val route = ChatRequestFactory.TurnRoute(settings, chat, isVoiceTurn = false, allowShortText = false)
+            assertEquals(primary.id, route.model.id)
+            assertSame(first, route.provider)
+            assertEquals(ReasoningLevel.AUTO, route.assistant.resolveReasoningLevel(route.isVoiceTurn, text))
+        }
+    }
+
+    @Test
+    fun screenshotsAndHtmlNeverUseVoiceShortcuts() {
+        for (part in listOf(
+            UIMessagePart.Image("file:///page.jpg"),
+            UIMessagePart.Image("file:///long.jpg"),
+            UIMessagePart.Document("file:///page.html", "page.html", "text/html"),
+        )) {
+            val user = UIMessage.user("读一下").copy(parts = listOf(part, UIMessagePart.Text("读一下")))
+            for (spoken in listOf(true, false)) {
+                val route = ChatRequestFactory.TurnRoute(settings, chatOf(user), isVoiceTurn = spoken)
+                val snapshot = checkNotNull(route.snapshot)
+                assertEquals(primary.id, route.model.id)
+                assertSame(first, route.provider)
+                assertEquals(ReasoningLevel.AUTO, route.assistant.resolveReasoningLevel(
+                    spoken, snapshot.userText, snapshot.attachments.isNotEmpty(),
+                ))
+            }
+        }
+    }
+
+    @Test
+    fun queuedTurnsKeepInputSourceAcrossHandoffAndApproval() = runTest {
+        for (spoken in listOf(false, true)) {
+            val chat = chatOf()
             val session = ConversationSession(chat.id, chat, backgroundScope, FakeConversationStore(), {})
             session.initialize(load = { chat })
-            for (input in listOf(
-                queued.copy(assistantOwned = true, reply = CompletableDeferred()),
-                queued.copy(reply = CompletableDeferred()),
-                queued.copy(handedOffFromVoice = true),
-                queued,
-            )) {
-                val voice = input !== queued
-                val job = Job()
-                session.setJob(job, message = input)
-                val route = ChatRequestFactory.TurnRoute(settings, chat, isVoiceTurn = input.isVoiceTurnInput)
-                assertEquals(voice, route.isVoiceTurn)
-                assertEquals(voice, session.continuesVoiceTurn())
-                assertEquals(if (voice) secondary.id else primary.id, route.model.id)
-                assertSame(if (voice && crossProvider) second else first, route.provider)
-                assertEquals(
-                    if (voice) ReasoningLevel.LOW else ReasoningLevel.AUTO,
-                    route.assistant.resolveReasoningLevel(route.isVoiceTurn, checkNotNull(route.snapshot).userText),
-                )
-                val reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = route.model.id)
-                val stored = chat.copy(messageNodes = chat.messageNodes + reply.toMessageNode()).fillModelSnapshots(settings)
-                assertEquals(route.model.modelId, stored.currentMessages.last().modelSnapshot?.modelId)
-                assertEquals(primary.id, stored.config?.chatModelId)
-                job.complete()
-            }
+            val parts = listOf(UIMessagePart.Text("你好"))
+            session.enqueueVoiceTurn(parts, spokenVoice = spoken)
+            session.releaseAssistantOwnership()
+            val input = session.inbox.state.value.messages.single()
+            assertFalse(input.assistantOwned)
+            assertEquals(true, input.handedOffFromVoice)
+            val user = UIMessage(role = MessageRole.USER, id = input.id, parts = parts)
+            session.update { it.copy(messageNodes = listOf(user.toMessageNode())) }
+            val job = Job()
+            session.setJob(job, message = input)
+            val source = checkNotNull(session.assistantInputFor(session.state.value.currentMessages))
+            assertEquals(spoken, source.spokenVoice)
+            val route = ChatRequestFactory.TurnRoute(
+                settings, session.state.value, isVoiceTurn = source.spokenVoice, allowShortText = false,
+            )
+            assertEquals(if (spoken) secondary.id else primary.id, route.model.id)
+            assertSame(if (spoken) second else first, route.provider)
+            val reply = UIMessage.assistant("answer").copy(modelId = route.model.id)
+            val stored = chatOf(user, reply).fillModelSnapshots(settings)
+            assertEquals(route.model.modelId, stored.currentMessages.last().modelSnapshot?.modelId)
+            assertEquals(primary.id, stored.config?.chatModelId)
+            val approval = Job()
+            session.setJob(approval, cancelPrevious = false)
+            assertEquals(source, session.assistantInputFor(stored.currentMessages))
+            assertNull(session.assistantInputFor(listOf(UIMessage.user("next"))))
+            approval.complete()
+            job.complete()
         }
     }
 
@@ -137,6 +197,7 @@ class SpeedTierAndDualModelTest {
         assertEquals(ReasoningLevel.AUTO, enabled.resolveReasoningLevel(true, "字".repeat(81)))
         assertEquals(ReasoningLevel.AUTO, enabled.resolveReasoningLevel(false, "hello"))
         assertEquals(ReasoningLevel.AUTO, enabled.resolveReasoningLevel(true, ""))
+        assertEquals(ReasoningLevel.AUTO, enabled.resolveReasoningLevel(true, "hello", hasMediaAttachments = true))
         for (manual in ReasoningLevel.entries.filterNot { it == ReasoningLevel.AUTO }) {
             assertEquals(manual, enabled.copy(reasoningLevel = manual).resolveReasoningLevel(true, "hello"))
         }

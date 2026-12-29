@@ -8,10 +8,12 @@ import me.rerere.rikkahub.assistant.PageHtmlExtractor.publicAddresses
 import me.rerere.rikkahub.assistant.PageHtmlExtractor.sanitizeHtmlForPrompt
 import me.rerere.rikkahub.assistant.PageHtmlExtractor.serializeStructureToHtml
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -98,6 +100,23 @@ class PageHtmlExtractorTest {
         assertEquals(url, normalizeUrl(" example.org/news/ "))
         assertEquals(url, normalizeUrl(url))
         assertNull(normalizeUrl("example.org", "ftp"))
+    }
+
+    @Test
+    fun connectionUsesOnlyPinnedPublicAnswersAndNeverFollowsRedirects() {
+        val destination = url.toHttpUrl()
+        val external = InetAddress.getByName("8.8.8.8")
+        val answers = mutableListOf(external)
+        val shared = OkHttpClient.Builder().dns(object : Dns {
+            override fun lookup(hostname: String) = answers
+        }).build()
+        val client = checkNotNull(PageHtmlExtractor.pageClient(destination, shared))
+        answers += InetAddress.getByName("10.0.0.1")
+        assertEquals(listOf(external), client.dns.lookup(destination.host))
+        assertThrows(UnknownHostException::class.java) { client.dns.lookup("other.example.org") }
+        assertNull(PageHtmlExtractor.pageClient(destination, shared))
+        assertFalse(client.followRedirects)
+        assertFalse(client.followSslRedirects)
     }
 
     @Test

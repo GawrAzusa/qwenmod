@@ -325,15 +325,15 @@ internal object PageHtmlExtractor {
         }
         // OkHttp can route literals without consulting its DNS hook, so validate the literal itself too.
         val literal = ':' in name || name.all { it.isDigit() || it == '.' }
-        val addresses = if (literal) listOf(InetAddress.getByName(name)) else dns.lookup(host)
+        val addresses = if (literal) listOf(InetAddress.getByName(name)) else dns.lookup(host).toList()
         return if (addresses.all(::publicAddress)) addresses else emptyList()
     }
 
     /** Pin the approved answers. Neither a proxy, an automatic redirect, nor a second lookup may reroute a GET. */
-    private fun fetch(url: HttpUrl, shared: OkHttpClient): String? {
+    internal fun pageClient(url: HttpUrl, shared: OkHttpClient): OkHttpClient? {
         val addresses = publicAddresses(url.host, shared.dns)
         if (addresses.isEmpty()) return null
-        val client = shared.newBuilder()
+        return shared.newBuilder()
             .apply {
                 // This is untrusted page data, not an AI request. Do not log URLs or inherit provider headers.
                 interceptors().clear()
@@ -342,13 +342,17 @@ internal object PageHtmlExtractor {
             .proxy(Proxy.NO_PROXY)
             .dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
-                    if (hostname != url.host) throw UnknownHostException(hostname)
-                    return addresses
+                    if (hostname != url.host || !addresses.all(::publicAddress)) throw UnknownHostException(hostname)
+                    return addresses.toList()
                 }
             })
             .cookieJar(CookieJar.NO_COOKIES).authenticator(Authenticator.NONE)
             .followRedirects(false).followSslRedirects(false)
             .callTimeout(6, TimeUnit.SECONDS).build()
+    }
+
+    private fun fetch(url: HttpUrl, shared: OkHttpClient): String? {
+        val client = pageClient(url, shared) ?: return null
         val request = Request.Builder().url(url).header("Accept", "text/html,application/xhtml+xml").build()
         return client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null

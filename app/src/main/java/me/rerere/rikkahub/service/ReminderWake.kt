@@ -5,6 +5,7 @@ import android.content.Context
 import android.provider.CalendarContract
 import android.util.Log
 import androidx.annotation.WorkerThread
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -15,6 +16,9 @@ import me.rerere.rikkahub.data.ai.tools.local.AlarmEntry
 import me.rerere.rikkahub.data.ai.tools.local.ReminderPreset
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_MAX_STALE_MS
 import me.rerere.rikkahub.data.ai.tools.local.SelfWakeRegistry
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import org.koin.java.KoinJavaComponent
 import java.time.Instant
 import java.time.ZoneId
@@ -116,7 +120,21 @@ object ReminderWake {
         val prompt = buildPrompt(context, entry) ?: return
         // AlarmReceiver owns goAsync() on Dispatchers.IO. Keep that lease through postNotice;
         // launching and returning here would let the process die during the weather lookup.
-        val text = runBlocking { WakeContextEnricher.enrich(context, prompt) }
+        val text = runBlocking {
+            try {
+                val koin = KoinJavaComponent.getKoin()
+                val conversation = koin.get<ConversationRepository>().getConversationById(conversationId)
+                    ?: return@runBlocking prompt
+                val assistant = koin.get<SettingsStore>().awaitLoaded().getAssistantById(conversation.assistantId)
+                    ?: return@runBlocking prompt
+                WakeContextEnricher.enrich(context, prompt, assistant.localTools)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RedactedLog.e(TAG, "wake context unavailable", e)
+                prompt
+            }
+        }
         val title = when {
             entry.selfWake -> "💭 ${entry.label}"
             entry.preset == ReminderPreset.MORNING_BRIEF -> "☀️ ${entry.label}"

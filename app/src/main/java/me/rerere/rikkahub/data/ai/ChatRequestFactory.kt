@@ -147,6 +147,9 @@ class ChatTurnContext(
 
 private const val SHORT_TURN_LIMIT = 80
 
+private fun isShortPlainInput(userText: String, hasMediaAttachments: Boolean) =
+    !hasMediaAttachments && userText.isNotBlank() && userText.length <= SHORT_TURN_LIMIT
+
 /** Resolve against enabled models only. Keep the conversation snapshot when the IDs match. */
 fun resolveEffectiveChatModel(
     assistant: Assistant,
@@ -156,7 +159,7 @@ fun resolveEffectiveChatModel(
     userText: String,
     findModelById: (Uuid) -> Model?,
 ): Model = resolveEffectiveChatModel(
-    assistant, primaryModel, turnContext?.isVoiceTurn == true, hasMediaAttachments, userText, findModelById,
+    assistant, primaryModel, turnContext?.isVoiceTurn == true, hasMediaAttachments, userText, findModelById = findModelById,
 )
 
 // Provider and tools must be chosen before a ChatTurnContext can be constructed.
@@ -166,18 +169,23 @@ internal fun resolveEffectiveChatModel(
     isVoiceTurn: Boolean,
     hasMediaAttachments: Boolean,
     userText: String,
+    allowShortText: Boolean = true,
     findModelById: (Uuid) -> Model?,
 ): Model {
     val secondaryId = assistant.voiceFastModelId ?: return primaryModel
     if (secondaryId == primaryModel.id) return primaryModel
-    val lightweight = !hasMediaAttachments && userText.isNotBlank() && userText.length <= SHORT_TURN_LIMIT
-    if (!isVoiceTurn && !lightweight) return primaryModel
+    if (!isVoiceTurn && !allowShortText) return primaryModel
+    if (!isShortPlainInput(userText, hasMediaAttachments)) return primaryModel
     return findModelById(secondaryId)?.takeIf { it.type == ModelType.CHAT } ?: primaryModel
 }
 
-internal fun Assistant.resolveReasoningLevel(isVoiceTurn: Boolean, userText: String): ReasoningLevel =
+internal fun Assistant.resolveReasoningLevel(
+    isVoiceTurn: Boolean,
+    userText: String,
+    hasMediaAttachments: Boolean = false,
+): ReasoningLevel =
     if (shortVoiceLowReasoning && isVoiceTurn && reasoningLevel == ReasoningLevel.AUTO &&
-        userText.isNotBlank() && userText.length <= SHORT_TURN_LIMIT
+        isShortPlainInput(userText, hasMediaAttachments)
     ) ReasoningLevel.LOW else reasoningLevel
 
 internal fun Assistant.applyServiceTier(model: Model): Model =
@@ -212,13 +220,21 @@ class ChatRequestFactory(
     )
 
     /** Keep model, provider and tool selection on the same settings snapshot for the whole turn. */
-    internal class TurnRoute(settings: Settings, conversation: Conversation, val isVoiceTurn: Boolean) {
+    internal class TurnRoute(
+        settings: Settings,
+        conversation: Conversation,
+        val isVoiceTurn: Boolean,
+        history: List<UIMessage> = conversation.currentMessages,
+        allowShortText: Boolean = true,
+    ) {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(conversation)
         private val primaryModel = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
+        // Regeneration history is a prefix of the selected branch, not necessarily its latest turn.
         val snapshot = ConversationToolSelectionExtractor.extract(
-            conversation = conversation,
+            conversation = if (history.size == conversation.messageNodes.size) conversation else
+                conversation.copy(messageNodes = conversation.messageNodes.take(history.size)),
             enabledSkillNames = assistant.enabledSkills,
         )
         private val candidates = settings.providers.filter { it.enabled }
@@ -228,6 +244,7 @@ class ChatRequestFactory(
             isVoiceTurn = isVoiceTurn,
             hasMediaAttachments = !snapshot?.attachments.isNullOrEmpty(),
             userText = snapshot?.userText.orEmpty(),
+            allowShortText = allowShortText,
             findModelById = candidates::findModelById,
         )
         val provider = model.findProvider(
@@ -240,8 +257,10 @@ class ChatRequestFactory(
         settings: Settings,
         conversation: Conversation,
         isVoiceTurn: Boolean = false,
+        history: List<UIMessage> = conversation.currentMessages,
+        allowShortText: Boolean = true,
     ): ChatTurnContext {
-        val route = TurnRoute(settings, conversation, isVoiceTurn)
+        val route = TurnRoute(settings, conversation, isVoiceTurn, history, allowShortText)
         val assistant = route.assistant
         val model = route.model
         val snapshot = route.snapshot
@@ -256,12 +275,11 @@ class ChatRequestFactory(
         // Decorate the whole pool before selection, including lazy injection and recovery.
         val mcpNames = creation.availableSpecs.filter { it.isMcp }.mapTo(hashSetOf()) { it.name }
         val allTools = creation.allAvailableTools.map { it.withChatExecutionPolicy(it.name in mcpNames) }
-        val promptMessages = conversation.currentMessages
         val toolSet = TurnToolSet(
             selection = creation.selection,
             allTools = allTools,
             availableSpecs = creation.availableSpecs,
-            toolPrompt = { it.systemPrompt(model, promptMessages) },
+            toolPrompt = { it.systemPrompt(model, history) },
             onInjected = { injectedNames, declaredNames, selfHealed ->
                 toolSelectionState.recordInjected(
                     conversationId = conversation.id.toString(),
@@ -522,7 +540,9 @@ class ChatRequestFactory(
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
             tools = turn.tools,
-            reasoningLevel = assistant.resolveReasoningLevel(turn.isVoiceTurn, turn.routingSnapshot.userText),
+            reasoningLevel = assistant.resolveReasoningLevel(
+                turn.isVoiceTurn, turn.routingSnapshot.userText, turn.routingSnapshot.attachments.isNotEmpty(),
+            ),
             customHeaders = buildList {
                 addAll(assistant.customHeaders)
                 addAll(turn.model.customHeaders)

@@ -87,10 +87,10 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.effectiveServiceTiers
 import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.ui.UIMessage
 import me.rerere.common.android.RedactedLog
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
@@ -690,7 +690,7 @@ private fun ModelSettingsForm(
                             ) {
                                 ServiceTierSelector(
                                     selected = model.serviceTier,
-                                    supported = model.supportedServiceTiers,
+                                    supported = model.effectiveServiceTiers(isCodex = provider is ProviderSetting.ChatGPT),
                                     onSelect = { onModelChange(model.copy(serviceTier = it)) },
                                 )
                             }

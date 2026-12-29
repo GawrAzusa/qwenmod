@@ -62,6 +62,22 @@ class ServiceTierSelectionTest {
     }
 
     @Test
+    fun `unrefreshed Codex models infer only known ultrafast families`() {
+        for (id in listOf("GPT-6-Luna", "gpt-6-luna-preview", "gpt-6.3-astra", "unknown")) {
+            val legacy = json.decodeFromString<Model>("""{"modelId":"$id"}""")
+            assertFalse(body(legacy).containsKey("service_tier"))
+            val ultra = legacy.copy(serviceTier = ServiceTierPreference.ULTRAFAST)
+            assertEquals(JsonPrimitive("priority"), body(ultra)["service_tier"])
+            assertEquals(JsonPrimitive("ultrafast"), body(ultra.copy(supportedServiceTiers = listOf("ultrafast")))["service_tier"])
+        }
+        for (id in listOf("gpt-6.2-sol", "GPT-6.2-ASTRA-preview")) {
+            val ultra = Model(modelId = id, serviceTier = ServiceTierPreference.ULTRAFAST)
+            assertEquals(JsonPrimitive("ultrafast"), body(ultra)["service_tier"])
+            assertEquals(JsonPrimitive("priority"), body(ultra.copy(supportedServiceTiers = listOf("priority")))["service_tier"])
+        }
+    }
+
+    @Test
     fun `openai responses supports an unknown catalog but grok does not opt in`() {
         val openai = resolveResponseProviderCapabilities("api.openai.com")
         val model = Model(modelId = "openai", serviceTier = ServiceTierPreference.ULTRAFAST)

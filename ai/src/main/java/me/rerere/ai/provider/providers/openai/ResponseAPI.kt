@@ -35,6 +35,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.ServiceTierPreference
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.effectiveServiceTiers
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.provider.providers.parseStreamFailure
@@ -233,7 +234,7 @@ response?.code?.let(onHttpFailure)
                 if (manual != null) {
                     put("service_tier", manual.value)
                 } else {
-                    params.model.wireServiceTier()?.let { put("service_tier", it) }
+                    params.model.wireServiceTier(capabilities.isCodex)?.let { put("service_tier", it) }
                 }
             }
 
@@ -800,8 +801,9 @@ private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
     return gonnaSend == texts && texts == 1
 }
 
-private fun Model.wireServiceTier(): String? {
-    fun supports(id: String) = supportedServiceTiers.isEmpty() || id in supportedServiceTiers
+private fun Model.wireServiceTier(isCodex: Boolean): String? {
+    val tiers = effectiveServiceTiers(isCodex)
+    fun supports(id: String) = tiers.isEmpty() || id in tiers
     return when {
         serviceTier == ServiceTierPreference.DEFAULT -> null
         serviceTier == ServiceTierPreference.ULTRAFAST && supports("ultrafast") -> "ultrafast"
@@ -812,6 +814,7 @@ private fun Model.wireServiceTier(): String? {
 
 internal data class ResponseProviderCapabilities(
     val supportsServiceTiers: Boolean = false,
+    val isCodex: Boolean = false,
     val supportsReasoningSummary: Boolean = true,
     val supportEncryptedContent: Boolean = true,
     // 不为 null 时 system 提示以这个角色的消息放在 input 开头，不用 instructions 字段

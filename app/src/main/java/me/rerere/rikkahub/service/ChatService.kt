@@ -204,9 +204,6 @@ internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult,
     }
 }
 
-internal val QueuedMessage.isVoiceTurnInput: Boolean
-    get() = assistantOwned || reply != null || handedOffFromVoice
-
 private fun isAppInForeground() = AppForegroundTracker.isResumed()
 
 /** One playback route for both the initial job and every continuation. */
@@ -569,7 +566,7 @@ class ChatService(
                     ensureInitialized(session)
                     session.flush()
                     currentCoroutineContext().ensureActive()
-                    val result = runTurn(session, isVoiceTurn = session.continuesVoiceTurn())
+                    val result = runTurn(session)
                     session.deliverTurnResult(null, result, _generationDoneFlow)
                 }
             } catch (e: CancellationException) {
@@ -933,6 +930,7 @@ class ChatService(
         parts: List<UIMessagePart>,
         assistantOwned: Boolean = true,
         trace: AssistantStageLatencyLogger.Turn? = null,
+        spokenVoice: Boolean = true,
     ): VoiceTurnHandle {
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
@@ -952,7 +950,7 @@ class ChatService(
                 InputPhase.AwaitingApproval -> QueueHint.VOICE_TURN_REQUIRED
             }
             if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint)
+            val handle = session.enqueueVoiceTurn(parts, assistantOwned, queueHint = hint, spokenVoice = spokenVoice)
             trace?.enqueued(handle.turnId) // Publish the binding before dispatch can start the agent.
             dispatchInbox(conversationId)
             handle
@@ -1114,7 +1112,7 @@ class ChatService(
                 } else null
                 val result = when {
                     !queued.answer -> null
-                    localReply == null -> runTurn(session, isVoiceTurn = queued.isVoiceTurnInput)
+                    localReply == null -> runTurn(session)
                     else -> {
                         val sender = assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
                         appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, localReply, sender))
@@ -1307,7 +1305,7 @@ class ChatService(
             hideFromFloatingOverlay = fromVoiceOverlay,
             createJob = { keepAlive, block -> launchGenerationJob(conversationId, keepAlive, block = block) },
             initialize = { ensureInitialized(session) },
-            continueTurn = { runTurn(session, isVoiceTurn = session.continuesVoiceTurn()) },
+            continueTurn = { runTurn(session) },
             onFailure = { reportFailure(session, it, R.string.error_title_tool_approval) },
         )
     }
@@ -1325,7 +1323,6 @@ class ChatService(
     private suspend fun runTurn(
         session: ConversationSession,
         regenerateNodeId: Uuid? = null,
-        isVoiceTurn: Boolean = false,
     ): TurnResult {
         val conversationId = session.id
         val generationJob = currentCoroutineContext().job
@@ -1354,7 +1351,11 @@ class ChatService(
             // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
-            val turn = requestFactory.createContext(settings, conversation, isVoiceTurn = isVoiceTurn)
+            val input = session.assistantInputFor(target.history)
+            val turn = requestFactory.createContext(
+                settings, conversation, isVoiceTurn = input?.spokenVoice == true,
+                history = target.history, allowShortText = input == null,
+            )
             turn.trace = session.assistantTurn?.let { AssistantStageLatencyLogger.shared.find(it.id) }
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -1929,9 +1930,12 @@ class ChatService(
         }) { context.getString(R.string.chat_page_compress_handle_pending_tools) }
 
         // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存
-        val turn = activeTurn ?: requestFactory.createContext(
-            settingsStore.awaitLoaded(), conversation, isVoiceTurn = session.continuesVoiceTurn(),
-        )
+        val turn = activeTurn ?: session.assistantInputFor(conversation.currentMessages).let { input ->
+            requestFactory.createContext(
+                settingsStore.awaitLoaded(), conversation, isVoiceTurn = input?.spokenVoice == true,
+                allowShortText = input == null,
+            )
+        }
         val summary = requestFactory.generateCompressionSummary(
             turn = turn,
             messages = conversation.currentMessages.take(endIndex),

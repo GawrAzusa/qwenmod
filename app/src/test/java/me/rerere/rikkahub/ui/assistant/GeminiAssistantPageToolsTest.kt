@@ -12,6 +12,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRState
 import me.rerere.asr.ASRStatus
+import me.rerere.asr.ASRVoiceTurn
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AccessibleScreen
 import me.rerere.rikkahub.assistant.AssistantCapture
@@ -41,6 +42,7 @@ class GeminiAssistantPageToolsTest {
         var page: PageTree? = null
         var savedHtml: String? = null
         var screenshots = 0
+        val spoken = mutableListOf<List<UIMessagePart>>()
         val sent = mutableListOf<List<UIMessagePart>>()
         val discarded = mutableListOf<UIMessagePart>()
         private val store = ScreenStore(
@@ -101,10 +103,28 @@ class GeminiAssistantPageToolsTest {
                         sent.add(parts)
                         VoiceTurnHandle(Uuid.random(), CompletableDeferred("summary"))
                     },
+                    sendSpoken = { parts ->
+                        spoken.add(parts)
+                        VoiceTurnHandle(Uuid.random(), CompletableDeferred("reply"))
+                    },
                     noSpeechTimeoutMs = 10_000,
                 )
             },
         )
+    }
+
+    @Test
+    fun onlyAsrSubmissionUsesSpokenPathForTheSameShortText() = runTest {
+        val wake = Wake(backgroundScope)
+        wake.driver.send("你好") {}
+        runCurrent()
+        assertEquals(listOf(UIMessagePart.Text("你好")), wake.sent.single())
+        assertTrue(wake.spoken.isEmpty())
+        wake.driver.listen()
+        runCurrent()
+        wake.state.value = wake.state.value.copy(voiceTurn = ASRVoiceTurn("turn", true, "你好"))
+        runCurrent()
+        assertEquals(wake.sent.single(), wake.spoken.single())
     }
 
     @Test

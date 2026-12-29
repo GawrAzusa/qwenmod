@@ -64,6 +64,7 @@ private const val CODEX_CLIENT_VERSION = "0.177.4"
 internal val CODEX_CAPABILITIES = ResponseProviderCapabilities(
     systemMessageRole = "developer",
     supportsServiceTiers = true,
+    isCodex = true,
     supportsSamplingParams = false,
     alwaysIncludeEncryptedContent = true,
 )

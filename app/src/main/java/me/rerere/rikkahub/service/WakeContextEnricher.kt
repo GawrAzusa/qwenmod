@@ -21,6 +21,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.local.buildWeatherTool
 import java.time.Instant
 import java.time.ZoneId
@@ -28,8 +29,9 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
 internal object WakeContextEnricher {
-    suspend fun enrich(context: Context, prompt: String): String = enrich(
+    suspend fun enrich(context: Context, prompt: String, localTools: List<LocalToolOption>): String = enrich(
         prompt,
+        localTools = localTools,
         weather = {
             // Use the tool's default city, geocoder and forecast cache, including for morning briefs.
             val result = buildWeatherTool(context).execute(JsonObject(emptyMap())).single() as UIMessagePart.Text
@@ -48,12 +50,19 @@ internal object WakeContextEnricher {
         calendar: suspend () -> String?,
         battery: suspend () -> String?,
         dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        localTools: List<LocalToolOption>,
     ): String {
+        val sources = buildList {
+            if (LocalToolOption.Weather in localTools) add(weather)
+            if (LocalToolOption.Calendar in localTools) add(calendar)
+            if (LocalToolOption.DeviceInfo in localTools) add(battery)
+        }
+        if (sources.isEmpty()) return prompt
         // WeatherTool uses blocking HttpURLConnection. A structured timeout would still join a
         // blocked read. Bound only the wait for these optional facts, never the notice itself.
         val workers = CoroutineScope(SupervisorJob() + dispatcher)
         val facts = try {
-            val jobs = listOf(weather, calendar, battery).map { source ->
+            val jobs = sources.map { source ->
                 workers.async {
                     try {
                         source()?.takeIf { it.isNotBlank() }

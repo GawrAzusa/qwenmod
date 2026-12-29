@@ -331,12 +331,14 @@ class ConversationSession(
     private var handedOffVoiceApprovalActive = false
 
     // Approval and compression jobs can outlive the overlay owner and the voice reply waiter.
-    private var voiceInputId: Uuid? = null
+    internal data class AssistantInput(val id: Uuid, val spokenVoice: Boolean)
+
+    private val queuedInputs = mutableMapOf<Uuid, AssistantInput>()
+    private var activeInput: AssistantInput? = null
 
     @Synchronized
-    internal fun continuesVoiceTurn(): Boolean {
-        val id = voiceInputId ?: return false
-        return state.value.currentMessages.lastOrNull { it.isVoiceTurnInput }?.id == id
+    internal fun assistantInputFor(history: List<UIMessage>): AssistantInput? = activeInput?.takeIf { input ->
+        history.lastOrNull { it.isVoiceTurnInput }?.id == input.id
     }
 
     @Synchronized
@@ -453,8 +455,9 @@ class ConversationSession(
         val owner = message?.takeIf { it.assistantOwned }
         val chained = !cancelPrevious && sharesCancellationWith(owner)
         if (job != null) {
-            if (message != null) voiceInputId = message.id.takeIf { message.isVoiceTurnInput }
-            else if (cancelPrevious && activity == SessionActivity.Generating) voiceInputId = null
+            if (cancelPrevious && activity == SessionActivity.Generating) {
+                activeInput = message?.let { queuedInputs.remove(it.id) }
+            }
             if (message != null && !message.handedOffFromVoice && !message.assistantOwned) {
                 handedOffVoiceApprovalActive = false
             }
@@ -522,11 +525,15 @@ class ConversationSession(
         parts: List<UIMessagePart>,
         assistantOwned: Boolean = true,
         queueHint: QueueHint = QueueHint.NONE,
+        spokenVoice: Boolean = true,
     ): VoiceTurnHandle {
         val reply = CompletableDeferred<String?>()
         val id = requireNotNull(
             inbox.enqueue(parts, reply = reply, assistantOwned = assistantOwned, queueHint = queueHint)
         )
+        // Handoff clears ownership and the reply waiter but keeps the input ID.
+        queuedInputs.keys.retainAll(inbox.state.value.messages.mapTo(hashSetOf()) { it.id })
+        queuedInputs[id] = AssistantInput(id, spokenVoice)
         return VoiceTurnHandle(id, reply)
     }
 
@@ -611,7 +618,7 @@ class ConversationSession(
         cancelAssistantTurn()
         // 移交出去的回合也停了，之后重新生成的回复不算语音回合
         handedOffVoiceApprovalActive = false
-        voiceInputId = null
+        activeInput = null
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }
