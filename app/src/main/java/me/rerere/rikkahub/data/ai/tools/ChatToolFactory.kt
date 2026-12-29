@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.ai.tools
 import android.content.Context
 import android.util.Log
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
@@ -10,6 +11,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.ToolOutcome
+import me.rerere.rikkahub.assistant.canonical
+import me.rerere.rikkahub.assistant.previewBinding
 import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import me.rerere.rikkahub.data.ai.mcp.McpManager
@@ -316,18 +319,22 @@ internal fun toolPreviewMetadata(
 ): JsonObject {
     val outcome = toolOutcome(toolName, args, output, sentAlarms)
     if (outcome !is ToolOutcome.Confirmed) return outcome.previewMetadata()
+    if (args == null) return ToolOutcome.Unconfirmed.previewMetadata()
+    val kind = previewText?.let { ContextOffloadPolicy.previewKind(toolName, it) }
     val metadata = outcome.previewMetadata().toMutableMap()
-    val dispatch = outcome.systemDispatch
-    if (dispatch != null) {
-        requireNotNull(args)
-        metadata[SYSTEM_ALARM_RECEIPT] = if ("deduplicated" in dispatch) {
-            sentAlarms?.captureDuplicate(args, dispatch)
+    val receipt = outcome.systemDispatch?.let { dispatch ->
+        val receiptArgs = if (kind == null) args else args.canonical()
+        if ("deduplicated" in dispatch) {
+            sentAlarms?.captureDuplicate(receiptArgs, dispatch)
         } else {
-            SystemAlarmReceipt.capture(args, dispatch)
+            SystemAlarmReceipt.capture(receiptArgs, dispatch)
         } ?: return ToolOutcome.Unconfirmed.previewMetadata()
     }
-    val binding = previewText?.let { ContextOffloadPolicy.previewBinding(toolName, it) }
-    if (binding != null) metadata[TOOL_PREVIEW_SHA256] = binding
+    if (receipt != null) metadata[SYSTEM_ALARM_RECEIPT] = receipt
+    if (kind != null) {
+        val binding = previewBinding(kind, toolName, args, previewText, requireNotNull(outcome.clock), receipt)
+        metadata[TOOL_PREVIEW_SHA256] = JsonPrimitive(binding)
+    }
     return JsonObject(metadata)
 }
 

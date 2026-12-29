@@ -1,22 +1,21 @@
 package me.rerere.rikkahub.data.ai
 
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
-import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
+import me.rerere.rikkahub.assistant.hasClockEvidence
 import me.rerere.rikkahub.assistant.isClockTool
-import me.rerere.rikkahub.assistant.sha256
+import me.rerere.rikkahub.assistant.parseJsonObjectOrNull
 import me.rerere.rikkahub.data.ai.tools.isTruncatedToolOutput
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
-import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import java.io.File
 import java.net.URI
 import java.net.URISyntaxException
+
+internal fun UIMessage.isTurnInput() =
+    role == MessageRole.USER && !isSynthetic && !isNoticeOnly && !isContextCheckpoint
 
 /** Request-only projection. Neither the agent history nor stored attachments are changed. */
 internal object ContextOffloadPolicy {
@@ -27,13 +26,10 @@ internal object ContextOffloadPolicy {
     private const val previewChars = 200
     private val offloadedOutput = Regex("""^\[Tool output offloaded: tool=([^,]+), chars=([1-9][0-9]*)] """)
 
-    internal fun previewBinding(name: String, text: String): JsonPrimitive? {
-        val kind = when {
-            isOffloadedToolOutput(name, text) -> "offloaded"
-            isTruncatedToolOutput(text) -> "truncated"
-            else -> return null
-        }
-        return JsonPrimitive("$kind\n$name\n$text".sha256())
+    internal fun previewKind(name: String, text: String): String? = when {
+        isOffloadedToolOutput(name, text) -> "offloaded"
+        isTruncatedToolOutput(text) -> "truncated"
+        else -> null
     }
 
     private fun isOffloadedToolOutput(name: String, text: String): Boolean {
@@ -42,9 +38,6 @@ internal object ContextOffloadPolicy {
         val length = count.toIntOrNull() ?: return false
         return tool == name && length > maxToolChars && text.length - header.value.length in 1..previewChars
     }
-
-    private fun UIMessage.isTurnInput() =
-        role == MessageRole.USER && !isSynthetic && !isNoticeOnly && !isContextCheckpoint
 
     fun apply(
         messages: List<UIMessage>,
@@ -118,7 +111,7 @@ internal object ContextOffloadPolicy {
 
     private fun compactText(tool: UIMessagePart.Tool, sentAlarms: SentSystemAlarms?): List<UIMessagePart> {
         fun metadata(text: String) = toolPreviewMetadata(
-            tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null,
+            tool.toolName, if (isClockTool(tool.toolName)) parseJsonObjectOrNull(tool.input) else null,
             tool.output, sentAlarms, text,
         )
         val texts = tool.output.filterIsInstance<UIMessagePart.Text>()
@@ -126,11 +119,8 @@ internal object ContextOffloadPolicy {
         if (length <= maxToolChars) {
             // A second projection sees the short preview, not the original oversized result.
             val text = tool.output.singleOrNull() as? UIMessagePart.Text ?: return tool.output
-            if (!isClockTool(tool.toolName)) return tool.output
             val saved = text.metadata
-            val hasEvidence = saved != null &&
-                (CLOCK_CONFIRMATION in saved || SYSTEM_ALARM_RECEIPT in saved || TOOL_PREVIEW_SHA256 in saved)
-            if (tool.toolName != ALARM_TOOL_NAME && !hasEvidence) return tool.output
+            if (tool.toolName != ALARM_TOOL_NAME && !saved.hasClockEvidence()) return tool.output
             val checked = metadata(text.text)
             return if (checked == saved) tool.output else listOf(text.copy(metadata = checked))
         }

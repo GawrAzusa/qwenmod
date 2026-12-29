@@ -3,6 +3,7 @@ package me.rerere.rikkahub.assistant
 import android.provider.AlarmClock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,6 +33,23 @@ internal const val TOOL_PREVIEW_SHA256 = "rikkahub.toolPreviewSha256"
 internal fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(encodeToByteArray()).toHexString()
 
 internal fun isClockTool(name: String) = name == ALARM_TOOL_NAME || name == SELF_WAKE_TOOL_NAME
+
+internal fun JsonObject?.hasClockEvidence() = this != null &&
+    (CLOCK_CONFIRMATION in this || SYSTEM_ALARM_RECEIPT in this || TOOL_PREVIEW_SHA256 in this)
+
+internal fun parseJsonObjectOrNull(text: String): JsonObject? = try {
+    Json.parseToJsonElement(text) as? JsonObject
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+internal fun JsonObject.canonical() = JsonObject(toSortedMap().mapValues { it.value.sortedKeys() })
+
+private fun JsonElement.sortedKeys(): JsonElement = when (this) {
+    is JsonObject -> canonical()
+    is JsonArray -> JsonArray(map { it.sortedKeys() })
+    is JsonPrimitive -> this
+}
 
 private fun JsonObject?.stringField(key: String): String? =
     (this?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -73,16 +91,36 @@ internal class ClockFields(data: JsonObject?, fallbackKind: String?) {
     }
 }
 
-internal fun JsonObject?.clockAction(wake: Boolean): String = when {
-    this.hasInvalidOptionalString("action") -> ""
-    else -> when (val action = stringField("action")) {
-        null -> "set"
-        "schedule" -> if (wake) "set" else action
-        else -> action
-    }
+internal fun JsonObject?.clockAction(wake: Boolean, result: JsonObject? = null): String {
+    if (hasInvalidOptionalString("action")) return ""
+    val requested = stringField("action") ?: "set"
+    val action = if (wake && requested == "schedule") "set" else requested
+    if (result == null || "action" !in result) return action
+    val returned = result.stringField("action") ?: return ""
+    return if (returned == action || returned == requested) action else ""
 }
 
 internal fun JsonObject?.clockFields(action: String) = ClockFields(this, if (action == "set_timer") "timer" else null)
+
+// Frame each field separately: preview text and JSON strings can themselves contain delimiters.
+internal fun previewBinding(
+    kind: String,
+    name: String,
+    args: JsonObject,
+    text: String,
+    confirmation: JsonObject,
+    receipt: JsonObject?,
+): String = buildString {
+    fun field(value: String) {
+        append(value.length).append(':').append(value)
+    }
+    field(kind)
+    field(name)
+    field(args.canonical().toString())
+    field(text)
+    field(confirmation.canonical().toString())
+    field(receipt?.canonical()?.toString().orEmpty())
+}.sha256()
 
 /** Only a matching, validated result can confirm the requested action. */
 internal fun clockOutcome(
@@ -93,13 +131,14 @@ internal fun clockOutcome(
 ): ToolOutcome {
     val part = output.singleOrNull() as? UIMessagePart.Text ?: return ToolOutcome.Unconfirmed
     val metadata = part.metadata
-    if (metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) return ToolOutcome.Failure
     val saved = metadata?.get(CLOCK_CONFIRMATION) as? JsonObject
     val hasReceipt = metadata != null && SYSTEM_ALARM_RECEIPT in metadata
     val scheduling = args.clockAction(name == SELF_WAKE_TOOL_NAME) in listOf("set", "set_timer")
-    val binding = ContextOffloadPolicy.previewBinding(name, part.text)
-    if (binding != null) {
-        if (args == null || saved == null || metadata[TOOL_PREVIEW_SHA256] != binding) return ToolOutcome.Unconfirmed
+    if (metadata != null && TOOL_PREVIEW_SHA256 in metadata) {
+        if (args == null || saved == null) return ToolOutcome.Unconfirmed
+        val kind = ContextOffloadPolicy.previewKind(name, part.text) ?: return ToolOutcome.Unconfirmed
+        val binding = previewBinding(kind, name, args, part.text, saved, metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject)
+        if (metadata.stringField(TOOL_PREVIEW_SHA256) != binding) return ToolOutcome.Unconfirmed
         if (hasReceipt) {
             if (name != ALARM_TOOL_NAME) return ToolOutcome.Unconfirmed
             val dispatch = SystemAlarmReceipt.restore(args, metadata, sentAlarms) ?: return ToolOutcome.Unconfirmed
@@ -111,11 +150,8 @@ internal fun clockOutcome(
         return ToolOutcome.Confirmed(saved)
     }
 
-    val raw = try {
-        Json.parseToJsonElement(part.text) as? JsonObject ?: return ToolOutcome.Unconfirmed
-    } catch (_: IllegalArgumentException) {
-        return ToolOutcome.Unconfirmed
-    }
+    if (metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) return ToolOutcome.Failure
+    val raw = parseJsonObjectOrNull(part.text) ?: return ToolOutcome.Unconfirmed
     if (raw.indicatesToolFailure(name)) return ToolOutcome.Failure
     val summary = clockConfirmation(name, args, raw) ?: return ToolOutcome.Unconfirmed
     if (metadata != null && CLOCK_CONFIRMATION in metadata && saved != summary) return ToolOutcome.Unconfirmed
@@ -140,20 +176,13 @@ internal fun clockConfirmation(
     preview: Boolean = false,
 ): JsonObject? {
     if (!isClockTool(name)) return null
-    if (listOf("action", "target", "kind").any { args.hasInvalidOptionalString(it) }) return null
-    if (listOf("action", "status", "kind", "target", "delivery", "intent_action").any {
+    if (listOf("target", "kind").any { args.hasInvalidOptionalString(it) }) return null
+    if (listOf("status", "kind", "target", "delivery", "intent_action").any {
             it in result && result.stringField(it) == null
         }
     ) return null
     val wake = name == SELF_WAKE_TOOL_NAME
-    val rawRequestedAction = args.stringField("action")
-    val action = args.clockAction(wake)
-    val returnedAction = result.stringField("action")
-    if (returnedAction != null) {
-        val matches = returnedAction == action ||
-            (wake && rawRequestedAction == "schedule" && returnedAction == "schedule")
-        if (!matches) return null
-    }
+    val action = args.clockAction(wake, result)
     return buildJsonObject {
         put("action", action)
         when (action) {
@@ -243,8 +272,7 @@ private fun JsonObject.scheduleSummary(
     val status = stringField("status")
     when (status) {
         "intent_sent" -> {
-            if (wake || kind == "reminder" || kind == "self_wake") return null
-            if (args.stringField("target") == "app") return null
+            if (wake || kind == "reminder") return null
             val expectedIntent = if (timer) AlarmClock.ACTION_SET_TIMER else AlarmClock.ACTION_SET_ALARM
             if (!matchesSystemIntent(expectedIntent)) return null
             if (!timer && !hasClock) return null

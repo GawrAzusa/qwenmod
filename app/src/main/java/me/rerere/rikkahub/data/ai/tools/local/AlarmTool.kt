@@ -37,11 +37,15 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.ToolOutcome
+import me.rerere.rikkahub.assistant.canonical
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
+import me.rerere.rikkahub.assistant.parseJsonObjectOrNull
 import me.rerere.rikkahub.assistant.sha256
 import me.rerere.rikkahub.data.WakePrefs
+import me.rerere.rikkahub.data.ai.isTurnInput
 import me.rerere.rikkahub.service.AlarmReceiver
 import java.time.Clock
 import java.time.DateTimeException
@@ -554,11 +558,13 @@ internal object SystemAlarmReceipt {
         if (metadata[TOOL_OUTPUT_FAILED] != JsonPrimitive(false)) return null
         val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: return null
         val saved = metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject ?: return null
-        if ("deduplicated" in saved) return sentAlarms?.restoreDuplicate(args, confirmation, saved)
+        // Inline receipts retain their original argument order; preview receipts use sorted keys.
+        val receiptArgs = if (TOOL_PREVIEW_SHA256 in metadata) args.canonical() else args
+        if ("deduplicated" in saved) return sentAlarms?.restoreDuplicate(receiptArgs, confirmation, saved)
         val result = replay(args, saved) ?: return null
         if (confirmation != clockConfirmation(ALARM_TOOL_NAME, args, result)) return null
         // Exact equality also rejects missing, extra or mistyped fields and mismatched label/call digests.
-        return result.takeIf { receipt(args, it) == saved }
+        return result.takeIf { receipt(receiptArgs, it) == saved }
     }
 }
 
@@ -709,9 +715,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
     @Synchronized
     fun restoreFromTurnMessages(messages: List<UIMessage>) {
         if (messages.lastOrNull()?.role != MessageRole.ASSISTANT) return
-        val lastUserIndex = messages.indexOfLast {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
-        }
+        val lastUserIndex = messages.indexOfLast { it.isTurnInput() }
         for (message in messages.subList(lastUserIndex + 1, messages.size)) {
             if (message.role == MessageRole.ASSISTANT) message.getTools().forEach(::recordFromToolPart)
         }
@@ -721,7 +725,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
     fun recordFromToolPart(part: UIMessagePart.Tool) {
         if (part.toolName != ALARM_TOOL_NAME || !part.isExecuted) return
         if (part.approvalState != ToolApprovalState.Auto && part.approvalState != ToolApprovalState.Approved) return
-        val args = part.inputAsJson() as? JsonObject ?: return
+        val args = parseJsonObjectOrNull(part.input) ?: return
         // No turn state here: only original dispatches can seed a turn.
         val outcome = clockOutcome(ALARM_TOOL_NAME, args, part.output) as? ToolOutcome.Confirmed ?: return
         val result = outcome.systemDispatch ?: return

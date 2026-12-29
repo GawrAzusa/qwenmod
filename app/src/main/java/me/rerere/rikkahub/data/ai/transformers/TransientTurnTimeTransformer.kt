@@ -1,8 +1,8 @@
 package me.rerere.rikkahub.data.ai.transformers
 
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.isTurnInput
 import java.time.Clock
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -12,9 +12,7 @@ class TransientTurnTimeTransformer(
     private val clock: Clock = Clock.systemDefaultZone(),
 ) {
     internal fun applyTo(messages: List<UIMessage>): List<UIMessage> {
-        val index = messages.indexOfLast {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
-        }
+        val index = messages.indexOfLast { it.isTurnInput() }
         if (index < 0) return messages
         val user = messages[index]
         if (user.parts.any { it is UIMessagePart.Text && "<current_local_time>" in it.text }) return messages

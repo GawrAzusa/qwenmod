@@ -2335,8 +2335,6 @@
   <string name="assistant_orb_alarm_sent_at">✓ Sent %1$s alarm request</string>
   <string name="assistant_orb_timer_sent_minutes">✓ Sent %1$s min timer request</string>
   <string name="assistant_orb_timer_sent_seconds">✓ Sent %1$s sec timer request</string>
-  <string name="assistant_orb_timer_done_minutes">✓ Timer set for %1$s min</string>
-  <string name="assistant_orb_timer_done_seconds">✓ Timer set for %1$s sec</string>
   <string name="assistant_orb_reminder">Setting a reminder…</string>
   <string name="assistant_orb_reminder_done">✓ Reminder set</string>
   <string name="assistant_orb_reminder_done_at">✓ Reminder set for %1$s</string>

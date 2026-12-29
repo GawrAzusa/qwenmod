@@ -2,7 +2,6 @@ package me.rerere.rikkahub.assistant
 
 import android.os.SystemClock
 import android.util.Log
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -207,12 +206,7 @@ private val failurePrefixes = listOf(
 private fun String.isToolFailure(toolName: String): Boolean {
     val value = trimStart()
     if (value.startsWith('{')) {
-        val result = try {
-            Json.parseToJsonElement(value) as? JsonObject
-        } catch (_: IllegalArgumentException) {
-            null // Plain text may also start with a brace.
-        }
-        return result?.indicatesToolFailure(toolName) == true
+        return parseJsonObjectOrNull(value)?.indicatesToolFailure(toolName) == true
     }
     if (value == "(no output)" || failurePrefixes.any { value.startsWith(it, ignoreCase = true) }) return true
     return when (toolName) {
@@ -242,7 +236,7 @@ internal sealed class ToolOutcome(val succeeded: Boolean, val clock: JsonObject?
 }
 
 internal fun UIMessagePart.Tool.outcome(sentAlarms: SentSystemAlarms? = null) = toolOutcome(
-    toolName, if (isClockTool(toolName)) inputAsJson() as? JsonObject else null, output, sentAlarms,
+    toolName, if (isClockTool(toolName)) parseJsonObjectOrNull(input) else null, output, sentAlarms,
 )
 
 internal fun toolOutcome(
@@ -252,6 +246,7 @@ internal fun toolOutcome(
     sentAlarms: SentSystemAlarms? = null,
 ): ToolOutcome {
     if (isClockTool(toolName)) return clockOutcome(toolName, args, output, sentAlarms)
+    if (output.any { it.metadata.hasClockEvidence() }) return ToolOutcome.Unconfirmed
     return if (toolOutputSucceeded(toolName, output)) ToolOutcome.Success else ToolOutcome.Failure
 }
 

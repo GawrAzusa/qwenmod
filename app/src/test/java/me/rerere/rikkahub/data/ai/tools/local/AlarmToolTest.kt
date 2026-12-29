@@ -23,6 +23,8 @@ import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
+import me.rerere.rikkahub.assistant.previewBinding
+import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import me.rerere.rikkahub.data.ai.tools.withOutputTruncation
@@ -254,20 +256,22 @@ class AlarmToolTest {
 
     private suspend fun rejectClockResult(part: UIMessagePart.Tool, expected: ToolOutcome) {
         val args = part.inputAsJson().jsonObject
-        assertEquals(expected, clockOutcome(ALARM_TOOL_NAME, args, part.output))
+        assertEquals(expected, toolOutcome(part.toolName, args, part.output))
         val projected = ContextOffloadPolicy.apply(history(part))
         val calls = listOf(projected, ContextOffloadPolicy.apply(projected)).map { turn ->
             val call = turn[1].getTools().single()
             val meta = (call.output.single() as UIMessagePart.Text).metadata
-            assertEquals(setOf(TOOL_OUTPUT_FAILED), meta?.keys)
+            assertEquals(mapOf(TOOL_OUTPUT_FAILED to JsonPrimitive(true)), meta)
             call
         }
         val trace = AssistantStageLatencyLogger({ 0L }) { _, _ -> }.start(false)
         for (call in calls + part) {
-            trace.instrument(Tool(ALARM_TOOL_NAME, "") { call.output }).execute(args)
+            trace.instrument(Tool(call.toolName, "") { call.output }).execute(args)
             assertTrue(trace.snapshot().events.last().endsWith("ok=false"))
             assertNotEquals(OrbReplyDigest.Kind.DONE, orbDigest(call)?.kind)
-            assertDispatch("rejected result", call, args)
+            if (part.toolName == ALARM_TOOL_NAME && args["target"] != JsonPrimitive("app")) {
+                assertDispatch("rejected result", call, args)
+            }
         }
     }
 
@@ -369,6 +373,9 @@ class AlarmToolTest {
             val truncated = Tool(ALARM_TOOL_NAME, "") { long.output }.withOutputTruncation(context)
                 .execute(long.inputAsJson()).single() as UIMessagePart.Text
             assertTrue(truncated.text.startsWith("[Tool output truncated:"))
+            val projected = offload(long.copy(output = listOf(truncated)))
+            val again = offload(long.copy(output = listOf(projected)))
+            assertEquals(projected, again)
             val bodies = listOf(
                 header + error, header + "x", header + error.padEnd(200),
                 offloaded.text.dropLast(200) + error.padEnd(200),
@@ -376,7 +383,7 @@ class AlarmToolTest {
             )
             val inlineMeta = toolPreviewMetadata(ALARM_TOOL_NAME, inline.inputAsJson().jsonObject, inline.output)
             val raw = (inline.output.single() as UIMessagePart.Text).copy(metadata = inlineMeta)
-            for ((source, text) in listOf(inline to raw, short to offloaded, long to truncated)) {
+            for ((source, text) in listOf(inline to raw, short to offloaded, long to truncated, long to again)) {
                 val metadata = requireNotNull(text.metadata)
                 assertTrue(CLOCK_CONFIRMATION in metadata && SYSTEM_ALARM_RECEIPT in metadata)
                 assertEquals(source !== inline, TOOL_PREVIEW_SHA256 in metadata)
@@ -387,6 +394,93 @@ class AlarmToolTest {
                     rejectClockResult(changed, ToolOutcome.Unconfirmed)
                 }
             }
+        }
+    }
+
+    private fun appPreview(): UIMessagePart.Tool {
+        val raw = buildJsonObject {
+            put("status", "scheduled")
+            put("kind", "alarm")
+            put("trigger_at", clock.millis() + 300_000L)
+            put("note", "x".repeat(1500))
+        }
+        val call = alarmPart("""{"action":"set","target":"app","extra":[{"a":1,"b":2}]}""", raw)
+        return call.copy(output = listOf(offload(call)))
+    }
+
+    @Test
+    fun `a bound app preview cannot be replaced with its raw summary`() = runTest {
+        val call = appPreview()
+        val text = call.output.single() as UIMessagePart.Text
+        val summary = requireNotNull(text.metadata).getValue(CLOCK_CONFIRMATION)
+        rejectClockResult(call.copy(output = listOf(text.copy(text = summary.toString()))), ToolOutcome.Unconfirmed)
+    }
+
+    @Test
+    fun `app preview binds the time and arguments but not JSON key order`() = runTest {
+        val call = appPreview()
+        val text = call.output.single() as UIMessagePart.Text
+        val metadata = requireNotNull(text.metadata)
+        val summary = metadata.getValue(CLOCK_CONFIRMATION).jsonObject
+        val reordered = Json.parseToJsonElement("""{"extra":[{"b":2,"a":1}],"target":"app","action":"set"}""").jsonObject
+        assertEquals(summary, clockOutcome(ALARM_TOOL_NAME, reordered, call.output).clock)
+        val changed = JsonObject(summary + ("trigger_at" to JsonPrimitive(clock.millis() + 600_000L)))
+        val edited = text.copy(metadata = JsonObject(metadata + (CLOCK_CONFIRMATION to changed)))
+        rejectClockResult(call.copy(output = listOf(edited)), ToolOutcome.Unconfirmed)
+        val otherArgs = JsonObject(reordered + ("label" to JsonPrimitive("different")))
+        rejectClockResult(call.copy(input = otherArgs.toString()), ToolOutcome.Unconfirmed)
+    }
+
+    @Test
+    fun `clock evidence cannot complete a web search`() = runTest {
+        val input = """{"action":"set","after_minutes":5,"label":"${"x".repeat(1500)}"}"""
+        val call = alarmPart(input, schedule(input))
+        val text = offload(call)
+        val metadata = requireNotNull(text.metadata)
+        val search = call.copy(toolName = "search_web")
+        for (key in listOf(CLOCK_CONFIRMATION, SYSTEM_ALARM_RECEIPT, TOOL_PREVIEW_SHA256)) {
+            val evidence = JsonObject(mapOf(key to metadata.getValue(key), TOOL_OUTPUT_FAILED to JsonPrimitive(false)))
+            rejectClockResult(search.copy(output = listOf(text.copy(metadata = evidence))), ToolOutcome.Unconfirmed)
+        }
+        rejectClockResult(search.copy(output = listOf(text)), ToolOutcome.Unconfirmed)
+    }
+
+    @Test
+    fun `system preview cannot be replaced by raw or legacy alarm JSON`() = runTest {
+        val input = """{"action":"set","after_minutes":5,"label":"${"x".repeat(1500)}"}"""
+        val raw = schedule(input)
+        val call = alarmPart(input, raw)
+        val preview = offload(call)
+        val reordered = JsonObject(call.inputAsJson().jsonObject.toList().reversed().toMap())
+        assertTrue(clockOutcome(ALARM_TOOL_NAME, reordered, listOf(preview)) is ToolOutcome.Confirmed)
+        for (body in listOf(raw, JsonObject(raw - "note" - "scheduled_local_time"))) {
+            rejectClockResult(alarmPart(input, body, preview.metadata), ToolOutcome.Unconfirmed)
+        }
+    }
+
+    @Test
+    fun `preview text and hash cannot cross alarm times or original and duplicate receipts`() = runTest {
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+            .withSentSystemAlarms(SentSystemAlarms())
+        suspend fun call(minutes: Int): UIMessagePart.Tool {
+            val input = """{"action":"set","after_minutes":$minutes,"label":"${"x".repeat(1500)}"}"""
+            return alarmPart(input, tool.runSet(input))
+        }
+        val first = call(5)
+        val original = requireNotNull(offload(first).metadata)
+        for (other in listOf(call(6), call(5))) {
+            val messages = history(first).toMutableList().apply {
+                add(2, UIMessage.assistant("").copy(parts = listOf(other)))
+            }
+            val donor = ContextOffloadPolicy.apply(messages)[2].getTools().single()
+            assertEquals(OrbReplyDigest.Kind.DONE, orbDigest(donor, first)?.kind)
+            val text = donor.output.single() as UIMessagePart.Text
+            val donorMetadata = requireNotNull(text.metadata)
+            val receipt = donorMetadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject
+            assertEquals(first.input == other.input, receipt["deduplicated"] == JsonPrimitive(true))
+            val hash = donorMetadata.getValue(TOOL_PREVIEW_SHA256)
+            val splice = text.copy(metadata = JsonObject(original + (TOOL_PREVIEW_SHA256 to hash)))
+            rejectClockResult(first.copy(output = listOf(splice)), ToolOutcome.Unconfirmed)
         }
     }
 
@@ -647,6 +741,8 @@ class AlarmToolTest {
             assertFalse(body, SYSTEM_ALARM_RECEIPT in meta)
             if (retry != null) assertDispatch("offloaded $body", longPart.copy(output = listOf(offloaded)), retry)
         }
+        check(SELF_WAKE_TOOL_NAME, """{"action":1}""", """{"status":"scheduled","kind":"self_wake","trigger_at":123}""")
+        check(SELF_WAKE_TOOL_NAME, """{"action":"schedule"}""", """{"action":false,"kind":"self_wake","trigger_at":123}""")
         for (time in listOf(
             """"duration_seconds":301,"after_minutes":10""", """"duration_seconds":301,"after_minutes":null""",
             """"duration_seconds":301,"hour":0""", """"duration_seconds":301,"minute":0""",
@@ -1618,6 +1714,20 @@ class AlarmToolTest {
             assertTrue(SYSTEM_ALARM_RECEIPT in metadata)
             assertEquals(result, SystemAlarmReceipt.restore(args, metadata))
 
+            val noReceipt = metadata - SYSTEM_ALARM_RECEIPT
+            val binding = previewBinding(
+                "offloaded", ALARM_TOOL_NAME, args, preview.text, metadata.getValue(CLOCK_CONFIRMATION).jsonObject, receipt = null,
+            )
+            assertNotEquals(metadata[TOOL_PREVIEW_SHA256], JsonPrimitive(binding))
+            for (invalid in listOf(
+                noReceipt,
+                noReceipt + (TOOL_PREVIEW_SHA256 to JsonPrimitive(binding)),
+                metadata - TOOL_PREVIEW_SHA256,
+            )) {
+                val output = preview.copy(metadata = JsonObject(invalid))
+                rejectClockResult(call.copy(output = listOf(output)), ToolOutcome.Unconfirmed)
+            }
+
             val forgedSummaries = listOf(
                 Json.parseToJsonElement("""{"action":"set_timer","kind":"timer","status":"intent_sent","after_minutes":10}""").jsonObject,
                 Json.parseToJsonElement("""{"action":"set","kind":"alarm","status":"intent_sent","hour":7,"minute":15}""").jsonObject,
@@ -1635,17 +1745,8 @@ class AlarmToolTest {
                 }
                 assertNull("$action $forged", SystemAlarmReceipt.restore(args, stripped))
                 for (text in listOf(preview.text, "[Tool output truncated: " + "x".repeat(1500))) {
-                    val case = "$action ${text.take(24)} $forged"
-                    val tamperedPart = preview.copy(text = text, metadata = stripped)
-                    val tamperedCall = call.copy(output = listOf(tamperedPart))
-                    assertNull(case, clockOutcome(ALARM_TOOL_NAME, args, listOf(tamperedPart)).clock)
-                    assertNotEquals(case, OrbReplyDigest.Kind.DONE, orbDigest(tamperedCall)?.kind)
-                    val reOffloaded = offload(tamperedCall)
-                    val reMeta = reOffloaded.metadata.orEmpty()
-                    assertFalse(case, CLOCK_CONFIRMATION in reMeta)
-                    assertFalse(case, SYSTEM_ALARM_RECEIPT in reMeta)
-                    assertEquals(case, JsonPrimitive(true), reMeta[TOOL_OUTPUT_FAILED])
-                    assertDispatch(case, tamperedCall, args)
+                    val output = preview.copy(text = text, metadata = stripped)
+                    rejectClockResult(call.copy(output = listOf(output)), ToolOutcome.Unconfirmed)
                 }
             }
         }
