@@ -61,9 +61,21 @@ internal class LongScreenshotStitcher(
         if (old == null) {
             addRows(frame, 0, h)
         } else {
+            val topLimit = h * 28 / 100
+            val statusLimit = h * 6 / 100
             var top = 0
             var end = h
-            while (top < h * 28 / 100 && old[top].similar(next[top], 3)) top++
+            while (top < topLimit && old[top].similar(next[top], 3)) top++
+            if (top < statusLimit) {
+                var probe = top
+                while (probe < statusLimit && !old[probe].similarStatusBar(next[probe], 3)) probe++
+                var probeEnd = probe
+                while (probeEnd < statusLimit && old[probeEnd].similarStatusBar(next[probeEnd], 3)) probeEnd++
+                if (probeEnd - probe >= maxOf(4, statusLimit / 4)) {
+                    top = probeEnd
+                    while (top < topLimit && old[top].similar(next[top], 3)) top++
+                }
+            }
             while (h - end < h / 4 && old[end - 1].similar(next[end - 1], 3)) end--
             val shift = findShift(old, next, top, end)
             if (shift != null && shift < minScrollPx) {
@@ -115,9 +127,19 @@ internal class LongScreenshotStitcher(
             textured = contrast >= 12
         }
 
-        fun similar(other: Signature, tolerance: Int): Boolean {
-            var budget = tolerance * rgb.size
-            for (i in rgb.indices) {
+        fun similar(other: Signature, tolerance: Int): Boolean =
+            similarRange(other, 0, rgb.size, tolerance)
+
+        /** Status-bar indicators (e.g. wake mic privacy pill or clock tick) mutate only one side. */
+        fun similarStatusBar(other: Signature, tolerance: Int): Boolean {
+            val mid = (bins / 2) * 3
+            return similar(other, tolerance) ||
+                (mid > 0 && (similarRange(other, 0, mid, tolerance) || similarRange(other, mid, rgb.size, tolerance)))
+        }
+
+        private fun similarRange(other: Signature, start: Int, end: Int, tolerance: Int): Boolean {
+            var budget = tolerance * (end - start)
+            for (i in start until end) {
                 budget -= abs(rgb[i] - other.rgb[i])
                 if (budget < 0) return false
             }

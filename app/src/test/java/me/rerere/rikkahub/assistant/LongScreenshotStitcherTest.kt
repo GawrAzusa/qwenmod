@@ -117,4 +117,34 @@ class LongScreenshotStitcherTest {
         assertFalse(stitcher.canAppend)
         assertFalse(stitcher.isBottomReached)
     }
+
+    @Test fun statusBarPrivacyIndicatorChangeStillStripsStickyHeaderAndAlignsSeam() {
+        fun pageWithStatusBar(offset: Int, micPillOnRight: Boolean): LongScreenshotStitcher.Frame {
+            val width = 96
+            val height = 400
+            val base = longPage(offset, height = height)
+            for (y in 0 until 20) {
+                for (x in 0 until width) {
+                    base.pixels[y * width + x] = when {
+                        micPillOnRight && y < 3 -> 0xff1f2d40.toInt()
+                        micPillOnRight && y in 5..15 && x >= width * 2 / 3 -> 0xff1e8e3e.toInt()
+                        else -> 0xff223344.toInt()
+                    }
+                }
+            }
+            return base
+        }
+
+        val stitcher = LongScreenshotStitcher()
+        val first = pageWithStatusBar(offset = 0, micPillOnRight = true)
+        val second = pageWithStatusBar(offset = 110, micPillOnRight = false)
+        stitcher.append(first)
+        stitcher.append(second)
+
+        assertEquals(2, stitcher.frameCount)
+        assertEquals(510, stitcher.height)
+        for (y in 48 until stitcher.height - 32) {
+            assertFalse("unexpected duplicate sticky header at row $y", stitcher.row(y)[0] == HEADER)
+        }
+    }
 }
