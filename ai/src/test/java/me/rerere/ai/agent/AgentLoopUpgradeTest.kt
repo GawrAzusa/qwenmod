@@ -316,7 +316,7 @@ class AgentLoopUpgradeTest {
 
     @Test
     fun `hanging tools time out at the default or self managed ceiling and the turn completes`() = runTest {
-        for ((timeout, expected) in listOf(null to 60_000L, 0L to 900_000L, -1L to 900_000L)) {
+        for ((timeout, expected) in listOf(null to 60_000L, 0L to 900_000L, -1L to 900_000L, 1_200_000L to 900_000L)) {
             val hanging = Tool("hang", "", timeoutMillis = timeout) { awaitCancellation() }
             val request = request(listOf(hanging, Tool("next", "") { result("ok") }))
             val start = currentTime
@@ -327,19 +327,6 @@ class AgentLoopUpgradeTest {
             assertTrue(outputs.first().error().contains("tool timed out"))
             assertEquals("ok", outputs.last().text())
         }
-    }
-
-    @Test
-    fun `explicit twenty minute timeout is capped at fifteen minutes and the turn completes`() = runTest {
-        val hanging = Tool("hang", "", timeoutMillis = 1_200_000L) { awaitCancellation() }
-        val request = request(listOf(hanging, Tool("next", "") { result("ok") }))
-        val finished = runAgent(request, hooks).toList().finished()
-
-        assertEquals(900_000L, currentTime)
-        assertEquals(AgentFinishReason.Completed, finished.reason)
-        val outputs = (request.provider as ToolProvider).lastMessages.last().getTools()
-        assertTrue(outputs.first().error().contains("tool timed out"))
-        assertEquals("ok", outputs.last().text())
     }
 
     @Test

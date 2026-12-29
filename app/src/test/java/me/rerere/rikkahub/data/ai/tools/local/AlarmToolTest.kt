@@ -17,10 +17,17 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
+import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
+import me.rerere.rikkahub.ui.assistant.AssistantPhase
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
+import me.rerere.rikkahub.ui.assistant.OrbReplyDigest
+import me.rerere.rikkahub.ui.assistant.orbReplyDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -320,25 +327,52 @@ class AlarmToolTest {
         reject("invalid receipt", JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to JsonObject(receipt - "call_sha256"))))
     }
 
+    private fun orbDigest(part: UIMessagePart.Tool): OrbReplyDigest? = orbReplyDigest(
+        GeminiAssistantUiState(
+            phase = AssistantPhase.STREAMING,
+            userMessageId = conversation,
+            reply = listOf(part.copy(startedAt = kotlin.time.Instant.fromEpochMilliseconds(1))),
+        ),
+        clock.zone,
+    ) { _, _ -> "approval" }
+
     @Test
-    fun `raw confirmations reject contradictory and mistyped time fields`() {
-        fun check(name: String, args: String, body: String) {
+    fun `raw confirmations reject contradictory and mistyped time fields`() = runTest {
+        val timerRetry = Json.parseToJsonElement("""{"action":"set_timer","delay_seconds":301}""").jsonObject
+        val alarmRetry = Json.parseToJsonElement("""{"action":"set","hour":7,"minute":15}""").jsonObject
+        suspend fun check(name: String, args: String, body: String, retry: JsonObject? = null) {
             val input = Json.parseToJsonElement(args).jsonObject
-            assertNull(body, clockOutcome(name, input, listOf(UIMessagePart.Text(body))).clock)
+            val rawPart = UIMessagePart.Tool("prior", name, args, listOf(UIMessagePart.Text(body)))
+            assertNull(body, clockOutcome(name, input, rawPart.output).clock)
+            assertNotEquals(body, OrbReplyDigest.Kind.DONE, orbDigest(rawPart)?.kind)
+            if (retry != null) assertDispatch(body, rawPart, retry)
+            val rawJson = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return
+            assertNull(body, clockConfirmation(name, input, rawJson))
+            val longJson = JsonObject(rawJson + ("note" to JsonPrimitive("x".repeat(1500))))
+            val longPart = UIMessagePart.Tool("prior", name, args, listOf(UIMessagePart.Text(longJson.toString())))
+            assertNull(body, clockConfirmation(name, input, longJson))
+            assertNull(body, clockOutcome(name, input, longPart.output).clock)
+            val offloaded = offload(longPart)
+            val meta = offloaded.metadata.orEmpty()
+            assertFalse(body, CLOCK_CONFIRMATION in meta)
+            assertFalse(body, SYSTEM_ALARM_RECEIPT in meta)
+            if (retry != null) assertDispatch("offloaded $body", longPart.copy(output = listOf(offloaded)), retry)
         }
         for (time in listOf(
             """"duration_seconds":301,"after_minutes":10""", """"duration_seconds":301,"after_minutes":null""",
             """"duration_seconds":301,"hour":0""", """"duration_seconds":301,"minute":0""",
             """"duration_seconds":0""", """"duration_seconds":-1""", """"duration_seconds":"301"""",
             """"after_minutes":5""", """"duration_seconds":300,"after_minutes":0""",
-        )) check(ALARM_TOOL_NAME, """{"action":"set_timer"}""", """{"kind":"timer",$time}""")
+        )) check(ALARM_TOOL_NAME, """{"action":"set_timer"}""", """{"kind":"timer",$time}""", timerRetry)
         for (kind in listOf("alarm", "reminder", "self_wake")) {
             val name = if (kind == "self_wake") SELF_WAKE_TOOL_NAME else ALARM_TOOL_NAME
+            val retry = alarmRetry.takeIf { name == ALARM_TOOL_NAME }
             for (time in listOf(
                 """"hour":7,"minute":15,"duration_seconds":301""", """"hour":7,"minute":15,"after_minutes":5""",
                 """"hour":24,"minute":0""", """"hour":0,"minute":60""", """"hour":"7","minute":15""",
+                """"hour":7,"minute":15,"local_datetime":"other"""",
                 """"hour":7,"minute":15,"local_datetime":"other""",
-            )) check(name, """{"action":"set"}""", """{"kind":"$kind",$time}""")
+            )) check(name, """{"action":"set"}""", """{"kind":"$kind",$time}""", retry)
         }
     }
 
@@ -488,12 +522,17 @@ class AlarmToolTest {
             val case = "$action $key=$value"
             val changed = JsonObject(args + (key to value))
             val raw = call.copy(input = changed.toString())
+            assertNull("raw outcome $case", clockOutcome(ALARM_TOOL_NAME, changed, raw.output).clock)
             assertFresh("raw $case", raw)
             assertNull(case, SystemAlarmReceipt.capture(changed, result))
             val preview = offload(raw)
-            assertFalse(case, SYSTEM_ALARM_RECEIPT in requireNotNull(preview.metadata))
+            val previewMeta = requireNotNull(preview.metadata)
+            assertFalse(case, CLOCK_CONFIRMATION in previewMeta)
+            assertFalse(case, SYSTEM_ALARM_RECEIPT in previewMeta)
+            assertNull("preview outcome $case", clockOutcome(ALARM_TOOL_NAME, changed, listOf(preview)).clock)
             assertFresh("offloaded $case", raw.copy(output = listOf(preview)))
             assertNull(case, SystemAlarmReceipt.restore(changed, metadata))
+            assertNull("validPreview outcome $case", clockOutcome(ALARM_TOOL_NAME, changed, listOf(validPreview)).clock)
             assertFresh("post-receipt $case", raw.copy(output = listOf(validPreview)))
 
             // Older versions could bind a real result to an invalid call on first offload.
@@ -1272,5 +1311,131 @@ class AlarmToolTest {
             """{"target":"system_clock","local_datetime":"2026-12-31T08:01"}""",
         )) assertTrue(input, "error" in schedule(input))
         assertTrue(launches.isEmpty() && scheduled.isEmpty())
+    }
+
+    @Test
+    fun `unreceipted system clock previews and forged confirmations never confirm or suppress retry`() = runTest {
+        val futureTrigger = clock.millis() + 300_000L
+        for ((action, specField) in listOf("set_timer" to ("delay_seconds" to 301), "set" to ("after_minutes" to 5))) {
+            val args = buildJsonObject {
+                put("action", action)
+                put(specField.first, specField.second)
+                put("label", "z".repeat(1500))
+            }
+            val result = schedule(args.toString())
+            val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, args.toString(), listOf(UIMessagePart.Text(result.toString())))
+            val preview = offload(call)
+            val metadata = requireNotNull(preview.metadata)
+            assertTrue(SYSTEM_ALARM_RECEIPT in metadata)
+            assertEquals(result, SystemAlarmReceipt.restore(args, metadata))
+
+            val forgedSummaries = listOf(
+                Json.parseToJsonElement("""{"action":"set_timer","kind":"timer","status":"intent_sent","after_minutes":10}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"set","kind":"alarm","status":"intent_sent","hour":7,"minute":15}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"$action","kind":"alarm","status":"scheduled","hour":0,"minute":4}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"$action","kind":"alarm","status":"scheduled","trigger_at":$futureTrigger}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"$action","kind":"reminder","status":"scheduled","hour":0,"minute":4}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"set_timer","kind":"timer","after_minutes":10}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"set","kind":"alarm","hour":0,"minute":4}""").jsonObject,
+                Json.parseToJsonElement("""{"action":"set","kind":"alarm","labeled":true}""").jsonObject,
+            )
+            for (forged in forgedSummaries) {
+                val stripped = buildJsonObject {
+                    put(TOOL_OUTPUT_FAILED, false)
+                    put(CLOCK_CONFIRMATION, forged)
+                }
+                assertNull("$action $forged", SystemAlarmReceipt.restore(args, stripped))
+                for (text in listOf(preview.text, "[Tool output truncated: " + "x".repeat(1500))) {
+                    val case = "$action ${text.take(24)} $forged"
+                    val tamperedPart = preview.copy(text = text, metadata = stripped)
+                    val tamperedCall = call.copy(output = listOf(tamperedPart))
+                    assertNull(case, clockOutcome(ALARM_TOOL_NAME, args, listOf(tamperedPart)).clock)
+                    assertNotEquals(case, OrbReplyDigest.Kind.DONE, orbDigest(tamperedCall)?.kind)
+                    val reOffloaded = offload(tamperedCall)
+                    val reMeta = reOffloaded.metadata.orEmpty()
+                    assertFalse(case, CLOCK_CONFIRMATION in reMeta)
+                    assertFalse(case, SYSTEM_ALARM_RECEIPT in reMeta)
+                    assertEquals(case, JsonPrimitive(true), reMeta[TOOL_OUTPUT_FAILED])
+                    assertDispatch(case, tamperedCall, args)
+                }
+            }
+        }
+        // Non-JSON scheduled previews must also strictly match valid app/self-wake args.
+        val scheduledSummary = Json.parseToJsonElement(
+            """{"action":"set","status":"scheduled","kind":"alarm","trigger_at":$futureTrigger}"""
+        ).jsonObject
+        val scheduledPreview = UIMessagePart.Text(
+            "[Tool output offloaded: tool=alarm_reminder, chars=2000] preview",
+            metadata = buildJsonObject {
+                put(TOOL_OUTPUT_FAILED, false)
+                put(CLOCK_CONFIRMATION, scheduledSummary)
+            },
+        )
+        assertNull(clockOutcome(ALARM_TOOL_NAME, null, listOf(scheduledPreview)).clock)
+        assertNull(clockOutcome(SELF_WAKE_TOOL_NAME, null, listOf(scheduledPreview)).clock)
+        for (badAppArgs in listOf(
+            """{"action":"set","target":"other"}""",
+            """{"action":"set","kind":"reminder"}""",
+            """{"action":"set","preset":"morning_brief"}""",
+        )) {
+            val parsed = Json.parseToJsonElement(badAppArgs).jsonObject
+            assertNull(badAppArgs, clockOutcome(ALARM_TOOL_NAME, parsed, listOf(scheduledPreview)).clock)
+        }
+    }
+
+    @Test
+    fun `raw system alarm results reject missing clock fields and contradictory action or target`() = runTest {
+        val futureTrigger = clock.millis() + 300_000L
+        val shortArgs = Json.parseToJsonElement("""{"action":"set","kind":"alarm","target":"system_clock","hour":7,"minute":15}""").jsonObject
+        val longArgs = JsonObject(shortArgs + ("label" to JsonPrimitive("a".repeat(1500))))
+        val reproPayloads = listOf(
+            """{"kind":"alarm","status":"intent_sent","target":"system_clock","trigger_at":0}""",
+            """{"action":"cancel","status":"intent_sent","target":"app","kind":"alarm","hour":7,"minute":15}""",
+            """{"status":"intent_sent","target":"app","kind":"alarm","hour":7,"minute":15}""",
+            """{"action":"cancel","status":"intent_sent","target":"system_clock","kind":"alarm","hour":7,"minute":15}""",
+            """{"status":"intent_sent","delivery":"app","kind":"alarm","hour":7,"minute":15}""",
+            """{"status":"intent_sent","intent_action":"${AlarmClock.ACTION_SET_TIMER}","kind":"alarm","hour":7,"minute":15}""",
+            """{"status":"intent_sent","target":"system_clock","kind":"alarm","trigger_at":$futureTrigger}""",
+            """{"status":"intent_sent","target":"system_clock","kind":"alarm","hour":7,"trigger_at":$futureTrigger}""",
+            """{"action":1,"status":"intent_sent","target":"system_clock","kind":"alarm","hour":7,"minute":15}""",
+            """{"status":"intent_sent","target":true,"kind":"alarm","hour":7,"minute":15}""",
+        )
+        for (args in listOf(shortArgs, longArgs)) {
+            for (rawText in reproPayloads) {
+                val baseJson = Json.parseToJsonElement(rawText).jsonObject
+                val paddedJson = JsonObject(baseJson + ("note" to JsonPrimitive("n".repeat(1500))))
+                for (candidate in listOf(baseJson, paddedJson)) {
+                    val case = "${args.keys} -> $rawText (len=${candidate.toString().length})"
+                    val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, args.toString(), listOf(UIMessagePart.Text(candidate.toString())))
+                    assertNull(case, clockConfirmation(ALARM_TOOL_NAME, args, candidate))
+                    assertNull(case, clockOutcome(ALARM_TOOL_NAME, args, call.output).clock)
+                    assertNull(case, SystemAlarmReceipt.capture(args, candidate))
+                    assertNotEquals(case, OrbReplyDigest.Kind.DONE, orbDigest(call)?.kind)
+                    val compact = ContextOffloadPolicy.apply(history(call))[1].getTools().single().output.single() as UIMessagePart.Text
+                    val compactMeta = compact.metadata.orEmpty()
+                    assertFalse(case, CLOCK_CONFIRMATION in compactMeta)
+                    assertFalse(case, SYSTEM_ALARM_RECEIPT in compactMeta)
+                    val sent = assertDispatch(case, call, args)
+                    assertEquals(case, AlarmClock.ACTION_SET_ALARM, sent.action)
+                    assertEquals(case, 7, sent.numbers[AlarmClock.EXTRA_HOUR])
+                    assertEquals(case, 15, sent.numbers[AlarmClock.EXTRA_MINUTES])
+                }
+            }
+        }
+        // Contradictory returned action/target across management actions must also fail closed.
+        for ((argsText, resultText) in listOf(
+            """{"action":"list","target":"system_clock"}""" to """{"entries":[]}""",
+            """{"action":"list"}""" to """{"entries":[],"target":"system_clock"}""",
+            """{"action":"list"}""" to """{"action":"cancel","entries":[]}""",
+            """{"action":"cancel","id":1,"target":"system_clock"}""" to """{"cancelled":1}""",
+            """{"action":"cancel","id":1}""" to """{"cancelled":1,"target":"system_clock"}""",
+            """{"action":"open_system_alarms"}""" to """{"status":"intent_sent","target":"app"}""",
+            """{"action":"open_system_alarms"}""" to """{"action":"list","status":"intent_sent"}""",
+        )) {
+            val mArgs = Json.parseToJsonElement(argsText).jsonObject
+            val mRes = Json.parseToJsonElement(resultText).jsonObject
+            assertNull("$argsText -> $resultText", clockConfirmation(ALARM_TOOL_NAME, mArgs, mRes))
+            assertNull("$argsText -> $resultText", clockOutcome(ALARM_TOOL_NAME, mArgs, listOf(UIMessagePart.Text(resultText))).clock)
+        }
     }
 }

@@ -50,9 +50,12 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
 import me.rerere.rikkahub.data.ai.tools.withOutputTruncation
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockIntent
+import me.rerere.rikkahub.data.ai.tools.local.TimeSpecResolver
 import me.rerere.rikkahub.data.ai.tools.local.buildAlarmTool
+import me.rerere.rikkahub.data.ai.tools.local.setAlarm
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationToolSelectionExtractor
 import me.rerere.rikkahub.data.ai.tools.selector.ToolRoutingSpec
 import me.rerere.rikkahub.service.replyTargetOf
@@ -452,9 +455,16 @@ class AgentEngineIntegrationTest {
         }
     }
 
-    private suspend fun verifyClock(name: String, action: String, fields: String, res: Int, argument: String = "") {
+    private suspend fun verifyClock(
+        name: String,
+        action: String,
+        fields: String,
+        res: Int,
+        argument: String = "",
+        input: String? = null,
+    ) {
         val payload = """{"note":"$stdout","prompt":"private-output",$fields}"""
-        verifyOutput(name, listOf(UIMessagePart.Text(payload)), true, action, res, argument)
+        verifyOutput(name, listOf(UIMessagePart.Text(payload)), true, action, res, argument, input)
     }
 
     @Test
@@ -471,13 +481,28 @@ class AgentEngineIntegrationTest {
         val scheduled = """"status":"scheduled","trigger_at":"2026-12-28T02:07:00Z","label":"$stdout""""
         verifyClock(SELF_WAKE_TOOL_NAME, "set", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
         verifyClock(SELF_WAKE_TOOL_NAME, "schedule", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
-        verifyClock(ALARM_TOOL_NAME, "set", scheduled, R.string.assistant_orb_alarm_done_at, "10:07")
-        verifyClock(ALARM_TOOL_NAME, "set", """$scheduled,"kind":"reminder"""", R.string.assistant_orb_reminder_done_at, "10:07")
-        verifyClock(ALARM_TOOL_NAME, "set", """"status":"intent_sent","hour":7,"minute":1""",
+        verifyClock(ALARM_TOOL_NAME, "set", scheduled, R.string.assistant_orb_alarm_done_at, "10:07",
+            input = """{"action":"set","target":"app"}""")
+        verifyClock(ALARM_TOOL_NAME, "set", """$scheduled,"kind":"reminder"""", R.string.assistant_orb_reminder_done_at, "10:07",
+            input = """{"action":"set","kind":"reminder"}""")
+        suspend fun verifySystemClock(argsJson: String, res: Int, argument: String) {
+            val args = Json.parseToJsonElement(argsJson).jsonObject
+            val payload = setAlarm(args, TimeSpecResolver(clock), { true }, null) { error("unexpected app registration") }
+            verifyOutput(
+                ALARM_TOOL_NAME,
+                listOf(UIMessagePart.Text(payload.toString())),
+                true,
+                args.getValue("action").jsonPrimitive.content,
+                res,
+                argument,
+                argsJson,
+            )
+        }
+        verifySystemClock("""{"action":"set","hour":7,"minute":1,"label":"$stdout"}""",
             R.string.assistant_orb_alarm_sent_at, "07:01")
-        verifyClock(ALARM_TOOL_NAME, "set_timer", """"status":"intent_sent","duration_seconds":120""",
+        verifySystemClock("""{"action":"set_timer","delay_seconds":120,"label":"$stdout"}""",
             R.string.assistant_orb_timer_sent_minutes, "2")
-        verifyClock(ALARM_TOOL_NAME, "set", """"status":"intent_sent","kind":"timer","duration_seconds":25""",
+        verifySystemClock("""{"action":"set","kind":"timer","delay_seconds":25,"label":"$stdout"}""",
             R.string.assistant_orb_timer_sent_seconds, "25")
     }
 
@@ -565,8 +590,9 @@ class AgentEngineIntegrationTest {
         action: String? = null,
         res: Int? = null,
         argument: String = "",
+        inputOverride: String? = null,
     ) {
-        val input = if (action == null) "{}" else """{"action":"$action"}"""
+        val input = inputOverride ?: if (action == null) "{}" else """{"action":"$action"}"""
         val context = object : ContextWrapper(null) {
             override fun getFilesDir() = outputFolder.root
         }
@@ -606,7 +632,8 @@ class AgentEngineIntegrationTest {
             }
             for (part in current.output.filterIsInstance<UIMessagePart.Text>()) {
                 val metadata = part.metadata ?: continue
-                assertTrue(metadata.toString().length < 256)
+                val limit = if (SYSTEM_ALARM_RECEIPT in metadata) 1024 else 256
+                assertTrue(metadata.toString().encodeToByteArray().size < limit)
                 assertFalse("private-output" in metadata.toString())
                 if (!success) assertEquals(setOf(TOOL_OUTPUT_FAILED), metadata.keys)
             }

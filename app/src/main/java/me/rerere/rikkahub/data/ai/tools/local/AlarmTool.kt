@@ -17,6 +17,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -301,8 +302,7 @@ private fun alarmExecutor(
     }
 }
 
-private data class ResolvedAlarm(
-    val triggerAt: Long,
+internal data class AlarmCallSpec(
     val kind: String,
     val userLabel: String?,
     val repeat: String?,
@@ -317,27 +317,52 @@ private data class ResolvedAlarm(
     }
 }
 
-private fun resolveAlarm(args: JsonObject, time: TimeSpecResolver): ResolvedAlarm {
-    val requestedTarget = args["target"]?.jsonPrimitive?.contentOrNull
+private data class ResolvedAlarm(
+    val triggerAt: Long,
+    val spec: AlarmCallSpec,
+) {
+    val kind get() = spec.kind
+    val userLabel get() = spec.userLabel
+    val repeat get() = spec.repeat
+    val preset get() = spec.preset
+    val wantsAi get() = spec.wantsAi
+    val useSystemClock get() = spec.useSystemClock
+    val label get() = spec.label
+}
+
+private fun JsonObject.optionalStringField(key: String): String? {
+    val element = this[key] ?: return null
+    if (element is JsonNull) return null
+    val primitive = element as? JsonPrimitive
+        ?: throw IllegalArgumentException("$key must be a string")
+    require(primitive.isString) { "$key must be a string" }
+    return primitive.content
+}
+
+internal fun resolveAlarmSpec(args: JsonObject): AlarmCallSpec {
+    val action = args.optionalStringField("action")
+    require(action == null || action == "set" || action == "set_timer") { "unknown set action: $action" }
+    val requestedTarget = args.optionalStringField("target")
     require(requestedTarget == null || requestedTarget == SYSTEM_CLOCK || requestedTarget == "app") {
         "target must be system_clock or app"
     }
-    val preset = args["preset"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+    val preset = args.optionalStringField("preset")?.ifBlank { null }
     require(preset == null || preset == ReminderPreset.MORNING_BRIEF) { "unknown preset: $preset" }
     require("days" !in args) { "days is not supported; use repeat=none or daily" }
-    val repeat = if (preset != null) ReminderRepeat.DAILY else when (args["repeat"]?.jsonPrimitive?.contentOrNull) {
+    val repeat = if (preset != null) ReminderRepeat.DAILY else when (args.optionalStringField("repeat")) {
         null, "none", "" -> null
         ReminderRepeat.DAILY -> ReminderRepeat.DAILY
         else -> throw IllegalArgumentException("repeat must be none or daily")
     }
-    val triggerAt = time.resolve(args, daily = repeat == ReminderRepeat.DAILY)
-    val aiMessage = args["ai_message"]?.let {
-        requireNotNull(it.jsonPrimitive.booleanOrNull) { "ai_message must be a boolean" }
+    val aiMessage = args["ai_message"]?.takeUnless { it is JsonNull }?.let {
+        val primitive = it as? JsonPrimitive ?: throw IllegalArgumentException("ai_message must be a boolean")
+        require(!primitive.isString) { "ai_message must be a boolean" }
+        requireNotNull(primitive.booleanOrNull) { "ai_message must be a boolean" }
     }
     val wantsAi = aiMessage == true || preset != null
-    val userLabel = args["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-    val requestedKind = args["kind"]?.jsonPrimitive?.contentOrNull
-    val setTimer = args["action"]?.jsonPrimitive?.contentOrNull == "set_timer"
+    val userLabel = args.optionalStringField("label")?.trim()?.ifBlank { null }
+    val requestedKind = args.optionalStringField("kind")
+    val setTimer = action == "set_timer"
     require(!setTimer || requestedKind == null || requestedKind == "timer") { "set_timer requires kind=timer" }
     val alarmLabel = userLabel != null && ("闹钟" in userLabel || "起床" in userLabel || userLabel.contains("alarm", true))
     val kind = when {
@@ -357,7 +382,20 @@ private fun resolveAlarm(args: JsonObject, time: TimeSpecResolver): ResolvedAlar
     // Keep legacy epoch timestamps exact unless the caller explicitly selects Clock.
     val useSystemClock = kind == "timer" || (kind == "alarm" && !wantsAi &&
         (requestedTarget == SYSTEM_CLOCK || (requestedTarget == null && "trigger_at" !in args)))
-    return ResolvedAlarm(triggerAt, kind, userLabel, repeat, preset, wantsAi, useSystemClock)
+    return AlarmCallSpec(kind, userLabel, repeat, preset, wantsAi, useSystemClock)
+}
+
+internal fun resolveAlarmSpecOrNull(args: JsonObject?): AlarmCallSpec? =
+    if (args == null) null else try {
+        resolveAlarmSpec(args)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+private fun resolveAlarm(args: JsonObject, time: TimeSpecResolver): ResolvedAlarm {
+    val spec = resolveAlarmSpec(args)
+    val triggerAt = time.resolve(args, daily = spec.repeat == ReminderRepeat.DAILY)
+    return ResolvedAlarm(triggerAt, spec)
 }
 
 internal fun setAlarm(

@@ -5,11 +5,13 @@ import android.util.Log
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
@@ -306,16 +308,25 @@ internal fun Tool.withOutputTruncation(context: Context): Tool {
 internal fun toolPreviewMetadata(toolName: String, args: JsonObject?, output: List<UIMessagePart>): JsonObject {
     val outcome = toolOutcome(toolName, args, output)
     val metadata = outcome.previewMetadata()
-    if (toolName != ALARM_TOOL_NAME || args == null || !outcome.succeeded) return metadata
-    val text = output.singleOrNull() as? UIMessagePart.Text ?: return metadata
-    // A confirmed clock outcome already bound the saved receipt and the entire summary to this call.
-    val receipt = text.metadata?.get(SYSTEM_ALARM_RECEIPT) ?: run {
+    val clock = outcome.clock
+    val needsSystemReceipt = outcome.succeeded &&
+        clock?.get("status") == JsonPrimitive("intent_sent") &&
+        clock["action"] in listOf(JsonPrimitive("set"), JsonPrimitive("set_timer"))
+    if (!needsSystemReceipt) return metadata
+    val failClosed = ToolOutcome.Unconfirmed.previewMetadata()
+    if (toolName != ALARM_TOOL_NAME || args == null) return failClosed
+    val text = output.singleOrNull() as? UIMessagePart.Text ?: return failClosed
+    val savedMeta = text.metadata
+    val receipt = if (savedMeta != null && SYSTEM_ALARM_RECEIPT in savedMeta) {
+        if (SystemAlarmReceipt.restore(args, savedMeta) == null) return failClosed
+        savedMeta.getValue(SYSTEM_ALARM_RECEIPT)
+    } else {
         val result = try {
-            Json.parseToJsonElement(text.text) as? JsonObject ?: return metadata
+            Json.parseToJsonElement(text.text) as? JsonObject ?: return failClosed
         } catch (_: SerializationException) {
-            return metadata
+            return failClosed
         }
-        SystemAlarmReceipt.capture(args, result) ?: return metadata
+        SystemAlarmReceipt.capture(args, result) ?: return failClosed
     }
     return JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to receipt))
 }
