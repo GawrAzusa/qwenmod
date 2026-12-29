@@ -282,9 +282,9 @@ var recoveryAttempts = 0
 
     // UIMessage 本身不保存结束原因。将标记随本步调用保存，等待审批后重建循环也不会漏掉。
     private fun UIMessage.guardOutputLimit(reason: String?, from: Int): UIMessage {
-        when (reason?.lowercase()) {
-            "length", "max_tokens", "max_output_tokens", "incomplete:max_output_tokens", "incomplete" -> Unit
-            else -> return this
+        when (val finish = reason?.trim()?.lowercase() ?: return this) {
+            "length", "max_tokens", "max_output_tokens", "incomplete" -> Unit
+            else -> if (!finish.startsWith("incomplete:")) return this
         }
         return copy(parts = parts.mapIndexed { index, part ->
             if (index >= from && part is UIMessagePart.Tool && !part.isExecuted) part.markTruncated() else part

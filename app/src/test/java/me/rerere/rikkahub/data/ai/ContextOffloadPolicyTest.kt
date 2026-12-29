@@ -18,7 +18,7 @@ class ContextOffloadPolicyTest {
     fun oversizedImageClosesRemainingBudgetEvenForAnOlderSmallImage() {
         val photos = listOf("small", "large", "newest").map { message(UIMessagePart.Image(it)) }
         val checked = mutableListOf<String>()
-        val result = ContextOffloadPolicy.apply(photos) { url ->
+        val result = ContextOffloadPolicy.apply(photos + List(3) { message() }) { url ->
             checked.add(url)
             when (url) {
                 "newest" -> 12L * 1024 * 1024
@@ -28,7 +28,7 @@ class ContextOffloadPolicyTest {
         }
         assertEquals(listOf("newest", "large"), checked)
         assertTrue(result.take(2).all { it.parts.single() is UIMessagePart.Text })
-        assertEquals(photos.last(), result.last())
+        assertSame(photos.last(), result[2])
     }
     @Test
     fun onlyRequestCopiesLoseOldScreenshotsAndLargeOutputs() {
@@ -63,7 +63,8 @@ class ContextOffloadPolicyTest {
     @Test
     fun newestImagesWinAcrossToolAndMessageBoundaries() {
         val pictures = List(6) { UIMessagePart.Image("content://photo/$it") }
-        val input = listOf(message(pictures[0], tool(pictures[1], pictures[2])), message(*pictures.drop(3).toTypedArray()))
+        val input = listOf(message(pictures[0], tool(pictures[1], pictures[2]))) +
+            List(3) { message() } + message(*pictures.drop(3).toTypedArray())
         val result = ContextOffloadPolicy.apply(input)
         assertTrue(result.first().parts.first() is UIMessagePart.Text)
         val output = result.first().getTools().single().output
@@ -81,7 +82,33 @@ class ContextOffloadPolicyTest {
             10L * 1024 * 1024
         }
         assertEquals(listOf("four", "three"), sizes)
-        assertTrue(result.take(3).all { it.parts.single() is UIMessagePart.Text })
-        assertEquals(photos.takeLast(2), result.takeLast(2))
+        assertTrue(result.first().parts.single() is UIMessagePart.Text)
+        assertEquals(photos.takeLast(4), result.takeLast(4))
+    }
+
+    @Test
+    fun latestUserPhotosAndOversizedImageSurviveEvenOutsideRecentWindow() {
+        val photos = List(5) { UIMessagePart.Image("content://photo/$it") }
+        val user = UIMessage.user("photo").copy(parts = photos)
+        assertSame(user, ContextOffloadPolicy.apply(listOf(user)).single())
+        val oversized = user.copy(parts = listOf(image))
+        val synthetic = UIMessage.user("injected").copy(isSynthetic = true)
+        val input = listOf(oversized, message(image)) + List(3) { message() } + synthetic
+        val projected = ContextOffloadPolicy.apply(input) { 21L * 1024 * 1024 }
+        assertSame(oversized, projected.first())
+        assertTrue(projected[1].parts.single() is UIMessagePart.Text)
+        assertSame(image, input[1].parts.single())
+    }
+
+    @Test
+    fun recentMessagesKeepAllImagesAndFullToolOutputEvenWhenOverBudget() {
+        val full = tool(image, UIMessagePart.Text("x".repeat(5000)))
+        val input = List(5) { message(image, full) }
+        val result = ContextOffloadPolicy.apply(input)
+        input.indices.drop(1).forEach { assertSame(input[it], result[it]) }
+        val historical = result.first().getTools().single().output
+        assertTrue((historical.first() as UIMessagePart.Text).text.contains("Historical image offloaded"))
+        assertTrue((historical.last() as UIMessagePart.Text).text.contains("Tool output offloaded"))
+        assertSame(full, input.first().getTools().single())
     }
 }

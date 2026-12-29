@@ -19,6 +19,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Clock
@@ -158,6 +159,63 @@ class AlarmToolTest {
         val restored = SentSystemAlarms().apply { restoreFromTurnMessages(history) }
         return buildAlarmTool(ContextWrapper(null), conversation, clock.withZone(zone)) { launches.add(it) }
             .withSentSystemAlarms(restored)
+    }
+
+    @Test
+    fun `timers deduplicate only matching durations and effective labels within a turn`() = runTest {
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { launches.add(it) }
+        val first = tool.runSet("""{"action":"set_timer","delay_seconds":300,"label":" tea "}""")
+        val duplicate = tool.runSet("""{"action":"set_timer","after_minutes":5,"label":"tea"}""")
+        assertEquals(AlarmClock.ACTION_SET_TIMER, launches.single().action)
+        assertEquals(JsonPrimitive(true), duplicate["deduplicated"])
+        assertEquals(first["trigger_at"], duplicate["trigger_at"])
+        tool.runSet("""{"action":"set_timer","delay_seconds":301,"label":"tea"}""")
+        tool.runSet("""{"action":"set_timer","delay_seconds":300,"label":"Tea"}""")
+        tool.runSet("""{"action":"set","kind":"alarm","after_minutes":5,"label":"tea"}""")
+        assertEquals(3, launches.count { it.action == AlarmClock.ACTION_SET_TIMER })
+        assertEquals(1, launches.count { it.action == AlarmClock.ACTION_SET_ALARM })
+    }
+
+    @Test
+    fun `timer survives approval with raw or offloaded output and rejects altered receipts`() = runTest {
+        val label = "t".repeat(3000)
+        val input = """{"action":"set_timer","delay_seconds":300,"label":" $label "}"""
+        val retry = """{"action":"set","kind":"timer","after_minutes":5,"label":"$label"}"""
+        val first = schedule(input)
+        val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, input, listOf(UIMessagePart.Text(first.toString())))
+        val history = listOf(UIMessage.user("tea"), UIMessage.assistant("").copy(parts = listOf(call))) +
+            List(4) { UIMessage.assistant("later") }
+        val compact = ContextOffloadPolicy.apply(history)
+        val resume = Clock.fixed(clock.instant().plusSeconds(45), clock.zone)
+        for (messages in listOf(history, compact)) {
+            val restored = SentSystemAlarms().apply { restoreFromTurnMessages(messages) }
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, resume) { launches.add(it) }
+                .withSentSystemAlarms(restored)
+            val duplicate = tool.runSet(retry)
+            assertEquals(1, launches.size)
+            assertEquals(JsonPrimitive(true), duplicate["deduplicated"])
+            assertEquals(first["trigger_at"], duplicate["trigger_at"])
+        }
+        val preview = compact[1].getTools().single().output.single() as UIMessagePart.Text
+        val metadata = requireNotNull(preview.metadata)
+        assertTrue(metadata.toString().encodeToByteArray().size < 1024)
+        val receipt = metadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject
+        assertEquals("timer", receipt.text("kind"))
+        assertEquals(JsonPrimitive(300), receipt["duration_seconds"])
+        assertEquals(JsonPrimitive(clock.millis()), receipt["requested_at_millis"])
+        val args = Json.parseToJsonElement(input).jsonObject
+        assertEquals(first, SystemAlarmReceipt.restore(args, metadata))
+        val changed = Json.parseToJsonElement(input.replace("300", "301")).jsonObject
+        assertNull(SystemAlarmReceipt.restore(changed, metadata))
+        assertNull(SystemAlarmReceipt.restore(Json.parseToJsonElement(retry).jsonObject, metadata))
+        val fields = listOf(
+            "kind", "duration_seconds", "trigger_at", "requested_at_millis", "scheduled_zone_id", "label_sha256", "call_sha256",
+        )
+        for (key in fields) {
+            val altered = JsonObject(receipt + (key to JsonPrimitive(0)))
+            val meta = JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to altered))
+            assertNull(key, SystemAlarmReceipt.restore(args, meta))
+        }
     }
 
     @Test

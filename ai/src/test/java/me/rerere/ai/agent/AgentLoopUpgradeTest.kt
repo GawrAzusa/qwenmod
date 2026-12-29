@@ -21,6 +21,8 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.providers.openai.ResponseApiStreamDecoder
+import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -368,7 +370,11 @@ class AgentLoopUpgradeTest {
             Tool("workspace_edit_file", "") { writes++; result("edited") },
             Tool("read", "", isReadOnlySafe = true) { result("read") },
         )
-        for ((reason, stream) in listOf("length" to true, "MAX_TOKENS" to false, "incomplete:max_output_tokens" to true)) {
+        val reasons = listOf(
+            "length" to true, "MAX_TOKENS" to false, "incomplete:max_output_tokens" to true,
+            " incomplete " to false, "  InCOMPLETE:content_filter  " to false, "incomplete:other" to true,
+        )
+        for ((reason, stream) in reasons) {
             val request = request(tools, reason = reason, stream = stream)
             val finished = runAgent(request, hooks).toList().finished()
             assertEquals(AgentFinishReason.Completed, finished.reason)
@@ -417,8 +423,25 @@ class AgentLoopUpgradeTest {
         assertEquals(0, writes)
     }
 
-    private suspend fun verifyApprovalGuard(initial: List<Tool>, restored: List<Tool>) {
-        val request = request(initial, restored.map { call(it.name) }, reason = "length")
+    @Test
+    fun `content filtered response rejects writes after approval resumes`() = runTest {
+        val decoded = ResponseApiStreamDecoder().accept(SseEvent(
+            event = "response.incomplete",
+            data = """{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}""",
+        ))
+        val reason = decoded.chunks.filterIsInstance<StreamChunk.Finish>().single().finishReason
+        assertEquals("incomplete:content_filter", reason)
+        var writes = 0
+        val tools = listOf(
+            Tool("save", "", rejectOnTruncatedOutput = true) { writes++; result("saved") },
+            Tool("review", "", needsApproval = { true }) { result("approved") },
+        )
+        verifyApprovalGuard(tools, tools, requireNotNull(reason))
+        assertEquals(0, writes)
+    }
+
+    private suspend fun verifyApprovalGuard(initial: List<Tool>, restored: List<Tool>, reason: String = "length") {
+        val request = request(initial, restored.map { call(it.name) }, reason = reason)
         val waiting = runAgent(request, hooks).toList().finished()
         assertEquals(AgentFinishReason.AwaitingApproval(setOf("review")), waiting.reason)
         val approved = waiting.message.copy(parts = waiting.message.parts.map {

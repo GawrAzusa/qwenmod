@@ -417,39 +417,92 @@ internal object SystemAlarmReceipt {
     private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     fun capture(args: JsonObject, result: JsonObject): JsonObject? {
-        if (result.string("status") != "intent_sent" || result.string("kind") != "alarm" ||
-            result.string("intent_action") != AlarmClock.ACTION_SET_ALARM || result.string("target") != SYSTEM_CLOCK ||
+        if (result.string("status") != "intent_sent" || result.string("target") != SYSTEM_CLOCK ||
             "deduplicated" in result || "error" in result
         ) return null
         val label = result.string("label") ?: return null
         val trigger = (result["trigger_at_millis"] as? JsonPrimitive)?.longOrNull ?: return null
-        val rounded = (result["rounded_up_to_whole_minute"] as? JsonPrimitive)?.booleanOrNull ?: return null
+        val zone = result.string("scheduled_zone_id")?.takeIf { it.length <= 64 } ?: return null
+        val kind = result.string("kind") ?: return null
         return buildJsonObject {
             put("status", "intent_sent")
-            put("kind", "alarm")
+            put("kind", kind)
             put("trigger_at", trigger)
-            put("scheduled_zone_id", result.string("scheduled_zone_id")?.takeIf { it.length <= 64 } ?: return null)
-            put("requested_at_local", result.string("requested_at_local")?.takeIf { it.length <= 32 } ?: return null)
-            put("exact_target_local", result.string("exact_target_local")?.takeIf { it.length <= 32 } ?: return null)
-            put("rounded_up_to_whole_minute", rounded)
-            put("daily", result.string("repeat") == ReminderRepeat.DAILY)
+            put("scheduled_zone_id", zone)
+            if (kind == "timer") {
+                val seconds = result.timerSeconds() ?: return null
+                if (result.string("intent_action") != AlarmClock.ACTION_SET_TIMER) return null
+                if (trigger < Long.MIN_VALUE + seconds * 1000L) return null
+                put("duration_seconds", seconds)
+                put("requested_at_millis", trigger - seconds * 1000L)
+            } else {
+                if (kind != "alarm" || result.string("intent_action") != AlarmClock.ACTION_SET_ALARM) return null
+                val rounded = (result["rounded_up_to_whole_minute"] as? JsonPrimitive)?.booleanOrNull ?: return null
+                put("requested_at_local", result.string("requested_at_local")?.takeIf { it.length <= 32 } ?: return null)
+                put("exact_target_local", result.string("exact_target_local")?.takeIf { it.length <= 32 } ?: return null)
+                put("rounded_up_to_whole_minute", rounded)
+                put("daily", result.string("repeat") == ReminderRepeat.DAILY)
+            }
             put("label_sha256", label.sha256())
             // Bind the time spec and all reconstructed fields, not just the label.
             put("call_sha256", "$args\n$result".sha256())
         }
     }
 
+    private fun JsonObject.timerSeconds() = (get("duration_seconds") as? JsonPrimitive)?.longOrNull
+        ?.takeIf { it in 1L..MAX_TIMER_SECONDS.toLong() }
+
+    fun matchesTimer(args: JsonObject, result: JsonObject): Boolean {
+        val seconds = result.timerSeconds() ?: return false
+        val trigger = (result["trigger_at_millis"] as? JsonPrimitive)?.longOrNull ?: return false
+        val zone = result.string("scheduled_zone_id")?.takeIf { it.length <= 64 } ?: return false
+        return timerResult(args, trigger, zone, seconds) == result
+    }
+
+    // Re-resolve against the original request instant, never the approval resume clock.
+    private fun timerResult(args: JsonObject, trigger: Long, zone: String, seconds: Long): JsonObject? {
+        val action = args.string("action")
+        if (action != "set_timer" && !(action == "set" && args.string("kind") == "timer")) return null
+        if (args["label"] != null && args["label"] !is JsonPrimitive) return null
+        if (trigger < Long.MIN_VALUE + seconds * 1000L) return null
+        val requested = Instant.ofEpochMilli(trigger - seconds * 1000L)
+        val zoneId = try {
+            ZoneId.of(zone)
+        } catch (_: DateTimeException) {
+            return null
+        }
+        val resolved = try {
+            TimeSpecResolver(Clock.fixed(requested, zoneId)).resolve(args)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (resolved != trigger) return null
+        return systemTimerResult(
+            clockResult(AlarmClock.ACTION_SET_TIMER, null), zoneId, trigger, args.alarmLabel() ?: DEFAULT_TIMER_LABEL, seconds,
+        )
+    }
+
     fun restore(args: JsonObject, metadata: JsonObject): JsonObject? {
         if (metadata[TOOL_OUTPUT_FAILED] != JsonPrimitive(false)) return null
         val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: return null
         val receipt = metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject ?: return null
-        if (confirmation.string("action") != "set" || confirmation.string("status") != "intent_sent" ||
-            confirmation.string("kind") != "alarm"
-        ) return null
-        if (args.string("action") != "set" || (args["label"] != null && args["label"] !is JsonPrimitive)) return null
-        val label = args.alarmLabel() ?: DEFAULT_ALARM_LABEL
+        if (confirmation.string("action") != args.string("action") || confirmation.string("status") != "intent_sent") return null
         val trigger = (receipt["trigger_at"] as? JsonPrimitive)?.longOrNull ?: return null
         val zone = receipt.string("scheduled_zone_id")?.takeIf { it.length <= 64 } ?: return null
+        if (confirmation.string("kind") == "timer") {
+            val seconds = receipt.timerSeconds() ?: return null
+            val durationMatches = if (seconds % 60L == 0L) {
+                confirmation["after_minutes"] == JsonPrimitive(seconds / 60L)
+            } else {
+                confirmation["duration_seconds"] == JsonPrimitive(seconds)
+            }
+            if (!durationMatches) return null
+            val result = timerResult(args, trigger, zone, seconds) ?: return null
+            return result.takeIf { capture(args, it) == receipt }
+        }
+        if (confirmation.string("kind") != "alarm" || args.string("action") != "set") return null
+        if (args["label"] != null && args["label"] !is JsonPrimitive) return null
+        val label = args.alarmLabel() ?: DEFAULT_ALARM_LABEL
         val requested = receipt.string("requested_at_local")?.takeIf { it.length <= 32 } ?: return null
         val exact = receipt.string("exact_target_local")?.takeIf { it.length <= 32 } ?: return null
         val rounded = (receipt["rounded_up_to_whole_minute"] as? JsonPrimitive)?.booleanOrNull ?: return null
@@ -511,6 +564,17 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
     }
 
     private val records = mutableListOf<SentRecord>()
+    private data class TimerKey(val durationSeconds: Long, val effectiveLabel: String)
+    private val timers = mutableMapOf<TimerKey, JsonObject>()
+
+    @Synchronized
+    fun sendOnce(durationSeconds: Long, effectiveLabel: String, send: () -> JsonObject): JsonObject {
+        val key = TimerKey(durationSeconds, effectiveLabel)
+        timers[key]?.let { return duplicateOf(it) }
+        val result = send()
+        if (result.stringOrNull("status") == "intent_sent") timers[key] = result
+        return result
+    }
 
     private fun JsonObject.stringOrNull(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
@@ -570,9 +634,17 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                     continue
                 }
                 if (result.stringOrNull("status") != "intent_sent") continue
-                if (result.stringOrNull("intent_action") != AlarmClock.ACTION_SET_ALARM) continue
                 if (result.booleanOrNull("deduplicated") == true) continue
                 val effectiveLabel = result.stringOrNull("label") ?: continue
+                if (result.stringOrNull("intent_action") == AlarmClock.ACTION_SET_TIMER) {
+                    val seconds = (result["duration_seconds"] as? JsonPrimitive)?.longOrNull ?: continue
+                    if (output.metadata?.containsKey(SYSTEM_ALARM_RECEIPT) != true &&
+                        !SystemAlarmReceipt.matchesTimer(args, result)
+                    ) continue
+                    timers.putIfAbsent(TimerKey(seconds, effectiveLabel), result)
+                    continue
+                }
+                if (result.stringOrNull("intent_action") != AlarmClock.ACTION_SET_ALARM) continue
                 val triggerInstant = result.stringOrNull("trigger_at")?.let {
                     try {
                         Instant.parse(it)
@@ -709,14 +781,17 @@ internal fun setSystemClock(
         if (duration !in 1_000L..MAX_TIMER_SECONDS * 1_000L || duration % 1000 != 0L) {
             return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
         }
-        val request = SystemClockIntent(
-            AlarmClock.ACTION_SET_TIMER,
-            mapOf(AlarmClock.EXTRA_LENGTH to (duration / 1000).toInt()),
-            label,
-        )
-        val result = launchClock(launcher, request)
-        if ("error" in result) return result
-        return JsonObject(result + alarmDetails(time.zone, triggerAt, SYSTEM_CLOCK, kind, label, daily, duration / 1000))
+        val seconds = duration / 1000L
+        return sentAlarms.sendOnce(seconds, label) {
+            val request = SystemClockIntent(
+                AlarmClock.ACTION_SET_TIMER,
+                mapOf(AlarmClock.EXTRA_LENGTH to seconds.toInt()),
+                label,
+            )
+            val result = launchClock(launcher, request)
+            if ("error" in result) return@sendOnce result
+            systemTimerResult(result, time.zone, triggerAt, label, seconds)
+        }
     }
     val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
     val truncated = local.truncatedTo(ChronoUnit.MINUTES)
@@ -754,6 +829,9 @@ internal fun setSystemClock(
         )
     }
 }
+
+private fun systemTimerResult(result: JsonObject, zone: ZoneId, trigger: Long, label: String, seconds: Long) =
+    JsonObject(result + alarmDetails(zone, trigger, SYSTEM_CLOCK, "timer", label, false, seconds))
 
 private fun systemAlarmResult(
     result: JsonObject,

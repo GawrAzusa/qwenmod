@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai
 
 import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.isClockTool
@@ -36,21 +37,38 @@ internal object ContextOffloadPolicy {
             return true
         }
 
+        val currentUser = messages.indexOfLast {
+            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
+        }
+        val recentStart = messages.size - protectedRecentMessages
+        // Reserve protected images before considering older tool results, even on long turns.
+        fun reserve(parts: List<UIMessagePart>) {
+            for (part in parts.asReversed()) {
+                if (slots == 0 || remaining == 0L) return
+                when (part) {
+                    is UIMessagePart.Image -> retain(part)
+                    is UIMessagePart.Tool -> reserve(part.output)
+                    else -> Unit
+                }
+            }
+        }
+        messages.takeLast(protectedRecentMessages).asReversed().forEach { reserve(it.parts) }
+        if (currentUser in 0 until recentStart) reserve(messages[currentUser].parts)
+
         return messages.asReversed().mapIndexed { index, message ->
-            val recent = index < protectedRecentMessages
+            val position = messages.lastIndex - index
+            if (position >= recentStart || position == currentUser) return@mapIndexed message
             var imageIndex = 0
             fun project(parts: List<UIMessagePart>): List<UIMessagePart> = parts.asReversed().map { part ->
                 when (part) {
                     is UIMessagePart.Image -> {
                         imageIndex++
-                        if (recent && retain(part)) part else UIMessagePart.Text(
+                        // Prior turns stay offloaded; spare budget is for earlier images in this turn.
+                        if (position > currentUser && retain(part)) part else UIMessagePart.Text(
                             "[Historical image offloaded: msg=${message.id}, ref=$imageIndex]",
                         )
                     }
-                    is UIMessagePart.Tool -> {
-                        val output = if (recent) part.output else compactText(part)
-                        part.copy(output = project(output))
-                    }
+                    is UIMessagePart.Tool -> part.copy(output = project(compactText(part)))
                     else -> part
                 }
             }.asReversed()
