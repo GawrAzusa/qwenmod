@@ -40,9 +40,9 @@ import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
 import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
+import me.rerere.rikkahub.assistant.sha256
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.service.AlarmReceiver
-import java.security.MessageDigest
 import java.time.Clock
 import java.time.DateTimeException
 import java.time.Instant
@@ -478,8 +478,6 @@ internal const val SYSTEM_ALARM_RECEIPT = "rikkahub.systemAlarm"
 // The unified Tool owns its input and output. Keep neither the label nor free-form output in a preview.
 // Rebuild the original envelope (including the note) from the same formatter used on dispatch.
 internal object SystemAlarmReceipt {
-    private fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(encodeToByteArray()).toHexString()
-
     private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     fun capture(args: JsonObject, result: JsonObject): JsonObject? =
@@ -552,11 +550,11 @@ internal object SystemAlarmReceipt {
         }
     }
 
-    fun restore(args: JsonObject, metadata: JsonObject): JsonObject? {
+    fun restore(args: JsonObject, metadata: JsonObject, sentAlarms: SentSystemAlarms? = null): JsonObject? {
         if (metadata[TOOL_OUTPUT_FAILED] != JsonPrimitive(false)) return null
         val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: return null
         val saved = metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject ?: return null
-        if ("deduplicated" in saved) return null
+        if ("deduplicated" in saved) return sentAlarms?.restoreDuplicate(args, confirmation, saved)
         val result = replay(args, saved) ?: return null
         if (confirmation != clockConfirmation(ALARM_TOOL_NAME, args, result)) return null
         // Exact equality also rejects missing, extra or mistyped fields and mismatched label/call digests.
@@ -583,14 +581,16 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
 
         fun matchesCorrection(minute: ZonedDateTime, dateLessHourSpec: Boolean, now: Instant) =
             isRelative && roundedFrom != null && zone == minute.zone &&
-                (triggerInstant == minute.toInstant() || matchesRawTruncated(minute.toLocalDateTime(), dateLessHourSpec, now))
+                (triggerInstant == minute.toInstant() ||
+                    matchesRawTruncated(roundedFrom, minute.toLocalDateTime(), dateLessHourSpec, now))
 
         private fun matchesRawTruncated(
+            from: LocalDateTime,
             incomingLocal: LocalDateTime,
             dateLessHourSpec: Boolean,
             nowInstant: Instant,
         ): Boolean {
-            val raw = roundedFrom?.truncatedTo(ChronoUnit.MINUTES) ?: return false
+            val raw = from.truncatedTo(ChronoUnit.MINUTES)
             if (!nowInstant.isBefore(triggerInstant)) return false
             if (raw == incomingLocal) return true
             if (!dateLessHourSpec) return false
@@ -696,11 +696,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         originalForDuplicate(args, raw)?.let { SystemAlarmReceipt.duplicateReceipt(args, it, raw) }
 
     @Synchronized
-    fun restoreDuplicate(args: JsonObject, metadata: JsonObject): JsonObject? {
-        if (metadata[TOOL_OUTPUT_FAILED] != JsonPrimitive(false)) return null
-        val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: return null
-        val saved = metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject ?: return null
-        if (saved["deduplicated"] != JsonPrimitive(true)) return null
+    fun restoreDuplicate(args: JsonObject, confirmation: JsonObject, saved: JsonObject): JsonObject? {
         for (original in findMatchingOriginals(args)) {
             val duplicate = duplicateOf(original)
             if (confirmation == clockConfirmation(ALARM_TOOL_NAME, args, duplicate) &&
@@ -828,9 +824,9 @@ internal fun setSystemClock(
     launcher: SystemClockLauncher,
 ): JsonObject {
     if (kind == "timer") {
-        val seconds = time.timerSeconds(triggerAt)
-            ?: return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
         fun sendTimer(): JsonObject {
+            val seconds = time.timerSeconds(triggerAt)
+                ?: return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
             val request = SystemClockIntent(
                 AlarmClock.ACTION_SET_TIMER,
                 mapOf(AlarmClock.EXTRA_LENGTH to seconds.toInt()),

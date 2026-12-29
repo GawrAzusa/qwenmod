@@ -1,11 +1,14 @@
 package me.rerere.rikkahub.data.ai
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
+import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.assistant.sha256
 import me.rerere.rikkahub.data.ai.tools.isTruncatedToolOutput
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
@@ -24,8 +27,17 @@ internal object ContextOffloadPolicy {
     private const val previewChars = 200
     private val offloadedOutput = Regex("""^\[Tool output offloaded: tool=([^,]+), chars=([1-9][0-9]*)] """)
 
-    internal fun isToolOutputPreview(name: String, text: String): Boolean {
-        val header = offloadedOutput.find(text) ?: return isTruncatedToolOutput(text)
+    internal fun previewBinding(name: String, text: String): JsonPrimitive? {
+        val kind = when {
+            isOffloadedToolOutput(name, text) -> "offloaded"
+            isTruncatedToolOutput(text) -> "truncated"
+            else -> return null
+        }
+        return JsonPrimitive("$kind\n$name\n$text".sha256())
+    }
+
+    private fun isOffloadedToolOutput(name: String, text: String): Boolean {
+        val header = offloadedOutput.find(text) ?: return false
         val (_, tool, count) = header.groupValues
         val length = count.toIntOrNull() ?: return false
         return tool == name && length > maxToolChars && text.length - header.value.length in 1..previewChars
@@ -105,8 +117,9 @@ internal object ContextOffloadPolicy {
     }
 
     private fun compactText(tool: UIMessagePart.Tool, sentAlarms: SentSystemAlarms?): List<UIMessagePart> {
-        fun metadata() = toolPreviewMetadata(
-            tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null, tool.output, sentAlarms,
+        fun metadata(text: String) = toolPreviewMetadata(
+            tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null,
+            tool.output, sentAlarms, text,
         )
         val texts = tool.output.filterIsInstance<UIMessagePart.Text>()
         val length = texts.sumOf { it.text.length }
@@ -115,9 +128,10 @@ internal object ContextOffloadPolicy {
             val text = tool.output.singleOrNull() as? UIMessagePart.Text ?: return tool.output
             if (!isClockTool(tool.toolName)) return tool.output
             val saved = text.metadata
-            val hasEvidence = saved != null && (CLOCK_CONFIRMATION in saved || SYSTEM_ALARM_RECEIPT in saved)
+            val hasEvidence = saved != null &&
+                (CLOCK_CONFIRMATION in saved || SYSTEM_ALARM_RECEIPT in saved || TOOL_PREVIEW_SHA256 in saved)
             if (tool.toolName != ALARM_TOOL_NAME && !hasEvidence) return tool.output
-            val checked = metadata()
+            val checked = metadata(text.text)
             return if (checked == saved) tool.output else listOf(text.copy(metadata = checked))
         }
         val preview = buildString(previewChars) {
@@ -126,14 +140,12 @@ internal object ContextOffloadPolicy {
                 if (this.length == previewChars) break
             }
         }.dropLastWhile { it.isHighSurrogate() }
+        val offloadedText = "[Tool output offloaded: tool=${tool.toolName}, chars=$length] $preview"
         val firstText = tool.output.indexOfFirst { it is UIMessagePart.Text }
         return tool.output.mapIndexedNotNull { index, part ->
             when {
                 part !is UIMessagePart.Text -> part
-                index == firstText -> UIMessagePart.Text(
-                    "[Tool output offloaded: tool=${tool.toolName}, chars=$length] $preview",
-                    metadata = metadata(),
-                )
+                index == firstText -> UIMessagePart.Text(offloadedText, metadata = metadata(offloadedText))
                 else -> null
             }
         }

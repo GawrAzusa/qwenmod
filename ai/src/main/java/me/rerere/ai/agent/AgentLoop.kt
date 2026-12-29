@@ -339,7 +339,7 @@ var recoveryAttempts = 0
 
             val runs = tool.canRun()
             val blocked = runs && tool.isTruncated() && findTool(tool.toolName)?.requiresCompleteOutput() == true
-            val permit = permits?.takeIf { runs && !blocked && sameToolStreak < 6 }
+            val permit = permits?.takeIf { sameToolStreak < 6 }
             // 在父协程取许可，排队期间不计时，拿到许可后再检查是否有插话。
             permit?.acquire()
             drainReads(readyOnly = permit != null)

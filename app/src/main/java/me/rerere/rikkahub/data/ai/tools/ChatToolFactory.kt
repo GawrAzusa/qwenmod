@@ -8,8 +8,10 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.toolOutcome
+import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
@@ -310,17 +312,23 @@ internal fun toolPreviewMetadata(
     args: JsonObject?,
     output: List<UIMessagePart>,
     sentAlarms: SentSystemAlarms? = null,
+    previewText: String? = null,
 ): JsonObject {
     val outcome = toolOutcome(toolName, args, output, sentAlarms)
-    val metadata = outcome.previewMetadata()
-    val dispatch = (outcome as? ToolOutcome.Confirmed)?.systemDispatch ?: return metadata
-    requireNotNull(args)
-    val receipt = if ("deduplicated" in dispatch) {
-        sentAlarms?.captureDuplicate(args, dispatch)
-    } else {
-        SystemAlarmReceipt.capture(args, dispatch)
-    } ?: return ToolOutcome.Unconfirmed.previewMetadata()
-    return JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to receipt))
+    if (outcome !is ToolOutcome.Confirmed) return outcome.previewMetadata()
+    val metadata = outcome.previewMetadata().toMutableMap()
+    val dispatch = outcome.systemDispatch
+    if (dispatch != null) {
+        requireNotNull(args)
+        metadata[SYSTEM_ALARM_RECEIPT] = if ("deduplicated" in dispatch) {
+            sentAlarms?.captureDuplicate(args, dispatch)
+        } else {
+            SystemAlarmReceipt.capture(args, dispatch)
+        } ?: return ToolOutcome.Unconfirmed.previewMetadata()
+    }
+    val binding = previewText?.let { ContextOffloadPolicy.previewBinding(toolName, it) }
+    if (binding != null) metadata[TOOL_PREVIEW_SHA256] = binding
+    return JsonObject(metadata)
 }
 
 private fun truncationHeader(totalChars: Int, fileName: String) = buildString {
@@ -355,17 +363,17 @@ private fun truncateOutput(
     val totalChars = textParts.sumOf { it.text.length }
     if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
 
-    val outcome = toolPreviewMetadata(toolName, args, output, sentAlarms)
     val fileName = "${Uuid.random()}.txt"
     Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
     val fullText = textParts.joinToString("\n") { it.text }
     val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
     File(outputDir, fileName).writeText(fullText)
 
+    val truncatedText = truncationHeader(totalChars, fileName) + fullText.take(TOOL_OUTPUT_PREVIEW_CHARS)
     return listOf(
         UIMessagePart.Text(
-            text = truncationHeader(totalChars, fileName) + fullText.take(TOOL_OUTPUT_PREVIEW_CHARS),
-            metadata = outcome,
+            text = truncatedText,
+            metadata = toolPreviewMetadata(toolName, args, output, sentAlarms, truncatedText),
         )
     ) + output.filter { it !is UIMessagePart.Text }
 }

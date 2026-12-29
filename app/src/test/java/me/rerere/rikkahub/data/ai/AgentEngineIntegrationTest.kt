@@ -6,6 +6,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
 import me.rerere.rikkahub.ui.assistant.orbProgressKind
 import me.rerere.rikkahub.data.ai.mcp.toToolOutput
@@ -845,7 +846,9 @@ class AgentEngineIntegrationTest {
             assertTrue(metadata.toString().encodeToByteArray().size < 1024)
             val offloaded = preview(projected.last(), index)
             assertTrue(offloaded.text.startsWith("[Tool output offloaded:"))
-            assertEquals(metadata, offloaded.metadata)
+            val rebound = requireNotNull(offloaded.metadata)
+            assertEquals(metadata - TOOL_PREVIEW_SHA256, rebound - TOOL_PREVIEW_SHA256)
+            assertNotEquals(metadata.getValue(TOOL_PREVIEW_SHA256), rebound.getValue(TOOL_PREVIEW_SHA256))
         }
         val approved = projected.last().copy(parts = projected.last().parts.map {
             if (it is UIMessagePart.Tool && it.isPending) it.copy(approvalState = ToolApprovalState.Approved) else it
@@ -863,7 +866,7 @@ class AgentEngineIntegrationTest {
         assertTrue(events.all { it.endsWith("ok=true") })
         for (index in inputs.indices) {
             assertTrue(slots[index].input == inputs[index])
-            val receipt = requireNotNull(preview(history.last(), index).metadata)
+            val receipt = requireNotNull(preview(projected.last(), index).metadata)
             assertNotNull(SystemAlarmReceipt.restore(Json.parseToJsonElement(inputs[index]).jsonObject, receipt))
             val retry = Json.parseToJsonElement(results[labels.size + index].text).jsonObject
             assertEquals(JsonPrimitive(true), retry["deduplicated"])
