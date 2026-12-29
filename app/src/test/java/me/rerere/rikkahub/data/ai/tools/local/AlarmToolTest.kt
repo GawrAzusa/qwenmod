@@ -22,6 +22,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -215,6 +216,78 @@ class AlarmToolTest {
             val altered = JsonObject(receipt + (key to JsonPrimitive(0)))
             val meta = JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to altered))
             assertNull(key, SystemAlarmReceipt.restore(args, meta))
+        }
+    }
+
+    @Test
+    fun `inconsistent timer calls cannot suppress a fresh timer before or after offload`() = runTest {
+        checkInvalidHistory("set_timer", AlarmClock.ACTION_SET_TIMER)
+    }
+
+    @Test
+    fun `inconsistent alarm calls cannot suppress a fresh alarm before or after offload`() = runTest {
+        checkInvalidHistory("set", AlarmClock.ACTION_SET_ALARM)
+    }
+
+    private suspend fun checkInvalidHistory(action: String, intent: String) {
+        val args = buildJsonObject {
+            put("action", action)
+            put("delay_seconds", 300)
+            put("label", "a".repeat(1500))
+        }
+        val result = schedule(args.toString())
+        val output = UIMessagePart.Text(result.toString())
+        val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, args.toString(), listOf(output))
+        fun history(part: UIMessagePart.Tool) = listOf(
+            UIMessage.user("wake"), UIMessage.assistant("").copy(parts = listOf(part)),
+        ) + List(4) { UIMessage.assistant("later") }
+        fun offload(part: UIMessagePart.Tool): UIMessagePart.Text {
+            val compact = ContextOffloadPolicy.apply(history(part))
+            val preview = compact[1].getTools().single().output.single() as UIMessagePart.Text
+            assertTrue(preview.text.startsWith("[Tool output offloaded:"))
+            return preview
+        }
+        val validPreview = offload(call)
+        val metadata = requireNotNull(validPreview.metadata)
+        assertEquals(result, SystemAlarmReceipt.restore(args, metadata))
+        val resume = Clock.fixed(clock.instant().plusSeconds(45), clock.zone)
+        suspend fun assertFresh(case: String, part: UIMessagePart.Tool) {
+            val restored = SentSystemAlarms().apply { restoreFromTurnMessages(history(part)) }
+            val sent = mutableListOf<SystemClockIntent>()
+            val retry = buildAlarmTool(ContextWrapper(null), conversation, resume) { sent.add(it) }
+                .withSentSystemAlarms(restored).runSet(args.toString())
+            assertEquals(case, "intent_sent", retry.text("status"))
+            assertFalse(case, "deduplicated" in retry)
+            assertEquals(case, listOf(intent), sent.map { it.action })
+            if (action == "set_timer") assertEquals(case, 300, sent.single().numbers[AlarmClock.EXTRA_LENGTH])
+        }
+        for ((key, value) in listOf(
+            "target" to JsonPrimitive("app"), "target" to JsonPrimitive("other"),
+            "repeat" to JsonPrimitive("daily"), "repeat" to JsonPrimitive("weekly"),
+            "ai_message" to JsonPrimitive(true), "preset" to JsonPrimitive("morning_brief"),
+            "preset" to JsonPrimitive("other"), "kind" to JsonPrimitive("reminder"),
+            "kind" to JsonPrimitive("unknown"), "days" to JsonPrimitive(8),
+            "ai_message" to JsonPrimitive("invalid"), "target" to buildJsonObject {},
+            "action" to JsonPrimitive("cancel"), "delay_seconds" to JsonPrimitive(301),
+            "hour" to JsonPrimitive(7), "label" to JsonPrimitive("other"),
+        )) {
+            val case = "$action $key=$value"
+            val changed = JsonObject(args + (key to value))
+            val raw = call.copy(input = changed.toString())
+            assertFresh("raw $case", raw)
+            assertNull(case, SystemAlarmReceipt.capture(changed, result))
+            val preview = offload(raw)
+            assertFalse(case, SYSTEM_ALARM_RECEIPT in requireNotNull(preview.metadata))
+            assertFresh("offloaded $case", raw.copy(output = listOf(preview)))
+            assertNull(case, SystemAlarmReceipt.restore(changed, metadata))
+            assertFresh("post-receipt $case", raw.copy(output = listOf(validPreview)))
+
+            // Older versions could bind a real result to an invalid call on first offload.
+            val digest = MessageDigest.getInstance("SHA-256").digest("$changed\n$result".encodeToByteArray()).toHexString()
+            val saved = metadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject
+            val oldReceipt = JsonObject(saved + ("call_sha256" to JsonPrimitive(digest)))
+            val oldMetadata = JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to oldReceipt))
+            assertNull("old receipt $case", SystemAlarmReceipt.restore(changed, oldMetadata))
         }
     }
 
@@ -980,6 +1053,11 @@ class AlarmToolTest {
             """{"action":"set_timer","after_minutes":0.01}""", """{"target":"other","hour":7}""",
             """{"target":"system_clock","ai_message":true,"hour":8}""", """{"kind":"other","hour":8}""",
             """{"target":"app","kind":"timer","after_minutes":1}""",
+            """{"action":"set_timer","kind":"reminder","delay_seconds":300}""",
+            """{"action":"set_timer","delay_seconds":300,"repeat":"daily"}""",
+            """{"action":"set_timer","delay_seconds":300,"ai_message":true}""",
+            """{"action":"set_timer","delay_seconds":300,"preset":"morning_brief"}""",
+            """{"action":"set","hour":7,"days":[0,8]}""",
             """{"target":"system_clock","local_datetime":"2026-12-31T08:01"}""",
         )) assertTrue(input, "error" in schedule(input))
         assertTrue(launches.isEmpty() && scheduled.isEmpty())
