@@ -167,11 +167,16 @@ class TurnToolSetTest {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun `local and chat policies preserve shell image and MCP deadlines past sixty seconds`() = runTest {
-        val ordinary = "get_device_info"
-        val names = listOf(
-            ordinary, "shizuku_shell", "workspace_shell", "workspace_shell_output", "generate_image", "mcp__test__slow",
+        val deadlines = mapOf(
+            "get_device_info" to null,
+            "weather" to null,
+            "shizuku_shell" to 90_000L,
+            "workspace_shell" to 660_000L,
+            "workspace_shell_output" to 660_000L,
+            "generate_image" to 720_000L,
+            "mcp__test__slow" to 660_000L,
         )
-        for (name in names) {
+        for ((name, expectedTimeout) in deadlines) {
             val spec = ToolRoutingSpec(name, domain = "test", core = true, isMcp = name == "mcp__test__slow")
             val tool = Tool(name, "") {
                 delay(61_000)
@@ -182,12 +187,12 @@ class TurnToolSetTest {
             provider.call(name)
             provider.reply("done")
             val output = run(set, user).message.getTools().single().output.single() as UIMessagePart.Text
-            if (name == ordinary) {
-                assertNull(tool.timeoutMillis)
+            assertEquals(name, expectedTimeout, tool.timeoutMillis)
+            assertEquals(name, name == "weather" || name == "get_device_info", tool.isReadOnlySafe)
+            if (expectedTimeout == null) {
                 assertEquals(60_000L, testScheduler.currentTime - start)
                 assertTrue("超时" in output.text)
             } else {
-                assertEquals(name, 0L, tool.timeoutMillis)
                 assertEquals(name, "done", output.text)
                 assertEquals(name, 61_000L, testScheduler.currentTime - start)
                 provider.call(name)
