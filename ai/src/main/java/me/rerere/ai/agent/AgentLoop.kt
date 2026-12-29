@@ -450,7 +450,7 @@ var recoveryAttempts = 0
         val configured = definition.timeoutMillis
         val timeout = when {
             configured == null -> defaultToolTimeoutMillis
-            configured > 0L -> configured
+            configured > 0L -> minOf(configured, MAX_SELF_MANAGED_TOOL_TIMEOUT_MILLIS)
             else -> MAX_SELF_MANAGED_TOOL_TIMEOUT_MILLIS
         }
         currentCoroutineContext().ensureActive()

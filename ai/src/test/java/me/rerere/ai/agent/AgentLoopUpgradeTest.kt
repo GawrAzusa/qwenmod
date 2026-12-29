@@ -330,6 +330,19 @@ class AgentLoopUpgradeTest {
     }
 
     @Test
+    fun `explicit twenty minute timeout is capped at fifteen minutes and the turn completes`() = runTest {
+        val hanging = Tool("hang", "", timeoutMillis = 1_200_000L) { awaitCancellation() }
+        val request = request(listOf(hanging, Tool("next", "") { result("ok") }))
+        val finished = runAgent(request, hooks).toList().finished()
+
+        assertEquals(900_000L, currentTime)
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        val outputs = (request.provider as ToolProvider).lastMessages.last().getTools()
+        assertTrue(outputs.first().error().contains("tool timed out"))
+        assertEquals("ok", outputs.last().text())
+    }
+
+    @Test
     fun `cancelling the collector stops parallel reads and serial batches before a write`() = runTest {
         for (mixed in listOf(false, true)) {
             var running = 0
