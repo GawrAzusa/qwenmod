@@ -1,39 +1,37 @@
 package me.rerere.tts.controller
 
-/**
- * Split long text into speakable chunks with basic punctuation-aware grouping.
- */
+private const val FIRST_CHUNK_MIN_LENGTH = 6
+
+/** Split at clause boundaries; the first synthesis request has a shorter target than prefetches. */
 class TextChunker(
     private val maxChunkLength: Int = 150
 ) {
     fun split(text: String): List<TtsChunk> {
         if (text.isBlank()) return emptyList()
+        val chunks = mutableListOf<TtsChunk>()
+        val pending = StringBuilder()
+        fun flush() {
+            if (pending.isEmpty()) return
+            chunks += TtsChunk(index = chunks.size, text = pending.toString())
+            pending.clear()
+        }
 
-        val paragraphs = text.split("\n\n")
-        val punctuationRegex = "(?<=[。！？，、：;.!?:,\n])".toRegex()
-
-        val chunks = paragraphs.flatMap { paragraph ->
-            if (paragraph.isBlank()) emptyList() else {
-                paragraph
-                    .split(punctuationRegex)
-                    .asSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .fold(mutableListOf<StringBuilder>()) { acc, seg ->
-                        if (acc.isEmpty() || acc.last().length + seg.length > maxChunkLength) {
-                            acc.add(StringBuilder(seg))
-                        } else {
-                            acc.last().append(seg)
-                        }
-                        acc
-                    }
-                    .map { it.toString() }
+        for (paragraph in text.split("\n\n")) {
+            for (part in paragraph.splitToSequence(boundary)) {
+                val clause = part.trim()
+                if (clause.isEmpty()) continue
+                if (pending.length + clause.length > maxChunkLength) flush()
+                pending.append(clause)
+                if (chunks.isEmpty() && pending.length >= FIRST_CHUNK_MIN_LENGTH) flush()
             }
+            flush()
         }
+        return chunks
+    }
 
-        return chunks.mapIndexed { index, value ->
-            TtsChunk(text = value, index = index)
-        }
+    private companion object {
+        // A comma or period between digits belongs to the number, even at the length limit.
+        val boundary = Regex("""(?<=[。！？，、：；.!?:;,\n])(?!(?<=\d[.,])\d)""")
     }
 }
 
@@ -42,4 +40,3 @@ data class TtsChunk(
     val index: Int,
     val text: String
 )
-

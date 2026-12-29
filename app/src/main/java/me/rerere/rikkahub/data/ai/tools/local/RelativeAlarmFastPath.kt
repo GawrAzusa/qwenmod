@@ -31,20 +31,33 @@ object RelativeAlarmFastPath {
     }
 
     // Match the entire sentence. Questions, negation, recurrence, AI requests and extra clauses cannot match.
+    private const val DIGITS = "一二三四五六七八九"
+    private const val NUMBER = "[1-9][0-9]{0,4}|两|[$DIGITS]|[$DIGITS]?十[$DIGITS]?"
     private val command = Regex(
-        """(?:请[ \t]*)?(?:帮我[ \t]*)?(?:(?:设置|设|定|订)[ \t]*(?:一个(?![ \t]*半小时)|个)?[ \t]*)?""" +
-            """(半小时|一刻钟|([1-9][0-9]{0,4})[ \t]*(秒钟?|分钟|小时))[ \t]*""" +
+        """(?:请[ \t]*)?(?:帮我[ \t]*)?(?:(?:设置|设|定|订)[ \t]*(?:一个(?![ \t]*半)|个)?[ \t]*)?""" +
+            """(半个?小时|半分钟|一刻钟?|($NUMBER)[ \t]*(秒钟?|分钟|个?小时))[ \t]*""" +
             """(后叫我(?:起床)?|后(?:的)?闹钟|的?倒计时|的?计时器)[。！!]?""",
     )
+
+    // Only called on a NUMBER match: an omitted tens digit means one, an omitted unit means zero.
+    private fun amount(number: String): Int {
+        number.toIntOrNull()?.let { return it }
+        if (number == "两") return 2
+        if ('十' !in number) return DIGITS.indexOf(number.single()) + 1
+        val tens = if (number.first() == '十') 1 else DIGITS.indexOf(number.first()) + 1
+        val ones = if (number.last() == '十') 0 else DIGITS.indexOf(number.last()) + 1
+        return tens * 10 + ones
+    }
 
     internal fun parse(text: String): Command? {
         val match = command.matchEntire(text.trim()) ?: return null
         val (duration, number, unit, suffix) = match.destructured
         val seconds = when (duration) {
-            "半小时" -> 1800
-            "一刻钟" -> 900
-            else -> number.toInt() * when (unit) {
-                "小时" -> 3600
+            "半小时", "半个小时" -> 1800
+            "半分钟" -> 30
+            "一刻", "一刻钟" -> 900
+            else -> amount(number) * when (unit) {
+                "小时", "个小时" -> 3600
                 "分钟" -> 60
                 else -> 1
             }
@@ -62,7 +75,7 @@ object RelativeAlarmFastPath {
 
     // Separate admission from dispatch so misses never start telemetry or close the steer gate.
     internal fun match(assistant: Assistant, text: String): Command? =
-        if (assistant.systemPrompt.isBlank() && LocalToolOption.Alarms in assistant.localTools) parse(text) else null
+        if (LocalToolOption.Alarms in assistant.localTools) parse(text) else null
 
     internal fun tryExecute(
         command: Command,

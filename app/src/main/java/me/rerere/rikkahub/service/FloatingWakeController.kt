@@ -269,6 +269,7 @@ class FloatingWakeController(
     private val lazyChatService: Lazy<ChatService>,
 ) {
     private val chatService by lazyChatService
+    private val prewarmer = WakeConnectionPrewarmer()
 
     init {
         VolumeChordWatcher.setTrigger(::trigger)
@@ -357,6 +358,7 @@ class FloatingWakeController(
             entryEnabled = FloatingWakePrefs.isSystemAssistantEnabled(context),
             awaitLoaded = settingsStore::awaitLoaded,
         )
+        prewarmer.onWake(context, settings)
         if (resumeConversationId != null) return resumeConversationId
         FloatingWakePrefs.powerConversationId(context, settings.getCurrentAssistant().id)?.let { return it }
         return FloatingWakePrefs.customConversationId(context) ?: defaultConversationId(settings).also {
@@ -366,10 +368,12 @@ class FloatingWakeController(
 
     /** Keep the volume shortcut's conversation and any pinned chat intact. */
     suspend fun startNewAssistantConversation(): Uuid {
-        val assistantId = awaitWakeSettings(
+        val settings = awaitWakeSettings(
             entryEnabled = FloatingWakePrefs.isSystemAssistantEnabled(context),
             awaitLoaded = settingsStore::awaitLoaded,
-        ).getCurrentAssistant().id
+        )
+        prewarmer.onWake(context, settings)
+        val assistantId = settings.getCurrentAssistant().id
         return rotateAssistantConversation(
             initialize = { chatService.ensureFloatingWakeConversation(it, context.getString(R.string.assistant_wake_floating_title)) },
             select = { FloatingWakePrefs.setPowerConversationId(context, assistantId, it) },
@@ -388,6 +392,7 @@ class FloatingWakeController(
                     Toast.makeText(context, R.string.floating_wake_need_window, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
+                prewarmer.onWake(context, settings)
                 val custom = FloatingWakePrefs.customConversationId(context)
                 wakeLegacyConversation(
                     conversationId = custom ?: defaultConversationId(settings),

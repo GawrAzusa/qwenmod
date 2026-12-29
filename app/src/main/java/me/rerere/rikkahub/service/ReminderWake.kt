@@ -4,6 +4,8 @@ import android.content.ContentUris
 import android.content.Context
 import android.provider.CalendarContract
 import android.util.Log
+import androidx.annotation.WorkerThread
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
@@ -92,6 +94,7 @@ object ReminderWake {
     }
 
     /** 闹钟到点后调用：给原会话注入一条触发说明，让 AI 生成提醒消息 */
+    @WorkerThread
     fun wake(context: Context, entry: AlarmEntry) {
         // r18.6: 闹钟类型始终尝试唤醒 AI（旧版排期的 alarm 也一样）；普通提醒仍尊重 ai_message
         if (!entry.aiMessage && entry.kind != "alarm") return
@@ -110,7 +113,10 @@ object ReminderWake {
                 Log.w(TAG, "alarm #${entry.id} has no bound conversation, skip AI message")
                 return
             }
-        val text = buildPrompt(context, entry) ?: return
+        val prompt = buildPrompt(context, entry) ?: return
+        // AlarmReceiver owns goAsync() on Dispatchers.IO. Keep that lease through postNotice;
+        // launching and returning here would let the process die during the weather lookup.
+        val text = runBlocking { WakeContextEnricher.enrich(context, prompt) }
         val title = when {
             entry.selfWake -> "💭 ${entry.label}"
             entry.preset == ReminderPreset.MORNING_BRIEF -> "☀️ ${entry.label}"
