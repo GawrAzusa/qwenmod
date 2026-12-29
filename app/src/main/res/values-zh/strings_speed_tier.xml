@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setting_page_speed_tier">响应速度</string>
+    <string name="setting_page_speed_default">标准默认 Default</string>
+    <string name="setting_page_speed_fast">快速 Fast (priority)</string>
+    <string name="setting_page_speed_ultrafast">极速 Ultrafast</string>
+    <string name="setting_page_speed_use_fast">该模型不支持极速，将自动使用快速档。</string>
+    <string name="setting_page_speed_use_default">该模型不支持此档位，将使用标准默认。</string>
+    <string name="assistant_page_speed_follow">跟随模型设置</string>
+    <string name="assistant_page_speed_fallback">仅适用于 ChatGPT 和 OpenAI Responses。模型不支持极速时自动改用快速，快速也不支持时使用标准默认。</string>
+    <string name="assistant_page_voice_fast_model">语音/轻量日常副模型</string>
+    <string name="assistant_page_voice_fast_model_desc">语音对话及不带附件的 80 字以内短消息使用副模型。副模型不可用时使用主模型。</string>
+    <string name="assistant_page_voice_fast_model_disabled">不启用（使用主模型）</string>
+    <string name="assistant_page_short_voice_low">短句语音低思考档</string>
+    <string name="assistant_page_short_voice_low_desc">思考档为自动时，80 字以内的语音指令使用低档（Low），缩短开口前的等待时间。</string>
+</resources>

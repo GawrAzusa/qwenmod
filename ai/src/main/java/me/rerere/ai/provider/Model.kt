@@ -19,7 +19,17 @@ data class Model(
     val providerOverwrite: ProviderSetting? = null,
     // 上下文窗口大小(token)
     val contextLength: Int = 1_000_000,
+    val serviceTier: ServiceTierPreference = ServiceTierPreference.DEFAULT,
+    // Catalog wire IDs; empty means the provider did not advertise constraints.
+    val supportedServiceTiers: List<String> = emptyList(),
 )
+
+@Serializable
+enum class ServiceTierPreference {
+    DEFAULT,
+    PRIORITY,
+    ULTRAFAST,
+}
 
 /**
  * 按空格分隔的关键词筛选模型：忽略大小写，每个关键词都要命中模型 ID 或显示名称的一部分，

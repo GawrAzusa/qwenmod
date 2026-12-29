@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -62,6 +63,7 @@ private const val CODEX_CLIENT_VERSION = "0.177.4"
  */
 internal val CODEX_CAPABILITIES = ResponseProviderCapabilities(
     systemMessageRole = "developer",
+    supportsServiceTiers = true,
     supportsSamplingParams = false,
     alwaysIncludeEncryptedContent = true,
 )
@@ -181,6 +183,20 @@ internal fun parseCodexModels(body: String, configured: List<Model> = emptyList(
     val visible = models.filter { it.stringOrNull("visibility") == "list" }.ifEmpty { models }
     return visible.mapNotNull { model ->
         val slug = model.stringOrNull("slug") ?: return@mapNotNull null
+        val tiers = buildList {
+            (model["service_tiers"] as? JsonArray)?.forEach { add((it as? JsonObject)?.stringOrNull("id")) }
+            (model["additional_speed_tiers"] as? JsonArray)?.forEach { add(it.jsonPrimitiveOrNull?.contentOrNull) }
+        }.mapNotNull {
+            when (it) {
+                "fast", "priority" -> "priority"
+                "ultrafast" -> "ultrafast"
+                else -> null
+            }
+        }.distinct()
+        // Only refresh capabilities on a configured model, never its identity or local edits.
+        configured.firstOrNull { it.modelId == slug }?.let {
+            return@mapNotNull it.copy(supportedServiceTiers = tiers)
+        }
         val inputModalities = model["input_modalities"]?.jsonArray
             ?.mapNotNull { modality ->
                 when (modality.jsonPrimitiveOrNull?.contentOrNull) {
@@ -196,7 +212,7 @@ internal fun parseCodexModels(body: String, configured: List<Model> = emptyList(
             modelId = slug,
             displayName = model.stringOrNull("display_name") ?: slug,
             inputModalities = inputModalities,
-            tools = configured.firstOrNull { it.modelId == slug }?.tools.orEmpty(),
+            supportedServiceTiers = tiers,
             abilities = if (reasoning) listOf(ModelAbility.TOOL, ModelAbility.REASONING) else listOf(ModelAbility.TOOL),
             contextLength = model["context_window"]?.jsonPrimitiveOrNull?.intOrNull ?: Model().contextLength,
         )
