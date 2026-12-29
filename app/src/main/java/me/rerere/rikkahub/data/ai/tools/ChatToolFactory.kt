@@ -2,10 +2,7 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
@@ -14,9 +11,9 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.mcp.McpManager
-import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import me.rerere.rikkahub.data.ai.tools.selector.BuiltInToolRouting
 import me.rerere.rikkahub.data.ai.tools.selector.ConversationRoutingSnapshot
@@ -45,6 +42,7 @@ import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.workspace.WorkspaceShellStatus
 import java.io.File
+import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatToolFactory"
@@ -302,32 +300,26 @@ class ChatToolFactory(
 internal fun Tool.withOutputTruncation(context: Context): Tool {
     if (name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return this
     val original = execute
-    return copy(execute = { truncateOutput(context, name, it as? JsonObject, original(it)) })
+    return copy(execute = { args ->
+        truncateOutput(context, name, args as? JsonObject, original(args), coroutineContext[SentSystemAlarms])
+    })
 }
 
-internal fun toolPreviewMetadata(toolName: String, args: JsonObject?, output: List<UIMessagePart>): JsonObject {
-    val outcome = toolOutcome(toolName, args, output)
+internal fun toolPreviewMetadata(
+    toolName: String,
+    args: JsonObject?,
+    output: List<UIMessagePart>,
+    sentAlarms: SentSystemAlarms? = null,
+): JsonObject {
+    val outcome = toolOutcome(toolName, args, output, sentAlarms)
     val metadata = outcome.previewMetadata()
-    val clock = outcome.clock
-    val needsSystemReceipt = outcome.succeeded &&
-        clock?.get("status") == JsonPrimitive("intent_sent") &&
-        clock["action"] in listOf(JsonPrimitive("set"), JsonPrimitive("set_timer"))
-    if (!needsSystemReceipt) return metadata
-    val failClosed = ToolOutcome.Unconfirmed.previewMetadata()
-    if (toolName != ALARM_TOOL_NAME || args == null) return failClosed
-    val text = output.singleOrNull() as? UIMessagePart.Text ?: return failClosed
-    val savedMeta = text.metadata
-    val receipt = if (savedMeta != null && SYSTEM_ALARM_RECEIPT in savedMeta) {
-        if (SystemAlarmReceipt.restore(args, savedMeta) == null) return failClosed
-        savedMeta.getValue(SYSTEM_ALARM_RECEIPT)
+    val dispatch = (outcome as? ToolOutcome.Confirmed)?.systemDispatch ?: return metadata
+    requireNotNull(args)
+    val receipt = if ("deduplicated" in dispatch) {
+        sentAlarms?.captureDuplicate(args, dispatch)
     } else {
-        val result = try {
-            Json.parseToJsonElement(text.text) as? JsonObject ?: return failClosed
-        } catch (_: SerializationException) {
-            return failClosed
-        }
-        SystemAlarmReceipt.capture(args, result) ?: return failClosed
-    }
+        SystemAlarmReceipt.capture(args, dispatch)
+    } ?: return ToolOutcome.Unconfirmed.previewMetadata()
     return JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to receipt))
 }
 
@@ -336,12 +328,13 @@ private fun truncateOutput(
     toolName: String,
     args: JsonObject?,
     output: List<UIMessagePart>,
+    sentAlarms: SentSystemAlarms?,
 ): List<UIMessagePart> {
     val textParts = output.filterIsInstance<UIMessagePart.Text>()
     val totalChars = textParts.sumOf { it.text.length }
     if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
 
-    val outcome = toolPreviewMetadata(toolName, args, output)
+    val outcome = toolPreviewMetadata(toolName, args, output, sentAlarms)
     val fileName = "${Uuid.random()}.txt"
     Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
     val fullText = textParts.joinToString("\n") { it.text }

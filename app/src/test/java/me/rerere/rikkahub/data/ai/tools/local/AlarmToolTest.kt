@@ -16,11 +16,14 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
+import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import me.rerere.rikkahub.ui.assistant.AssistantPhase
 import me.rerere.rikkahub.ui.assistant.GeminiAssistantUiState
 import me.rerere.rikkahub.ui.assistant.OrbReplyDigest
@@ -238,6 +241,128 @@ class AlarmToolTest {
         checkInvalidHistory("set", AlarmClock.ACTION_SET_ALARM)
     }
 
+    private fun alarmPart(input: String, raw: JsonObject, metadata: JsonObject? = null) = UIMessagePart.Tool(
+        "call", ALARM_TOOL_NAME, input, listOf(UIMessagePart.Text(raw.toString(), metadata = metadata)),
+    )
+
+    private suspend fun rejectClockResult(part: UIMessagePart.Tool, expected: ToolOutcome) {
+        val args = part.inputAsJson().jsonObject
+        assertEquals(expected, clockOutcome(ALARM_TOOL_NAME, args, part.output))
+        val projected = ContextOffloadPolicy.apply(history(part))[1].getTools().single()
+        val meta = (projected.output.single() as UIMessagePart.Text).metadata
+        assertNull(meta?.get(CLOCK_CONFIRMATION))
+        assertNull(meta?.get(SYSTEM_ALARM_RECEIPT))
+        for (call in listOf(part, projected)) {
+            assertNotEquals(OrbReplyDigest.Kind.DONE, orbDigest(call)?.kind)
+            assertDispatch("rejected result", call, args)
+        }
+    }
+
+    @Test
+    fun `only earlier dispatches in this turn confirm retries and rounded corrections`() = runTest {
+        val now = Clock.fixed(Instant.parse("2026-12-28T16:08:30Z"), clock.zone)
+        for (label in listOf("private", "private".repeat(5000))) {
+            val relative = """{"action":"set","after_minutes":5,"label":"$label"}"""
+            val correction = """{"action":"set","hour":0,"minute":13,"label":"$label"}"""
+            val timer = """{"action":"set_timer","delay_seconds":301,"label":"$label"}"""
+            for ((input, retry) in listOf(relative to relative, relative to correction, timer to timer)) {
+                val trace = AssistantStageLatencyLogger({ 0L }) { _, _ -> }.start(false)
+                val sent = SentSystemAlarms()
+                val tool = trace.instrument(buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }
+                    .withSentSystemAlarms(sent))
+                val original = alarmPart(input, tool.runSet(input))
+                val raw = tool.runSet(retry)
+                assertEquals(JsonPrimitive(true), raw["deduplicated"])
+                assertTrue(trace.snapshot().events.last().endsWith("ok=true"))
+                val duplicate = alarmPart(retry, raw)
+                assertEquals(OrbReplyDigest.Kind.DONE, orbDigest(duplicate, original)?.kind)
+                assertNull(orbDigest(duplicate))
+                val args = duplicate.inputAsJson().jsonObject
+                val confirmed = clockOutcome(ALARM_TOOL_NAME, args, duplicate.output, sent)
+                assertTrue(confirmed is ToolOutcome.Confirmed)
+                assertEquals(clockConfirmation(ALARM_TOOL_NAME, args, raw), confirmed.clock)
+                val messages = listOf(UIMessage.user("wake"), UIMessage.assistant("").copy(parts = listOf(original)),
+                    UIMessage.assistant("").copy(parts = listOf(duplicate))) + List(4) { UIMessage.assistant("later") }
+                val compact = ContextOffloadPolicy.apply(messages)
+                for (turn in listOf(compact, ContextOffloadPolicy.apply(compact))) {
+                    val first = turn[1].getTools().single()
+                    val last = turn[2].getTools().single()
+                    assertEquals(OrbReplyDigest.Kind.DONE, orbDigest(last, first)?.kind)
+                    val metadata = requireNotNull((last.output.single() as UIMessagePart.Text).metadata)
+                    assertEquals(JsonPrimitive(false), metadata[TOOL_OUTPUT_FAILED])
+                    assertEquals(confirmed.clock, clockOutcome(ALARM_TOOL_NAME, args, last.output, sent).clock)
+                    val receipt = metadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject
+                    assertEquals(JsonPrimitive(true), receipt["deduplicated"])
+                    assertFalse(receipt.toString().contains("private"))
+                    assertNull(SystemAlarmReceipt.restore(args, metadata))
+                    for (key in listOf("call_sha256", "original_call_sha256")) {
+                        val invalid = JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to JsonObject(receipt - key)))
+                        val output = (last.output.single() as UIMessagePart.Text).copy(metadata = invalid)
+                        assertEquals(ToolOutcome.Unconfirmed, clockOutcome(ALARM_TOOL_NAME, args, listOf(output), sent))
+                        assertNull(orbDigest(last.copy(output = listOf(output)), first))
+                    }
+                    assertTrue(CLOCK_CONFIRMATION in metadata)
+                    assertNull(orbDigest(last))
+                    val restored = SentSystemAlarms().apply { restoreFromTurnMessages(turn) }
+                    val resumed = buildAlarmTool(ContextWrapper(null), conversation, now) { error("sent again") }
+                        .withSentSystemAlarms(restored)
+                    assertEquals(raw, resumed.runSet(retry))
+                    val reset = turn.toMutableList().apply { add(2, UIMessage.user("new turn")) }
+                    val isolated = ContextOffloadPolicy.apply(reset)[3].getTools().single()
+                    assertNull((isolated.output.single() as UIMessagePart.Text).metadata?.get(CLOCK_CONFIRMATION))
+                }
+                rejectClockResult(duplicate, ToolOutcome.Unconfirmed)
+            }
+        }
+    }
+
+    @Test
+    fun `raw failures and contradictory actions override valid receipts`() = runTest {
+        val args = Json.parseToJsonElement(relativeWake).jsonObject
+        val valid = alarmPart(relativeWake, schedule(relativeWake))
+        val metadata = toolPreviewMetadata(ALARM_TOOL_NAME, args, valid.output)
+        assertTrue(SYSTEM_ALARM_RECEIPT in metadata)
+        val malformed = UIMessagePart.Text("  {", metadata = metadata)
+        rejectClockResult(valid.copy(output = listOf(malformed)), ToolOutcome.Unconfirmed)
+        val other = schedule(relativeWake, Clock.offset(clock, java.time.Duration.ofSeconds(1)))
+        rejectClockResult(alarmPart(relativeWake, other, metadata), ToolOutcome.Unconfirmed)
+        for ((body, expected) in listOf(
+            """{"error":"NO_CLOCK_APP"}""" to ToolOutcome.Failure,
+            """{"action":"cancel","status":"intent_sent","target":"app","kind":"alarm","hour":7,"minute":15}""" to ToolOutcome.Unconfirmed,
+        )) {
+            val raw = Json.parseToJsonElement(body).jsonObject
+            for (result in listOf(raw, JsonObject(raw + ("note" to JsonPrimitive("x".repeat(33_000)))))) {
+                rejectClockResult(alarmPart(relativeWake, result, metadata), expected)
+            }
+        }
+    }
+
+    @Test
+    fun `legacy display fields may be omitted but never changed`() = runTest {
+        val raw = schedule(relativeWake)
+        for (key in listOf("note", "scheduled_local_time")) {
+            val original = alarmPart(relativeWake, JsonObject(raw - key))
+            val restored = SentSystemAlarms().apply { restoreFromTurnMessages(history(original)) }
+            val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { error("sent again") }
+                .withSentSystemAlarms(restored)
+            assertEquals(JsonPrimitive(true), tool.runSet(relativeWake)["deduplicated"])
+            for (bad in listOf(JsonPrimitive("wrong"), JsonPrimitive(1))) {
+                rejectClockResult(alarmPart(relativeWake, JsonObject(raw + (key to bad))), ToolOutcome.Unconfirmed)
+            }
+        }
+    }
+
+    @Test
+    fun `statusless timer cannot change requested duration through set`() = runTest {
+        val input = """{"action":"set","kind":"timer","delay_seconds":301}"""
+        val raw = Json.parseToJsonElement("""{"action":"set","kind":"timer","duration_seconds":601}""").jsonObject
+        for (metadata in listOf(null, ToolOutcome.Confirmed(raw).previewMetadata())) {
+            for (result in listOf(raw, JsonObject(raw + ("note" to JsonPrimitive("x".repeat(33_000)))))) {
+                rejectClockResult(alarmPart(input, result, metadata), ToolOutcome.Unconfirmed)
+            }
+        }
+    }
+
     private fun history(part: UIMessagePart.Tool) = listOf(
         UIMessage.user("wake"), UIMessage.assistant("").copy(parts = listOf(part)),
     ) + List(4) { UIMessage.assistant("later") }
@@ -327,11 +452,11 @@ class AlarmToolTest {
         reject("invalid receipt", JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to JsonObject(receipt - "call_sha256"))))
     }
 
-    private fun orbDigest(part: UIMessagePart.Tool): OrbReplyDigest? = orbReplyDigest(
+    private fun orbDigest(part: UIMessagePart.Tool, vararg earlier: UIMessagePart.Tool): OrbReplyDigest? = orbReplyDigest(
         GeminiAssistantUiState(
             phase = AssistantPhase.STREAMING,
             userMessageId = conversation,
-            reply = listOf(part.copy(startedAt = kotlin.time.Instant.fromEpochMilliseconds(1))),
+            reply = earlier.toList() + part.copy(startedAt = kotlin.time.Instant.fromEpochMilliseconds(1)),
         ),
         clock.zone,
     ) { _, _ -> "approval" }

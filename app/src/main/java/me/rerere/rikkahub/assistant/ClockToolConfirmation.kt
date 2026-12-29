@@ -15,6 +15,7 @@ import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_CLOCK
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import me.rerere.rikkahub.data.ai.tools.local.resolveAlarmSpecOrNull
 import java.time.DateTimeException
@@ -78,56 +79,55 @@ internal fun JsonObject?.clockAction(wake: Boolean): String = when {
 internal fun JsonObject?.clockFields(action: String) = ClockFields(this, if (action == "set_timer") "timer" else null)
 
 /** Only a matching, validated result can confirm the requested action. */
-internal fun clockOutcome(name: String, args: JsonObject?, output: List<UIMessagePart>): ToolOutcome {
+internal fun clockOutcome(
+    name: String,
+    args: JsonObject?,
+    output: List<UIMessagePart>,
+    sentAlarms: SentSystemAlarms? = null,
+): ToolOutcome {
     val part = output.singleOrNull() as? UIMessagePart.Text ?: return ToolOutcome.Unconfirmed
     val metadata = part.metadata
     if (metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) return ToolOutcome.Failure
     val saved = metadata?.get(CLOCK_CONFIRMATION) as? JsonObject
-    if (metadata != null && CLOCK_CONFIRMATION in metadata && saved == null) return ToolOutcome.Unconfirmed
-    if (metadata != null && SYSTEM_ALARM_RECEIPT in metadata) {
-        if (name != ALARM_TOOL_NAME || args == null || saved == null ||
-            SystemAlarmReceipt.restore(args, metadata) == null
-        ) return ToolOutcome.Unconfirmed
+    val hasReceipt = metadata != null && SYSTEM_ALARM_RECEIPT in metadata
+    val scheduling = args.clockAction(name == SELF_WAKE_TOOL_NAME) in listOf("set", "set_timer")
+    val isJsonText = part.text.trimStart().startsWith("{")
+    if (!isJsonText) {
+        if (args == null || saved == null) return ToolOutcome.Unconfirmed
+        if (hasReceipt) {
+            if (name != ALARM_TOOL_NAME) return ToolOutcome.Unconfirmed
+            val dispatch = SystemAlarmReceipt.restore(args, metadata)
+                ?: sentAlarms?.restoreDuplicate(args, metadata) ?: return ToolOutcome.Unconfirmed
+            return ToolOutcome.Confirmed(saved, dispatch)
+        }
+        if (scheduling && saved.stringField("status") != "scheduled") return ToolOutcome.Unconfirmed
+        if (saved != clockConfirmation(name, args, saved, preview = true)) return ToolOutcome.Unconfirmed
         return ToolOutcome.Confirmed(saved)
     }
-    // If the original result is still present, its summary must agree with any attached confirmation.
-    val isJsonText = part.text.trimStart().startsWith("{")
-    val preview = saved?.takeUnless { isJsonText }
-    if (!isJsonText && preview == null) return ToolOutcome.Unconfirmed
-    val result = preview ?: try {
+
+    val raw = try {
         Json.parseToJsonElement(part.text) as? JsonObject ?: return ToolOutcome.Unconfirmed
     } catch (_: IllegalArgumentException) {
         return ToolOutcome.Unconfirmed
     }
-    if (result.indicatesToolFailure(name)) return ToolOutcome.Failure
-    val wake = name == SELF_WAKE_TOOL_NAME
-    val action = args.clockAction(wake)
-    if (preview != null) {
-        if (args == null) return ToolOutcome.Unconfirmed
-        if (action in listOf("set", "set_timer")) {
-            val status = preview.stringField("status")
-            if (status == "intent_sent") return ToolOutcome.Unconfirmed
-            if (name == ALARM_TOOL_NAME) {
-                val spec = resolveAlarmSpecOrNull(args) ?: return ToolOutcome.Unconfirmed
-                if (spec.useSystemClock) return ToolOutcome.Unconfirmed
-                if (status != "scheduled") return ToolOutcome.Unconfirmed
-                if ((preview.stringField("kind") ?: "alarm") != spec.kind) return ToolOutcome.Unconfirmed
-            } else if (wake) {
-                val rawAction = args.stringField("action")
-                if (rawAction != null && rawAction != "set" && rawAction != "schedule") return ToolOutcome.Unconfirmed
-                if (status != "scheduled") return ToolOutcome.Unconfirmed
-            } else {
-                return ToolOutcome.Unconfirmed
-            }
-        }
-    } else if (action in listOf("set", "set_timer") && result.stringField("status") == "intent_sent") {
-        if (name != ALARM_TOOL_NAME || args == null || SystemAlarmReceipt.restoreRaw(args, result) == null) {
-            return ToolOutcome.Unconfirmed
-        }
+    if (raw.indicatesToolFailure(name)) return ToolOutcome.Failure
+    val summary = clockConfirmation(name, args, raw) ?: return ToolOutcome.Unconfirmed
+    if (metadata != null && CLOCK_CONFIRMATION in metadata && saved != summary) return ToolOutcome.Unconfirmed
+    if (!scheduling || raw.stringField("status") != "intent_sent") {
+        if (hasReceipt || "deduplicated" in raw) return ToolOutcome.Unconfirmed
+        return ToolOutcome.Confirmed(summary)
     }
-    val summary = clockConfirmation(name, args, result, preview != null) ?: return ToolOutcome.Unconfirmed
-    if (saved != null && saved != summary) return ToolOutcome.Unconfirmed
-    return ToolOutcome.Confirmed(summary)
+    if (name != ALARM_TOOL_NAME || args == null) return ToolOutcome.Unconfirmed
+    val dispatch = if ("deduplicated" in raw) {
+        sentAlarms?.restoreRawDuplicate(args, raw)
+    } else {
+        SystemAlarmReceipt.restoreRaw(args, raw)
+    } ?: return ToolOutcome.Unconfirmed
+    if (hasReceipt) {
+        val restored = SystemAlarmReceipt.restore(args, metadata) ?: sentAlarms?.restoreDuplicate(args, metadata)
+        if (restored != dispatch) return ToolOutcome.Unconfirmed
+    }
+    return ToolOutcome.Confirmed(summary, dispatch)
 }
 
 internal fun clockConfirmation(
@@ -183,7 +183,7 @@ internal fun clockConfirmation(
             "set", "set_timer" -> {
                 if (wake && action == "set_timer") return null
                 val fallbackKind = if (action == "set_timer") "timer" else args.stringField("kind")
-                val schedule = result.scheduleSummary(action, args, fallbackKind, wake, preview) ?: return null
+                val schedule = result.scheduleSummary(args, fallbackKind, wake, preview) ?: return null
                 schedule.forEach { (key, value) -> put(key, value) }
             }
             else -> return null
@@ -214,7 +214,6 @@ private fun JsonObject.validTimer(fields: ClockFields, saved: Boolean): Boolean 
 }
 
 private fun JsonObject.scheduleSummary(
-    action: String,
     args: JsonObject?,
     fallbackKind: String?,
     wake: Boolean,
@@ -230,7 +229,6 @@ private fun JsonObject.scheduleSummary(
         null -> "duration_seconds" in this || "delay_seconds" in this || "after_minutes" in this
         else -> return null
     }
-    if (action == "set_timer" && !timer) return null
     val allowed = if (timer) timerFields else alarmFields
     if (!allowed.containsAll(keys)) return null
     if ("trigger_at" in this && fields.trigger == null) return null
@@ -263,26 +261,19 @@ private fun JsonObject.scheduleSummary(
                 if (effectiveKind != spec.kind) return null
             }
         }
-        "scheduled" -> {
-            if (timer || action == "set_timer") return null
+        "scheduled", null -> {
+            if (timer) return null
             if (requestedTarget != null && requestedTarget != "app") return null
             if (resultTarget != null && resultTarget != "app") return null
             if (delivery != null && delivery != "app") return null
             if (intentAction != null) return null
-            if (!hasTime) return null
             if (!wake && args != null) {
                 val spec = resolveAlarmSpecOrNull(args) ?: return null
                 if (spec.useSystemClock) return null
                 if ((kind ?: "alarm") != spec.kind) return null
             }
-        }
-        null -> {
-            if (action == "set_timer") return null
-            if (requestedTarget != null && requestedTarget != "app") return null
-            if (resultTarget != null && resultTarget != "app") return null
-            if (delivery != null && delivery != "app") return null
-            if (intentAction != null) return null
-            if (!hasTime && !timer) {
+            if (!hasTime) {
+                if (status != null) return null
                 // Legacy unscheduled envelopes may carry just a label, never a partial time.
                 val label = this["label"] as? JsonPrimitive
                 val labeled = if (saved) this["labeled"] == JsonPrimitive(true)

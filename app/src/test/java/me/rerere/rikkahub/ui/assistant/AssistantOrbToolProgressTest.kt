@@ -25,7 +25,7 @@ import org.junit.Test
 
 class AssistantOrbToolProgressTest {
     private val tool = UIMessagePart.Tool(
-        "call", "alarm_reminder", """{"action":"set","after_minutes":5}""",
+        "call", "alarm_reminder", """{"action":"set","after_minutes":5,"target":"app"}""",
         startedAt = Instant.fromEpochMilliseconds(1),
     )
     private val done = tool.copy(output = listOf(UIMessagePart.Text(
@@ -242,10 +242,20 @@ class AssistantOrbToolProgressTest {
 
     @Test
     fun confirmsOnlyTheReturnedTimeAndDropsPreToolCommentary() {
-        fun result(json: String) = digest(completed.copy(reply = listOf(tool.copy(output = listOf(UIMessagePart.Text(json))))))
-        assertEquals("3", result("""{"delay_seconds":180}""")?.text)
-        assertEquals(R.string.assistant_orb_timer_done_seconds, result("""{"delay_seconds":25}""")?.stringRes)
-        assertEquals(R.string.assistant_orb_reminder_done, result("""{"label":"x","kind":"reminder"}""")?.stringRes)
+        fun result(json: String, input: String = tool.input) = digest(completed.copy(
+            reply = listOf(tool.copy(input = input, output = listOf(UIMessagePart.Text(json)))),
+        ))
+        fun timer(seconds: Int): OrbReplyDigest? {
+            val input = """{"action":"set","kind":"timer","delay_seconds":$seconds}"""
+            val time = TimeSpecResolver(Clock.fixed(java.time.Instant.parse("2026-12-28T00:00:00Z"), ZoneId.of("UTC")))
+            val raw = setAlarm(Json.parseToJsonElement(input).jsonObject, time, { true }, null) { error("app timer") }
+            return result(raw.toString(), input)
+        }
+        assertEquals("3", timer(180)?.text)
+        assertEquals(R.string.assistant_orb_timer_sent_seconds, timer(25)?.stringRes)
+        assertEquals(R.string.assistant_orb_reminder_done, result(
+            """{"label":"x","kind":"reminder"}""", """{"action":"set","kind":"reminder"}""",
+        )?.stringRes)
         assertNull(result("""{"ok":false,"trigger_at":12345}"""))
         val long = "x".repeat(9000)
         assertNull(result("""{"label":"$long","ok":false}"""))

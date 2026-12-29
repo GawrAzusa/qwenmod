@@ -14,6 +14,9 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
+import me.rerere.rikkahub.data.ai.tools.local.TurnAlarmExecutor
+import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 
 internal enum class OrbStage { TOOL_RUNNING, TOOL_DONE, FINAL_REPLY }
@@ -113,7 +116,10 @@ internal class AssistantStageLatencyLogger(
         }
 
         fun instrument(tool: Tool): Tool = tool.copy(execute = { args ->
-            measureTool(tool.name, { toolOutcome(tool.name, args as? JsonObject, it).succeeded }) { tool.execute(args) }
+            val sentAlarms = (tool.execute as? TurnAlarmExecutor)?.sentAlarms ?: coroutineContext[SentSystemAlarms]
+            measureTool(tool.name, { toolOutcome(tool.name, args as? JsonObject, it, sentAlarms).succeeded }) {
+                tool.execute(args)
+            }
         })
 
         suspend fun <T> measureTool(toolName: String, succeeded: (T) -> Boolean, execute: suspend () -> T): T {
@@ -227,7 +233,7 @@ internal sealed class ToolOutcome(val succeeded: Boolean, val clock: JsonObject?
     data object Success : ToolOutcome(true)
     data object Failure : ToolOutcome(false)
     data object Unconfirmed : ToolOutcome(false)
-    class Confirmed(clock: JsonObject) : ToolOutcome(true, clock)
+    class Confirmed(clock: JsonObject, val systemDispatch: JsonObject? = null) : ToolOutcome(true, clock)
 
     fun previewMetadata() = buildJsonObject {
         put(TOOL_OUTPUT_FAILED, !succeeded)
@@ -235,12 +241,17 @@ internal sealed class ToolOutcome(val succeeded: Boolean, val clock: JsonObject?
     }
 }
 
-internal fun UIMessagePart.Tool.outcome() = toolOutcome(
-    toolName, if (isClockTool(toolName)) inputAsJson() as? JsonObject else null, output,
+internal fun UIMessagePart.Tool.outcome(sentAlarms: SentSystemAlarms? = null) = toolOutcome(
+    toolName, if (isClockTool(toolName)) inputAsJson() as? JsonObject else null, output, sentAlarms,
 )
 
-internal fun toolOutcome(toolName: String, args: JsonObject?, output: List<UIMessagePart>): ToolOutcome {
-    if (isClockTool(toolName)) return clockOutcome(toolName, args, output)
+internal fun toolOutcome(
+    toolName: String,
+    args: JsonObject?,
+    output: List<UIMessagePart>,
+    sentAlarms: SentSystemAlarms? = null,
+): ToolOutcome {
+    if (isClockTool(toolName)) return clockOutcome(toolName, args, output, sentAlarms)
     return if (toolOutputSucceeded(toolName, output)) ToolOutcome.Success else ToolOutcome.Failure
 }
 

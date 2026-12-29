@@ -60,7 +60,9 @@ import me.rerere.rikkahub.assistant.clockAction
 import me.rerere.rikkahub.assistant.clockFields
 import me.rerere.rikkahub.assistant.isClockTool
 import me.rerere.rikkahub.assistant.outcome
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import java.time.ZoneId
 import kotlin.math.abs
 import kotlin.math.sign
@@ -99,8 +101,12 @@ internal data class OrbReplyDigest(
     }
 }
 
-private fun UIMessagePart.Tool.progressDigest(turn: String, zone: ZoneId): OrbReplyDigest? {
-    val result = outcome()
+private fun UIMessagePart.Tool.progressDigest(
+    turn: String,
+    zone: ZoneId,
+    sentAlarms: SentSystemAlarms?,
+): OrbReplyDigest? {
+    val result = outcome(sentAlarms)
     val kind = orbProgressKind(result)
     fun status(res: Int, arg: String = "") = OrbReplyDigest(kind, arg, "${kind.name}:$turn$toolCallId", res)
 
@@ -190,8 +196,16 @@ internal fun orbReplyDigest(
     val tool = state.currentOrbTool()
     // Dismissing one call must not dismiss the next one with the same provider ID.
     fun UIMessagePart.Tool.progress(): OrbReplyDigest? {
-        val ordinal = state.reply.asSequence().takeWhile { it !== this }.count { it is UIMessagePart.Tool }
-        return progressDigest("$turn$ordinal:", zone)
+        val sentAlarms = if (isExecuted && toolName == ALARM_TOOL_NAME) SentSystemAlarms() else null
+        var ordinal = 0
+        for (part in state.reply) {
+            if (part === this) break
+            if (part is UIMessagePart.Tool) {
+                ordinal++
+                sentAlarms?.recordFromToolPart(part)
+            }
+        }
+        return progressDigest("$turn$ordinal:", zone, sentAlarms)
     }
     if (state.generating) return tool?.progress()
     state.error?.trim()?.let { return OrbReplyDigest(OrbReplyDigest.Kind.ERROR, it, "err:$turn$it") }

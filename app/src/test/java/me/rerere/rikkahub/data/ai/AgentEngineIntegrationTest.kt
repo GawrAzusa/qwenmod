@@ -786,6 +786,7 @@ class AgentEngineIntegrationTest {
         val input = inputs.first()
         val user = UIMessage.user("5分钟后叫我，并检查后台")
         val results = mutableListOf<UIMessagePart.Text>()
+        val trace = latency.start(voice = false)
 
         suspend fun run(history: List<UIMessage>): AgentEvent.Finished {
             val alarm = buildAlarmTool(context, clockProvider = { now }) { launches.add(it) }
@@ -802,7 +803,7 @@ class AgentEngineIntegrationTest {
             tools.restoreTurnState(history)
             val request = AgentRequest(
                 provider = provider, providerSetting = ProviderSetting.OpenAI(),
-                messages = history, tools = { tools.tools }, stream = retryId == null,
+                messages = history, tools = { tools.tools.withToolLatency(trace) }, stream = retryId == null,
             )
             return runAgent(request, object : AgentHooks {
                 override suspend fun prepareStep(messages: List<UIMessage>) =
@@ -857,6 +858,9 @@ class AgentEngineIntegrationTest {
         val persistedLabels = slots.map { it.inputAsJson().jsonObject.getValue("label").jsonPrimitive.content.first() }
         assertEquals("persisted slots: $persistedLabels", List(labels.size) { 14 }, launches.map { it.numbers[AlarmClock.EXTRA_MINUTES] })
         assertEquals(2 * labels.size, results.size)
+        val events = trace.snapshot().events.filter { "event=tool_end" in it && "tool=$ALARM_TOOL_NAME" in it }
+        assertEquals(results.size, events.size)
+        assertTrue(events.all { it.endsWith("ok=true") })
         for (index in inputs.indices) {
             assertTrue(slots[index].input == inputs[index])
             val receipt = requireNotNull(preview(history.last(), index).metadata)
@@ -867,7 +871,11 @@ class AgentEngineIntegrationTest {
             assertTrue(retry["label"]?.jsonPrimitive?.content == labels[index])
             assertEquals(receipt, preview(finished.message, index).metadata)
             assertTrue(finished.message.getTools()[index].input == inputs[index])
-            assertTrue(finished.message.getTools().takeLast(labels.size)[index].input == inputs[index])
+            val duplicate = finished.message.getTools().takeLast(labels.size)[index]
+            assertTrue(duplicate.input == inputs[index])
+            val metadata = requireNotNull((duplicate.output.single() as UIMessagePart.Text).metadata)
+            assertEquals(JsonPrimitive(false), metadata[TOOL_OUTPUT_FAILED])
+            assertEquals(JsonPrimitive(true), metadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject["deduplicated"])
         }
         if (retryId != null) return
 

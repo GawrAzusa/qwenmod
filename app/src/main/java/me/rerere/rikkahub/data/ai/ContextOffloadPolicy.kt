@@ -6,7 +6,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
+import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import java.io.File
 import java.net.URI
@@ -19,6 +21,9 @@ internal object ContextOffloadPolicy {
     private const val maxImageBytes = 20L * 1024 * 1024
     private const val maxToolChars = 1200
     private const val previewChars = 200
+
+    private fun UIMessage.isTurnInput() =
+        role == MessageRole.USER && !isSynthetic && !isNoticeOnly && !isContextCheckpoint
 
     fun apply(
         messages: List<UIMessage>,
@@ -39,9 +44,7 @@ internal object ContextOffloadPolicy {
             return true
         }
 
-        val currentUser = messages.indexOfLast {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly && !it.isContextCheckpoint
-        }
+        val currentUser = messages.indexOfLast { it.isTurnInput() }
         val recentStart = messages.size - protectedRecentMessages
         // Reserve protected images before considering older tool results, even on long turns.
         fun reserve(parts: List<UIMessagePart>) {
@@ -57,7 +60,21 @@ internal object ContextOffloadPolicy {
         messages.takeLast(protectedRecentMessages).asReversed().forEach { reserve(it.parts) }
         if (currentUser in 0 until recentStart) reserve(messages[currentUser].parts)
 
-        return messages.asReversed().mapIndexed { index, message ->
+        // Clock evidence flows forward within a turn; image budget is allocated newest first below.
+        var sentAlarms = SentSystemAlarms()
+        val compacted = messages.mapIndexed { position, message ->
+            if (position >= recentStart) return@mapIndexed message
+            if (message.isTurnInput()) sentAlarms = SentSystemAlarms()
+            if (position == currentUser) return@mapIndexed message
+            fun compact(part: UIMessagePart, turn: SentSystemAlarms?): UIMessagePart {
+                if (part !is UIMessagePart.Tool) return part
+                val output = compactText(part, turn)
+                if (message.role == MessageRole.ASSISTANT) turn?.recordFromToolPart(part)
+                return part.copy(output = output.map { compact(it, null) })
+            }
+            message.copy(parts = message.parts.map { compact(it, sentAlarms) })
+        }
+        return compacted.asReversed().mapIndexed { index, message ->
             val position = messages.lastIndex - index
             if (position >= recentStart || position == currentUser) return@mapIndexed message
             var imageIndex = 0
@@ -70,7 +87,7 @@ internal object ContextOffloadPolicy {
                             "[Historical image offloaded: msg=${message.id}, ref=$imageIndex]",
                         )
                     }
-                    is UIMessagePart.Tool -> part.copy(output = project(compactText(part)))
+                    is UIMessagePart.Tool -> part.copy(output = project(part.output))
                     else -> part
                 }
             }.asReversed()
@@ -78,17 +95,20 @@ internal object ContextOffloadPolicy {
         }.asReversed()
     }
 
-    private fun compactText(tool: UIMessagePart.Tool): List<UIMessagePart> {
+    private fun compactText(tool: UIMessagePart.Tool, sentAlarms: SentSystemAlarms?): List<UIMessagePart> {
+        fun metadata() = toolPreviewMetadata(
+            tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null, tool.output, sentAlarms,
+        )
         val texts = tool.output.filterIsInstance<UIMessagePart.Text>()
         val length = texts.sumOf { it.text.length }
         if (length <= maxToolChars) {
             // A second projection sees the short preview, not the original oversized result.
             val text = tool.output.singleOrNull() as? UIMessagePart.Text ?: return tool.output
-            val saved = text.metadata ?: return tool.output
-            if (!isClockTool(tool.toolName) || CLOCK_CONFIRMATION !in saved && SYSTEM_ALARM_RECEIPT !in saved) {
-                return tool.output
-            }
-            val checked = toolPreviewMetadata(tool.toolName, tool.inputAsJson() as? JsonObject, tool.output)
+            if (!isClockTool(tool.toolName)) return tool.output
+            val saved = text.metadata
+            val hasEvidence = saved != null && (CLOCK_CONFIRMATION in saved || SYSTEM_ALARM_RECEIPT in saved)
+            if (tool.toolName != ALARM_TOOL_NAME && !hasEvidence) return tool.output
+            val checked = metadata()
             return if (checked == saved) tool.output else listOf(text.copy(metadata = checked))
         }
         val preview = buildString(previewChars) {
@@ -103,9 +123,7 @@ internal object ContextOffloadPolicy {
                 part !is UIMessagePart.Text -> part
                 index == firstText -> UIMessagePart.Text(
                     "[Tool output offloaded: tool=${tool.toolName}, chars=$length] $preview",
-                    metadata = toolPreviewMetadata(
-                        tool.toolName, if (isClockTool(tool.toolName)) tool.inputAsJson() as? JsonObject else null, tool.output,
-                    ),
+                    metadata = metadata(),
                 )
                 else -> null
             }
