@@ -147,4 +147,37 @@ class LongScreenshotStitcherTest {
             assertFalse("unexpected duplicate sticky header at row $y", stitcher.row(y)[0] == HEADER)
         }
     }
+
+    @Test fun edgeToEdgeFloatingGesturePillIsStrippedFromIntermediateSeams() {
+        val pill = 0xff5c5c5c.toInt()
+        fun edgeToEdgePage(offset: Int): LongScreenshotStitcher.Frame {
+            val width = 96
+            val height = 400
+            val pixels = IntArray(width * height) { i ->
+                val x = i % width
+                val y = i / width
+                when {
+                    y < 48 -> HEADER
+                    y in 391..394 && x in 36 until 60 -> pill
+                    else -> {
+                        val line = y + offset
+                        val gray = 140 + ((line * 73 + x * (line % 23 + 1)) % 110)
+                        0xff000000.toInt() or (gray * 0x010101)
+                    }
+                }
+            }
+            return LongScreenshotStitcher.Frame(width, height, pixels)
+        }
+
+        val stitcher = LongScreenshotStitcher()
+        stitcher.append(edgeToEdgePage(0))
+        stitcher.append(edgeToEdgePage(120))
+
+        assertEquals(2, stitcher.frameCount)
+        assertEquals(520, stitcher.height)
+        for (y in 48 until stitcher.height - 12) {
+            assertFalse("unexpected intermediate gesture pill at row $y", stitcher.row(y)[48] == pill)
+        }
+        assertEquals(pill, stitcher.row(512)[48])
+    }
 }

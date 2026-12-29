@@ -77,6 +77,13 @@ internal class LongScreenshotStitcher(
                 }
             }
             while (h - end < h / 4 && old[end - 1].similar(next[end - 1], 3)) end--
+            val gestureFloor = (h - h * 3 / 100).coerceAtLeast(top)
+            for (y in gestureFloor until end) {
+                if (old[y].isFloatingGesturePill(next[y])) {
+                    end = (y - 4).coerceAtLeast(gestureFloor)
+                    break
+                }
+            }
             val shift = findShift(old, next, top, end)
             if (shift != null && shift < minScrollPx) {
                 isBottomReached = true
@@ -135,6 +142,26 @@ internal class LongScreenshotStitcher(
             val mid = (bins / 2) * 3
             return similar(other, tolerance) ||
                 (mid > 0 && (similarRange(other, 0, mid, tolerance) || similarRange(other, mid, rgb.size, tolerance)))
+        }
+
+        /** Edge-to-edge Android 15+ draws a centered gesture pill directly over scrolling content. */
+        fun isFloatingGesturePill(other: Signature): Boolean {
+            if (bins < 16) return false
+            val c0 = bins * 13 / 32
+            val c1 = (bins * 19 / 32).coerceAtLeast(c0 + 2)
+            if (!similarRange(other, c0 * 3, c1 * 3, 8)) return false
+            for (b in c0 + 1 until c1) {
+                for (k in 0..2) if (abs(rgb[b * 3 + k] - rgb[c0 * 3 + k]) > 8) return false
+            }
+            fun meanLuma(b0: Int, b1: Int): Int {
+                var sum = 0
+                for (b in b0 until b1) sum += rgb[b * 3] + rgb[b * 3 + 1] + rgb[b * 3 + 2]
+                return sum / ((b1 - b0) * 3)
+            }
+            val pill = meanLuma(c0, c1)
+            val left = meanLuma(bins * 6 / 32, bins * 11 / 32)
+            val right = meanLuma(bins * 21 / 32, bins * 26 / 32)
+            return abs(pill - left) >= 24 && abs(pill - right) >= 24
         }
 
         private fun similarRange(other: Signature, start: Int, end: Int, tolerance: Int): Boolean {
