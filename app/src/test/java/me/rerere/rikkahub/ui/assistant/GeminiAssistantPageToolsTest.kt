@@ -33,7 +33,7 @@ import java.io.File
 import kotlin.uuid.Uuid
 
 class GeminiAssistantPageToolsTest {
-    private class Wake(scope: CoroutineScope, runner: LongScreenshotRunner? = null) : ASRController {
+    internal class Wake(scope: CoroutineScope, runner: LongScreenshotRunner? = null) : ASRController {
         override val state = MutableStateFlow(ASRState())
         var hidden = false
         var disposed = false

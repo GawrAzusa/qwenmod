@@ -73,6 +73,7 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolRouterMissClassifier
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.event.AppEvent
@@ -202,6 +203,9 @@ internal fun CompletableDeferred<String?>.completeVoiceReply(result: TurnResult,
         }
     }
 }
+
+internal val QueuedMessage.isVoiceTurnInput: Boolean
+    get() = assistantOwned || reply != null || handedOffFromVoice
 
 private fun isAppInForeground() = AppForegroundTracker.isResumed()
 
@@ -565,7 +569,7 @@ class ChatService(
                     ensureInitialized(session)
                     session.flush()
                     currentCoroutineContext().ensureActive()
-                    val result = runTurn(session)
+                    val result = runTurn(session, isVoiceTurn = session.continuesVoiceTurn())
                     session.deliverTurnResult(null, result, _generationDoneFlow)
                 }
             } catch (e: CancellationException) {
@@ -1110,7 +1114,7 @@ class ChatService(
                 } else null
                 val result = when {
                     !queued.answer -> null
-                    localReply == null -> runTurn(session)
+                    localReply == null -> runTurn(session, isVoiceTurn = queued.isVoiceTurnInput)
                     else -> {
                         val sender = assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
                         appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, localReply, sender))
@@ -1303,7 +1307,7 @@ class ChatService(
             hideFromFloatingOverlay = fromVoiceOverlay,
             createJob = { keepAlive, block -> launchGenerationJob(conversationId, keepAlive, block = block) },
             initialize = { ensureInitialized(session) },
-            continueTurn = { runTurn(session) },
+            continueTurn = { runTurn(session, isVoiceTurn = session.continuesVoiceTurn()) },
             onFailure = { reportFailure(session, it, R.string.error_title_tool_approval) },
         )
     }
@@ -1318,7 +1322,11 @@ class ChatService(
      * 开了自动压缩时，工具执行完发现上下文占用达到阈值就在这里压缩，之后的步骤写进检查点后面新的一条回复。
      * 失败时报告错误、暂停消息队列并返回 [TurnResult.Failed]；取消时直接抛出。
      */
-    private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
+    private suspend fun runTurn(
+        session: ConversationSession,
+        regenerateNodeId: Uuid? = null,
+        isVoiceTurn: Boolean = false,
+    ): TurnResult {
         val conversationId = session.id
         val generationJob = currentCoroutineContext().job
         // MOD r18: 新一轮开始前清掉上一轮遗留的语音气泡标记
@@ -1346,7 +1354,7 @@ class ChatService(
             // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
-            val turn = requestFactory.createContext(settings, conversation)
+            val turn = requestFactory.createContext(settings, conversation, isVoiceTurn = isVoiceTurn)
             turn.trace = session.assistantTurn?.let { AssistantStageLatencyLogger.shared.find(it.id) }
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -1458,7 +1466,7 @@ class ChatService(
                     }
                     if (finishReason != AgentFinishReason.Paused) break
 
-                    afterCompression = compressMidTurn(session)
+                    afterCompression = compressMidTurn(session, turn)
                     // 压缩成功：检查点在末尾，新开一条回复；失败：接着刚才那条回复写
                     target = replyTargetOf(session.state.value, regenerateNodeId = null)
                     session.replyMessageId.value = target.continuedMessageId
@@ -1791,7 +1799,7 @@ class ChatService(
             val reply = conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT } ?: return null
             if (reply.id == session.autoCompressedReplyId) return null
             // 已经压缩过的话检查点在回复之后，这里取到的是 null
-            val model = settings.getChatModelOf(conversation) ?: return null
+            val model = settings.findModelById(reply.modelId) ?: settings.getChatModelOf(conversation) ?: return null
             if (!reachesAutoCompressThreshold(model, conversation.lastContextTokens())) return null
 
             session.autoCompressedReplyId = reply.id
@@ -1858,7 +1866,7 @@ class ChatService(
      *
      * @return 是否压缩成功；失败时报告错误，这一轮照常继续
      */
-    private suspend fun compressMidTurn(session: ConversationSession): Boolean {
+    private suspend fun compressMidTurn(session: ConversationSession, turn: ChatTurnContext): Boolean {
         val reply = session.state.value.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
         session.autoCompressedReplyId = reply?.id
         // 压缩前把已经生成的内容存下来
@@ -1871,7 +1879,7 @@ class ChatService(
                 additionalPrompt = "",
                 keepRecentMessages = 0,
                 clearSuggestions = false,
-                midTurn = true,
+                activeTurn = turn,
             )
             true
         } catch (e: Exception) {
@@ -1895,7 +1903,7 @@ class ChatService(
         additionalPrompt: String,
         keepRecentMessages: Int,
         clearSuggestions: Boolean,
-        midTurn: Boolean = false,
+        activeTurn: ChatTurnContext? = null,
     ) {
         val conversation = session.state.value
         val nodes = conversation.messageNodes
@@ -1921,14 +1929,16 @@ class ChatService(
         }) { context.getString(R.string.chat_page_compress_handle_pending_tools) }
 
         // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存
-        val turn = requestFactory.createContext(settingsStore.awaitLoaded(), conversation)
+        val turn = activeTurn ?: requestFactory.createContext(
+            settingsStore.awaitLoaded(), conversation, isVoiceTurn = session.continuesVoiceTurn(),
+        )
         val summary = requestFactory.generateCompressionSummary(
             turn = turn,
             messages = conversation.currentMessages.take(endIndex),
             compressPrompt = buildCompressPrompt(
                 additionalPrompt = additionalPrompt,
                 locale = Locale.getDefault().displayName,
-                midTurn = midTurn,
+                midTurn = activeTurn != null,
             ),
         )
 

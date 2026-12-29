@@ -330,6 +330,15 @@ class ConversationSession(
     // ChatPage approvals no longer carry an owner after a handoff, including partial decisions.
     private var handedOffVoiceApprovalActive = false
 
+    // Approval and compression jobs can outlive the overlay owner and the voice reply waiter.
+    private var voiceInputId: Uuid? = null
+
+    @Synchronized
+    internal fun continuesVoiceTurn(): Boolean {
+        val id = voiceInputId ?: return false
+        return state.value.currentMessages.lastOrNull { it.isVoiceTurnInput }?.id == id
+    }
+
     @Synchronized
     internal fun consumeHandedOffVoiceDelivery(message: QueuedMessage?, result: TurnResult?): Boolean {
         val fromHandoff = if (message == null) {
@@ -444,6 +453,8 @@ class ConversationSession(
         val owner = message?.takeIf { it.assistantOwned }
         val chained = !cancelPrevious && sharesCancellationWith(owner)
         if (job != null) {
+            if (message != null) voiceInputId = message.id.takeIf { message.isVoiceTurnInput }
+            else if (cancelPrevious && activity == SessionActivity.Generating) voiceInputId = null
             if (message != null && !message.handedOffFromVoice && !message.assistantOwned) {
                 handedOffVoiceApprovalActive = false
             }
@@ -600,6 +611,7 @@ class ConversationSession(
         cancelAssistantTurn()
         // 移交出去的回合也停了，之后重新生成的回复不算语音回合
         handedOffVoiceApprovalActive = false
+        voiceInputId = null
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }

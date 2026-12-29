@@ -19,3 +19,17 @@ fun interface LongScreenshotRunner {
         onProgress: (Int) -> Unit,
     ): LongScreenshotOutcome
 }
+
+internal fun LongScreenshotCapturer.asRunner() = LongScreenshotRunner { hideOverlay, shouldStop, onProgress ->
+    when (val result = capture(hideOverlay, onProgress = onProgress, shouldStop = shouldStop)) {
+        is LongScreenshotResult.Attached -> LongScreenshotOutcome.Attached(
+            imageUri = result.imageUri,
+            frameCount = result.frameCount,
+            fallbackSinglePage = result.fallbackSinglePage,
+            notice = result.notice,
+        )
+        is LongScreenshotResult.ProtectedScreen -> LongScreenshotOutcome.Failed(result.message)
+        is LongScreenshotResult.Failed -> LongScreenshotOutcome.Failed(result.message)
+        LongScreenshotResult.Cancelled -> LongScreenshotOutcome.Cancelled
+    }
+}

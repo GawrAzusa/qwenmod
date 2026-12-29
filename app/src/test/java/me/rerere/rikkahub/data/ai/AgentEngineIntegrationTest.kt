@@ -51,6 +51,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.TurnToolSet
 import me.rerere.rikkahub.data.ai.tools.withOutputTruncation
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import me.rerere.rikkahub.data.ai.tools.local.SystemClockIntent
@@ -106,12 +107,13 @@ class AgentEngineIntegrationTest {
     private suspend fun TestScope.alarmTurn(
         assistant: Assistant = Assistant(),
         customPrompt: String? = null,
+        text: String = "5分钟后叫我",
         conversationId: Uuid = Uuid.random(),
         queuedId: Uuid = Uuid.random(),
         overrides: NextTurnToolOverrides? = null,
         launcher: SystemClockLauncher = SystemClockLauncher { error("must use the model") },
     ): UIMessage? {
-        val user = UIMessage.user("5分钟后叫我").copy(id = queuedId)
+        val user = UIMessage.user(text).copy(id = queuedId)
         val initial = Conversation.ofId(conversationId).copy(
             customSystemPrompt = customPrompt, messageNodes = listOf(user.toMessageNode()),
         )
@@ -136,11 +138,34 @@ class AgentEngineIntegrationTest {
     }
 
     @Test
-    fun disabledAlarmsAndCustomInstructionsAlwaysGoThroughTheModel() = runTest {
+    fun disabledAlarmsAndConversationOverridesStillGoThroughTheModel() = runTest {
         assertNull(alarmTurn(Assistant(localTools = emptyList())))
-        assertNull(alarmTurn(Assistant(systemPrompt = "Ask before setting alarms")))
         assertNull(alarmTurn(Assistant(allowConversationSystemPrompt = true), "Never use the clock"))
         assertTrue(latency.snapshots().isEmpty())
+    }
+
+    @Test
+    fun customPersonaUsesLocalClockOnlyForStandaloneAlarms() = runTest {
+        val persona = Assistant(systemPrompt = "你是小夏，回答简短。", localTools = listOf(LocalToolOption.Alarms))
+        var starts = 0
+        val local = checkNotNull(alarmTurn(persona, text = "五分钟后叫我") { starts++; true })
+        assertEquals(1, starts)
+        assertEquals(0, local.stepCount)
+        assertEquals(ALARM_TOOL_NAME, local.getTools().single().toolName)
+        assertTrue(latency.snapshots().single().events.last().contains("turn_summary rounds=0"))
+
+        val compound = "五分钟后叫我并讲个笑话"
+        assertNull(alarmTurn(persona, text = compound))
+        val request = AgentRequest(
+            provider = scriptedProvider().apply { reply("笑话") }, providerSetting = ProviderSetting.OpenAI(),
+            messages = listOf(UIMessage.user(compound)), tools = { emptyList() },
+        )
+        val finished = runAgent(request, object : AgentHooks {
+            override suspend fun prepareStep(messages: List<UIMessage>) =
+                StepRequest(messages, TextGenerationParams(model = Model(modelId = "m")))
+        }).toList().last() as AgentEvent.Finished
+        assertEquals("笑话", finished.message.toText())
+        assertEquals(1, finished.message.stepCount)
     }
 
     @Test

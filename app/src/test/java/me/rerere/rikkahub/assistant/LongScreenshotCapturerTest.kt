@@ -6,7 +6,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.phoneuse.PhoneController
 import me.rerere.rikkahub.phoneuse.PhoneGestureSegment
@@ -14,6 +17,7 @@ import me.rerere.rikkahub.phoneuse.PhoneKey
 import me.rerere.rikkahub.phoneuse.PhoneNodeAction
 import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import me.rerere.rikkahub.ui.assistant.GeminiAssistantPageToolsTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,6 +27,7 @@ import org.junit.Test
 class LongScreenshotCapturerTest {
     private val phone = PhoneUseManager()
     private var hidden = false
+    private var overlayHidden = { hidden }
     private var restorations = 0
     private var captures = 0
     private var gestures = 0
@@ -41,7 +46,7 @@ class LongScreenshotCapturerTest {
     }
     private val controller = object : PhoneController {
         override suspend fun screenshot(maxSide: Int): ByteArray {
-            assertTrue(hidden && phone.acting.value)
+            assertTrue(overlayHidden() && phone.acting.value)
             captures++
             return this@LongScreenshotCapturerTest.screenshot.invoke()
         }
@@ -52,7 +57,7 @@ class LongScreenshotCapturerTest {
         )
 
         override suspend fun gesture(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long): Boolean {
-            assertTrue(hidden && phone.acting.value)
+            assertTrue(overlayHidden() && phone.acting.value)
             assertEquals(540f, fromX, 0.01f)
             assertEquals(fromX, toX, 0.01f)
             assertEquals(1776f, fromY, 0.01f)
@@ -96,8 +101,47 @@ class LongScreenshotCapturerTest {
     private fun assertRestored(expectedWrites: Int) {
         assertFalse(hidden)
         assertFalse(phone.acting.value)
-        assertEquals(1, restorations)
+        assertEquals(maxOf(1, captures), restorations)
         assertEquals(expectedWrites, writes)
+    }
+
+    @Test fun wakeDriverShowsProgressBetweenSamplesAndCanStopBeforeNextFrame() = runTest {
+        val wake = GeminiAssistantPageToolsTest.Wake(backgroundScope, capturer().asRunner())
+        overlayHidden = { wake.hidden }
+        val driver = wake.driver
+        driver.captureLongScreenshot()
+        for (count in 1..2) {
+            advanceTimeBy(if (count == 1) 100L else 440L)
+            runCurrent()
+            assertTrue(driver.state.value.isCapturingLongScreenshot)
+            assertEquals(count, driver.state.value.longScreenshotFrameCount)
+            assertFalse(wake.hidden || phone.acting.value)
+            assertFalse(driver.state.value.hasAttachments)
+        }
+        driver.stopLongScreenshot()
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(2, captures)
+        assertEquals(1, writes)
+        assertFalse(driver.state.value.isCapturingLongScreenshot)
+        assertEquals(0, driver.state.value.longScreenshotFrameCount)
+        assertEquals(UIMessagePart.Image("file:///long.jpg"), driver.state.value.userAttachments.single())
+        assertTrue(wake.sent.isEmpty())
+    }
+
+    @Test fun runnerPreservesLocalizedProtectionFailureCancellationAndSingleFrameNotice() = runTest {
+        suspend fun run(source: (suspend () -> ByteArray?)?, stop: Boolean = false): LongScreenshotOutcome =
+            capturer(connected = false, systemSource = source).asRunner().capture(hide, { stop }, {})
+
+        assertEquals(LongScreenshotOutcome.Cancelled, run(null, stop = true))
+        assertEquals(LongScreenshotOutcome.Failed(R.string.assistant_long_screenshot_unavailable.toString()), run(null))
+        assertEquals(LongScreenshotOutcome.Failed(R.string.assistant_long_screenshot_protected.toString()), run({ null }))
+        assertEquals(0, writes)
+        val single = run({ byteArrayOf(1) }) as LongScreenshotOutcome.Attached
+        assertTrue(single.fallbackSinglePage)
+        assertEquals(1, single.frameCount)
+        assertEquals(R.string.assistant_long_screenshot_no_accessibility.toString(), single.notice)
+        assertEquals(1, writes)
     }
 
     @Test fun stopAfterThirdFrameSavesThreeFramesWithoutAnotherGesture() = runTest {

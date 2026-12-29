@@ -211,29 +211,40 @@ class ChatRequestFactory(
         RegexOutputTransformer,
     )
 
-    /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(
-        settings: Settings,
-        conversation: Conversation,
-        isVoiceTurn: Boolean = false,
-    ): ChatTurnContext {
+    /** Keep model, provider and tool selection on the same settings snapshot for the whole turn. */
+    internal class TurnRoute(settings: Settings, conversation: Conversation, val isVoiceTurn: Boolean) {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(conversation)
-        val primaryModel = settings.getChatModelOf(conversation)
+        private val primaryModel = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val snapshot = ConversationToolSelectionExtractor.extract(
             conversation = conversation,
             enabledSkillNames = assistant.enabledSkills,
         )
+        private val candidates = settings.providers.filter { it.enabled }
         val model = resolveEffectiveChatModel(
             assistant = assistant,
             primaryModel = primaryModel,
             isVoiceTurn = isVoiceTurn,
             hasMediaAttachments = !snapshot?.attachments.isNullOrEmpty(),
             userText = snapshot?.userText.orEmpty(),
-            findModelById = { id -> settings.providers.filter { it.enabled }.findModelById(id) },
+            findModelById = candidates::findModelById,
         )
-        val provider = model.findProvider(settings.providers) ?: error("Provider not found")
+        val provider = model.findProvider(
+            if (model === primaryModel) settings.providers else candidates
+        ) ?: error("Provider not found")
+    }
+
+    /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
+    suspend fun createContext(
+        settings: Settings,
+        conversation: Conversation,
+        isVoiceTurn: Boolean = false,
+    ): ChatTurnContext {
+        val route = TurnRoute(settings, conversation, isVoiceTurn)
+        val assistant = route.assistant
+        val model = route.model
+        val snapshot = route.snapshot
         val creation = chatToolFactory.createToolsWithRouting(
             settings = settings,
             assistant = assistant,
@@ -274,7 +285,7 @@ class ChatRequestFactory(
             settings = settings,
             assistant = assistant,
             model = model,
-            providerSetting = provider,
+            providerSetting = route.provider,
             conversationId = conversation.id,
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
@@ -284,7 +295,7 @@ class ChatRequestFactory(
             unavailableToolNames = creation.unavailableNames,
             toolSelection = creation.selection,
             routingSnapshot = creation.snapshot,
-            isVoiceTurn = isVoiceTurn,
+            isVoiceTurn = route.isVoiceTurn,
         )
     }
 

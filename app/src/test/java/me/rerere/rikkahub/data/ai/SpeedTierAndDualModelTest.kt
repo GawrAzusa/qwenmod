@@ -1,12 +1,28 @@
 package me.rerere.rikkahub.data.ai
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.ServiceTierPreference
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantServiceTier
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.bindConfig
+import me.rerere.rikkahub.data.model.fillModelSnapshots
+import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.service.ConversationSession
+import me.rerere.rikkahub.service.FakeConversationStore
+import me.rerere.rikkahub.service.QueuedMessage
+import me.rerere.rikkahub.service.isVoiceTurnInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -70,6 +86,48 @@ class SpeedTierAndDualModelTest {
         assertSame(primary, resolveEffectiveChatModel(assistant, primary, null, false, "short") { invalid })
         val same = assistant.copy(voiceFastModelId = primary.id)
         assertSame(primary, resolveEffectiveChatModel(same, primary, true, false, long) { error("keep snapshot") })
+    }
+
+    @Test
+    fun queuedVoiceTurnsUseOneProviderAndModelForToolsReasoningAndSnapshots() = runTest {
+        val configured = assistant.copy(chatModelId = primary.id, shortVoiceLowReasoning = true)
+        val user = UIMessage.user("读一下").copy(parts = listOf(UIMessagePart.Text("读一下"), UIMessagePart.Image("file:///page.jpg")))
+        val queued = QueuedMessage(id = user.id, parts = user.parts)
+        for (crossProvider in listOf(false, true)) {
+            val first = ProviderSetting.OpenAI(models = if (crossProvider) listOf(primary) else listOf(primary, secondary))
+            val second = ProviderSetting.Google(models = listOf(secondary))
+            val settings = Settings(
+                providers = if (crossProvider) listOf(first, second) else listOf(first),
+                assistantId = configured.id, assistants = listOf(configured),
+            )
+            val chat = Conversation(assistantId = configured.id, messageNodes = listOf(user.toMessageNode())).bindConfig(settings)
+            val session = ConversationSession(chat.id, chat, backgroundScope, FakeConversationStore(), {})
+            session.initialize(load = { chat })
+            for (input in listOf(
+                queued.copy(assistantOwned = true, reply = CompletableDeferred()),
+                queued.copy(reply = CompletableDeferred()),
+                queued.copy(handedOffFromVoice = true),
+                queued,
+            )) {
+                val voice = input !== queued
+                val job = Job()
+                session.setJob(job, message = input)
+                val route = ChatRequestFactory.TurnRoute(settings, chat, isVoiceTurn = input.isVoiceTurnInput)
+                assertEquals(voice, route.isVoiceTurn)
+                assertEquals(voice, session.continuesVoiceTurn())
+                assertEquals(if (voice) secondary.id else primary.id, route.model.id)
+                assertSame(if (voice && crossProvider) second else first, route.provider)
+                assertEquals(
+                    if (voice) ReasoningLevel.LOW else ReasoningLevel.AUTO,
+                    route.assistant.resolveReasoningLevel(route.isVoiceTurn, checkNotNull(route.snapshot).userText),
+                )
+                val reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = route.model.id)
+                val stored = chat.copy(messageNodes = chat.messageNodes + reply.toMessageNode()).fillModelSnapshots(settings)
+                assertEquals(route.model.modelId, stored.currentMessages.last().modelSnapshot?.modelId)
+                assertEquals(primary.id, stored.config?.chatModelId)
+                job.complete()
+            }
+        }
     }
 
     @Test

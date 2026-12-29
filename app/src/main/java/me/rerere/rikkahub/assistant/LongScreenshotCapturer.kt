@@ -77,6 +77,7 @@ class LongScreenshotCapturer internal constructor(
     /** A stop flag finalizes completed frames. Cancelling the session Job discards them instead. */
     suspend fun capture(
         hideOverlay: HideAssistantOverlay,
+        onProgress: (Int) -> Unit = {},
         shouldStop: () -> Boolean = { false },
     ): LongScreenshotResult {
         val stitcher = LongScreenshotStitcher(maxFrames)
@@ -87,46 +88,53 @@ class LongScreenshotCapturer internal constructor(
             stopped = stopped || shouldStop()
             return stopped
         }
-        suspend fun collectFrames() {
-            delay(40)
-            while (stitcher.canAppend && !stopRequested()) {
-                val active = controller
-                if (stitcher.frameCount > 0) {
-                    if (active == null || phoneUseManager.controller.value !== active) break
-                    if (!active.scrollUp(::stopRequested) || stopRequested()) break
-                }
-                val bytes = try {
-                    active?.screenshot(maxSide = 2560) ?: systemSource?.invoke()
-                } catch (e: Exception) {
-                    if (e is CancellationException || !e.accessDenied()) throw e
-                    controller = null
-                    if (stitcher.frameCount > 0) break
-                    systemSource?.invoke()
-                }
-                if (bytes == null || bytes.isEmpty()) break
-                withContext(worker) { stitcher.append(decode(bytes)) }
-                if (stopRequested() || controller == null) break
+        suspend fun captureAndScroll(): Boolean {
+            if (stopRequested()) return false
+            val active = controller
+            if (active != null && phoneUseManager.controller.value !== active) return false
+            val bytes = try {
+                active?.screenshot(maxSide = 2560) ?: systemSource?.invoke()
+            } catch (e: Exception) {
+                if (e is CancellationException || !e.accessDenied()) throw e
+                controller = null
+                if (stitcher.frameCount > 0) return false
+                systemSource?.invoke()
             }
+            if (bytes == null || bytes.isEmpty()) return false
+            val previousCount = stitcher.frameCount
+            withContext(worker) { stitcher.append(decode(bytes)) }
+            if (stitcher.frameCount == previousCount) return false
+            onProgress(stitcher.frameCount)
+            val scroller = controller ?: return false
+            if (!stitcher.canAppend || stopRequested() || phoneUseManager.controller.value !== scroller) return false
+            return scroller.scrollUp(::stopRequested)
         }
         fun failed(id: Int) = LongScreenshotResult.Failed(strings(id))
         fun protected() = LongScreenshotResult.ProtectedScreen(strings(R.string.assistant_long_screenshot_protected))
         try {
             if (stopRequested()) return LongScreenshotResult.Cancelled
             if (controller == null && systemSource == null) return failed(R.string.assistant_long_screenshot_unavailable)
-            // The host restores its own window in hideOverlay's finally. The lease independently
-            // yields the floating window, including when the host or platform callback throws.
-            phoneUseManager.acquireActingLease().use {
-                hideOverlay {
-                    try {
-                        collectFrames()
-                    } catch (e: CancellationException) {
-                        // A stopped gesture may cancel its own operation. stopRequested checks
-                        // the parent Job first: a dismissed session must never save a partial file.
-                        if (!stopRequested()) throw e
+            try {
+                while (!stopRequested()) {
+                    var scrolled = false
+                    // Both leases hide the wake card. Release them during scroll settling so the
+                    // user can see the accepted frame count and stop before the next sample.
+                    phoneUseManager.acquireActingLease().use {
+                        hideOverlay {
+                            delay(40)
+                            scrolled = captureAndScroll()
+                            null
+                        }
                     }
-                    // HideAssistantOverlay also supports operations which don't return raw pixels.
-                    null
+                    if (!scrolled) break
+                    for (tick in 1..10) {
+                        if (stopRequested()) break
+                        delay(40)
+                    }
                 }
+            } catch (e: CancellationException) {
+                // Only an explicit stop may save partial frames; a cancelled session must not.
+                if (!stopRequested()) throw e
             }
             if (stitcher.frameCount == 0) {
                 if (stopped) return LongScreenshotResult.Cancelled
@@ -163,12 +171,7 @@ private suspend fun PhoneController.scrollUp(stopRequested: suspend () -> Boolea
     // Gesture coordinates use actual screen pixels, not the scaled JPEG dimensions.
     val screen = captureScreen()
     val x = screen.width * 0.5f
-    if (stopRequested() || !gesture(x, screen.height * 0.74f, x, screen.height * 0.28f, 320L)) return false
-    repeat(10) {
-        if (stopRequested()) return false
-        delay(40)
-    }
-    return true
+    return !stopRequested() && gesture(x, screen.height * 0.74f, x, screen.height * 0.28f, 320L)
 }
 
 private fun decodeScreen(bytes: ByteArray): LongScreenshotStitcher.Frame {

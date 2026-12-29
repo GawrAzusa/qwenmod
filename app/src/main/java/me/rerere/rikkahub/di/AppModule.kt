@@ -9,6 +9,8 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
+import me.rerere.rikkahub.assistant.LongScreenshotCapturer
+import me.rerere.rikkahub.assistant.asRunner
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
@@ -81,6 +83,12 @@ val appModule = module {
                 hideOverlay = hideOverlay,
                 frameTimeoutMessage = get<Context>().getString(R.string.assistant_wake_frame_timeout),
                 screenManager = get(),
+                longScreenshotRunner = LongScreenshotCapturer(
+                    context = get(),
+                    phoneUseManager = get(),
+                    filesManager = get(),
+                    systemScreenshot = { screen.value.screenshot },
+                ).asRunner(),
                 shareController = get(),
                 strings = get<Context>()::getString,
                 conversation = chat.assistantConversation(id, get<Context>().getString(R.string.floating_chat_status_failed)),
