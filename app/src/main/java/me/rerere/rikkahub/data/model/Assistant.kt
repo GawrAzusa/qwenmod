@@ -6,6 +6,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
+import me.rerere.ai.provider.ServiceTierPreference
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
@@ -52,7 +53,18 @@ data class Assistant(
     val enableTimeReminder: Boolean = false, // 时间间隔提醒注入
     val timeReminderIntervalMinutes: Int = 60, // 时间提醒间隔（分钟，至少 1 分钟）
     val allowConversationSystemPrompt: Boolean = false, // 允许对话单独重写 system prompt
+    val serviceTierOverride: AssistantServiceTier = AssistantServiceTier.FOLLOW_MODEL,
+    val voiceFastModelId: Uuid? = null,
+    val shortVoiceLowReasoning: Boolean = false,
 )
+
+@Serializable
+enum class AssistantServiceTier(val preference: ServiceTierPreference?) {
+    FOLLOW_MODEL(null),
+    DEFAULT(ServiceTierPreference.DEFAULT),
+    PRIORITY(ServiceTierPreference.PRIORITY),
+    ULTRAFAST(ServiceTierPreference.ULTRAFAST),
+}
 
 @Serializable
 data class QuickMessage(

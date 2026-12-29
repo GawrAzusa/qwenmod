@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.assistant
 
 import android.accessibilityservice.AccessibilityService
+import android.app.assist.AssistStructure
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.net.toUri
@@ -18,6 +19,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.phoneuse.PhoneScreen
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
+import org.koin.java.KoinJavaComponent.getKoin
 import java.io.ByteArrayOutputStream
 
 /** The host hides the card, runs capture and restores the card in finally. */
@@ -86,21 +88,35 @@ internal class ScreenStore(val save: suspend (ByteArray) -> String, val delete: 
 internal class AccessibleScreen(
     val pixels: suspend () -> ByteArray,
     val text: suspend () -> String,
+    val page: suspend () -> PageTree? = { null },
 )
+
+internal data class CapturedPage(val jpeg: ByteArray?, val context: QuickPageContext?)
 
 /** One instance per assistant wake. Call clear on dismissal to drop any unsubmitted image. */
 class AssistantScreenContextManager internal constructor(
     private val store: ScreenStore,
     private val acquireActingLease: () -> AutoCloseable = { AutoCloseable {} },
+    private val saveHtml: suspend (String) -> String = { error("No HTML store") },
     private val accessible: () -> AccessibleScreen?,
 ) {
     constructor(context: Context, phoneUseManager: PhoneUseManager, filesManager: FilesManager) : this(
         ScreenStore(filesManager),
         phoneUseManager::acquireActingLease,
+        saveHtml = { html ->
+            withContext(Dispatchers.IO) {
+                filesManager.createChatFilesByByteArrays(
+                    listOf(html.toByteArray()), PAGE_FILE, PAGE_MIME,
+                ).single().toString()
+            }
+        },
         accessible = {
             phoneUseManager.controller.value?.let { controller ->
                 AccessibleScreen(
                     pixels = { controller.screenshot(maxSide = 1600) },
+                    page = {
+                        (controller as? AccessibilityService)?.let { PageHtmlExtractor.accessibilityTree(it) }
+                    },
                     text = {
                         val labels = controller.captureScreen().assistantText()
                         if (labels.isBlank()) labels else context.getString(R.string.assistant_wake_screen_content, labels)
@@ -109,6 +125,11 @@ class AssistantScreenContextManager internal constructor(
             }
         },
     )
+
+    private companion object {
+        const val PAGE_FILE = "current-page.html"
+        const val PAGE_MIME = "text/html"
+    }
 
     private val attachment = MutableStateFlow<AttachedScreenSnapshot?>(null)
     val attachedScreen = attachment.asStateFlow()
@@ -133,6 +154,62 @@ class AssistantScreenContextManager internal constructor(
         attachment.value = null
         captureStatus.value = ScreenCaptureStatus.IDLE
         old?.thumbnailUri?.let(store.delete)
+    }
+
+    /** Keep the overlay hidden only for live reads, never for parsing, HTTP or file writes. */
+    internal suspend fun capturePage(
+        structure: AssistStructure?,
+        hideOverlay: HideAssistantOverlay,
+        includePixels: Boolean,
+    ): CapturedPage {
+        val screen = accessible()
+        val source = systemSource
+        if (includePixels) systemSource = null
+        var live: PageTree? = null
+        var protected = false
+        val pixels = acquireActingLease().use {
+            hideOverlay {
+                if (screen == null) return@hideOverlay null
+                delay(60)
+                live = attempt { screen.page() }
+                if (!includePixels) return@hideOverlay null
+                attempt {
+                    try {
+                        screen.pixels()
+                    } catch (e: Exception) {
+                        protected = e.message == "Screenshot failed (code ${AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW})."
+                        throw e
+                    }
+                }
+            }
+        }
+        // A wake screenshot is the system-only path. Never substitute it for a failed fresh capture.
+        val jpeg = if (includePixels && screen == null) attempt { source?.invoke() } else pixels
+        val assist = if (!protected && structure != null) attempt { PageHtmlExtractor.assistTree(structure) } else null
+        val page = PageHtmlExtractor.extractQuickPageContext(assist, live)
+        return CapturedPage(jpeg?.takeIf { it.isNotEmpty() }, page)
+    }
+
+    internal suspend fun summaryPayload(jpeg: ByteArray): AssistantScreenPayload {
+        val request = revision
+        val uri = store.persist(jpeg) { request == revision } ?: throw CancellationException()
+        return AssistantScreenPayload(UIMessagePart.Image(uri), rollback = { store.delete(uri) })
+    }
+
+    internal suspend fun htmlAttachment(page: QuickPageContext): UIMessagePart.Document? {
+        val html = if (page.url == null) {
+            withContext(Dispatchers.Default) { PageHtmlExtractor.combineHtml(page, null) }
+        } else {
+            PageHtmlExtractor.readHtml(page, getKoin().get())
+        } ?: return null
+        val uri = withContext(NonCancellable) { saveHtml(html) }
+        try {
+            currentCoroutineContext().ensureActive()
+        } catch (e: CancellationException) {
+            store.delete(uri)
+            throw e
+        }
+        return UIMessagePart.Document(url = uri, fileName = PAGE_FILE, mime = PAGE_MIME)
     }
 
     suspend fun retake(hideOverlayDuringCapture: HideAssistantOverlay) =

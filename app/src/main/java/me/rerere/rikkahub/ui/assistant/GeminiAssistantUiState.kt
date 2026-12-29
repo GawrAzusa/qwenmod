@@ -54,12 +54,18 @@ data class GeminiAssistantUiState(
     val pendingTools: List<UIMessagePart.Tool> = emptyList(),
     val error: String? = null,
     val userAttachments: List<UIMessagePart> = emptyList(),
+    val isSummarizingPage: Boolean = false,
+    val isReadingHtml: Boolean = false,
+    val isCapturingLongScreenshot: Boolean = false,
+    val longScreenshotFrameCount: Int = 0,
+    val pageNotice: String? = null,
 ) {
     val listening: Boolean get() = voicePhase == AssistantVoicePhase.LISTENING || phase == AssistantPhase.LISTENING
     val voiceBusy: Boolean get() = voicePhase == AssistantVoicePhase.CONNECTING || voicePhase == AssistantVoicePhase.FINALIZING_ASR
     val hasConversation get() = generating || transcript.isNotBlank() || reply.isNotEmpty() || pendingTools.isNotEmpty()
     val hasAttachments get() = attachedScreen != null || userAttachments.isNotEmpty()
-    val needsCard get() = hasConversation || isSharing || hasAttachments || awaitingScreenDecision ||
+    val pageBusy get() = isReadingHtml || isCapturingLongScreenshot || isSummarizingPage
+    val needsCard get() = pageBusy || hasConversation || isSharing || hasAttachments || awaitingScreenDecision ||
         captureStatus != ScreenCaptureStatus.IDLE || microphoneRequired || error != null
     internal fun mode(draft: String, menuOpen: Boolean, minimized: Boolean): AssistantMode = when {
         minimized && !awaitingScreenDecision -> AssistantMode.MINIMIZED_PILL
@@ -72,7 +78,7 @@ data class GeminiAssistantUiState(
     val continuousVoiceLabel get() = if (continuousVoiceEnabled) R.string.assistant_overlay_continuous_voice_on else R.string.assistant_overlay_continuous_voice_off
     internal val pausedForUser get() = pendingTools.isNotEmpty() || awaitingScreenDecision
     val awaitingToolApproval get() = voicePhase == AssistantVoicePhase.THINKING_STREAMING && pendingTools.isNotEmpty()
-    val sending get() = generating || captureStatus == ScreenCaptureStatus.CAPTURING
+    val sending get() = pageBusy || generating || captureStatus == ScreenCaptureStatus.CAPTURING
 
     /** 助手在听、在生成或在朗读时保持亮屏，等用户操作时不保持；[readingAloud] 是用户手动点的朗读 */
     fun keepScreenOn(readingAloud: Boolean) = readingAloud || !awaitingToolApproval && !awaitingScreenDecision &&

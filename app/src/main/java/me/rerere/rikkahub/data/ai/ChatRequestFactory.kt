@@ -19,6 +19,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
@@ -59,6 +60,7 @@ import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionResult
 import me.rerere.rikkahub.data.ai.tools.selector.ToolSelectionSessionState
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
@@ -137,10 +139,49 @@ class ChatTurnContext(
     val toolSelection: ToolSelectionResult,
     val routingSnapshot: ConversationRoutingSnapshot,
     var selfHealUsed: Boolean = false,
+    val isVoiceTurn: Boolean = false,
 ) {
     internal var trace: AssistantStageLatencyLogger.Turn? = null
     val tools: List<Tool> get() = toolSet.tools
 }
+
+private const val SHORT_TURN_LIMIT = 80
+
+/** Resolve against enabled models only. Keep the conversation snapshot when the IDs match. */
+fun resolveEffectiveChatModel(
+    assistant: Assistant,
+    primaryModel: Model,
+    turnContext: ChatTurnContext?,
+    hasMediaAttachments: Boolean,
+    userText: String,
+    findModelById: (Uuid) -> Model?,
+): Model = resolveEffectiveChatModel(
+    assistant, primaryModel, turnContext?.isVoiceTurn == true, hasMediaAttachments, userText, findModelById,
+)
+
+// Provider and tools must be chosen before a ChatTurnContext can be constructed.
+internal fun resolveEffectiveChatModel(
+    assistant: Assistant,
+    primaryModel: Model,
+    isVoiceTurn: Boolean,
+    hasMediaAttachments: Boolean,
+    userText: String,
+    findModelById: (Uuid) -> Model?,
+): Model {
+    val secondaryId = assistant.voiceFastModelId ?: return primaryModel
+    if (secondaryId == primaryModel.id) return primaryModel
+    val lightweight = !hasMediaAttachments && userText.isNotBlank() && userText.length <= SHORT_TURN_LIMIT
+    if (!isVoiceTurn && !lightweight) return primaryModel
+    return findModelById(secondaryId)?.takeIf { it.type == ModelType.CHAT } ?: primaryModel
+}
+
+internal fun Assistant.resolveReasoningLevel(isVoiceTurn: Boolean, userText: String): ReasoningLevel =
+    if (shortVoiceLowReasoning && isVoiceTurn && reasoningLevel == ReasoningLevel.AUTO &&
+        userText.isNotBlank() && userText.length <= SHORT_TURN_LIMIT
+    ) ReasoningLevel.LOW else reasoningLevel
+
+internal fun Assistant.applyServiceTier(model: Model): Model =
+    serviceTierOverride.preference?.let { model.copy(serviceTier = it) } ?: model
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
 class ChatRequestFactory(
@@ -171,16 +212,28 @@ class ChatRequestFactory(
     )
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
+    suspend fun createContext(
+        settings: Settings,
+        conversation: Conversation,
+        isVoiceTurn: Boolean = false,
+    ): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(conversation)
-        val model = settings.getChatModelOf(conversation)
+        val primaryModel = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
-        val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val snapshot = ConversationToolSelectionExtractor.extract(
             conversation = conversation,
             enabledSkillNames = assistant.enabledSkills,
         )
+        val model = resolveEffectiveChatModel(
+            assistant = assistant,
+            primaryModel = primaryModel,
+            isVoiceTurn = isVoiceTurn,
+            hasMediaAttachments = !snapshot?.attachments.isNullOrEmpty(),
+            userText = snapshot?.userText.orEmpty(),
+            findModelById = { id -> settings.providers.filter { it.enabled }.findModelById(id) },
+        )
+        val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val creation = chatToolFactory.createToolsWithRouting(
             settings = settings,
             assistant = assistant,
@@ -231,6 +284,7 @@ class ChatRequestFactory(
             unavailableToolNames = creation.unavailableNames,
             toolSelection = creation.selection,
             routingSnapshot = creation.snapshot,
+            isVoiceTurn = isVoiceTurn,
         )
     }
 
@@ -452,12 +506,12 @@ class ChatRequestFactory(
             )
         }
         val params = TextGenerationParams(
-            model = turn.model,
+            model = assistant.applyServiceTier(turn.model),
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
             tools = turn.tools,
-            reasoningLevel = assistant.reasoningLevel,
+            reasoningLevel = assistant.resolveReasoningLevel(turn.isVoiceTurn, turn.routingSnapshot.userText),
             customHeaders = buildList {
                 addAll(assistant.customHeaders)
                 addAll(turn.model.customHeaders)

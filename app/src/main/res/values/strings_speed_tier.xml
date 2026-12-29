@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setting_page_speed_tier">Response speed</string>
+    <string name="setting_page_speed_default">Default</string>
+    <string name="setting_page_speed_fast">Fast (priority)</string>
+    <string name="setting_page_speed_ultrafast">Ultrafast</string>
+    <string name="setting_page_speed_use_fast">This model does not support Ultrafast. Requests will use Fast.</string>
+    <string name="setting_page_speed_use_default">This model does not support this speed. Requests will use Default.</string>
+    <string name="assistant_page_speed_follow">Follow model settings</string>
+    <string name="assistant_page_speed_fallback">ChatGPT and OpenAI Responses only. If Ultrafast is unavailable, use Fast when supported, otherwise Default.</string>
+    <string name="assistant_page_voice_fast_model">Secondary model for voice and short messages</string>
+    <string name="assistant_page_voice_fast_model_desc">Use this model for voice turns and text up to 80 characters without attachments. If unavailable, use the primary model.</string>
+    <string name="assistant_page_voice_fast_model_disabled">Disabled (use primary model)</string>
+    <string name="assistant_page_short_voice_low">Low reasoning for short voice commands</string>
+    <string name="assistant_page_short_voice_low_desc">When reasoning is Auto, use Low for voice commands up to 80 characters to reduce the wait before speech.</string>
+</resources>

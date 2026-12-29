@@ -32,6 +32,7 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.ServiceTierPreference
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.providers.PartGroup
@@ -226,6 +227,15 @@ response?.code?.let(onHttpFailure)
             put("model", params.model.modelId)
             put("stream", stream)
             put("store", false)
+            if (capabilities.supportsServiceTiers && params.customBody.none { it.key == "service_tier" }) {
+                // Some callers pass the model directly rather than assembling a chat customBody.
+                val manual = params.model.customBodies.lastOrNull { it.key == "service_tier" }
+                if (manual != null) {
+                    put("service_tier", manual.value)
+                } else {
+                    params.model.wireServiceTier()?.let { put("service_tier", it) }
+                }
+            }
 
             if (capabilities.supportsSamplingParams) {
                 if (isModelAllowTemperature(params.model)) {
@@ -790,7 +800,18 @@ private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
     return gonnaSend == texts && texts == 1
 }
 
+private fun Model.wireServiceTier(): String? {
+    fun supports(id: String) = supportedServiceTiers.isEmpty() || id in supportedServiceTiers
+    return when {
+        serviceTier == ServiceTierPreference.DEFAULT -> null
+        serviceTier == ServiceTierPreference.ULTRAFAST && supports("ultrafast") -> "ultrafast"
+        supports("priority") -> "priority"
+        else -> null
+    }
+}
+
 internal data class ResponseProviderCapabilities(
+    val supportsServiceTiers: Boolean = false,
     val supportsReasoningSummary: Boolean = true,
     val supportEncryptedContent: Boolean = true,
     // 不为 null 时 system 提示以这个角色的消息放在 input 开头，不用 instructions 字段
@@ -809,10 +830,11 @@ internal data class ResponseProviderCapabilities(
 internal fun resolveResponseProviderCapabilities(host: String): ResponseProviderCapabilities {
     return when (host) {
         "ark.cn-beijing.volces.com" -> ResponseProviderCapabilities(
+            supportsServiceTiers = true,
             supportsReasoningSummary = false,
             supportEncryptedContent = false
         )
 
-        else -> ResponseProviderCapabilities()
+        else -> ResponseProviderCapabilities(supportsServiceTiers = true)
     }
 }

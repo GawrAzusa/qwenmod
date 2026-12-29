@@ -59,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -133,6 +134,7 @@ import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.pages.assistant.detail.CustomBodies
 import me.rerere.rikkahub.ui.pages.assistant.detail.CustomHeaders
+import me.rerere.rikkahub.ui.pages.assistant.detail.ServiceTierSelector
 import me.rerere.rikkahub.ui.pages.setting.components.ProviderConfigure
 import me.rerere.rikkahub.ui.pages.setting.components.ProviderConnectionTestDialog
 import me.rerere.rikkahub.ui.pages.setting.components.SettingProviderQuotaQuery
@@ -497,6 +499,17 @@ private fun ModelList(
             value.copy(loading = false, error = e)
         }
     }
+    // listKey omits local models, so merge only the fresh wire capabilities into the current edits.
+    if (providerSetting is ProviderSetting.ChatGPT && !remoteModels.loading && remoteModels.error == null) {
+        LaunchedEffect(remoteModels.models, providerSetting.models) {
+            val catalog = remoteModels.models.associateBy { it.modelId }
+            val refreshed = providerSetting.models.map { local ->
+                val remote = catalog[local.modelId] ?: return@map local
+                local.copy(supportedServiceTiers = remote.supportedServiceTiers)
+            }
+            if (refreshed != providerSetting.models) onUpdateProvider(providerSetting.copy(models = refreshed))
+        }
+    }
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
@@ -670,6 +683,17 @@ private fun ModelSettingsForm(
                                     onModelChange(model.copy(abilities = it))
                                 }
                             )
+
+                            val provider = model.providerOverwrite ?: parentProvider
+                            if (provider is ProviderSetting.ChatGPT ||
+                                (provider is ProviderSetting.OpenAI && provider.useResponseApi)
+                            ) {
+                                ServiceTierSelector(
+                                    selected = model.serviceTier,
+                                    supported = model.supportedServiceTiers,
+                                    onSelect = { onModelChange(model.copy(serviceTier = it)) },
+                                )
+                            }
 
                             ModelContextLengthSelector(
                                 contextLength = model.contextLength,

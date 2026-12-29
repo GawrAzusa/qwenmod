@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.assistant
 
 import android.app.assist.AssistStructure
 import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -19,11 +20,14 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantScreenContextManager
 import me.rerere.rikkahub.assistant.AssistantScreenPayload
 import me.rerere.rikkahub.assistant.AssistantScreenShareController
@@ -31,6 +35,8 @@ import me.rerere.rikkahub.assistant.AssistantTurnContext
 import me.rerere.rikkahub.assistant.AssistantVoiceCoordinator
 import me.rerere.rikkahub.assistant.AssistantVoicePhase
 import me.rerere.rikkahub.assistant.HideAssistantOverlay
+import me.rerere.rikkahub.assistant.LongScreenshotOutcome
+import me.rerere.rikkahub.assistant.LongScreenshotRunner
 import me.rerere.rikkahub.assistant.ScreenCaptureStatus
 import me.rerere.rikkahub.assistant.ScreenTurnResult
 import me.rerere.rikkahub.assistant.ToolOutcome
@@ -67,6 +73,10 @@ interface GeminiAssistantSessionDriver {
     fun cancelListening()
     fun cancelListeningForTyping()
     fun captureScreen(retake: Boolean)
+    fun summarizeCurrentPage()
+    fun readCurrentHtml()
+    fun captureLongScreenshot()
+    fun stopLongScreenshot()
     fun sendExistingScreen()
     fun sendTextOnly()
     fun removeScreenshot()
@@ -95,7 +105,7 @@ interface GeminiAssistantSessionDriver {
 /** The host owns the scope and the conversation reference for exactly one visible wake. */
 internal class WakeSessionDriver(
     private val scope: CoroutineScope,
-    screen: StateFlow<AssistantScreenSnapshot>,
+    private val screen: StateFlow<AssistantScreenSnapshot>,
     private val hideOverlay: HideAssistantOverlay,
     frameTimeoutMessage: String,
     private val strings: (Int) -> String,
@@ -109,17 +119,35 @@ internal class WakeSessionDriver(
     private val releaseConversation: () -> Unit,
     private val shouldAutoListenOnWake: suspend () -> Boolean,
     private val discardUserAttachments: (List<UIMessagePart>) -> Unit = {},
+    private val longScreenshotRunner: LongScreenshotRunner? = null,
     createVoice: (suspend () -> AssistantTurnContext?) -> AssistantVoiceCoordinator,
 ) : GeminiAssistantSessionDriver {
     private val screens = MutableStateFlow(screenManager)
     private val currentScreen get() = screens.value
     private val userAttachments = MutableStateFlow<List<UIMessagePart>>(emptyList())
     private val attachmentError = MutableStateFlow<String?>(null)
+    private enum class PageTool(val failure: Int) {
+        SUMMARY(R.string.assistant_page_protected),
+        HTML(R.string.assistant_page_html_unavailable),
+        LONG(R.string.assistant_page_long_failed),
+    }
+    private data class PageProgress(
+        val tool: PageTool? = null,
+        val frames: Int = 0,
+        val stop: Boolean = false,
+        val notice: String? = null,
+    )
+    private val progress = MutableStateFlow(PageProgress())
+    private var pageJob: Job? = null
+    private var summaryBytes: ByteArray? = null
     private val microphoneRequired = MutableStateFlow(false)
     private enum class ScreenChoice { RETRY, EXISTING, TEXT_ONLY }
     private val pendingScreenChoice = MutableStateFlow<CompletableDeferred<ScreenChoice>?>(null)
     private val voice = createVoice { screenForTurn(frameTimeoutMessage) }.apply {
-        bindUserAttachments({ userAttachments.value }) { userAttachments.value = emptyList() }
+        // A one-tap summary is a separate turn, not consent to send the user's unfinished draft or files.
+        bindUserAttachments({
+            if (progress.value.tool == PageTool.SUMMARY) emptyList() else userAttachments.value
+        }) { userAttachments.value = emptyList() }
     }
 
     private suspend fun awaitScreenChoice(): ScreenChoice {
@@ -133,6 +161,9 @@ internal class WakeSessionDriver(
     }
 
     private suspend fun screenForTurn(frameTimeoutMessage: String): AssistantTurnContext? {
+        if (progress.value.tool == PageTool.SUMMARY) {
+            return summaryBytes?.let { currentScreen.summaryPayload(it) } ?: AssistantTurnContext.TextOnly
+        }
         // A failed retake keeps the previous preview, but does not authorize sending it.
         while (currentScreen.status.first { it != ScreenCaptureStatus.CAPTURING }.failed) {
             when (awaitScreenChoice()) {
@@ -250,9 +281,16 @@ internal class WakeSessionDriver(
     }
 
     override val state = combine(
-        voiceState, voice.continuousVoiceEnabled, userAttachments, attachmentError,
-    ) { turn, continuous, parts, error ->
-        turn.copy(continuousVoiceEnabled = continuous, userAttachments = parts, error = error ?: turn.error)
+        voiceState, voice.continuousVoiceEnabled, userAttachments, attachmentError, progress,
+    ) { turn, continuous, parts, error, page ->
+        turn.copy(
+            continuousVoiceEnabled = continuous, userAttachments = parts, error = error ?: turn.error,
+            isReadingHtml = page.tool == PageTool.HTML,
+            isSummarizingPage = page.tool == PageTool.SUMMARY,
+            isCapturingLongScreenshot = page.tool == PageTool.LONG,
+            longScreenshotFrameCount = page.frames,
+            pageNotice = page.notice,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, GeminiAssistantUiState())
 
     private val GeminiAssistantUiState.blocksInitialInput: Boolean
@@ -275,11 +313,13 @@ internal class WakeSessionDriver(
     }
 
     override fun listen() {
+        if (progress.value.tool != null) return
         cancelInitialInput()
         startOrFinishListening()
     }
 
     override fun wakeVoiceFromHardware() {
+        if (progress.value.tool != null) return
         cancelInitialInput()
         microphoneRequired.value = !voice.microphoneGranted()
         if (microphoneRequired.value) return
@@ -316,6 +356,7 @@ internal class WakeSessionDriver(
     }
 
     override fun captureScreen(retake: Boolean) {
+        if (progress.value.tool != null) return
         if (currentScreen.status.value == ScreenCaptureStatus.CAPTURING) return
         pendingScreenChoice.value?.let {
             it.complete(ScreenChoice.RETRY)
@@ -324,6 +365,85 @@ internal class WakeSessionDriver(
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             currentScreen.captureSingleScreen(hideOverlay, forceFresh = retake)
         }
+    }
+
+    private fun runPageTool(tool: PageTool, action: suspend CoroutineScope.() -> Unit) {
+        if (progress.value.tool != null || currentScreen.status.value == ScreenCaptureStatus.CAPTURING ||
+            state.value.generating || state.value.pausedForUser || voice.voicePhase.value == AssistantVoicePhase.THINKING_STREAMING
+        ) return
+        cancelListeningForTyping()
+        if (voice.voicePhase.value == AssistantVoicePhase.SPEAKING_TTS) voice.interruptResponse()
+        microphoneRequired.value = false
+        attachmentError.value = null
+        progress.value = PageProgress(tool)
+        pageJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                attachmentError.value = strings(tool.failure)
+            } finally {
+                summaryBytes = null
+                progress.value = PageProgress(notice = progress.value.notice)
+            }
+        }
+    }
+
+    override fun summarizeCurrentPage() = runPageTool(PageTool.SUMMARY) {
+        val page = currentScreen.capturePage(screen.value.structure, hideOverlay, includePixels = true)
+        val context = page.context?.summaryContext.orEmpty()
+        if (page.jpeg == null && context.isBlank()) {
+            attachmentError.value = strings(R.string.assistant_page_protected)
+            return@runPageTool
+        }
+        summaryBytes = page.jpeg
+        val prompt = buildString {
+            append(strings(R.string.assistant_page_summary))
+            if (context.isNotBlank()) {
+                appendLine()
+                appendLine(strings(R.string.assistant_page_context))
+                append(context)
+            }
+        }
+        voice.submitText(prompt)
+        // Keep the one-shot payload isolated until admission succeeds or the coordinator rejects the turn.
+        combine(voice.submittedTurnId, voice.voicePhase) { id, phase ->
+            id != null || phase != AssistantVoicePhase.THINKING_STREAMING
+        }.first { it }
+    }
+
+    override fun readCurrentHtml() = runPageTool(PageTool.HTML) {
+        val page = currentScreen.capturePage(screen.value.structure, hideOverlay, includePixels = false)
+        val document = page.context?.let { currentScreen.htmlAttachment(it) }
+        if (document == null) attachmentError.value = strings(R.string.assistant_page_html_unavailable)
+        else addUserAttachments(listOf(document))
+    }
+
+    override fun captureLongScreenshot() = runPageTool(PageTool.LONG) {
+        val result = longScreenshotRunner?.capture(
+            hideOverlay = hideOverlay,
+            shouldStop = { progress.value.stop || !isActive },
+            onProgress = { count -> progress.update { it.copy(frames = count) } },
+        ) ?: LongScreenshotOutcome.Failed(strings(R.string.assistant_page_long_unavailable))
+        when (result) {
+            is LongScreenshotOutcome.Attached -> {
+                val parts = listOf(UIMessagePart.Image(result.imageUri))
+                if (!isActive) {
+                    discardUserAttachments(parts)
+                    return@runPageTool
+                }
+                addUserAttachments(parts)
+                val notice = result.notice ?: if (result.fallbackSinglePage) strings(R.string.assistant_page_single) else null
+                progress.update { it.copy(notice = notice) }
+            }
+            is LongScreenshotOutcome.Failed -> attachmentError.value = result.message
+            LongScreenshotOutcome.Cancelled -> Unit
+        }
+    }
+
+    override fun stopLongScreenshot() {
+        progress.update { if (it.tool == PageTool.LONG) it.copy(stop = true) else it }
     }
 
     override fun sendExistingScreen() {
@@ -353,6 +473,7 @@ internal class WakeSessionDriver(
         val parts = userAttachments.value.toMutableList()
         val removed = parts.removeAt(index)
         userAttachments.value = parts
+        progress.update { it.copy(notice = null) }
         discardUserAttachments(listOf(removed))
     }
 
@@ -391,8 +512,10 @@ internal class WakeSessionDriver(
     }
 
     override fun send(text: String, onSent: () -> Unit) {
+        if (progress.value.tool != null) return
         cancelInitialInput()
         attachmentError.value = null
+        progress.update { it.copy(notice = null) }
         voice.submitText(text, allowAttachmentOnly = currentScreen.attachedScreen.value != null, onSent = onSent)
     }
 
@@ -420,11 +543,13 @@ internal class WakeSessionDriver(
     }
 
     override fun onClose() {
+        pageJob?.cancel()
         voice.close()
         cancelOwnTurns()
     }
 
     override fun onHide() {
+        pageJob?.cancel()
         cancelInitialInput()
         voice.close()
         releaseConversation()
