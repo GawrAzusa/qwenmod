@@ -4,7 +4,9 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.toolPreviewMetadata
 import java.io.File
 import java.net.URI
@@ -79,7 +81,16 @@ internal object ContextOffloadPolicy {
     private fun compactText(tool: UIMessagePart.Tool): List<UIMessagePart> {
         val texts = tool.output.filterIsInstance<UIMessagePart.Text>()
         val length = texts.sumOf { it.text.length }
-        if (length <= maxToolChars) return tool.output
+        if (length <= maxToolChars) {
+            // A second projection sees the short preview, not the original oversized result.
+            val text = tool.output.singleOrNull() as? UIMessagePart.Text ?: return tool.output
+            val saved = text.metadata ?: return tool.output
+            if (!isClockTool(tool.toolName) || CLOCK_CONFIRMATION !in saved && SYSTEM_ALARM_RECEIPT !in saved) {
+                return tool.output
+            }
+            val checked = toolPreviewMetadata(tool.toolName, tool.inputAsJson() as? JsonObject, tool.output)
+            return if (checked == saved) tool.output else listOf(text.copy(metadata = checked))
+        }
         val preview = buildString(previewChars) {
             for (part in texts) {
                 append(part.text, 0, minOf(part.text.length, previewChars - this.length))

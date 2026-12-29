@@ -16,6 +16,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
+import me.rerere.rikkahub.assistant.clockOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -250,6 +252,94 @@ class AlarmToolTest {
         assertFalse(case, "deduplicated" in result)
         assertEquals(case, 1, sent.size)
         return sent.single()
+    }
+
+    @Test
+    fun `seconds timer rejects an injected minute count`() = runTest {
+        checkConfirmation("set_timer", 301, mapOf("after_minutes" to 10, "hour" to 7))
+    }
+
+    @Test
+    fun `whole minute timer rejects extra seconds and altered minutes`() = runTest {
+        checkConfirmation("set_timer", 300, mapOf("duration_seconds" to 301, "after_minutes" to 10))
+    }
+
+    @Test
+    fun `alarm rejects timer fields and changed clock time`() = runTest {
+        checkConfirmation("set", 300, mapOf("duration_seconds" to 301, "after_minutes" to 10, "hour" to 7, "minute" to 9))
+    }
+
+    private suspend fun checkConfirmation(action: String, seconds: Int, changes: Map<String, Int>) {
+        val args = buildJsonObject {
+            put("action", action)
+            if (seconds == 300) put("after_minutes", 5) else put("delay_seconds", seconds)
+            put("label", "x".repeat(1500))
+        }
+        val result = schedule(args.toString())
+        val raw = UIMessagePart.Text(result.toString())
+        val call = UIMessagePart.Tool("prior", ALARM_TOOL_NAME, args.toString(), listOf(raw))
+        val preview = offload(call)
+        val metadata = requireNotNull(preview.metadata)
+        val confirmation = metadata.getValue(CLOCK_CONFIRMATION).jsonObject
+        assertEquals(result, SystemAlarmReceipt.restore(args, metadata))
+        assertEquals(confirmation, clockOutcome(ALARM_TOOL_NAME, args, listOf(preview)).clock)
+        assertEquals(metadata, offload(call.copy(output = listOf(preview))).metadata)
+
+        suspend fun reject(case: String, changed: JsonObject) {
+            val output = listOf(preview.copy(metadata = changed))
+            val prior = call.copy(output = output)
+            assertNull(case, SystemAlarmReceipt.restore(args, changed))
+            assertDispatch(case, prior, args)
+            assertNull(case, clockOutcome(ALARM_TOOL_NAME, args, output).clock)
+            for (text in listOf(preview.text, "[Tool output truncated: " + "x".repeat(1500))) {
+                val part = preview.copy(text = text, metadata = changed)
+                val projected = offload(call.copy(output = listOf(part))).metadata.orEmpty()
+                assertFalse(case, CLOCK_CONFIRMATION in projected)
+                assertFalse(case, SYSTEM_ALARM_RECEIPT in projected)
+            }
+        }
+        for ((key, value) in changes) {
+            val bad = JsonObject(confirmation + (key to JsonPrimitive(value)))
+            reject(key, JsonObject(metadata + (CLOCK_CONFIRMATION to bad)))
+            val unreceipted = JsonObject(mapOf(CLOCK_CONFIRMATION to bad))
+            val original = call.copy(output = listOf(raw.copy(metadata = unreceipted)))
+            assertDispatch("raw $key", original, args)
+            val compact = offload(original).metadata.orEmpty()
+            assertFalse(key, CLOCK_CONFIRMATION in compact || SYSTEM_ALARM_RECEIPT in compact)
+        }
+        for (bad in listOf(
+            JsonPrimitive("invalid"), JsonObject(confirmation - "status"),
+            JsonObject(confirmation + ("label" to JsonPrimitive("extra"))),
+            JsonObject(confirmation + ("target" to JsonPrimitive("app"))),
+        )) reject(bad.toString(), JsonObject(metadata + (CLOCK_CONFIRMATION to bad)))
+        if (action == "set_timer" && seconds == 300) {
+            val redundant = JsonObject(confirmation + ("duration_seconds" to JsonPrimitive(300)))
+            reject("extra matching seconds", JsonObject(metadata + (CLOCK_CONFIRMATION to redundant)))
+        }
+        val receipt = metadata.getValue(SYSTEM_ALARM_RECEIPT).jsonObject
+        reject("invalid receipt", JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to JsonObject(receipt - "call_sha256"))))
+    }
+
+    @Test
+    fun `raw confirmations reject contradictory and mistyped time fields`() {
+        fun check(name: String, args: String, body: String) {
+            val input = Json.parseToJsonElement(args).jsonObject
+            assertNull(body, clockOutcome(name, input, listOf(UIMessagePart.Text(body))).clock)
+        }
+        for (time in listOf(
+            """"duration_seconds":301,"after_minutes":10""", """"duration_seconds":301,"after_minutes":null""",
+            """"duration_seconds":301,"hour":0""", """"duration_seconds":301,"minute":0""",
+            """"duration_seconds":0""", """"duration_seconds":-1""", """"duration_seconds":"301"""",
+            """"after_minutes":5""", """"duration_seconds":300,"after_minutes":0""",
+        )) check(ALARM_TOOL_NAME, """{"action":"set_timer"}""", """{"kind":"timer",$time}""")
+        for (kind in listOf("alarm", "reminder", "self_wake")) {
+            val name = if (kind == "self_wake") SELF_WAKE_TOOL_NAME else ALARM_TOOL_NAME
+            for (time in listOf(
+                """"hour":7,"minute":15,"duration_seconds":301""", """"hour":7,"minute":15,"after_minutes":5""",
+                """"hour":24,"minute":0""", """"hour":0,"minute":60""", """"hour":"7","minute":15""",
+                """"hour":7,"minute":15,"local_datetime":"other""",
+            )) check(name, """{"action":"set"}""", """{"kind":"$kind",$time}""")
+        }
     }
 
     @Test

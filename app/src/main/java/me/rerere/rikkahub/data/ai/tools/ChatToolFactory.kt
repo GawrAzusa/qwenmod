@@ -308,12 +308,8 @@ internal fun toolPreviewMetadata(toolName: String, args: JsonObject?, output: Li
     val metadata = outcome.previewMetadata()
     if (toolName != ALARM_TOOL_NAME || args == null || !outcome.succeeded) return metadata
     val text = output.singleOrNull() as? UIMessagePart.Text ?: return metadata
-    val saved = text.metadata
-    val receipt = if (saved != null && SYSTEM_ALARM_RECEIPT in saved) {
-        // Offloading an already truncated result must not forward arbitrary persisted metadata.
-        if (SystemAlarmReceipt.restore(args, saved) == null) return metadata
-        saved.getValue(SYSTEM_ALARM_RECEIPT)
-    } else {
+    // A confirmed clock outcome already bound the saved receipt and the entire summary to this call.
+    val receipt = text.metadata?.get(SYSTEM_ALARM_RECEIPT) ?: run {
         val result = try {
             Json.parseToJsonElement(text.text) as? JsonObject ?: return metadata
         } catch (_: SerializationException) {

@@ -10,6 +10,8 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
+import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -58,64 +60,120 @@ internal fun JsonObject?.clockFields(action: String) = ClockFields(this, if (act
 /** Only a matching, validated result can confirm the requested action. */
 internal fun clockOutcome(name: String, args: JsonObject?, output: List<UIMessagePart>): ToolOutcome {
     val part = output.singleOrNull() as? UIMessagePart.Text ?: return ToolOutcome.Unconfirmed
-    if (part.metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) return ToolOutcome.Failure
-    val wake = name == SELF_WAKE_TOOL_NAME
-    val action = args.clockAction(wake)
-    val saved = part.metadata?.get(CLOCK_CONFIRMATION) as? JsonObject
-    if (saved != null && saved.field("action") != action) return ToolOutcome.Unconfirmed
-    val result = saved ?: try {
+    val metadata = part.metadata
+    if (metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) return ToolOutcome.Failure
+    val saved = metadata?.get(CLOCK_CONFIRMATION) as? JsonObject
+    if (metadata != null && CLOCK_CONFIRMATION in metadata && saved == null) return ToolOutcome.Unconfirmed
+    if (metadata != null && SYSTEM_ALARM_RECEIPT in metadata) {
+        if (name != ALARM_TOOL_NAME || args == null || saved == null ||
+            SystemAlarmReceipt.restore(args, metadata) == null
+        ) return ToolOutcome.Unconfirmed
+        return ToolOutcome.Confirmed(saved)
+    }
+    // If the original result is still present, its summary must agree with any attached confirmation.
+    val preview = saved?.takeUnless { part.text.trimStart().startsWith("{") }
+    val result = preview ?: try {
         Json.parseToJsonElement(part.text) as? JsonObject ?: return ToolOutcome.Unconfirmed
     } catch (_: IllegalArgumentException) {
         return ToolOutcome.Unconfirmed
     }
     if (result.indicatesToolFailure(name)) return ToolOutcome.Failure
-    val summary = buildJsonObject {
-        put("action", action)
-        when (action) {
-            "list" -> {
-                val count = if (saved == null) (result["entries"] as? JsonArray)?.size else saved.field("count")?.toIntOrNull()
-                put("count", count?.takeIf { it >= 0 } ?: return ToolOutcome.Unconfirmed)
-            }
-            "cancel" -> put("cancelled", result.field("cancelled")?.toIntOrNull() ?: return ToolOutcome.Unconfirmed)
-            "open_system_alarms" -> {
-                if (wake || result.field("status") != "intent_sent") return ToolOutcome.Unconfirmed
-                put("status", "intent_sent")
-            }
-            "set", "set_timer" -> {
-                if (wake && action == "set_timer") return ToolOutcome.Unconfirmed
-                val kind = if (action == "set_timer") "timer" else args.field("kind")
-                val schedule = result.scheduleSummary(kind, wake, saved != null) ?: return ToolOutcome.Unconfirmed
-                schedule.forEach { (key, value) -> put(key, value) }
-            }
-            else -> return ToolOutcome.Unconfirmed
-        }
-    }
+    val summary = clockConfirmation(name, args, result, preview != null) ?: return ToolOutcome.Unconfirmed
+    if (saved != null && saved != summary) return ToolOutcome.Unconfirmed
     return ToolOutcome.Confirmed(summary)
 }
 
-// Persist only validated scalars. A legacy label-only confirmation needs presence, never the text.
+internal fun clockConfirmation(
+    name: String,
+    args: JsonObject?,
+    result: JsonObject,
+    preview: Boolean = false,
+): JsonObject? {
+    val wake = name == SELF_WAKE_TOOL_NAME
+    val action = args.clockAction(wake)
+    return buildJsonObject {
+        put("action", action)
+        when (action) {
+            "list" -> {
+                val count = if (preview) result.field("count")?.toIntOrNull() else (result["entries"] as? JsonArray)?.size
+                put("count", count?.takeIf { it >= 0 } ?: return null)
+            }
+            "cancel" -> put("cancelled", result.field("cancelled")?.toIntOrNull() ?: return null)
+            "open_system_alarms" -> {
+                if (wake || result.field("status") != "intent_sent") return null
+                put("status", "intent_sent")
+            }
+            "set", "set_timer" -> {
+                if (wake && action == "set_timer") return null
+                val kind = if (action == "set_timer") "timer" else args.field("kind")
+                val schedule = result.scheduleSummary(kind, wake, preview) ?: return null
+                schedule.forEach { (key, value) -> put(key, value) }
+            }
+            else -> return null
+        }
+    }
+}
+
+// Raw dispatches include delivery details. Compact confirmations must equal the summary exactly.
+private val scheduleFields = setOf(
+    "action", "status", "kind", "target", "label", "trigger_at", "trigger_at_millis", "formatted_time",
+    "scheduled_zone_id", "requested_at_millis", "intent_action", "repeat", "deduplicated", "note", "info", "prompt", "ok",
+)
+private val timerFields = scheduleFields + setOf("duration_seconds", "delay_seconds", "after_minutes")
+private val alarmFields = scheduleFields + setOf(
+    "hour", "minute", "scheduled_local_time", "requested_at_local", "exact_target_millis", "exact_target_local",
+    "rounded_up_to_whole_minute", "delivery", "id", "ai_message", "preset", "note_saved", "notifications_enabled",
+    "self_wake", "reason_saved", "pending_for_conversation", "labeled",
+)
+
+private fun JsonObject.validTimer(fields: ClockFields, saved: Boolean): Boolean {
+    // Whole-minute previews store minutes alone. Raw results must supply the actual seconds.
+    val seconds = fields.seconds?.toLong() ?: fields.minutes?.takeIf { saved }?.times(60L) ?: return false
+    if ("duration_seconds" in this && this["duration_seconds"] != JsonPrimitive(seconds)) return false
+    if ("delay_seconds" in this && this["delay_seconds"] != JsonPrimitive(seconds)) return false
+    if ("after_minutes" !in this) return true
+    val minutes = fields.minutes ?: return false
+    return this["after_minutes"] == JsonPrimitive(minutes) && minutes * 60L == seconds
+}
+
 private fun JsonObject.scheduleSummary(fallbackKind: String?, wake: Boolean, saved: Boolean): JsonObject? {
-    if ("entries" in this || "cancelled" in this) return null
     if ("status" in this && field("status") == null || "kind" in this && field("kind") == null) return null
     val fields = ClockFields(this, fallbackKind)
     val kind = fields.kind
-    if (kind != null && kind != "timer" && kind != "alarm" && kind != "reminder") return null
-    val hasClock = fields.hour != null && fields.minute != null
-    val hasTime = kind != "timer" && (hasClock || fields.trigger != null)
-    val duration = fields.minutes != null || fields.seconds != null
+    if (fallbackKind != null && kind != fallbackKind) return null
+    val timer = when (kind) {
+        "timer" -> true
+        "alarm", "reminder" -> false
+        "self_wake" -> if (wake) false else return null
+        null -> "duration_seconds" in this || "delay_seconds" in this || "after_minutes" in this
+        else -> return null
+    }
+    val allowed = if (timer) timerFields else alarmFields
+    if (!allowed.containsAll(keys)) return null
+    if ("trigger_at" in this && fields.trigger == null) return null
+    val hasClock = "hour" in this || "minute" in this
+    if (timer) {
+        if (wake || field("target") == "app" || !validTimer(fields, saved)) return null
+    } else if (hasClock) {
+        if (fields.hour == null || this["hour"] != JsonPrimitive(fields.hour)) return null
+        if (fields.minute == null || this["minute"] != JsonPrimitive(fields.minute)) return null
+    }
+    val hasTime = !timer && (hasClock || fields.trigger != null)
     val status = field("status")
     when (status) {
         "intent_sent" -> {
             if (wake || kind == "reminder") return null
-            if (kind == "timer" && !duration || kind != "timer" && !hasTime) return null
+            if (!timer && !hasTime) return null
         }
         null, "scheduled" -> {
             if (field("target") == "system_clock") return null
-            if (!hasTime && !duration) {
+            if (!hasTime && !timer) {
+                // Legacy unscheduled envelopes may carry just a label, never a partial time.
+                if (status != null) return null
                 val label = this["label"] as? JsonPrimitive
                 val labeled = if (saved) this["labeled"] == JsonPrimitive(true)
                     else label != null && label.isString && label.content.isNotBlank()
-                if (!labeled || kind == "timer") return null
+                if (!labeled) return null
             }
         }
         else -> return null
@@ -124,7 +182,7 @@ private fun JsonObject.scheduleSummary(fallbackKind: String?, wake: Boolean, sav
         if (status != null) put("status", status)
         if (kind != null) put("kind", kind)
         when {
-            hasTime && hasClock -> {
+            hasClock -> {
                 put("hour", fields.hour)
                 put("minute", fields.minute)
             }

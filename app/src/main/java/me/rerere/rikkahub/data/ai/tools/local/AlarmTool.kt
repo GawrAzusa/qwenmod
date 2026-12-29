@@ -36,6 +36,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.TOOL_OUTPUT_FAILED
+import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.service.AlarmReceiver
 import java.security.MessageDigest
@@ -496,20 +497,8 @@ internal object SystemAlarmReceipt {
         if (metadata[TOOL_OUTPUT_FAILED] != JsonPrimitive(false)) return null
         val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: return null
         val saved = metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject ?: return null
-        if (confirmation.string("action") != args.string("action") || confirmation.string("status") != "intent_sent") return null
         val result = replay(args, saved) ?: return null
-        if (confirmation["kind"] != result["kind"]) return null
-        if (result.string("kind") == "timer") {
-            val seconds = result.getValue("duration_seconds").jsonPrimitive.long
-            val durationMatches = if (seconds % 60L == 0L) {
-                confirmation["after_minutes"] == JsonPrimitive(seconds / 60L)
-            } else {
-                confirmation["duration_seconds"] == JsonPrimitive(seconds)
-            }
-            if (!durationMatches) return null
-        } else if (confirmation["hour"] != result["hour"] || confirmation["minute"] != result["minute"]) {
-            return null
-        }
+        if (confirmation != clockConfirmation(ALARM_TOOL_NAME, args, result)) return null
         // Exact equality also rejects missing, extra or mistyped fields and mismatched label/call digests.
         return result.takeIf { receipt(args, it) == saved }
     }
@@ -576,7 +565,8 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
             if (message.role != MessageRole.ASSISTANT) continue
             for (part in message.getTools()) {
                 if (part.toolName != ALARM_TOOL_NAME || !part.isExecuted) continue
-                val output = part.output.filterIsInstance<UIMessagePart.Text>().singleOrNull() ?: continue
+                val output = part.output.singleOrNull() as? UIMessagePart.Text ?: continue
+                if (output.metadata?.get(TOOL_OUTPUT_FAILED) == JsonPrimitive(true)) continue
                 val (args, result) = try {
                     val parsedArgs = Json.parseToJsonElement(part.input) as? JsonObject ?: continue
                     val metadata = output.metadata
@@ -585,7 +575,12 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
                         SystemAlarmReceipt.restore(parsedArgs, metadata) ?: continue
                     } else {
                         val raw = Json.parseToJsonElement(output.text) as? JsonObject ?: continue
-                        SystemAlarmReceipt.restoreRaw(parsedArgs, raw) ?: continue
+                        val result = SystemAlarmReceipt.restoreRaw(parsedArgs, raw) ?: continue
+                        if (metadata != null && CLOCK_CONFIRMATION in metadata) {
+                            val confirmation = metadata[CLOCK_CONFIRMATION] as? JsonObject ?: continue
+                            if (confirmation != clockConfirmation(ALARM_TOOL_NAME, parsedArgs, result)) continue
+                        }
+                        result
                     }
                     parsedArgs to parsedResult
                 } catch (_: SerializationException) {
