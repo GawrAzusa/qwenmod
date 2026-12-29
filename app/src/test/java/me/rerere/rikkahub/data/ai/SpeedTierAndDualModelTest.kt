@@ -113,6 +113,20 @@ class SpeedTierAndDualModelTest {
     }
 
     @Test
+    fun regeneratingEarlierVideoWithShortTextKeepsPrimaryModel() {
+        val video = UIMessage.user("看看").copy(
+            parts = listOf(UIMessagePart.Video("file:///clip.mp4"), UIMessagePart.Text("看看")),
+        )
+        val chat = chatOf(video, UIMessage.assistant("answer"), UIMessage.user("你好"))
+        val target = replyTargetOf(chat, chat.messageNodes[1].id)
+        val route = ChatRequestFactory.TurnRoute(settings, chat, isVoiceTurn = false, history = target.history)
+        assertEquals(video.id.toString(), route.snapshot?.userMessageId)
+        assertEquals(primary.id, route.model.id)
+        assertSame(first, route.provider)
+        assertEquals(secondary.id, ChatRequestFactory.TurnRoute(settings, chat, isVoiceTurn = false).model.id)
+    }
+
+    @Test
     fun shortVoiceCanUseSecondaryOnTheSameProvider() {
         val provider = first.copy(models = listOf(primary, secondary))
         val route = ChatRequestFactory.TurnRoute(

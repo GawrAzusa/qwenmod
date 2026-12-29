@@ -42,7 +42,7 @@ object ConversationToolSelectionExtractor {
             userMessage.parts.forEach { part ->
                 when (part) {
                     is UIMessagePart.Image -> add(AttachmentKind.IMAGE)
-                    is UIMessagePart.Document -> add(AttachmentKind.DOCUMENT)
+                    is UIMessagePart.Document, is UIMessagePart.Video -> add(AttachmentKind.DOCUMENT)
                     is UIMessagePart.Audio -> add(AttachmentKind.AUDIO)
                     else -> Unit
                 }
