@@ -68,9 +68,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Camera01
+import me.rerere.hugeicons.stroke.Code
 import me.rerere.hugeicons.stroke.FileAdd
 import me.rerere.hugeicons.stroke.ImageAdd01
 import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.ScanText
+import me.rerere.hugeicons.stroke.ScrollVertical
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Voice
@@ -371,7 +374,20 @@ internal fun GeminiAssistantOverlay(
             tts.stop()
             onPickAttachment(mode)
         }
+        val pageEnabled = !state.sending && !state.pausedForUser
         val secondary = if (driver == null) emptyList() else listOfNotNull(
+            OverlayActionItem(stringResource(R.string.assistant_page_summary), HugeIcons.ScanText, enabled = pageEnabled) {
+                tts.stop()
+                driver.summarizeCurrentPage()
+            },
+            OverlayActionItem(stringResource(R.string.assistant_page_html), HugeIcons.Code, enabled = pageEnabled) {
+                tts.stop()
+                driver.readCurrentHtml()
+            },
+            OverlayActionItem(stringResource(R.string.assistant_page_long), HugeIcons.ScrollVertical, enabled = pageEnabled) {
+                tts.stop()
+                driver.captureLongScreenshot()
+            },
             OverlayActionItem(stringResource(R.string.assistant_overlay_camera), HugeIcons.Camera01, enabled = !state.sending) { pick(Mode.CAMERA) },
             OverlayActionItem(stringResource(R.string.assistant_overlay_gallery), HugeIcons.ImageAdd01, enabled = !state.sending) { pick(Mode.GALLERY) },
             OverlayActionItem(stringResource(R.string.assistant_overlay_file), HugeIcons.FileAdd, enabled = !state.sending) { pick(Mode.DOCUMENT) },
@@ -460,8 +476,13 @@ internal fun GeminiAssistantOverlay(
                 if (driver == null) {
                     if (state.error != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.assistant_overlay_retry)) }
                 } else {
-                    if (state.microphoneRequired) MicrophonePermission(onLeave)
-                    Conversation(state, driver, triggerOpenChat)
+                    if (state.pageBusy) {
+                        PageProgressRow(state, driver)
+                    } else {
+                        state.pageNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        if (state.microphoneRequired) MicrophonePermission(onLeave)
+                        Conversation(state, driver, triggerOpenChat)
+                    }
                 }
             }
         }
@@ -708,6 +729,28 @@ private fun MicrophonePermission(onLeave: () -> Unit) {
             Toast.makeText(context, R.string.assistant_wake_microphone_hint, Toast.LENGTH_LONG).show()
         }
     }) { Text(stringResource(R.string.assistant_wake_microphone_action)) }
+}
+
+@Composable
+private fun PageProgressRow(state: GeminiAssistantUiState, driver: GeminiAssistantSessionDriver) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        Text(
+            when {
+                state.isCapturingLongScreenshot -> stringResource(R.string.assistant_page_frames, state.longScreenshotFrameCount)
+                state.isReadingHtml -> stringResource(R.string.assistant_page_reading)
+                else -> stringResource(R.string.assistant_wake_capturing)
+            },
+            Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+        )
+        if (state.isCapturingLongScreenshot) {
+            TextButton(onClick = driver::stopLongScreenshot) { Text(stringResource(R.string.assistant_overlay_stop)) }
+        }
+    }
 }
 
 @Composable
