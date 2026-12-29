@@ -1,0 +1,8 @@
+<resources>
+    <string name="assistant_long_screenshot_protected">This protected screen does not allow screenshots.</string>
+    <string name="assistant_long_screenshot_no_scroll">This page cannot scroll. Saved a single screenshot.</string>
+    <string name="assistant_long_screenshot_no_accessibility">Accessibility scrolling is off. Saved a single screenshot.</string>
+    <string name="assistant_long_screenshot_unavailable">No screenshot is available. Enable accessibility and try again.</string>
+    <string name="assistant_long_screenshot_failed">Could not capture the long screenshot.</string>
+    <string name="assistant_long_screenshot_stopped">Stopped scrolling. Saved the current screenshot.</string>
+</resources>
