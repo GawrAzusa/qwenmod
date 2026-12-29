@@ -172,10 +172,6 @@ private fun UIMessagePart.Tool.progressDigest(
         reminder && at != null -> status(R.string.assistant_orb_reminder_done_at, at)
         reminder -> status(R.string.assistant_orb_reminder_done)
         at != null -> status(R.string.assistant_orb_alarm_done_at, at)
-        fields.kind == "alarm" -> status(R.string.assistant_orb_alarm_done)
-        minutes != null -> status(R.string.assistant_orb_timer_done_minutes, minutes.toString())
-        seconds != null -> status(R.string.assistant_orb_timer_done_seconds, seconds.toString())
-        timer -> null
         else -> status(R.string.assistant_orb_alarm_done)
     }
 }

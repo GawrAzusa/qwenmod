@@ -323,6 +323,27 @@ internal fun toolPreviewMetadata(
     return JsonObject(metadata + (SYSTEM_ALARM_RECEIPT to receipt))
 }
 
+private fun truncationHeader(totalChars: Int, fileName: String) = buildString {
+    appendLine("[Tool output truncated: $totalChars characters total]")
+    appendLine("Full output saved to: /tool_outputs/$fileName")
+    appendLine("Use shell to read: `cat /tool_outputs/$fileName`")
+    appendLine("Use shell to search: `grep \"pattern\" /tool_outputs/$fileName`")
+    appendLine()
+}
+
+private val truncatedOutput = Regex(
+    """^\[Tool output truncated: ([1-9][0-9]*) characters total]\nFull output saved to: /tool_outputs/""" +
+        """([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.txt)""",
+)
+
+internal fun isTruncatedToolOutput(text: String): Boolean {
+    val (_, count, fileName) = truncatedOutput.find(text)?.groupValues ?: return false
+    val total = count.toIntOrNull() ?: return false
+    if (total <= MAX_TOOL_OUTPUT_CHARS) return false
+    val header = truncationHeader(total, fileName)
+    return text.length == header.length + TOOL_OUTPUT_PREVIEW_CHARS && text.startsWith(header)
+}
+
 private fun truncateOutput(
     context: Context,
     toolName: String,
@@ -343,14 +364,7 @@ private fun truncateOutput(
 
     return listOf(
         UIMessagePart.Text(
-            text = buildString {
-                appendLine("[Tool output truncated: $totalChars characters total]")
-                appendLine("Full output saved to: /tool_outputs/$fileName")
-                appendLine("Use shell to read: `cat /tool_outputs/$fileName`")
-                appendLine("Use shell to search: `grep \"pattern\" /tool_outputs/$fileName`")
-                appendLine()
-                append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
-            },
+            text = truncationHeader(totalChars, fileName) + fullText.take(TOOL_OUTPUT_PREVIEW_CHARS),
             metadata = outcome,
         )
     ) + output.filter { it !is UIMessagePart.Text }

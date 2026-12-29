@@ -248,11 +248,15 @@ class AlarmToolTest {
     private suspend fun rejectClockResult(part: UIMessagePart.Tool, expected: ToolOutcome) {
         val args = part.inputAsJson().jsonObject
         assertEquals(expected, clockOutcome(ALARM_TOOL_NAME, args, part.output))
-        val projected = ContextOffloadPolicy.apply(history(part))[1].getTools().single()
-        val meta = (projected.output.single() as UIMessagePart.Text).metadata
-        assertNull(meta?.get(CLOCK_CONFIRMATION))
-        assertNull(meta?.get(SYSTEM_ALARM_RECEIPT))
-        for (call in listOf(part, projected)) {
+        val projected = ContextOffloadPolicy.apply(history(part))
+        val calls = listOf(projected, ContextOffloadPolicy.apply(projected)).map { turn ->
+            val call = turn[1].getTools().single()
+            val meta = (call.output.single() as UIMessagePart.Text).metadata
+            assertNull(meta?.get(CLOCK_CONFIRMATION))
+            assertNull(meta?.get(SYSTEM_ALARM_RECEIPT))
+            call
+        }
+        for (call in calls + part) {
             assertNotEquals(OrbReplyDigest.Kind.DONE, orbDigest(call)?.kind)
             assertDispatch("rejected result", call, args)
         }
@@ -312,6 +316,109 @@ class AlarmToolTest {
                     assertNull((isolated.output.single() as UIMessagePart.Text).metadata?.get(CLOCK_CONFIRMATION))
                 }
                 rejectClockResult(duplicate, ToolOutcome.Unconfirmed)
+            }
+        }
+    }
+
+    @Test
+    fun `non-object and non-preview text cannot borrow a valid clock receipt`() = runTest {
+        val bodies = listOf(
+            """[{"error":"NO_CLOCK_APP"}]""", "null", "\"ok\"", "123", "true", "false", "\"\"", "", "   ",
+            "not a preview", "[offloaded result]", "[Tool output truncated: 40000 characters total]",
+            "[Tool output offloaded: tool=other, chars=2000] preview",
+            """[{"error":"NO_CLOCK_APP","pad":"${"x".repeat(33_000)}"}]""",
+        )
+        val tool = buildAlarmTool(ContextWrapper(null), conversation, clock) { error("unexpected launch") }
+        for (input in listOf(relativeWake, """{"action":"set_timer","delay_seconds":300}""")) {
+            val valid = alarmPart(input, schedule(input))
+            val args = valid.inputAsJson().jsonObject
+            val metadata = toolPreviewMetadata(ALARM_TOOL_NAME, args, valid.output)
+            assertEquals(JsonPrimitive(false), metadata[TOOL_OUTPUT_FAILED])
+            assertTrue(CLOCK_CONFIRMATION in metadata && SYSTEM_ALARM_RECEIPT in metadata)
+            for (body in bodies) {
+                val part = valid.copy(output = listOf(UIMessagePart.Text(body, metadata = metadata)))
+                rejectClockResult(part, ToolOutcome.Unconfirmed)
+                val trace = AssistantStageLatencyLogger({ 0L }) { _, _ -> }.start(false)
+                trace.instrument(tool.copy(execute = { part.output })).execute(args)
+                assertTrue(trace.snapshot().events.last().endsWith("ok=false"))
+            }
+        }
+    }
+
+    @Test
+    fun `same absolute timer deadline survives a minute of clock drift`() = runTest {
+        checkTimerRetry(5, 5, duplicate = true)
+    }
+
+    @Test
+    fun `different absolute timer deadlines with equal remaining durations both launch`() = runTest {
+        checkTimerRetry(5, 6, duplicate = false)
+    }
+
+    @Test
+    fun `relative timer does not reuse an absolute timer with the same duration`() = runTest {
+        checkTimerRetry(5, null, duplicate = false)
+    }
+
+    @Test
+    fun `absolute retry may reuse the exact deadline of a relative timer`() = runTest {
+        checkTimerRetry(null, 5, duplicate = true)
+    }
+
+    private suspend fun checkTimerRetry(first: Int?, second: Int?, duplicate: Boolean) {
+        val start = Clock.fixed(Instant.parse("2026-12-28T00:00:00Z"), ZoneId.of("UTC"))
+        val later = Clock.offset(start, java.time.Duration.ofMinutes(1))
+        for (label in listOf("tea", "tea".repeat(11_000))) {
+            for (hourSpec in listOf(false, true)) {
+                fun input(minute: Int?) = buildJsonObject {
+                    put("action", if (hourSpec) "set" else "set_timer")
+                    if (hourSpec) put("kind", "timer")
+                    put("label", label)
+                    when {
+                        minute == null -> put("delay_seconds", 300)
+                        hourSpec -> {
+                            put("hour", 0)
+                            put("minute", minute)
+                        }
+                        else -> put("local_datetime", "2026-12-28T00:0$minute:00")
+                    }
+                }.toString()
+                val sent = SentSystemAlarms()
+                val trace = AssistantStageLatencyLogger({ 0L }) { _, _ -> }.start(false)
+                fun tool(now: Clock, state: SentSystemAlarms) = trace.instrument(
+                    buildAlarmTool(ContextWrapper(null), conversation, now) { launches.add(it) }.withSentSystemAlarms(state),
+                )
+                launches.clear()
+                val original = input(first)
+                val retry = input(second)
+                val initial = alarmPart(original, tool(start, sent).runSet(original))
+                val raw = tool(later, sent).runSet(retry)
+                assertEquals(if (duplicate) 1 else 2, launches.size)
+                assertEquals("intent_sent", raw.text("status"))
+                assertEquals(if (duplicate) JsonPrimitive(true) else null, raw["deduplicated"])
+                assertTrue(trace.snapshot().events.last().endsWith("ok=true"))
+                val last = alarmPart(retry, raw)
+                val messages = history(initial).toMutableList().apply { add(2, UIMessage.assistant("").copy(parts = listOf(last))) }
+                val compact = ContextOffloadPolicy.apply(messages)
+                for (turn in listOf(messages, compact, ContextOffloadPolicy.apply(compact))) {
+                    val prior = turn[1].getTools().single()
+                    val call = turn[2].getTools().single()
+                    val restored = SentSystemAlarms().apply { restoreFromTurnMessages(turn) }
+                    assertEquals(OrbReplyDigest.Kind.DONE, orbDigest(call, prior)?.kind)
+                    for (part in listOf(prior, call)) {
+                        val args = part.inputAsJson().jsonObject
+                        assertTrue(clockOutcome(ALARM_TOOL_NAME, args, part.output, restored) is ToolOutcome.Confirmed)
+                        if (turn !== messages) {
+                            val meta = requireNotNull((part.output.single() as UIMessagePart.Text).metadata)
+                            assertTrue(CLOCK_CONFIRMATION in meta && SYSTEM_ALARM_RECEIPT in meta)
+                        }
+                    }
+                    val resumed = tool(later, restored).runSet(retry)
+                    assertEquals(JsonPrimitive(true), resumed["deduplicated"])
+                    assertEquals(raw["trigger_at_millis"], resumed["trigger_at_millis"])
+                    assertTrue(trace.snapshot().events.last().endsWith("ok=true"))
+                }
+                assertEquals(if (duplicate) 1 else 2, launches.size)
             }
         }
     }

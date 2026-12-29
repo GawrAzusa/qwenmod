@@ -394,8 +394,8 @@ internal fun resolveAlarmSpec(args: JsonObject): AlarmCallSpec {
     return AlarmCallSpec(kind, userLabel, repeat, preset, wantsAi, useSystemClock)
 }
 
-internal fun resolveAlarmSpecOrNull(args: JsonObject?): AlarmCallSpec? =
-    if (args == null) null else try {
+internal fun resolveAlarmSpecOrNull(args: JsonObject): AlarmCallSpec? =
+    try {
         resolveAlarmSpec(args)
     } catch (_: IllegalArgumentException) {
         null
@@ -423,8 +423,7 @@ internal fun setAlarm(
     if (alarm.useSystemClock) {
         return setSystemClock(
             time, alarm.triggerAt, alarm.kind, alarm.label, alarm.repeat != null, sentAlarms,
-            relative = args.hasRelativeTimeSpec(),
-            dateLessHourSpec = "hour" in args,
+            args = args,
             rawLabel = alarm.userLabel.orEmpty(),
             launcher = launcher,
         )
@@ -600,16 +599,51 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         }
     }
 
+    private data class SentTimerRecord(val isRelative: Boolean, val result: JsonObject) {
+        val durationSeconds = result.getValue("duration_seconds").jsonPrimitive.long
+        val triggerAtMillis = result.getValue("trigger_at_millis").jsonPrimitive.long
+        val requestedAtMillis = result.getValue("requested_at_millis").jsonPrimitive.long
+        val zone = ZoneId.of(result.getValue("scheduled_zone_id").jsonPrimitive.content)
+        val effectiveLabel = result.getValue("label").jsonPrimitive.content
+    }
+
     private val records = mutableListOf<SentRecord>()
-    private data class TimerKey(val durationSeconds: Long, val effectiveLabel: String)
-    private val timers = mutableMapOf<TimerKey, JsonObject>()
+    private val timers = mutableSetOf<SentTimerRecord>()
+
+    // Resolve a retry against the original dispatch sample, never the time of preview or resume.
+    private inline fun matchesAt(
+        args: JsonObject,
+        requested: Long,
+        zone: ZoneId,
+        daily: Boolean,
+        test: (TimeSpecResolver, Long) -> Boolean,
+    ): Boolean {
+        val time = TimeSpecResolver(Clock.fixed(Instant.ofEpochMilli(requested), zone))
+        val trigger = try {
+            time.resolve(args, daily)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return test(time, trigger)
+    }
+
+    private fun matchingTimers(args: JsonObject, label: String, liveTrigger: Long? = null): Sequence<JsonObject> {
+        val relative = args.hasRelativeTimeSpec()
+        return timers.asSequence().filter { prior ->
+            if (label != prior.effectiveLabel) return@filter false
+            if (relative && !prior.isRelative) return@filter false
+            if (!relative && liveTrigger != null && liveTrigger != prior.triggerAtMillis) return@filter false
+            matchesAt(args, prior.requestedAtMillis, prior.zone, daily = false) { time, trigger ->
+                if (relative) time.timerSeconds(trigger) == prior.durationSeconds else trigger == prior.triggerAtMillis
+            }
+        }.map { it.result }
+    }
 
     @Synchronized
-    fun sendOnce(durationSeconds: Long, effectiveLabel: String, send: () -> JsonObject): JsonObject {
-        val key = TimerKey(durationSeconds, effectiveLabel)
-        timers[key]?.let { return duplicateOf(it) }
+    fun sendOnce(args: JsonObject, triggerAt: Long, effectiveLabel: String, send: () -> JsonObject): JsonObject {
+        matchingTimers(args, effectiveLabel, triggerAt).firstOrNull()?.let { return duplicateOf(it) }
         val result = send()
-        if (result.stringOrNull("status") == "intent_sent") timers[key] = result
+        if (result.stringOrNull("status") == "intent_sent") timers += SentTimerRecord(args.hasRelativeTimeSpec(), result)
         return result
     }
 
@@ -624,30 +658,13 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
     private fun findMatchingOriginals(args: JsonObject): List<JsonObject> {
         val spec = resolveAlarmSpecOrNull(args) ?: return emptyList()
         if (!spec.useSystemClock || args.stringOrNull("action") == null) return emptyList()
+        if (spec.kind == "timer") return matchingTimers(args, spec.label).toList()
         val daily = spec.repeat == ReminderRepeat.DAILY
-        // Resolve a retry against the original dispatch sample, never the time of preview or resume.
-        fun matches(original: JsonObject, test: (TimeSpecResolver, Long) -> Boolean): Boolean {
-            val stamp = original.getValue("requested_at_millis").jsonPrimitive.long
-            val zone = ZoneId.of(original.getValue("scheduled_zone_id").jsonPrimitive.content)
-            val time = TimeSpecResolver(Clock.fixed(Instant.ofEpochMilli(stamp), zone))
-            val trigger = try {
-                time.resolve(args, daily)
-            } catch (_: IllegalArgumentException) {
-                return false
-            }
-            return test(time, trigger)
-        }
-        if (spec.kind == "timer") {
-            return timers.filter { (key, result) ->
-                key.effectiveLabel == spec.label && matches(result) { time, trigger ->
-                    time.timerSeconds(trigger) == key.durationSeconds
-                }
-            }.values.toList()
-        }
         return records.mapNotNull { prior ->
             if (prior.daily != daily) return@mapNotNull null
             val sameLabel = prior.effectiveLabel == spec.label
-            val matched = matches(prior.result) { time, trigger ->
+            val requested = prior.result.getValue("requested_at_millis").jsonPrimitive.long
+            val matched = matchesAt(args, requested, prior.zone, daily) { time, trigger ->
                 if (args.hasRelativeTimeSpec()) {
                     sameLabel && prior.delayMillis == trigger - time.now
                 } else {
@@ -712,12 +729,11 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         // No turn state here: only original dispatches can seed a turn.
         val outcome = clockOutcome(ALARM_TOOL_NAME, args, part.output) as? ToolOutcome.Confirmed ?: return
         val result = outcome.systemDispatch ?: return
-        val label = result.getValue("label").jsonPrimitive.content
         if (result.stringOrNull("kind") == "timer") {
-            val seconds = result.getValue("duration_seconds").jsonPrimitive.long
-            timers.putIfAbsent(TimerKey(seconds, label), result)
+            timers += SentTimerRecord(args.hasRelativeTimeSpec(), result)
             return
         }
+        val label = result.getValue("label").jsonPrimitive.content
         val zone = ZoneId.of(result.getValue("scheduled_zone_id").jsonPrimitive.content)
         val requested = result.getValue("requested_at_millis").jsonPrimitive.long
         val exact = result.getValue("exact_target_millis").jsonPrimitive.long
@@ -807,24 +823,24 @@ internal fun setSystemClock(
     label: String,
     daily: Boolean,
     sentAlarms: SentSystemAlarms = SentSystemAlarms(),
-    relative: Boolean = false,
-    dateLessHourSpec: Boolean = false,
+    args: JsonObject? = null,
     rawLabel: String = label,
     launcher: SystemClockLauncher,
 ): JsonObject {
     if (kind == "timer") {
         val seconds = time.timerSeconds(triggerAt)
             ?: return alarmError("Clock timer requires 1..$MAX_TIMER_SECONDS whole seconds")
-        return sentAlarms.sendOnce(seconds, label) {
+        fun sendTimer(): JsonObject {
             val request = SystemClockIntent(
                 AlarmClock.ACTION_SET_TIMER,
                 mapOf(AlarmClock.EXTRA_LENGTH to seconds.toInt()),
                 label,
             )
             val result = launchClock(launcher, request)
-            if ("error" in result) return@sendOnce result
-            systemTimerResult(result, time, triggerAt, label, seconds)
+            if ("error" in result) return result
+            return systemTimerResult(result, time, triggerAt, label, seconds)
         }
+        return if (args == null) sendTimer() else sentAlarms.sendOnce(args, triggerAt, label, ::sendTimer)
     }
     val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
     val minute = local.clockMinute()
@@ -834,9 +850,9 @@ internal fun setSystemClock(
         daily = daily,
         rawLabel = rawLabel,
         effectiveLabel = label,
-        delayMillis = if (relative) triggerAt - time.now else null,
+        delayMillis = if (args?.hasRelativeTimeSpec() == true) triggerAt - time.now else null,
         roundedFrom = local.toLocalDateTime().takeIf { rounded },
-        dateLessHourSpec = dateLessHourSpec,
+        dateLessHourSpec = args?.containsKey("hour") == true,
         nowInstant = Instant.ofEpochMilli(time.now),
     ) {
         val next = try {

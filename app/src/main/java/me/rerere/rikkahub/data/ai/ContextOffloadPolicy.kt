@@ -6,6 +6,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.assistant.CLOCK_CONFIRMATION
 import me.rerere.rikkahub.assistant.isClockTool
+import me.rerere.rikkahub.data.ai.tools.isTruncatedToolOutput
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
@@ -21,6 +22,14 @@ internal object ContextOffloadPolicy {
     private const val maxImageBytes = 20L * 1024 * 1024
     private const val maxToolChars = 1200
     private const val previewChars = 200
+    private val offloadedOutput = Regex("""^\[Tool output offloaded: tool=([^,]+), chars=([1-9][0-9]*)] """)
+
+    internal fun isToolOutputPreview(name: String, text: String): Boolean {
+        val header = offloadedOutput.find(text) ?: return isTruncatedToolOutput(text)
+        val (_, tool, count) = header.groupValues
+        val length = count.toIntOrNull() ?: return false
+        return tool == name && length > maxToolChars && text.length - header.value.length in 1..previewChars
+    }
 
     private fun UIMessage.isTurnInput() =
         role == MessageRole.USER && !isSynthetic && !isNoticeOnly && !isContextCheckpoint
