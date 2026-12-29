@@ -14,17 +14,27 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.ReminderRepeat
+import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_MIN_LEAD_MS
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_ALARM_RECEIPT
 import me.rerere.rikkahub.data.ai.tools.local.SYSTEM_CLOCK
 import me.rerere.rikkahub.data.ai.tools.local.SentSystemAlarms
 import me.rerere.rikkahub.data.ai.tools.local.SystemAlarmReceipt
+import me.rerere.rikkahub.data.ai.tools.local.TimeSpecResolver
+import me.rerere.rikkahub.data.ai.tools.local.hasRelativeTimeSpec
+import me.rerere.rikkahub.data.ai.tools.local.hasTimeSpec
 import me.rerere.rikkahub.data.ai.tools.local.resolveAlarmSpecOrNull
+import me.rerere.rikkahub.data.ai.tools.local.resolveSelfWakeTime
 import java.security.MessageDigest
+import java.time.Clock
 import java.time.DateTimeException
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.temporal.TemporalQueries
 import java.util.Locale
 
 internal const val CLOCK_CONFIRMATION = "rikkahub.clockConfirmation"
@@ -51,8 +61,20 @@ private fun JsonElement.sortedKeys(): JsonElement = when (this) {
     is JsonPrimitive -> this
 }
 
-private fun JsonObject?.stringField(key: String): String? =
+internal fun JsonObject?.stringField(key: String): String? =
     (this?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+internal fun JsonObject.zoneField(key: String): ZoneId? {
+    val id = stringField(key)?.takeIf { it.length <= 64 } ?: return null
+    return try {
+        ZoneId.of(id)
+    } catch (_: DateTimeException) {
+        null
+    }
+}
+
+internal fun JsonObject.longField(key: String): Long? =
+    (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toLongOrNull()
 
 private fun JsonObject?.intField(key: String): Int? =
     (this?.get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
@@ -129,13 +151,14 @@ internal fun clockOutcome(
     output: List<UIMessagePart>,
     sentAlarms: SentSystemAlarms? = null,
 ): ToolOutcome {
+    if (args == null) return ToolOutcome.Unconfirmed
     val part = output.singleOrNull() as? UIMessagePart.Text ?: return ToolOutcome.Unconfirmed
     val metadata = part.metadata
     val saved = metadata?.get(CLOCK_CONFIRMATION) as? JsonObject
     val hasReceipt = metadata != null && SYSTEM_ALARM_RECEIPT in metadata
     val scheduling = args.clockAction(name == SELF_WAKE_TOOL_NAME) in listOf("set", "set_timer")
     if (metadata != null && TOOL_PREVIEW_SHA256 in metadata) {
-        if (args == null || saved == null) return ToolOutcome.Unconfirmed
+        if (saved == null) return ToolOutcome.Unconfirmed
         val kind = ContextOffloadPolicy.previewKind(name, part.text) ?: return ToolOutcome.Unconfirmed
         val binding = previewBinding(kind, name, args, part.text, saved, metadata[SYSTEM_ALARM_RECEIPT] as? JsonObject)
         if (metadata.stringField(TOOL_PREVIEW_SHA256) != binding) return ToolOutcome.Unconfirmed
@@ -159,7 +182,6 @@ internal fun clockOutcome(
         if (hasReceipt || "deduplicated" in raw) return ToolOutcome.Unconfirmed
         return ToolOutcome.Confirmed(summary)
     }
-    if (name != ALARM_TOOL_NAME || args == null) return ToolOutcome.Unconfirmed
     val dispatch = if ("deduplicated" in raw) {
         sentAlarms?.restoreRawDuplicate(args, raw)
     } else {
@@ -171,7 +193,7 @@ internal fun clockOutcome(
 
 internal fun clockConfirmation(
     name: String,
-    args: JsonObject?,
+    args: JsonObject,
     result: JsonObject,
     preview: Boolean = false,
 ): JsonObject? {
@@ -220,7 +242,7 @@ private val timerFields = scheduleFields + setOf("duration_seconds", "delay_seco
 private val alarmFields = scheduleFields + setOf(
     "hour", "minute", "scheduled_local_time", "requested_at_local", "exact_target_millis", "exact_target_local",
     "rounded_up_to_whole_minute", "delivery", "id", "ai_message", "preset", "note_saved", "notifications_enabled",
-    "self_wake", "reason_saved", "pending_for_conversation", "labeled",
+    "self_wake", "reason_saved", "pending_for_conversation", "labeled", "timezone",
 )
 
 private fun JsonObject.validTimer(fields: ClockFields): Boolean {
@@ -232,7 +254,7 @@ private fun JsonObject.validTimer(fields: ClockFields): Boolean {
     return this["after_minutes"] == JsonPrimitive(minutes) && minutes * 60L == seconds
 }
 
-private fun JsonObject.isAppDelivery(args: JsonObject?): Boolean {
+private fun JsonObject.isAppDelivery(args: JsonObject): Boolean {
     fun appOrAbsent(value: String?) = value == null || value == "app"
     return appOrAbsent(args.stringField("target")) && appOrAbsent(stringField("target")) &&
         appOrAbsent(stringField("delivery")) && "intent_action" !in this
@@ -243,8 +265,55 @@ private fun JsonObject.matchesSystemIntent(action: String): Boolean {
     return matches("target", SYSTEM_CLOCK) && matches("delivery", SYSTEM_CLOCK) && matches("intent_action", action)
 }
 
+// Older app results did not save a zone. A local date still fixes the offset needed to
+// reach the reported instant; ZoneOffset rejects differences over 18 hours.
+private fun JsonObject.legacyZone(trigger: Long): ZoneOffset {
+    val raw = stringField("local_datetime") ?: return ZoneOffset.UTC
+    val parsed = DateTimeFormatter.ISO_DATE_TIME.parse(raw)
+    parsed.query(TemporalQueries.offset())?.let { return it }
+    val localSeconds = LocalDateTime.from(parsed).toEpochSecond(ZoneOffset.UTC)
+    return ZoneOffset.ofTotalSeconds(Math.toIntExact(localSeconds - Instant.ofEpochMilli(trigger).epochSecond))
+}
+
+private fun JsonObject.matchesSchedule(args: JsonObject, trigger: Long, wake: Boolean, daily: Boolean): Boolean {
+    if ("trigger_at_millis" in this && longField("trigger_at_millis") != trigger) return false
+    if ("repeat" in this && stringField("repeat") != (if (daily) ReminderRepeat.DAILY else "none")) return false
+    if (wake && "repeat" in args && args.stringField("repeat") != "none") return false
+    if ("second" in args && ("hour" !in args || args.intField("second") != 0)) return false
+    val requestedZone = if ("timezone" in args) args.zoneField("timezone") ?: return false else null
+    val resultZone = if ("timezone" in this) zoneField("timezone") ?: return false else null
+    if (requestedZone != null && resultZone != null && requestedZone.normalized() != resultZone.normalized()) return false
+    val zone = requestedZone ?: resultZone
+    val requested = if ("requested_at_millis" in this) longField("requested_at_millis") ?: return false else null
+    // Legacy app confirmations can contain only the delivery target, never a partial spec.
+    if (!wake && requested == null && !args.hasTimeSpec()) return true
+    return try {
+        // Without the original sample validate durations independently, or replay an absolute
+        // request at its latest possible submission time. Never compare history with wall time.
+        val relative = args.hasRelativeTimeSpec()
+        val origin = when {
+            requested != null -> requested
+            relative -> 0L
+            else -> Math.subtractExact(trigger, if (wake) SELF_WAKE_MIN_LEAD_MS else 1L)
+        }
+        val time = TimeSpecResolver(Clock.fixed(Instant.ofEpochMilli(origin), zone ?: args.legacyZone(trigger)))
+        val resolved = if (wake) resolveSelfWakeTime(args, time) else time.resolve(args, daily)
+        when {
+            relative && requested == null -> resolved <= trigger
+            zone == null && "hour" in args -> trigger % 60_000L == 0L
+            else -> resolved == trigger
+        }
+    } catch (_: IllegalArgumentException) {
+        false
+    } catch (_: DateTimeException) {
+        false
+    } catch (_: ArithmeticException) {
+        false
+    }
+}
+
 private fun JsonObject.scheduleSummary(
-    args: JsonObject?,
+    args: JsonObject,
     fallbackKind: String?,
     wake: Boolean,
 ): JsonObject? {
@@ -260,40 +329,39 @@ private fun JsonObject.scheduleSummary(
     }
     val allowed = if (timer) timerFields else alarmFields
     if (!allowed.containsAll(keys)) return null
-    if ("trigger_at" in this && fields.trigger == null) return null
+    val status = stringField("status")
+    if (status != "scheduled" && "trigger_at" in this && fields.trigger == null) return null
     val hasClock = "hour" in this || "minute" in this
     if (timer) {
-        if (wake || !validTimer(fields)) return null
+        if (!validTimer(fields)) return null
     } else if (hasClock) {
+        if (status == "scheduled") return null
         if (fields.hour == null || this["hour"] != JsonPrimitive(fields.hour)) return null
         if (fields.minute == null || this["minute"] != JsonPrimitive(fields.minute)) return null
     }
     val hasTime = !timer && (hasClock || fields.trigger != null)
-    val status = stringField("status")
     when (status) {
         "intent_sent" -> {
             if (wake || kind == "reminder") return null
             val expectedIntent = if (timer) AlarmClock.ACTION_SET_TIMER else AlarmClock.ACTION_SET_ALARM
             if (!matchesSystemIntent(expectedIntent)) return null
             if (!timer && !hasClock) return null
-            if (args != null) {
-                val spec = resolveAlarmSpecOrNull(args) ?: return null
-                if (!spec.useSystemClock) return null
-                val effectiveKind = kind ?: if (timer) "timer" else "alarm"
-                if (effectiveKind != spec.kind) return null
-            }
+            val spec = resolveAlarmSpecOrNull(args) ?: return null
+            val effectiveKind = kind ?: if (timer) "timer" else "alarm"
+            if (!spec.useSystemClock || effectiveKind != spec.kind) return null
         }
         "scheduled", null -> {
             if (timer || !isAppDelivery(args)) return null
-            if (!wake && args != null) {
+            val daily = if (wake) false else {
                 val spec = resolveAlarmSpecOrNull(args) ?: return null
-                if (spec.useSystemClock) return null
-                if ((kind ?: "alarm") != spec.kind) return null
+                if (spec.useSystemClock || (kind ?: "alarm") != spec.kind) return null
+                spec.repeat == ReminderRepeat.DAILY
             }
-            if (!hasTime) {
-                if (status != null) return null
-                // Legacy unscheduled envelopes may carry just a label, never a partial time.
-                if (stringField("label").isNullOrBlank()) return null
+            if (status == "scheduled") {
+                val trigger = fields.trigger ?: return null
+                if (!matchesSchedule(args, trigger, wake, daily)) return null
+            } else if (!hasTime && stringField("label").isNullOrBlank()) {
+                return null
             }
         }
         else -> return null
@@ -301,6 +369,11 @@ private fun JsonObject.scheduleSummary(
     return buildJsonObject {
         if (status != null) put("status", status)
         if (kind != null) put("kind", kind)
+        if (status == "scheduled") {
+            for (key in listOf("timezone", "requested_at_millis", "repeat")) {
+                this@scheduleSummary[key]?.let { put(key, it) }
+            }
+        }
         when {
             hasClock -> {
                 put("hour", fields.hour)

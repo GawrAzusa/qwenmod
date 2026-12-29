@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.assistant
 
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
@@ -12,6 +18,7 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.TimedAssistantProvider
+import me.rerere.rikkahub.service.VoiceTurnHandle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -25,6 +32,33 @@ class AssistantStageLatencyLoggerTest {
     private val logger = AssistantStageLatencyLogger({ now }) { tag, line ->
         assertEquals("QwenAssistantPerf", tag)
         lines.add(line)
+    }
+
+    @Test
+    fun completedSilentTurnAllowsFirstFrameButDoesNotWaitForAnInvisibleOrbForever() = runTest {
+        val id = Uuid.random()
+        val coordinator = AssistantVoiceCoordinator(
+            scope = this, hasPermission = { false }, strings = { error("unexpected error") },
+            createCapture = { error("typed turn") }, screenContextSupplier = { null },
+            send = {
+                requireNotNull(this).enqueued(id)
+                VoiceTurnHandle(id, CompletableDeferred("done"))
+            },
+            latency = logger, noSpeechTimeoutMs = 1000,
+        )
+        coordinator.submitText("timer")
+        yield()
+        val turn = requireNotNull(logger.find(id))
+        now += 16
+        turn.bubbleVisible(OrbStage.TOOL_DONE)
+        assertTrue(turn.snapshot().events.last().endsWith("confirm_visible_ms=16"))
+        assertTrue(turn.snapshot().finished)
+        coordinator.submitText("hidden")
+        yield()
+        val hidden = requireNotNull(logger.find(id))
+        delay(1000)
+        assertTrue(hidden.snapshot().finished)
+        assertTrue(hidden.snapshot().events.last().endsWith("confirm_visible_ms=-1"))
     }
 
     @Test
@@ -94,7 +128,10 @@ class AssistantStageLatencyLoggerTest {
             listOf(UIMessagePart.Text("{\"label\":\"$secret\"}"))
         }
         turn.bubbleVisible(OrbStage.TOOL_RUNNING)
-        turn.instrument(tool).execute(JsonPrimitive(secret))
+        turn.instrument(tool).execute(buildJsonObject {
+            put("target", "app")
+            put("label", secret)
+        })
         turn.bubbleVisible(OrbStage.TOOL_DONE)
         turn.bubbleVisible(OrbStage.TOOL_DONE)
         val second = turn.roundStart()

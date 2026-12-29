@@ -25,7 +25,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -42,8 +41,11 @@ import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.canonical
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
+import me.rerere.rikkahub.assistant.longField
 import me.rerere.rikkahub.assistant.parseJsonObjectOrNull
 import me.rerere.rikkahub.assistant.sha256
+import me.rerere.rikkahub.assistant.stringField
+import me.rerere.rikkahub.assistant.zoneField
 import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.ai.isTurnInput
 import me.rerere.rikkahub.service.AlarmReceiver
@@ -446,7 +448,7 @@ internal fun setAlarm(
     val registration = registerApp(entry)
     if ("error" in registration) return registration
     val details = alarmDetails(time.zone, entry.triggerAt, "app", entry.kind, entry.label, entry.repeat != null)
-    return JsonObject(registration + details)
+    return time.scheduledResult(registration + details)
 }
 
 private val alarmFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss xxx", Locale.ROOT)
@@ -462,7 +464,6 @@ private fun alarmDetails(
 ) = buildJsonObject {
     val instant = Instant.ofEpochMilli(triggerAt)
     put("target", target)
-    if (target == "app") put("status", "scheduled")
     if (target == SYSTEM_CLOCK) put("scheduled_zone_id", zone.id)
     put("kind", kind)
     if (durationSeconds != null) put("duration_seconds", durationSeconds)
@@ -475,15 +476,11 @@ private fun alarmDetails(
 
 private val localSeconds = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss", Locale.ROOT)
 
-private fun JsonObject.hasRelativeTimeSpec(): Boolean = "after_minutes" in this || "delay_seconds" in this
-
 internal const val SYSTEM_ALARM_RECEIPT = "rikkahub.systemAlarm"
 
 // The unified Tool owns its input and output. Keep neither the label nor free-form output in a preview.
 // Rebuild the original envelope (including the note) from the same formatter used on dispatch.
 internal object SystemAlarmReceipt {
-    private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
-
     fun capture(args: JsonObject, result: JsonObject): JsonObject? =
         restoreRaw(args, result)?.let { receipt(args, it) }
 
@@ -493,14 +490,14 @@ internal object SystemAlarmReceipt {
         put("trigger_at", result.getValue("trigger_at_millis"))
         put("requested_at_millis", result.getValue("requested_at_millis"))
         put("scheduled_zone_id", result.getValue("scheduled_zone_id"))
-        if (result.string("kind") == "timer") {
+        if (result.stringField("kind") == "timer") {
             put("duration_seconds", result.getValue("duration_seconds"))
         } else {
             put("requested_at_local", result.getValue("requested_at_local"))
             put("exact_target_millis", result.getValue("exact_target_millis"))
             put("exact_target_local", result.getValue("exact_target_local"))
             put("rounded_up_to_whole_minute", result.getValue("rounded_up_to_whole_minute"))
-            put("daily", result.string("repeat") == ReminderRepeat.DAILY)
+            put("daily", result.stringField("repeat") == ReminderRepeat.DAILY)
         }
         put("label_sha256", result.getValue("label").jsonPrimitive.content.sha256())
         // Bind the time spec and all reconstructed fields, not just the label.
@@ -511,6 +508,7 @@ internal object SystemAlarmReceipt {
         put("status", "intent_sent")
         put("deduplicated", true)
         put("kind", original.getValue("kind"))
+        if (original.stringField("kind") == "timer") put("scheduled_zone_id", original.getValue("scheduled_zone_id"))
         put("original_call_sha256", original.toString().sha256())
         put("call_sha256", "$args\n$duplicate".sha256())
     }
@@ -518,20 +516,19 @@ internal object SystemAlarmReceipt {
     fun restoreRaw(args: JsonObject, result: JsonObject): JsonObject? {
         val canonical = replay(args, result) ?: return null
         if (canonical == result) return canonical
-        if (canonical.string("kind") != "alarm") return null
+        if (canonical.stringField("kind") != "alarm") return null
         val omitted = setOf("scheduled_local_time", "note") - result.keys
         return canonical.takeIf { it - omitted == result }
     }
 
     // Rebuild from the dispatch sample alone. Duration and rounded times are outputs, not clock sources.
     private fun replay(args: JsonObject, fields: JsonObject): JsonObject? {
-        if (args.string("action") !in listOf("set", "set_timer")) return null
-        val zone = fields.string("scheduled_zone_id")?.takeIf { it.length <= 64 } ?: return null
-        val stamp = fields["requested_at_millis"] as? JsonPrimitive ?: return null
-        val requested = stamp.takeUnless { it.isString }?.longOrNull ?: return null
+        if (args.stringField("action") !in listOf("set", "set_timer")) return null
+        val zone = fields.zoneField("scheduled_zone_id") ?: return null
+        val requested = fields.longField("requested_at_millis") ?: return null
         if (requested !in 1L..Clock.systemUTC().millis()) return null
         return try {
-            val time = TimeSpecResolver(Clock.fixed(Instant.ofEpochMilli(requested), ZoneId.of(zone)))
+            val time = TimeSpecResolver(Clock.fixed(Instant.ofEpochMilli(requested), zone))
             val alarm = resolveAlarm(args, time)
             if (!alarm.useSystemClock) return null
             if (alarm.kind == "timer") {
@@ -633,10 +630,15 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         return test(time, trigger)
     }
 
-    private fun matchingTimers(args: JsonObject, label: String, liveTrigger: Long? = null): Sequence<JsonObject> {
+    private fun matchingTimers(
+        args: JsonObject,
+        label: String,
+        zone: ZoneId,
+        liveTrigger: Long? = null,
+    ): Sequence<JsonObject> {
         val relative = args.hasRelativeTimeSpec()
         return timers.asSequence().filter { prior ->
-            if (label != prior.effectiveLabel) return@filter false
+            if (prior.zone != zone || label != prior.effectiveLabel) return@filter false
             if (relative && !prior.isRelative) return@filter false
             if (!relative && liveTrigger != null && liveTrigger != prior.triggerAtMillis) return@filter false
             matchesAt(args, prior.requestedAtMillis, prior.zone, daily = false) { time, trigger ->
@@ -646,8 +648,14 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
     }
 
     @Synchronized
-    fun sendOnce(args: JsonObject, triggerAt: Long, effectiveLabel: String, send: () -> JsonObject): JsonObject {
-        matchingTimers(args, effectiveLabel, triggerAt).firstOrNull()?.let { return duplicateOf(it) }
+    fun sendOnce(
+        args: JsonObject,
+        triggerAt: Long,
+        effectiveLabel: String,
+        zone: ZoneId,
+        send: () -> JsonObject,
+    ): JsonObject {
+        matchingTimers(args, effectiveLabel, zone, triggerAt).firstOrNull()?.let { return duplicateOf(it) }
         val result = send()
         if (result.stringOrNull("status") == "intent_sent") timers += SentTimerRecord(args.hasRelativeTimeSpec(), result)
         return result
@@ -661,10 +669,13 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
         put("note", if (originalNote.isNullOrBlank()) "Duplicate skipped." else "Duplicate skipped. $originalNote")
     })
 
-    private fun findMatchingOriginals(args: JsonObject): List<JsonObject> {
+    private fun findMatchingOriginals(args: JsonObject, duplicate: JsonObject): List<JsonObject> {
         val spec = resolveAlarmSpecOrNull(args) ?: return emptyList()
         if (!spec.useSystemClock || args.stringOrNull("action") == null) return emptyList()
-        if (spec.kind == "timer") return matchingTimers(args, spec.label).toList()
+        if (spec.kind == "timer") {
+            val zone = duplicate.zoneField("scheduled_zone_id") ?: return emptyList()
+            return matchingTimers(args, spec.label, zone).toList()
+        }
         val daily = spec.repeat == ReminderRepeat.DAILY
         return records.mapNotNull { prior ->
             if (prior.daily != daily) return@mapNotNull null
@@ -690,7 +701,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
 
     private fun originalForDuplicate(args: JsonObject, raw: JsonObject): JsonObject? {
         if (raw["deduplicated"] != JsonPrimitive(true)) return null
-        return findMatchingOriginals(args).firstOrNull { duplicateOf(it) == raw }
+        return findMatchingOriginals(args, raw).firstOrNull { duplicateOf(it) == raw }
     }
 
     @Synchronized
@@ -703,7 +714,7 @@ internal class SentSystemAlarms : AbstractCoroutineContextElement(SentSystemAlar
 
     @Synchronized
     fun restoreDuplicate(args: JsonObject, confirmation: JsonObject, saved: JsonObject): JsonObject? {
-        for (original in findMatchingOriginals(args)) {
+        for (original in findMatchingOriginals(args, saved)) {
             val duplicate = duplicateOf(original)
             if (confirmation == clockConfirmation(ALARM_TOOL_NAME, args, duplicate) &&
                 saved == SystemAlarmReceipt.duplicateReceipt(args, original, duplicate)
@@ -840,7 +851,7 @@ internal fun setSystemClock(
             if ("error" in result) return result
             return systemTimerResult(result, time, triggerAt, label, seconds)
         }
-        return if (args == null) sendTimer() else sentAlarms.sendOnce(args, triggerAt, label, ::sendTimer)
+        return if (args == null) sendTimer() else sentAlarms.sendOnce(args, triggerAt, label, time.zone, ::sendTimer)
     }
     val local = Instant.ofEpochMilli(triggerAt).atZone(time.zone)
     val minute = local.clockMinute()

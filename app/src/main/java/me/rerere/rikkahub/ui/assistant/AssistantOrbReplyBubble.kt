@@ -163,7 +163,7 @@ private fun UIMessagePart.Tool.progressDigest(
     if (data?.get("status") == JsonPrimitive("intent_sent")) return when {
         timer && minutes != null -> status(R.string.assistant_orb_timer_sent_minutes, minutes.toString())
         timer && seconds != null -> status(R.string.assistant_orb_timer_sent_seconds, seconds.toString())
-        !timer && !reminder && at != null -> status(R.string.assistant_orb_alarm_sent_at, at)
+        at != null -> status(R.string.assistant_orb_alarm_sent_at, at)
         else -> null
     }
     return when {

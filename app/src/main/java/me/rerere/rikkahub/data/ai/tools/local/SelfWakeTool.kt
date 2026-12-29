@@ -237,7 +237,7 @@ internal fun setSelfWake(
     )
     val registration = register(draft)
     if ("error" in registration) return registration
-    return JsonObject(registration + ("status" to JsonPrimitive("scheduled")))
+    return time.scheduledResult(registration)
 }
 
 private fun registerSelfWake(context: Context, time: TimeSpecResolver, draft: AlarmEntry): JsonObject {

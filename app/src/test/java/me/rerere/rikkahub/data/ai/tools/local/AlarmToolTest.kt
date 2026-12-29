@@ -5,6 +5,7 @@ import android.content.Intent
 import android.provider.AlarmClock
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -23,6 +24,7 @@ import me.rerere.rikkahub.assistant.TOOL_PREVIEW_SHA256
 import me.rerere.rikkahub.assistant.ToolOutcome
 import me.rerere.rikkahub.assistant.clockConfirmation
 import me.rerere.rikkahub.assistant.clockOutcome
+import me.rerere.rikkahub.assistant.parseJsonObjectOrNull
 import me.rerere.rikkahub.assistant.previewBinding
 import me.rerere.rikkahub.assistant.toolOutcome
 import me.rerere.rikkahub.data.ai.ContextOffloadPolicy
@@ -255,7 +257,7 @@ class AlarmToolTest {
     )
 
     private suspend fun rejectClockResult(part: UIMessagePart.Tool, expected: ToolOutcome) {
-        val args = part.inputAsJson().jsonObject
+        val args = parseJsonObjectOrNull(part.input)
         assertEquals(expected, toolOutcome(part.toolName, args, part.output))
         val projected = ContextOffloadPolicy.apply(history(part))
         val calls = listOf(projected, ContextOffloadPolicy.apply(projected)).map { turn ->
@@ -266,10 +268,10 @@ class AlarmToolTest {
         }
         val trace = AssistantStageLatencyLogger({ 0L }) { _, _ -> }.start(false)
         for (call in calls + part) {
-            trace.instrument(Tool(call.toolName, "") { call.output }).execute(args)
+            trace.instrument(Tool(call.toolName, "") { call.output }).execute(args ?: JsonNull)
             assertTrue(trace.snapshot().events.last().endsWith("ok=false"))
             assertNotEquals(OrbReplyDigest.Kind.DONE, orbDigest(call)?.kind)
-            if (part.toolName == ALARM_TOOL_NAME && args["target"] != JsonPrimitive("app")) {
+            if (args != null && part.toolName == ALARM_TOOL_NAME && args["target"] != JsonPrimitive("app")) {
                 assertDispatch("rejected result", call, args)
             }
         }
@@ -397,6 +399,67 @@ class AlarmToolTest {
         }
     }
 
+    @Test
+    fun `corrupt input cannot confirm a raw schedule or retain evidence`() = runTest {
+        val raw = schedule("""{"target":"app","after_minutes":5,"label":"${"x".repeat(1500)}"}""")
+        for (name in listOf(ALARM_TOOL_NAME, SELF_WAKE_TOOL_NAME)) {
+            rejectClockResult(alarmPart("{", raw).copy(toolName = name), ToolOutcome.Unconfirmed)
+        }
+    }
+
+    @Test
+    fun `app and wake confirmations require agreement to the millisecond through offload`() = runTest {
+        val at = clock.millis() + 300_123L
+        val raw = schedule("""{"trigger_at":$at,"label":"${"x".repeat(33_000)}"}""")
+        for (name in listOf(ALARM_TOOL_NAME, SELF_WAKE_TOOL_NAME)) {
+            val call = alarmPart("""{"action":"set","target":"app","trigger_at":$at}""", raw).copy(toolName = name)
+            val args = call.inputAsJson().jsonObject
+            assertEquals(JsonPrimitive(at), clockOutcome(name, args, listOf(offload(call))).clock?.get("trigger_at"))
+            rejectClockResult(call.copy(input = call.input.replace("$at", "${at + 1}")), ToolOutcome.Unconfirmed)
+            for (bad in listOf(JsonPrimitive(at - 1), JsonPrimitive("$at"), JsonPrimitive(1.5), JsonPrimitive(true), JsonNull)) {
+                val changed = JsonObject(raw + ("trigger_at_millis" to bad))
+                rejectClockResult(alarmPart(call.input, changed).copy(toolName = name), ToolOutcome.Unconfirmed)
+            }
+        }
+    }
+
+    @Test
+    fun `scheduled times honor the request zone repeat and resolver contract`() {
+        val at = clock.millis() + 390_000L // 00:05 Shanghai
+        fun check(name: String, spec: String, valid: Boolean, extra: String = "") {
+            val args = Json.parseToJsonElement("""{"target":"app"$spec}""").jsonObject
+            val raw = Json.parseToJsonElement("""{"status":"scheduled","trigger_at":$at$extra}""").jsonObject
+            assertEquals("$name $spec $extra", valid, clockConfirmation(name, args, raw) != null)
+        }
+        for (name in listOf(ALARM_TOOL_NAME, SELF_WAKE_TOOL_NAME)) {
+            val zone = ""","timezone":"Asia/Shanghai""""
+            val local = ""","local_datetime":"2026-12-29T00:05:00""""
+            check(name, local, true)
+            check(name, local, true, zone)
+            check(name, local + zone, false, ""","timezone":"Asia/Singapore"""")
+            check(name, local, false, ""","timezone":"Asia/Tokyo"""")
+            check(name, ""","local_datetime":"2026-12-29T00:05:00+09:00"""", false)
+            check(name, ""","local_datetime":"2026-12-31T00:05:00"""", false)
+            check(name, ""","hour":0,"minute":5""", true, zone)
+            check(name, ""","hour":0,"minute":6""", false, zone)
+            check(name, ""","hour":0,"minute":5,"second":1""", false, zone)
+            check(name, ""","after_minutes":6.5""", true, ""","requested_at_millis":${clock.millis()}""")
+            check(name, ""","after_minutes":6.5""", false, ""","requested_at_millis":${clock.millis() + 1}""")
+            check(name, ""","delay_seconds":300,"after_minutes":5""", false)
+            check(name, ""","after_minutes":0""", false)
+            check(name, ""","delay_seconds":-1""", false)
+            check(name, ""","delay_seconds":300""", false, ""","repeat":"daily"""")
+        }
+        check(SELF_WAKE_TOOL_NAME, "", false)
+        check(SELF_WAKE_TOOL_NAME, ""","delay_seconds":299""", false)
+        check(SELF_WAKE_TOOL_NAME, ""","delay_seconds":300,"repeat":"daily"""", false)
+        val daily = ""","repeat":"daily","timezone":"Asia/Shanghai""""
+        val prior = at - 86_400_000L
+        check(ALARM_TOOL_NAME, ""","trigger_at":$prior""" + daily, true, daily)
+        check(ALARM_TOOL_NAME, ""","trigger_at":${prior + 1}""" + daily, false, daily)
+        check(ALARM_TOOL_NAME, ""","trigger_at":$prior""" + daily, false, ""","repeat":"none"""")
+    }
+
     private fun appPreview(): UIMessagePart.Tool {
         val raw = buildJsonObject {
             put("status", "scheduled")
@@ -512,6 +575,52 @@ class AlarmToolTest {
     @Test
     fun `absolute retry may reuse the exact deadline of a relative timer`() = runTest {
         checkTimerRetry(null, 5, duplicate = true)
+    }
+
+    @Test
+    fun `timer retries require the same zone live and after approval or truncation`() = runTest {
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir() = outputFolder.root
+        }
+        val start = Clock.fixed(Instant.parse("2026-12-28T00:00:00Z"), clock.zone)
+        val deadline = start.millis() + 300_000L
+        val specs = listOf(
+            """"delay_seconds":300""", """"trigger_at":$deadline""",
+            """"local_datetime":"2026-12-28T09:05:00"""", """"hour":9,"minute":5""",
+        )
+        for (spec in specs) for (size in listOf(1500, 33_000)) {
+            val input = """{"action":"set_timer",$spec,"label":"${"t".repeat(size)}"}"""
+            val args = Json.parseToJsonElement(input).jsonObject
+            val live = SentSystemAlarms()
+            fun tool(time: Clock, state: SentSystemAlarms) =
+                buildAlarmTool(context, conversation, time) { launches.add(it) }.withSentSystemAlarms(state)
+            val original = tool(start, live)
+            val part = UIMessagePart.Tool("timer", ALARM_TOOL_NAME, input, original.withOutputTruncation(context).execute(args))
+            val raw = history(part)
+            val compact = ContextOffloadPolicy.apply(raw)
+            val states = listOf(live) + listOf(raw, compact, ContextOffloadPolicy.apply(compact)).map { messages ->
+                SentSystemAlarms().apply { restoreFromTurnMessages(messages) }
+            }
+            for (state in states) {
+                launches.clear()
+                val later = Clock.offset(start, java.time.Duration.ofMillis(60_123))
+                val duplicate = tool(later, state).runSet(input)
+                assertEquals(JsonPrimitive(true), duplicate["deduplicated"])
+                assertTrue(launches.isEmpty())
+                val receipt = requireNotNull(state.captureDuplicate(args, duplicate))
+                val summary = requireNotNull(clockConfirmation(ALARM_TOOL_NAME, args, duplicate))
+                for (zone in listOf("Asia/Singapore", "Asia/Tokyo")) {
+                    val changed = "scheduled_zone_id" to JsonPrimitive(zone)
+                    assertNull(state.restoreDuplicate(args, summary, JsonObject(receipt + changed)))
+                    assertNull(state.restoreRawDuplicate(args, JsonObject(duplicate + changed)))
+                    val fresh = tool(start.withZone(ZoneId.of(zone)), state).runSet(input)
+                    assertEquals("$spec $zone", JsonPrimitive(zone), fresh["scheduled_zone_id"])
+                    assertNull(fresh["deduplicated"])
+                }
+                assertEquals(2, launches.size)
+                assertEquals(JsonPrimitive(start.zone.id), receipt["scheduled_zone_id"])
+            }
+        }
     }
 
     private suspend fun checkTimerRetry(first: Int?, second: Int?, duplicate: Boolean, elapsedMillis: Long = 60_000L) {

@@ -480,8 +480,10 @@ class AgentEngineIntegrationTest {
     @Test
     fun overlongScheduledResultsKeepLocalizedConfirmation() = runTest {
         val scheduled = """"status":"scheduled","trigger_at":"2026-12-28T02:07:00Z","label":"$stdout""""
-        verifyClock(SELF_WAKE_TOOL_NAME, "set", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
-        verifyClock(SELF_WAKE_TOOL_NAME, "schedule", scheduled, R.string.assistant_orb_wake_done_at, "10:07")
+        verifyClock(SELF_WAKE_TOOL_NAME, "set", scheduled, R.string.assistant_orb_wake_done_at, "10:07",
+            input = """{"action":"set","after_minutes":5,"reason":"check in"}""")
+        verifyClock(SELF_WAKE_TOOL_NAME, "schedule", scheduled, R.string.assistant_orb_wake_done_at, "10:07",
+            input = """{"action":"schedule","after_minutes":5,"reason":"check in"}""")
         verifyClock(ALARM_TOOL_NAME, "set", scheduled, R.string.assistant_orb_alarm_done_at, "10:07",
             input = """{"action":"set","target":"app"}""")
         verifyClock(ALARM_TOOL_NAME, "set", """$scheduled,"kind":"reminder"""", R.string.assistant_orb_reminder_done_at, "10:07",

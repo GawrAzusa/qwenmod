@@ -340,7 +340,9 @@ class AssistantVoiceCoordinator internal constructor(
                         // A hardware wake may detach the waiter while the owned generation continues.
                         if (trace != null) {
                             val completion = submittedHandle?.completion
-                            if (completion == null) trace.finish() else completion.invokeOnCompletion { trace.finish() }
+                            if (completion == null) trace.finish() else completion.invokeOnCompletion { cause ->
+                                if (cause != null || spoke) trace.finish() else trace.finishAfterBubble(scope)
+                            }
                         }
                     }
                     currentCoroutineContext().ensureActive()

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +34,12 @@ internal fun JsonObjectBuilder.timeSpecProperties() {
     field("trigger_at", "integer", "Future epoch milliseconds (legacy)")
 }
 
+private val timeSpecKeys = listOf("delay_seconds", "after_minutes", "hour", "local_datetime", "trigger_at")
+
+internal fun JsonObject.hasTimeSpec() = "minute" in this || timeSpecKeys.any { it in this }
+
+internal fun JsonObject.hasRelativeTimeSpec() = "after_minutes" in this || "delay_seconds" in this
+
 /** Read the clock once per request so lead-time checks and timer lengths share the same origin. */
 internal class TimeSpecResolver(
     clock: Clock = Clock.systemDefaultZone(),
@@ -40,9 +47,15 @@ internal class TimeSpecResolver(
 ) {
     val now = clock.millis()
 
+    // Preserve the original clock sample for confirmation after offload or a device zone change.
+    fun scheduledResult(fields: Map<String, JsonElement>) = JsonObject(fields + buildJsonObject {
+        put("status", "scheduled")
+        put("timezone", zone.id)
+        put("requested_at_millis", now)
+    })
+
     fun resolve(args: JsonObject, daily: Boolean = false): Long {
-        val keys = listOf("delay_seconds", "after_minutes", "hour", "local_datetime", "trigger_at")
-        val key = keys.singleOrNull { it in args }
+        val key = timeSpecKeys.singleOrNull { it in args }
             ?: throw IllegalArgumentException(TIME_SPEC_DESCRIPTION)
         require("minute" !in args || key == "hour") { "minute requires hour" }
         fun value(name: String) = (args[name] as? JsonPrimitive)?.contentOrNull

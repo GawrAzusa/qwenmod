@@ -2,6 +2,9 @@ package me.rerere.rikkahub.assistant
 
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -65,6 +68,7 @@ internal class AssistantStageLatencyLogger(
         private var lastBubble: Pair<OrbStage, Int>? = null
         private var confirmMs: Long? = null
         private var heardAudio = false
+        private var awaitingBubble = false
         private var finished = false
 
         init {
@@ -148,6 +152,16 @@ internal class AssistantStageLatencyLogger(
             val elapsed = now - enqueuedAt
             if (stage == OrbStage.TOOL_DONE && confirmMs == null) confirmMs = elapsed
             record(now, "orb_bubble_visible stage=${stage.name.lowercase()} elapsed_from_enqueue_ms=$elapsed")
+            if (awaitingBubble && stage != OrbStage.TOOL_RUNNING) finish()
+        }
+
+        // Generation may finish before Compose presents a reply. Never hold up the next turn;
+        // a hidden orb or a cancelled wake scope must still produce a single summary.
+        @Synchronized
+        fun finishAfterBubble(scope: CoroutineScope) {
+            if (lastBubble?.first == OrbStage.TOOL_DONE || lastBubble?.first == OrbStage.FINAL_REPLY) return finish()
+            awaitingBubble = true
+            scope.launch { delay(250) }.invokeOnCompletion { finish() }
         }
 
         @Synchronized
