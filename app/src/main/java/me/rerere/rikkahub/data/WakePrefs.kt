@@ -14,6 +14,10 @@ object WakePrefs {
     private const val KEY_WEATHER_LAT = "weather_lat"
     private const val KEY_WEATHER_LON = "weather_lon"
     private const val KEY_WEATHER_RESOLVED_NAME = "weather_resolved_name"
+    private const val KEY_MORNING_BRIEFING_ENABLED = "morning_briefing_enabled"
+    private const val KEY_MORNING_BRIEFING_FEEDS = "morning_briefing_feeds"
+
+    const val MAX_MORNING_BRIEFING_FEEDS = 5
 
     data class WeatherCoords(
         val latitude: Double,
@@ -73,4 +77,34 @@ object WakePrefs {
             .remove(KEY_WEATHER_RESOLVED_NAME)
             .apply()
     }
+
+    /** 唤醒晨报 RSS/Atom 摘要开关：默认严格关闭（false），开启且配置了订阅源才会联网拉取。 */
+    fun morningBriefingEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MORNING_BRIEFING_ENABLED, false)
+
+    fun setMorningBriefingEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_MORNING_BRIEFING_ENABLED, enabled).apply()
+    }
+
+    /** 已配置的晨报 RSS/Atom 订阅源 URL 列表（去空白、去重、最多 5 个）。 */
+    fun morningBriefingFeedUrls(context: Context): List<String> =
+        normalizeFeedUrls(prefs(context).getString(KEY_MORNING_BRIEFING_FEEDS, null)?.lines().orEmpty())
+
+    fun setMorningBriefingFeedUrls(context: Context, urls: List<String>) {
+        prefs(context).edit()
+            .putString(KEY_MORNING_BRIEFING_FEEDS, normalizeFeedUrls(urls).joinToString("\n"))
+            .apply()
+    }
+
+    fun setMorningBriefingFeedsRaw(context: Context, raw: String) {
+        setMorningBriefingFeedUrls(context, raw.lines())
+    }
+
+    internal fun normalizeFeedUrls(urls: Iterable<String>): List<String> =
+        urls.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_MORNING_BRIEFING_FEEDS)
+            .toList()
 }

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.ai.tools.requireNotObsidianProtectedPath
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.WorkspaceStorageMount
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -196,6 +197,7 @@ class WorkspaceDetailVM(
     fun delete(entry: WorkspaceFileEntry) {
         viewModelScope.launch {
             runCatching {
+                requireNotObsidianProtectedPath(entry.path)
                 repository.deleteFile(
                     id = id,
                     area = state.value.area,
@@ -213,6 +215,10 @@ class WorkspaceDetailVM(
     fun importFile(inputStream: InputStream, fileName: String) {
         viewModelScope.launch {
             runCatching {
+                if (state.value.path.isNotBlank()) {
+                    requireNotObsidianProtectedPath(state.value.path)
+                }
+                requireNotObsidianProtectedPath(fileName)
                 repository.importFile(
                     id = id,
                     area = state.value.area,
@@ -294,7 +300,8 @@ class WorkspaceDetailVM(
             try {
                 repository.setStorageMounts(id, mounts)
                 val workspace = repository.getById(id)
-                _state.update { it.copy(workspace = workspace) }
+                val layout = repository.layout(id)
+                _state.update { it.copy(workspace = workspace, layout = layout) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

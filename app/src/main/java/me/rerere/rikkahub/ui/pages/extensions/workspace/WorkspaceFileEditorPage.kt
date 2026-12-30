@@ -28,13 +28,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import me.rerere.ui.toast.ToastType
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.data.ai.tools.isMarkdownNotePath
+import me.rerere.rikkahub.data.ai.tools.isObsidianProtectedPath
+import me.rerere.rikkahub.data.ai.tools.writeLocalWorkspaceAreaMarkdownAtomically
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.ui.toast.ToastType
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.rememberWebViewState
 import me.rerere.workspace.WorkspaceStorageArea
@@ -43,7 +46,7 @@ import org.koin.compose.koinInject
 /**
  * 工作区文本文件编辑/预览页.
  *
- * FILES 区文件可编辑并保存; LINUX (rootfs) 区文件仅只读预览 (readOnly), 避免误改系统文件.
+ * FILES 区文件可编辑并保存 (`.obsidian/` 受保护文件除外); LINUX (rootfs) 区文件仅只读预览 (readOnly).
  */
 @Composable
 fun WorkspaceFileEditorPage(
@@ -54,7 +57,7 @@ fun WorkspaceFileEditorPage(
     val repository = koinInject<WorkspaceRepository>()
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
-    val editable = area == WorkspaceStorageArea.FILES
+    val editable = area == WorkspaceStorageArea.FILES && !isObsidianProtectedPath(path)
     val fileName = path.substringAfterLast('/').ifBlank { path }
     val extension = fileName.substringAfterLast('.', "").lowercase()
     val supportsPreview = extension in setOf("html", "htm", "svg")
@@ -105,12 +108,23 @@ fun WorkspaceFileEditorPage(
                                 saving = true
                                 scope.launch {
                                     runCatching {
-                                        repository.writeText(
-                                            id = id,
-                                            path = path,
-                                            text = textState.text.toString(),
-                                            overwrite = true,
-                                        )
+                                        val content = textState.text.toString()
+                                        if (isMarkdownNotePath(path)) {
+                                            writeLocalWorkspaceAreaMarkdownAtomically(
+                                                workspaceRepository = repository,
+                                                workspaceId = id,
+                                                relativePath = path,
+                                                text = content,
+                                                overwrite = true,
+                                            )
+                                        } else {
+                                            repository.writeText(
+                                                id = id,
+                                                path = path,
+                                                text = content,
+                                                overwrite = true,
+                                            )
+                                        }
                                     }.onSuccess {
                                         toaster.show("已保存", type = ToastType.Success)
                                     }.onFailure {
