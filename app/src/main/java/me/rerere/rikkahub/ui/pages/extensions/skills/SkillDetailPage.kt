@@ -9,6 +9,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,8 +22,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -50,7 +53,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
-import me.rerere.rikkahub.R
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
@@ -59,10 +61,15 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderOpen
+import me.rerere.hugeicons.stroke.Refresh
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.skills.SkillMetadata
+import me.rerere.rikkahub.data.skills.SkillPaths
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
+import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.fileSizeToString
@@ -75,12 +82,15 @@ fun SkillDetailPage(skillName: String) {
     val vm = koinViewModel<SkillDetailVM>()
     LaunchedEffect(skillName) { vm.init(skillName) }
 
+    val skillMetadata by vm.skillState.collectAsStateWithLifecycle()
     val tree by vm.tree.collectAsStateWithLifecycle()
     val readOnly by vm.readOnly.collectAsStateWithLifecycle()
+    val updating by vm.updating.collectAsStateWithLifecycle()
+    val previewState by vm.previewState.collectAsStateWithLifecycle()
+
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val toaster = LocalToaster.current
 
-    var editingFile by remember { mutableStateOf<SkillFile?>(null) }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<SkillFile?>(null) }
     val deleteFailedMsg = stringResource(R.string.skill_detail_page_delete_failed)
@@ -100,6 +110,30 @@ fun SkillDetailPage(skillName: String) {
             LargeFlexibleTopAppBar(
                 title = { Text(skillName) },
                 navigationIcon = { BackButton() },
+                actions = {
+                    if (skillMetadata?.canUpdate == true) {
+                        if (updating) {
+                            CircularWavyProgressIndicator(
+                                modifier = Modifier
+                                    .padding(horizontal = 12.dp)
+                                    .size(20.dp)
+                            )
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    vm.updateSkill { _, msg ->
+                                        toaster.show(msg)
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Refresh,
+                                    contentDescription = "一键更新",
+                                )
+                            }
+                        }
+                    }
+                },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
             )
@@ -123,7 +157,20 @@ fun SkillDetailPage(skillName: String) {
                 .fillMaxSize()
                 .verticalScroll(scrollState)
                 .padding(innerPadding + PaddingValues(16.dp)),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            skillMetadata?.let { meta ->
+                SkillOverviewCard(
+                    skill = meta,
+                    updating = updating,
+                    onUpdate = {
+                        vm.updateSkill { _, msg ->
+                            toaster.show(msg)
+                        }
+                    },
+                )
+            }
+
             // 整棵文件树放在一个圆角容器里，行的点击水波纹跟着容器的圆角裁剪
             if (tree.isNotEmpty()) {
                 Surface(
@@ -136,7 +183,7 @@ fun SkillDetailPage(skillName: String) {
                             nodes = tree,
                             depth = 0,
                             readOnly = readOnly,
-                            onEdit = { editingFile = it },
+                            onEdit = { vm.openFile(it) },
                             onDelete = { deleteTarget = it },
                         )
                     }
@@ -145,15 +192,14 @@ fun SkillDetailPage(skillName: String) {
         }
     }
 
-    editingFile?.let { skillFile ->
-        EditFileDialog(
-            skillFile = skillFile,
+    previewState?.let { state ->
+        SkillFilePreviewDialog(
+            state = state,
             readOnly = readOnly,
-            initialContent = remember(skillFile.relativePath) { vm.readFile(skillFile) },
-            onDismiss = { editingFile = null },
+            onDismiss = { vm.dismissPreview() },
             onConfirm = { content ->
-                vm.saveFile(skillFile.relativePath, content) { error ->
-                    if (error == null) editingFile = null
+                vm.saveFile(state.skillFile.relativePath, content) { error ->
+                    if (error == null) vm.dismissPreview()
                     else toaster.show(error)
                 }
             },
@@ -188,6 +234,106 @@ fun SkillDetailPage(skillName: String) {
         onDismiss = { deleteTarget = null },
     ) {
         Text(stringResource(R.string.skill_detail_page_delete_confirm, deleteTarget?.relativePath ?: ""))
+    }
+}
+
+@Composable
+private fun SkillOverviewCard(
+    skill: SkillMetadata,
+    updating: Boolean,
+    onUpdate: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = CustomColors.listItemColors.containerColor,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (skill.builtin) {
+                    Tag { Text(stringResource(R.string.skills_page_builtin_tag)) }
+                }
+                skill.source?.let { source ->
+                    Tag { Text(source.displayLabel()) }
+                }
+                skill.version?.takeIf { it.isNotBlank() }?.let { ver ->
+                    Tag { Text("v${ver.removePrefix("v")}") }
+                }
+                skill.author?.takeIf { it.isNotBlank() }?.let { author ->
+                    Tag { Text("作者: $author") }
+                }
+            }
+
+            Text(
+                text = skill.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (skill.bundledFiles.isNotEmpty()) {
+                val categoryCounts = skill.bundledFiles
+                    .groupingBy { path ->
+                        val top = path.substringBefore('/', missingDelimiterValue = "")
+                        if (top in listOf("references", "scripts", "assets", "templates")) "$top/" else "其他文件"
+                    }
+                    .eachCount()
+                val summary = categoryCounts.entries.joinToString(" · ") { (cat, count) -> "$cat ($count)" }
+                Text(
+                    text = "附属资源：$summary",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+
+            if (!skill.source?.location.isNullOrBlank()) {
+                Text(
+                    text = "来源：${skill.source?.location}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (skill.canUpdate) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onUpdate,
+                        enabled = !updating,
+                    ) {
+                        if (updating) {
+                            CircularWavyProgressIndicator(
+                                modifier = Modifier
+                                    .padding(end = 8.dp)
+                                    .size(16.dp)
+                            )
+                            Text("正在更新…")
+                        } else {
+                            Icon(
+                                imageVector = HugeIcons.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .size(16.dp),
+                            )
+                            Text("从导入源一键更新")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -284,7 +430,7 @@ private fun DirItem(
     onEdit: (SkillFile) -> Unit,
     onDelete: (SkillFile) -> Unit,
 ) {
-    var expanded by rememberSaveable(node.relativePath) { mutableStateOf(false) }
+    var expanded by rememberSaveable(node.relativePath) { mutableStateOf(depth == 0) }
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
@@ -305,7 +451,7 @@ private fun DirItem(
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
             )
             Text(
-                text = node.name,
+                text = "${node.name} (${countLeafFiles(node)})",
                 style = MaterialTheme.typography.bodyLarge,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
@@ -337,44 +483,108 @@ private fun DirItem(
     }
 }
 
+private fun countLeafFiles(dir: SkillFileNode.DirNode): Int =
+    dir.children.sumOf { child ->
+        when (child) {
+            is SkillFileNode.FileNode -> 1
+            is SkillFileNode.DirNode -> countLeafFiles(child)
+        }
+    }
+
 @Composable
-private fun EditFileDialog(
-    skillFile: SkillFile,
+private fun SkillFilePreviewDialog(
+    state: SkillFilePreviewState,
     readOnly: Boolean,
-    initialContent: String,
     onDismiss: () -> Unit,
     onConfirm: (content: String) -> Unit,
 ) {
-    var content by remember(skillFile.relativePath) { mutableStateOf(initialContent) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(skillFile.relativePath, fontFamily = FontFamily.Monospace) },
-        text = {
-            OutlinedTextField(
-                value = content,
-                onValueChange = { content = it },
-                readOnly = readOnly,
-                label = { Text(stringResource(R.string.skill_detail_page_content)) },
-                minLines = 10,
-                maxLines = 20,
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                modifier = Modifier.fillMaxWidth(),
+    when (state) {
+        is SkillFilePreviewState.Loading -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text(state.skillFile.relativePath, fontFamily = FontFamily.Monospace) },
+                text = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularWavyProgressIndicator(modifier = Modifier.size(20.dp))
+                        Text("正在读取文件…")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.skill_detail_page_close))
+                    }
+                },
             )
-        },
-        confirmButton = {
-            if (readOnly) {
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.skill_detail_page_close)) }
-            } else {
-                TextButton(onClick = { onConfirm(content) }) { Text(stringResource(R.string.skill_detail_page_save)) }
+        }
+
+        is SkillFilePreviewState.NonEditable -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text(state.skillFile.relativePath, fontFamily = FontFamily.Monospace) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "文件大小：${state.skillFile.size.fileSizeToString()}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = state.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.skill_detail_page_close))
+                    }
+                },
+            )
+        }
+
+        is SkillFilePreviewState.TextContent -> {
+            var content by remember(state.skillFile.relativePath, state.content) {
+                mutableStateOf(state.content)
             }
-        },
-        dismissButton = {
-            if (!readOnly) {
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-            }
-        },
-    )
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text(state.skillFile.relativePath, fontFamily = FontFamily.Monospace) },
+                text = {
+                    OutlinedTextField(
+                        value = content,
+                        onValueChange = { content = it },
+                        readOnly = readOnly,
+                        label = { Text(stringResource(R.string.skill_detail_page_content)) },
+                        minLines = 10,
+                        maxLines = 20,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    if (readOnly) {
+                        TextButton(onClick = onDismiss) {
+                            Text(stringResource(R.string.skill_detail_page_close))
+                        }
+                    } else {
+                        TextButton(onClick = { onConfirm(content) }) {
+                            Text(stringResource(R.string.skill_detail_page_save))
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (!readOnly) {
+                        TextButton(onClick = onDismiss) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    }
+                },
+            )
+        }
+    }
 }
 
 @Composable
@@ -384,7 +594,13 @@ private fun AddFileDialog(
 ) {
     var fileName by rememberSaveable { mutableStateOf("") }
     var content by rememberSaveable { mutableStateOf("") }
-    val fileNameError = fileName.isNotBlank() && (fileName.contains('\\'))
+    val trimmedName = fileName.trim()
+    val fileNameError = trimmedName.isNotEmpty() && (
+        trimmedName.contains('\\') ||
+            trimmedName.startsWith('/') ||
+            SkillPaths.isInternalMetadataPath(trimmedName) ||
+            trimmedName.split('/').any { it.isEmpty() || it == "." || it == ".." }
+        )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -395,7 +611,7 @@ private fun AddFileDialog(
                     value = fileName,
                     onValueChange = { fileName = it },
                     label = { Text(stringResource(R.string.skill_detail_page_file_name)) },
-                    placeholder = { Text("examples/basic.md", fontFamily = FontFamily.Monospace) },
+                    placeholder = { Text("references/guide.md", fontFamily = FontFamily.Monospace) },
                     supportingText = {
                         if (fileNameError) Text(
                             stringResource(R.string.skill_detail_page_file_name_invalid),
@@ -421,8 +637,8 @@ private fun AddFileDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(fileName.trim(), content) },
-                enabled = fileName.isNotBlank() && !fileNameError,
+                onClick = { onConfirm(trimmedName, content) },
+                enabled = trimmedName.isNotEmpty() && !fileNameError,
             ) {
                 Text(stringResource(R.string.skill_detail_page_create))
             }
