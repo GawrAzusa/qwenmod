@@ -22,6 +22,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -84,6 +86,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.ArrowTurnBackward
 import me.rerere.hugeicons.stroke.Bash
+import me.rerere.hugeicons.stroke.Book02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.ComputerTerminal01
@@ -101,6 +104,7 @@ import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Route01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Share08
 import me.rerere.hugeicons.stroke.Tag01
@@ -108,6 +112,8 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.tools.WorkspaceFileWriteToolNames
+import me.rerere.rikkahub.data.ai.tools.isMarkdownNotePath
+import me.rerere.rikkahub.data.ai.tools.isObsidianProtectedPath
 import me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.WorkspaceStorageMount
@@ -410,6 +416,7 @@ fun WorkspaceDetailPage(id: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkspaceBasicPage(
     workspace: WorkspaceEntity?,
@@ -429,6 +436,11 @@ private fun WorkspaceBasicPage(
         installing -> stringResource(R.string.workspace_detail_installing)
         rootfsReady -> stringResource(R.string.workspace_detail_reinstall_rootfs)
         else -> stringResource(R.string.workspace_detail_install_rootfs)
+    }
+    val vaultInspections = remember(workspace?.storageMounts) {
+        workspace?.storageMountList().orEmpty()
+            .map { it to it.resolveEffectiveInspection() }
+            .filter { (_, inspection) -> inspection.isVaultOrMarkdown }
     }
 
     LazyColumn(
@@ -452,6 +464,27 @@ private fun WorkspaceBasicPage(
                         headlineContent = { Text(stringResource(R.string.workspace_detail_shell_status)) },
                         leadingContent = { CardGroupIcon(HugeIcons.ComputerTerminal01) },
                         trailingContent = { ShellStatusBadge(shellStatus) },
+                    )
+                }
+                if (vaultInspections.isNotEmpty()) {
+                    item(
+                        headlineContent = { Text("知识库挂载") },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = vaultInspections.joinToString(" · ") { (mount, _) -> mount.displayAlias() },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    StorageMountBadges(inspection = vaultInspections.first().second)
+                                }
+                            }
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Book02) },
                     )
                 }
             }
@@ -630,6 +663,7 @@ private fun WorkspaceToolApprovalCard(
 @Composable
 private fun workspaceToolApprovalItems() = listOf(
     Triple("workspace_read_file", stringResource(R.string.workspace_detail_tool_read_file), HugeIcons.FileView),
+    Triple("workspace_search_notes", "搜索 Markdown 笔记", HugeIcons.Search01),
     Triple("workspace_write_file", stringResource(R.string.workspace_detail_tool_write_file), HugeIcons.PencilEdit01),
     Triple("workspace_edit_file", stringResource(R.string.workspace_detail_tool_edit_file), HugeIcons.FileEdit),
     Triple("workspace_shell", stringResource(R.string.workspace_detail_tool_shell), HugeIcons.ComputerTerminal01),
@@ -986,6 +1020,8 @@ private fun WorkspaceFileItem(
     modifier: Modifier = Modifier,
 ) {
     val isImage = !entry.isDirectory && entry.detectFileType() == WorkspaceFileType.IMAGE
+    val isMarkdownNote = !entry.isDirectory && isMarkdownNotePath(entry.name)
+    val isProtectedObsidian = isObsidianProtectedPath(entry.path)
     val imageFile by produceState<File?>(
         initialValue = null,
         key1 = if (isImage) area else null,
@@ -1072,7 +1108,7 @@ private fun WorkspaceFileItem(
 
                 // 选中时整行换成 secondaryContainer，图标底色跟着换一档，不然会融进背景
                 else -> CardGroupIcon(
-                    icon = HugeIcons.File02,
+                    icon = if (isMarkdownNote) HugeIcons.Book02 else HugeIcons.File02,
                     containerColor = if (selected) {
                         MaterialTheme.colorScheme.surfaceBright
                     } else {
@@ -1093,7 +1129,19 @@ private fun WorkspaceFileItem(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (entry.isDirectory) entry.path else "${entry.path} · ${entry.sizeBytes.fileSizeToString()}",
+                    text = buildString {
+                        append(entry.path)
+                        if (!entry.isDirectory) {
+                            append(" · ")
+                            append(entry.sizeBytes.fileSizeToString())
+                        }
+                        if (isMarkdownNote) {
+                            append(" · Markdown")
+                        }
+                        if (isProtectedObsidian) {
+                            append(" · .obsidian 受保护")
+                        }
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1145,14 +1193,16 @@ private fun WorkspaceFileItem(
                                 )
                             )
                         }
-                        add(
-                            ItemAction(
-                                text = stringResource(R.string.common_delete),
-                                icon = HugeIcons.Delete01,
-                                destructive = true,
-                                onClick = onDelete,
+                        if (!isProtectedObsidian) {
+                            add(
+                                ItemAction(
+                                    text = stringResource(R.string.common_delete),
+                                    icon = HugeIcons.Delete01,
+                                    destructive = true,
+                                    onClick = onDelete,
+                                )
                             )
-                        )
+                        }
                     },
                 )
             }

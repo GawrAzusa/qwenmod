@@ -2,6 +2,8 @@ package me.rerere.rikkahub.ui.pages.extensions.workspace
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,8 +16,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -31,19 +33,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Book02
 import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FolderCode
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
-import androidx.compose.ui.res.stringResource
-import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -60,9 +63,11 @@ import org.koin.androidx.compose.koinViewModel
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val navController = LocalNavController.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val mountError by vm.mountError.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var showTypeSheet by rememberSaveable { mutableStateOf(false) }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var showVaultMountDialog by rememberSaveable { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
 
@@ -117,6 +122,19 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                     .padding(bottom = 24.dp),
                 title = { Text(stringResource(R.string.workspace_page_create)) },
             ) {
+                if (supportsDirectStorageMount()) {
+                    item(
+                        onClick = {
+                            showTypeSheet = false
+                            showVaultMountDialog = true
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Book02) },
+                        supportingContent = {
+                            Text("一键选择 Obsidian Vault 或 Markdown 文件夹，创建并直挂笔记库工作区")
+                        },
+                        headlineContent = { Text("挂载 Obsidian / Markdown 笔记库") },
+                    )
+                }
                 item(
                     onClick = {
                         showTypeSheet = false
@@ -137,6 +155,19 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                 )
             }
         }
+    }
+
+    if (showVaultMountDialog) {
+        QuickVaultWorkspaceDialog(
+            existingWorkspaceNames = workspaces.map { it.name.trim() }.toSet(),
+            onDismiss = { showVaultMountDialog = false },
+            onConfirm = { name, mount ->
+                showVaultMountDialog = false
+                vm.createWithVaultMount(name, mount) { created ->
+                    navController.navigate(Screen.WorkspaceDetail(created.id))
+                }
+            },
+        )
     }
 
     if (showAddDialog) {
@@ -165,6 +196,19 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         )
     }
 
+    mountError?.let { message ->
+        AlertDialog(
+            onDismissRequest = vm::dismissMountError,
+            title = { Text("挂载笔记库失败") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = vm::dismissMountError) {
+                    Text(stringResource(R.string.common_confirm))
+                }
+            },
+        )
+    }
+
     RikkaConfirmDialog(
         show = deleteTarget != null,
         title = stringResource(R.string.workspace_page_delete),
@@ -180,6 +224,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkspaceItem(
     workspace: WorkspaceEntity,
@@ -187,6 +232,18 @@ private fun WorkspaceItem(
     onDelete: () -> Unit,
     onOpen: () -> Unit,
 ) {
+    val primaryVaultInspection = remember(workspace.storageMounts) {
+        workspace.storageMountList()
+            .map { it.resolveEffectiveInspection() }
+            .sortedBy {
+                when {
+                    it.isObsidianVault -> 0
+                    it.isVaultOrMarkdown -> 1
+                    else -> 2
+                }
+            }
+            .firstOrNull { it.isVaultOrMarkdown }
+    }
     Surface(
         onClick = onOpen,
         modifier = Modifier.fillMaxWidth(),
@@ -199,19 +256,33 @@ private fun WorkspaceItem(
                 .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CardGroupIcon(if (workspace.isSsh()) HugeIcons.CloudServer else HugeIcons.FolderCode)
+            CardGroupIcon(
+                when {
+                    workspace.isSsh() -> HugeIcons.CloudServer
+                    primaryVaultInspection != null -> HugeIcons.Book02
+                    else -> HugeIcons.FolderCode
+                }
+            )
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = workspace.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = workspace.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    primaryVaultInspection?.let { inspection ->
+                        StorageMountBadges(inspection = inspection)
+                    }
+                }
                 Text(
                     text = workspace.statusLabel(),
                     style = MaterialTheme.typography.bodyMedium,
