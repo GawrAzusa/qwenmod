@@ -21,6 +21,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.local.buildWeatherTool
 import java.time.Instant
@@ -29,20 +30,54 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
 internal object WakeContextEnricher {
-    suspend fun enrich(context: Context, prompt: String, localTools: List<LocalToolOption>): String = enrich(
-        prompt,
-        localTools = localTools,
-        weather = {
+    internal const val DEFAULT_TIMEOUT_MS = 1_800L
+    internal const val MORNING_BRIEFING_TIMEOUT_MS = 2_500L
+
+    suspend fun enrich(context: Context, prompt: String, localTools: List<LocalToolOption>): String =
+        enrich(
+            context = context,
+            prompt = prompt,
+            localTools = localTools,
+            dispatcher = Dispatchers.IO,
+        )
+
+    internal suspend fun enrich(
+        context: Context,
+        prompt: String,
+        localTools: List<LocalToolOption>,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        weather: suspend () -> String? = {
             // Use the tool's default city, geocoder and forecast cache, including for morning briefs.
             val result = buildWeatherTool(context).execute(JsonObject(emptyMap())).single() as UIMessagePart.Text
             weatherSummary(result.text)
         },
-        calendar = { upcomingEvents(context) },
-        battery = {
+        calendar: suspend () -> String? = { upcomingEvents(context) },
+        battery: suspend () -> String? = {
             val manager = context.getSystemService(BatteryManager::class.java)
             manager?.let { batterySummary(it.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), it.isCharging) }
         },
-    )
+        briefingFetcherFactory: () -> MorningBriefingFetcher = { MorningBriefingFetcher(dispatcher = dispatcher) },
+    ): String {
+        val feedUrls = if (WakePrefs.morningBriefingEnabled(context)) {
+            WakePrefs.morningBriefingFeedUrls(context)
+        } else {
+            emptyList()
+        }
+        val briefingSource: (suspend () -> String?)? = if (feedUrls.isNotEmpty()) {
+            { briefingFetcherFactory().fetchSummary(feedUrls, timeoutMs = MORNING_BRIEFING_TIMEOUT_MS) }
+        } else {
+            null
+        }
+        return enrich(
+            prompt = prompt,
+            weather = weather,
+            calendar = calendar,
+            battery = battery,
+            dispatcher = dispatcher,
+            localTools = localTools,
+            morningBriefing = briefingSource,
+        )
+    }
 
     internal suspend fun enrich(
         prompt: String,
@@ -51,13 +86,16 @@ internal object WakeContextEnricher {
         battery: suspend () -> String?,
         dispatcher: CoroutineDispatcher = Dispatchers.IO,
         localTools: List<LocalToolOption>,
+        morningBriefing: (suspend () -> String?)? = null,
     ): String {
         val sources = buildList {
             if (LocalToolOption.Weather in localTools) add(weather)
             if (LocalToolOption.Calendar in localTools) add(calendar)
             if (LocalToolOption.DeviceInfo in localTools) add(battery)
+            if (morningBriefing != null) add(morningBriefing)
         }
         if (sources.isEmpty()) return prompt
+        val timeoutMs = if (morningBriefing != null) MORNING_BRIEFING_TIMEOUT_MS else DEFAULT_TIMEOUT_MS
         // WeatherTool uses blocking HttpURLConnection. A structured timeout would still join a
         // blocked read. Bound only the wait for these optional facts, never the notice itself.
         val workers = CoroutineScope(SupervisorJob() + dispatcher)
@@ -73,7 +111,7 @@ internal object WakeContextEnricher {
                     }
                 }
             }
-            withTimeoutOrNull(1_800L) { jobs.joinAll() }
+            withTimeoutOrNull(timeoutMs) { jobs.joinAll() }
             jobs.filter { it.isCompleted && !it.isCancelled }.mapNotNull { it.await() }
         } finally {
             workers.cancel()
