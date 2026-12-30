@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.ui.pages.assistant.detail
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.health.connect.HealthConnectManager
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -68,6 +74,7 @@ import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.local.SelfWakeRegistry
 import me.rerere.rikkahub.data.ai.tools.local.cancelAlarmEntry
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.health.NutritionHealthSyncers.WRITE_NUTRITION_PERMISSION
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem
 import me.rerere.rikkahub.phoneuse.isFloatingChatWindowOn
@@ -176,6 +183,10 @@ private fun AssistantLocalToolContent(
     val mediaControlPermissionText =
         stringResource(R.string.assistant_page_local_tools_media_control_permission_required)
 
+    val nutritionLocalOnly = stringResource(R.string.assistant_page_nutrition_local_only)
+    val nutritionPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) toaster.show(nutritionLocalOnly, type = ToastType.Info)
+    }
     val calendarPermissionState = rememberPermissionState(
         permissions = setOf(
             PermissionInfo(
@@ -307,6 +318,16 @@ private fun AssistantLocalToolContent(
             assistant.localTools - option
         }
         onUpdate(assistant.copy(localTools = newLocalTools))
+        if (enabled && option == LocalToolOption.NutritionHealth &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            context.checkSelfPermission(WRITE_NUTRITION_PERMISSION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                nutritionPermission.launch(WRITE_NUTRITION_PERMISSION)
+            } catch (_: ActivityNotFoundException) {
+                toaster.show(nutritionLocalOnly, type = ToastType.Info)
+            }
+        }
     }
 
     fun CardGroupScope.toolItem(
@@ -507,6 +528,22 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_nutrition_health_title,
                 description = R.string.assistant_page_local_tools_nutrition_health_desc,
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                LocalToolOption.NutritionHealth in assistant.localTools
+            ) {
+                item(
+                    headlineContent = { Text(stringResource(R.string.assistant_page_manage_health_permissions)) },
+                    onClick = {
+                        val intent = Intent(HealthConnectManager.ACTION_MANAGE_HEALTH_PERMISSIONS)
+                            .putExtra(Intent.EXTRA_PACKAGE_NAME, context.packageName)
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: ActivityNotFoundException) {
+                            toaster.show(context.getString(R.string.assistant_page_health_unavailable), type = ToastType.Warning)
+                        }
+                    },
+                )
+            }
             toolItem(
                 option = LocalToolOption.ChartDisplay,
                 icon = HugeIcons.ChartLineData01,

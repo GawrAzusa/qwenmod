@@ -2,6 +2,7 @@ package me.rerere.rikkahub.browser
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -120,6 +121,15 @@ class OffscreenWebViewBrowserEngineTest {
                 return NavigationOutcome.Loaded(target)
             }
             return NavigationOutcome.Failed("Too many redirects")
+        }
+
+        override fun clearPendingNavigation() {
+            pendingNavOutcome = null
+        }
+
+        fun simulatePostLoadBlock(url: String) {
+            check(callbacks.onShouldOverrideUrlLoading(url))
+            pendingNavOutcome = NavigationOutcome.Blocked(url)
         }
 
         override suspend fun awaitPendingNavigationIfAny(settleDelayMillis: Long): NavigationOutcome? {
@@ -391,6 +401,7 @@ class OffscreenWebViewBrowserEngineTest {
         override fun canGoBack(): Boolean = history.isNotEmpty()
 
         override suspend fun goBack(): NavigationOutcome {
+            check(pendingNavOutcome == null) { "Back inherited an earlier navigation" }
             if (history.isEmpty()) {
                 return NavigationOutcome.Failed("Cannot go back: no previous page in browser history")
             }
@@ -622,6 +633,40 @@ class OffscreenWebViewBrowserEngineTest {
             listOf("stopLoading", "loadAboutBlank", "clearHistory", "removeAllViews", "destroy"),
             session.lifecycleCalls.takeLast(5),
         )
+    }
+
+    @Test
+    fun postLoadIntentBlockDoesNotLeakIntoFillClickOrBack() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val home = "https://public.example.com/home"
+        val form = "https://public.example.com/form"
+        val routes = mutableMapOf(
+            home to SimulatedRoute(html = "<p>Home</p>"),
+            form to SimulatedRoute(html = "<input id='q'><button id='ok'>OK</button>"),
+        )
+        lateinit var session: FakeJsoupWebViewSession
+        val engine = OffscreenWebViewBrowserEngine(
+            sessionFactory = { FakeJsoupWebViewSession(it, routes).also { created -> session = created } },
+            persistentDataCleaner = {},
+            urlPolicy = BrowserUrlPolicy(dnsResolver = publicDns("public.example.com")),
+            mainDispatcher = main,
+            ioDispatcher = main,
+            scope = backgroundScope,
+            settleDelayMillis = 0L,
+        )
+        assertTrue(engine.execute(BrowserRequest(action = BrowserAction.OPEN, url = home)).ok)
+        assertTrue(engine.execute(BrowserRequest(action = BrowserAction.OPEN, url = form)).ok)
+        for (request in listOf(
+            BrowserRequest(action = BrowserAction.FILL, selector = "#q", text = "hello"),
+            BrowserRequest(action = BrowserAction.CLICK, selector = "#ok"),
+            BrowserRequest(action = BrowserAction.BACK),
+        )) {
+            launch(main) { session.simulatePostLoadBlock("intent://late") }.join()
+            val result = engine.execute(request)
+            assertTrue("${request.action}: ${result.error}", result.ok)
+        }
+        assertEquals(home, session.currentUrl)
+        engine.close()
     }
 
     @Test

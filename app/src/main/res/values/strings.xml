@@ -2352,6 +2352,9 @@
   <string name="assistant_page_local_tools_web_browser_desc">Background offscreen WebView browser for navigating dynamic web pages, reading snapshots, clicking elements, and filling forms without interrupting the screen (public HTTP/HTTPS only)</string>
   <string name="assistant_page_local_tools_nutrition_health_title">Nutrition &amp; Health Log</string>
   <string name="assistant_page_local_tools_nutrition_health_desc">Record meal calories and macros into a local ledger, query daily summaries or CSV/Markdown exports, and optionally sync to Android 14+ Health Connect</string>
+  <string name="assistant_page_manage_health_permissions">Manage Health Connect permissions</string>
+  <string name="assistant_page_nutrition_local_only">Nutrition entries will be saved locally without syncing to Health Connect.</string>
+  <string name="assistant_page_health_unavailable">Health Connect settings are unavailable on this device.</string>
   <string name="assistant_page_local_tools_morning_briefing_title">Wake Morning Briefing RSS/Atom Summary</string>
   <string name="assistant_page_local_tools_morning_briefing_desc">Off by default. When enabled with feed URLs below, scheduled morning wake-ups attach recent headlines from your RSS/Atom feeds</string>
   <string name="assistant_page_local_tools_morning_briefing_feeds_label">Morning Briefing RSS/Atom Feeds</string>

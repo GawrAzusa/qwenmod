@@ -2354,6 +2354,9 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_page_local_tools_web_browser_desc">后台离屏 WebView 浏览器，无需打断当前屏幕即可打开动态网页、提取交互快照、点击按钮与填写表单（仅限公网 HTTP/HTTPS）</string>
   <string name="assistant_page_local_tools_nutrition_health_title">膳食营养与健康记录</string>
   <string name="assistant_page_local_tools_nutrition_health_desc">记录每餐热量与宏量营养素至本地账本，支持按日/区间汇总与 CSV/Markdown 导出，并在授权时同步至 Android 14+ Health Connect</string>
+  <string name="assistant_page_manage_health_permissions">管理 Health Connect 权限</string>
+  <string name="assistant_page_nutrition_local_only">营养记录将保存在本地，不会同步到 Health Connect。</string>
+  <string name="assistant_page_health_unavailable">此设备无法打开 Health Connect 设置。</string>
   <string name="assistant_page_local_tools_morning_briefing_title">唤醒晨报 RSS/Atom 摘要</string>
   <string name="assistant_page_local_tools_morning_briefing_desc">默认关闭。开启并填写订阅源后，早安定时唤醒会自动拉取最新 RSS/Atom 标题摘要供 AI 播报</string>
   <string name="assistant_page_local_tools_morning_briefing_feeds_label">晨报 RSS/Atom 订阅源 URL</string>

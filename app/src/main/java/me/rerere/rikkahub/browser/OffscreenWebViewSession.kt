@@ -23,7 +23,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 internal sealed class NavigationOutcome {
@@ -63,6 +62,7 @@ internal interface OffscreenWebViewSession {
     val currentTitle: String
     val isBroken: Boolean
 
+    fun clearPendingNavigation()
     suspend fun navigate(url: String): NavigationOutcome
     suspend fun awaitPendingNavigationIfAny(settleDelayMillis: Long): NavigationOutcome?
     suspend fun evaluateJs(script: String): String?
@@ -138,13 +138,9 @@ private class AndroidOffscreenWebViewSession(
     private val webView = WebView(appContext)
     private val broken = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
-    private val navGeneration = AtomicLong(0L)
 
     @Volatile
     private var activeNavigation: CompletableDeferred<NavigationOutcome>? = null
-
-    @Volatile
-    private var activeNavGen: Long = 0L
 
     @Volatile
     private var lastObservedUrl: String = ""
@@ -223,7 +219,7 @@ private class AndroidOffscreenWebViewSession(
                 if (shouldBlock) {
                     if (request.isForMainFrame) {
                         runCatching { view.stopLoading() }
-                        recordOrCompleteMainFrameOutcome(
+                        completeActiveNavigation(
                             NavigationOutcome.Blocked("Navigation blocked by URL policy: $targetUrl"),
                         )
                     }
@@ -241,7 +237,7 @@ private class AndroidOffscreenWebViewSession(
                 val shouldBlock = callbacks.onShouldOverrideUrlLoading(targetUrl)
                 if (shouldBlock) {
                     runCatching { view.stopLoading() }
-                    recordOrCompleteMainFrameOutcome(
+                    completeActiveNavigation(
                         NavigationOutcome.Blocked("Navigation blocked by URL policy: $targetUrl"),
                     )
                     return true
@@ -258,7 +254,7 @@ private class AndroidOffscreenWebViewSession(
                 val blocked = callbacks.onShouldInterceptRequest(targetUrl, request.isForMainFrame)
                 if (blocked != null) {
                     if (request.isForMainFrame) {
-                        recordOrCompleteMainFrameOutcome(NavigationOutcome.Blocked(blocked.reason))
+                        completeActiveNavigation(NavigationOutcome.Blocked(blocked.reason))
                     }
                     return blockedResponse()
                 }
@@ -361,9 +357,7 @@ private class AndroidOffscreenWebViewSession(
     }
 
     private fun startFreshNavigation(): CompletableDeferred<NavigationOutcome> {
-        val gen = navGeneration.incrementAndGet()
         val deferred = CompletableDeferred<NavigationOutcome>()
-        activeNavGen = gen
         activeNavigation = deferred
         return deferred
     }
@@ -375,19 +369,13 @@ private class AndroidOffscreenWebViewSession(
     }
 
     private fun completeActiveNavigation(outcome: NavigationOutcome) {
-        val current = activeNavigation
-        if (current != null && !current.isCompleted) {
-            current.complete(outcome)
-        }
+        // The engine tracks blocked interactions even if the WebView never starts a load.
+        activeNavigation?.complete(outcome)
     }
 
-    private fun recordOrCompleteMainFrameOutcome(outcome: NavigationOutcome) {
-        val current = activeNavigation
-        if (current != null && !current.isCompleted) {
-            current.complete(outcome)
-        } else {
-            activeNavigation = CompletableDeferred(outcome)
-        }
+    override fun clearPendingNavigation() {
+        activeNavigation?.cancel()
+        activeNavigation = null
     }
 
     override suspend fun navigate(url: String): NavigationOutcome {
@@ -479,12 +467,12 @@ private class AndroidOffscreenWebViewSession(
         webView.clearFormData()
         lastObservedUrl = "about:blank"
         lastObservedTitle = ""
-        activeNavigation = null
+        clearPendingNavigation()
     }
 
     override fun stopLoading() {
         if (destroyed.get()) return
-        activeNavigation = null
+        clearPendingNavigation()
         runCatching { webView.stopLoading() }
     }
 
@@ -508,8 +496,7 @@ private class AndroidOffscreenWebViewSession(
 
     override fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
-        activeNavigation?.cancel()
-        activeNavigation = null
+        clearPendingNavigation()
         runCatching {
             webView.webChromeClient = null
             webView.webViewClient = WebViewClient()

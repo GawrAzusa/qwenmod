@@ -25,9 +25,12 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.StorageMountKind
 import me.rerere.rikkahub.data.model.WorkspaceStorageMount
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.pages.extensions.workspace.saveWorkspaceEditorText
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.RootfsInstaller
+import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.WorkspaceType
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.ssh.SshConnectionPool
 import org.junit.After
@@ -43,6 +46,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.StandardWatchEventKinds.ENTRY_CREATE
+import java.util.concurrent.TimeUnit
 
 private class InMemoryWorkspaceDao : WorkspaceDAO {
     private val store = MutableStateFlow<Map<String, WorkspaceEntity>>(emptyMap())
@@ -311,6 +316,55 @@ class WorkspaceVaultToolsTest {
 
         // 原有 .obsidian/app.json 毫发无损
         assertEquals("""{"vimMode":true}""", File(vaultDir, ".obsidian/app.json").readText())
+    }
+
+    @Test
+    fun editorRoutesMarkdownToLocalStagingOrSftpAndRejectsProtectedPaths() = runTest {
+        val local = checkNotNull(repository.getById(workspaceId))
+        val ssh = local.copy(id = "remote", type = WorkspaceType.SSH.name, root = "remote")
+        dao.upsert(ssh)
+        for (path in listOf("Inbox/note.md", "Inbox/中文.MARKDOWN")) {
+            saveWorkspaceEditorText(repository, local.id, path, "# Local") { _, _, _, _ ->
+                error("Local Markdown must not use the direct backend writer")
+            }
+            assertEquals("# Local", manager.filesDir(local.root).resolve(path).readText())
+            val saved = saveWorkspaceEditorText(repository, ssh.id, path, "# Remote") { id, target, content, overwrite ->
+                assertEquals(ssh.id, id)
+                assertEquals(path, target)
+                assertEquals("# Remote", content)
+                assertTrue(overwrite)
+                WorkspaceFileEntry(target, target.substringAfterLast('/'), false, content.length.toLong(), 0L)
+            }
+            assertEquals(path, saved.path)
+            assertFalse(manager.filesDir(ssh.root).exists())
+        }
+        for (id in listOf(local.id, ssh.id)) {
+            val failure = runCatching {
+                saveWorkspaceEditorText(repository, id, "notes/.Obsidian/config.md", "denied") { _, _, _, _ ->
+                    error("Protected path reached the backend")
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is ObsidianProtectedPathException)
+        }
+    }
+
+    @Test
+    fun localMarkdownWriteStagesWithoutCreatingProbeFiles() = runTest {
+        val dir = manager.filesDir(workspaceId).toPath()
+        dir.fileSystem.newWatchService().use { watcher ->
+            dir.register(watcher, ENTRY_CREATE)
+            val caller = Thread.currentThread()
+            var stagedOffCaller = false
+            writeLocalWorkspaceAreaMarkdownAtomically(repository, workspaceId, "note.md", text = "# 新笔记") { file, bytes ->
+                stagedOffCaller = Thread.currentThread() !== caller
+                defaultAtomicStageWriter(file, bytes)
+            }
+            assertTrue("fsync must not run on the caller thread", stagedOffCaller)
+            assertEquals("# 新笔记", dir.resolve("note.md").toFile().readText())
+            val created = checkNotNull(watcher.poll(2, TimeUnit.SECONDS)).pollEvents().map { it.context().toString() }
+            assertFalse("Unexpected probe: $created", created.any { ".probe-" in it })
+            assertTrue("Expected atomic staging: $created", created.any { ".stage-" in it })
+        }
     }
 
     @Test

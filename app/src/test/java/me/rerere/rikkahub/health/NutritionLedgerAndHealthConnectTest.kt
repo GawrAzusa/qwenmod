@@ -18,12 +18,38 @@ import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 class NutritionLedgerAndHealthConnectTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
     private val shanghaiZone = ZoneId.of("Asia/Shanghai")
+
+    @Test
+    fun manifestDeclaresNutritionWriteAndProtectedHealthPermissionUsage() {
+        val manifest = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml")).documentElement
+        fun Element.android(name: String) = getAttributeNS("http://schemas.android.com/apk/res/android", name)
+        fun Element.elements(tag: String): List<Element> {
+            val nodes = getElementsByTagName(tag)
+            return List(nodes.length) { nodes.item(it) as Element }
+        }
+
+        assertTrue(manifest.elements("uses-permission").any {
+            it.android("name") == "android.permission.health.WRITE_NUTRITION"
+        })
+        val activities = manifest.elements("activity").map { it.android("name") }
+        assertTrue(manifest.elements("activity-alias").any { alias ->
+            alias.android("exported") == "true" && alias.android("targetActivity") in activities &&
+                alias.android("permission") == "android.permission.START_VIEW_PERMISSION_USAGE" &&
+                alias.elements("intent-filter").any { filter ->
+                    filter.elements("action").any { it.android("name") == "android.intent.action.VIEW_PERMISSION_USAGE" } &&
+                        filter.elements("category").any { it.android("name") == "android.intent.category.HEALTH_PERMISSIONS" }
+                }
+        })
+    }
 
     @Test
     fun ledgerPersistsAtomicallyAggregatesByDateAndExportsCsvAndMarkdown() = runTest {

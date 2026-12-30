@@ -1970,6 +1970,9 @@
   <string name="assistant_page_local_tools_web_browser_desc">背景離屏 WebView 瀏覽器，無需打斷目前畫面即可開啟動態網頁、擷取互動快照、點擊按鈕與填寫表單（僅限公網 HTTP/HTTPS）</string>
   <string name="assistant_page_local_tools_nutrition_health_title">膳食營養與健康記錄</string>
   <string name="assistant_page_local_tools_nutrition_health_desc">記錄每餐熱量與巨量營養素至本機帳本，支援按日/區間彙總與 CSV/Markdown 匯出，並在授權時同步至 Android 14+ Health Connect</string>
+  <string name="assistant_page_manage_health_permissions">管理 Health Connect 權限</string>
+  <string name="assistant_page_nutrition_local_only">營養紀錄將儲存在本機，不會同步到 Health Connect。</string>
+  <string name="assistant_page_health_unavailable">此裝置無法開啟 Health Connect 設定。</string>
   <string name="assistant_page_local_tools_morning_briefing_title">喚醒晨報 RSS/Atom 摘要</string>
   <string name="assistant_page_local_tools_morning_briefing_desc">預設關閉。開啟並填寫訂閱源後，早安定時喚醒會自動拉取最新 RSS/Atom 標題摘要供 AI 播報</string>
   <string name="assistant_page_local_tools_morning_briefing_feeds_label">晨報 RSS/Atom 訂閱源 URL</string>

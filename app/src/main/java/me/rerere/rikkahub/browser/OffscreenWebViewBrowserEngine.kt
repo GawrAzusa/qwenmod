@@ -284,8 +284,9 @@ class OffscreenWebViewBrowserEngine internal constructor(
         val session = requireActivePageSessionLocked(BrowserAction.CLICK)
             ?: return noActivePageFailure(BrowserAction.CLICK)
 
-        lastBlockedMainFrameReason = null
         val rawResponse = withContext(mainDispatcher) {
+            lastBlockedMainFrameReason = null
+            session.clearPendingNavigation()
             session.evaluateJs(BrowserScripts.clickScript(request.ref, request.selector))
         } ?: return BrowserResult.failure(
             action = BrowserAction.CLICK,
@@ -337,8 +338,9 @@ class OffscreenWebViewBrowserEngine internal constructor(
         val session = requireActivePageSessionLocked(BrowserAction.FILL)
             ?: return noActivePageFailure(BrowserAction.FILL)
 
-        lastBlockedMainFrameReason = null
         val rawResponse = withContext(mainDispatcher) {
+            lastBlockedMainFrameReason = null
+            session.clearPendingNavigation()
             session.evaluateJs(
                 BrowserScripts.fillScript(
                     ref = request.ref,
@@ -446,8 +448,11 @@ class OffscreenWebViewBrowserEngine internal constructor(
             )
         }
 
-        lastBlockedMainFrameReason = null
-        val outcome = withContext(mainDispatcher) { session.goBack() }
+        val outcome = withContext(mainDispatcher) {
+            lastBlockedMainFrameReason = null
+            session.clearPendingNavigation()
+            session.goBack()
+        }
         val postNavFailure = verifyPostInteractionNavigationLocked(BrowserAction.BACK, session, outcome, request.effectiveMaxChars())
         if (postNavFailure != null) return postNavFailure
 

@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -20,6 +22,7 @@ import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceCapabilities
 import me.rerere.workspace.WorkspaceFileEntry
+import me.rerere.workspace.WorkspaceFileSystem
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceMountUnavailableException
@@ -346,10 +349,6 @@ internal suspend fun writeWorkspaceTextSafely(
     )
 }
 
-/**
- * 向工作区自有 FILES 区写入 Markdown 文件 (支持 Share-to-Vault 一键速存及 `workspace_write_file`),
- * 通过同目录隐藏探针定位宿主机目录后交由 [writeMarkdownFileAtomically] 完成阶段校验与原子替换。
- */
 suspend fun writeLocalWorkspaceAreaMarkdownAtomically(
     workspaceRepository: WorkspaceRepository,
     workspaceId: String,
@@ -357,27 +356,19 @@ suspend fun writeLocalWorkspaceAreaMarkdownAtomically(
     guestPath: String? = null,
     text: String,
     overwrite: Boolean = true,
-): WorkspaceFileEntry {
+    stageWriter: (File, ByteArray) -> Unit = ::defaultAtomicStageWriter,
+): WorkspaceFileEntry = withContext(Dispatchers.IO) {
+    requireNotObsidianProtectedPath(relativePath)
     val cleanRel = normalizeRelativeWorkspacePath(relativePath)
     require(cleanRel.isNotBlank()) { "Relative path is required" }
-    requireNotObsidianProtectedPath(cleanRel)
-    val parentRel = cleanRel.substringBeforeLast('/', "")
-    val fileName = cleanRel.substringAfterLast('/')
-    val probeName = ".$fileName.probe-${UUID.randomUUID()}.tmp"
-    val probeRel = if (parentRel.isEmpty()) probeName else "$parentRel/$probeName"
-    workspaceRepository.writeText(workspaceId, probeRel, "", overwrite = true)
-    val probeFile = try {
-        workspaceRepository.resolveFile(workspaceId, WorkspaceStorageArea.FILES, probeRel)
-            ?: error("Local workspace files directory is unavailable for $cleanRel")
-    } finally {
-        runCatching { workspaceRepository.deleteFile(workspaceId, WorkspaceStorageArea.FILES, probeRel, recursive = false) }
-    }
-    val targetFile = File(probeFile.parentFile, fileName)
-    return writeMarkdownFileAtomically(
-        targetFile = targetFile,
+    val filesDir = workspaceRepository.localFilesDir(workspaceId)
+        ?: error("Local workspace files directory is unavailable for $cleanRel")
+    writeMarkdownFileAtomically(
+        targetFile = WorkspaceFileSystem().resolve(filesDir, cleanRel),
         guestPath = guestPath ?: cleanRel,
         text = text,
         overwrite = overwrite,
+        stageWriter = stageWriter,
     )
 }
 

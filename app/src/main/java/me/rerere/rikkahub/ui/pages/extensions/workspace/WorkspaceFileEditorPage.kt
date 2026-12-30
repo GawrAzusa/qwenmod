@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.ai.tools.isMarkdownNotePath
 import me.rerere.rikkahub.data.ai.tools.isObsidianProtectedPath
+import me.rerere.rikkahub.data.ai.tools.requireNotObsidianProtectedPath
 import me.rerere.rikkahub.data.ai.tools.writeLocalWorkspaceAreaMarkdownAtomically
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -40,8 +41,26 @@ import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.ui.toast.ToastType
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.rememberWebViewState
+import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.compose.koinInject
+
+internal suspend fun saveWorkspaceEditorText(
+    repository: WorkspaceRepository,
+    id: String,
+    path: String,
+    text: String,
+    writeText: suspend (String, String, String, Boolean) -> WorkspaceFileEntry = repository::writeText,
+): WorkspaceFileEntry {
+    requireNotObsidianProtectedPath(path)
+    if (isMarkdownNotePath(path)) {
+        val ws = repository.getById(id) ?: error("Workspace not found: $id")
+        if (!ws.isSsh() && ws.capabilities().localFiles) {
+            return writeLocalWorkspaceAreaMarkdownAtomically(repository, id, path, text = text)
+        }
+    }
+    return writeText(id, path, text, true)
+}
 
 /**
  * 工作区文本文件编辑/预览页.
@@ -108,23 +127,7 @@ fun WorkspaceFileEditorPage(
                                 saving = true
                                 scope.launch {
                                     runCatching {
-                                        val content = textState.text.toString()
-                                        if (isMarkdownNotePath(path)) {
-                                            writeLocalWorkspaceAreaMarkdownAtomically(
-                                                workspaceRepository = repository,
-                                                workspaceId = id,
-                                                relativePath = path,
-                                                text = content,
-                                                overwrite = true,
-                                            )
-                                        } else {
-                                            repository.writeText(
-                                                id = id,
-                                                path = path,
-                                                text = content,
-                                                overwrite = true,
-                                            )
-                                        }
+                                        saveWorkspaceEditorText(repository, id, path, textState.text.toString())
                                     }.onSuccess {
                                         toaster.show("已保存", type = ToastType.Success)
                                     }.onFailure {
