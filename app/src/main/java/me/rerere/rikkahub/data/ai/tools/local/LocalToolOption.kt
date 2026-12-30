@@ -93,4 +93,12 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("image_generation")
     data object ImageGeneration : LocalToolOption()
+
+    @Serializable
+    @SerialName("web_browser")
+    data object WebBrowser : LocalToolOption()
+
+    @Serializable
+    @SerialName("nutrition_health")
+    data object NutritionHealth : LocalToolOption()
 }

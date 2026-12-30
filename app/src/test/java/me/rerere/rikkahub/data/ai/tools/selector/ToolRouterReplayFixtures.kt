@@ -3,9 +3,9 @@ package me.rerere.rikkahub.data.ai.tools.selector
 /**
  * R38.7.2 回放语料。
  *
- * 口径：实测注入面 73 工具（内置 45 = 静态 46 去掉当时未启用的 conversation_read，MCP 28）。
- * 每个工具 4 条：前 3 条基础盘（73×3=219），第 4 条 holdout（73 条，逐工具至少 1 条）。
- * 总 292 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
+ * 口径：实测注入面 76 工具（内置 48 = 静态 49 去掉当时未启用的 conversation_read，MCP 28）。
+ * 每个工具 4 条：前 3 条基础盘（76×3=228），第 4 条 holdout（76 条，逐工具至少 1 条）。
+ * 总 304 条，holdout 恰为 1/4；按配额域计，每域 holdout 也恰为 1/4 且总样本 ≥3。
  */
 enum class ReplaySplit { BASE, HOLDOUT }
 
@@ -106,6 +106,12 @@ object ToolRouterReplayFixtures {
             "帮我看看 config.json 文件内容",
             "读一下那个说明文件的开头",
             "工作区文件里有没有部署说明",
+        ),
+        "workspace_search_notes" to listOf(
+            "笔记库里哪篇提到了周会纪要",
+            "看看知识库里有没有带 #todo 标签的笔记",
+            "帮我翻一下 Obsidian 里的读书笔记",
+            "哪篇 markdown 笔记里写过咖啡配方",
         ),
         "workspace_write_file" to listOf(
             "把「ok」记到 notes 文件里",
@@ -312,6 +318,18 @@ object ToolRouterReplayFixtures {
             "读取网页内容",
             "帮我抓取网页正文",
             "这个链接里的内容是什么",
+        ),
+        "web_browser" to listOf(
+            "用内置浏览器打开这个网站看看结构",
+            "在网页浏览器里点击登录按钮并看看快照",
+            "帮我在网页上填写表单提交查询",
+            "用浏览器打开页面往下滚动看看详情",
+        ),
+        "nutrition_health" to listOf(
+            "帮我把这顿午饭记进饮食记录，大概六百千卡",
+            "看看今天摄入了多少卡路里和蛋白质",
+            "记录这顿饭的膳食营养：鸡胸肉沙拉和牛奶",
+            "导出我这周的营养汇总和热量记录",
         ),
         "recent_chats" to listOf(
             "看看最近的聊天记录",

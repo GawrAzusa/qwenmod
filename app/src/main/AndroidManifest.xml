@@ -36,6 +36,8 @@
     tools:ignore="ProtectedPermissions" />
   <uses-permission android:name="android.permission.READ_CALENDAR" />
   <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+  <!-- Health Connect 可选营养写入权限（未授权或系统不支持时仅记录至本地营养账本） -->
+  <uses-permission android:name="android.permission.health.WRITE_NUTRITION" />
   <!-- MOD r11: 开机后重排闹钟/提醒 -->
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 

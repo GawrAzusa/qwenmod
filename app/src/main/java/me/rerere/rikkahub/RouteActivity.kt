@@ -296,13 +296,11 @@ class RouteActivity : ComponentActivity() {
     }
 
     // MOD r20: 系统分享可带单个或多个文件（ACTION_SEND / ACTION_SEND_MULTIPLE），从 EXTRA_STREAM / ClipData 取 Uri
-    private fun Intent.sharedText(): String {
-        val text = getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-        if (!text.isNullOrBlank()) return text
-        val html = getStringExtra(Intent.EXTRA_HTML_TEXT)
-        if (!html.isNullOrBlank()) return html
-        return getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
-    }
+    private fun Intent.sharedText(): String = combineSharedSubjectAndText(
+        subject = getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString(),
+        text = getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+        htmlText = getStringExtra(Intent.EXTRA_HTML_TEXT),
+    )
 
     private fun extractSharedFiles(intent: Intent): List<String> {
         val uris = mutableListOf<android.net.Uri>()
@@ -976,4 +974,24 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Stats : Screen
+}
+
+internal fun combineSharedSubjectAndText(
+    subject: String?,
+    text: String?,
+    htmlText: String? = null,
+): String {
+    val cleanSubject = subject?.trim().orEmpty()
+    val body = when {
+        !text.isNullOrBlank() -> text
+        !htmlText.isNullOrBlank() -> htmlText
+        else -> null
+    }
+    if (body == null) return cleanSubject
+    if (cleanSubject.isEmpty()) return body
+    return if (body.trimStart().startsWith(cleanSubject)) {
+        body
+    } else {
+        "$cleanSubject\n$body"
+    }
 }

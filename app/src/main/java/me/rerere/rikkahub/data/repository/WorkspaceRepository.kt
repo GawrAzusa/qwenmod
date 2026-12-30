@@ -247,6 +247,14 @@ class WorkspaceRepository(
         }
     }
 
+    /** 本地工作区宿主机 files 目录; 远程工作区或工作区不存在时返回 null */
+    suspend fun localFilesDir(id: String): File? = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext null
+        if (!workspace.capabilities().localFiles) return@withContext null
+        manager.ensureWorkspace(workspace.root)
+        manager.filesDir(workspace.root)
+    }
+
     suspend fun listFiles(
         id: String,
         area: WorkspaceStorageArea,

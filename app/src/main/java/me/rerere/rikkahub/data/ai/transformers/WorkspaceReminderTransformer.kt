@@ -187,7 +187,7 @@ internal fun parseOsReleaseName(content: String): String? {
     return name.filterNot { it.isISOControl() }.trim().take(MAX_DISTRO_NAME_LENGTH).ifBlank { null }
 }
 
-private fun buildWorkspacePrompt(
+internal fun buildWorkspacePrompt(
     workspace: WorkspaceEntity,
     shell: String,
     distro: String?,
@@ -212,6 +212,9 @@ private fun buildWorkspacePrompt(
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
     appendLine(
+        "  - `workspace_search_notes`: search Markdown notes (`.md` / `.markdown`) across `/workspace` and mounted Obsidian/Markdown vaults by query or frontmatter tag (read-only; skips `.obsidian/`, `.git/`, and binary files)."
+    )
+    appendLine(
         "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files."
     )
     appendLine("  - `workspace_shell`: run shell commands (the files area is mounted at /workspace).")
@@ -232,6 +235,9 @@ private fun buildWorkspacePrompt(
     )
     appendLine(
         "- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: read uploaded files from `/upload/<file-name>`, but never modify, overwrite, or delete anything there. If you need to change an uploaded file, copy it into `/workspace` first and edit the copy."
+    )
+    appendLine(
+        "- Obsidian vault configuration directories (`.obsidian/`) are write-protected: never create, modify, or delete files inside any `.obsidian/` path."
     )
     val storageMounts = workspace.storageMountList()
     if (storageMounts.isNotEmpty()) {
@@ -255,7 +261,7 @@ private fun buildWorkspacePrompt(
     append("</workspace>")
 }
 
-private fun buildSshWorkspacePrompt(
+internal fun buildSshWorkspacePrompt(
     workspace: WorkspaceEntity,
     layout: WorkspaceLayout,
     shell: String,
@@ -282,7 +288,13 @@ private fun buildSshWorkspacePrompt(
     appendShellLine(shell)
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
+    appendLine(
+        "  - `workspace_search_notes`: search Markdown notes (`.md` / `.markdown`) in the workspace by query or frontmatter tag (read-only; skips `.obsidian/`, `.git/`, and binary files)."
+    )
     appendLine("  - `workspace_shell`: run shell commands on the remote machine (defaults to the workspace directory).")
+    appendLine(
+        "- Obsidian vault configuration directories (`.obsidian/`) are write-protected: never create, modify, or delete files inside any `.obsidian/` path."
+    )
     appendLine(
         "- There are no file write or edit tools in this workspace. Create and modify files with `workspace_shell`, for example a quoted heredoc (`cat > file <<'EOF'`) for new content, or `sed`, `patch` or a short script for targeted edits. Prefer targeted edits over rewriting whole files."
     )

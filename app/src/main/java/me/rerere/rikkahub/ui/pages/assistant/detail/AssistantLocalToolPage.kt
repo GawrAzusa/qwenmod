@@ -43,8 +43,11 @@ import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Cloud
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
+import me.rerere.hugeicons.stroke.Favourite
 import me.rerere.hugeicons.stroke.Files02
+import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.Image02
+import me.rerere.hugeicons.stroke.Sun01
 import me.rerere.hugeicons.stroke.JavaScript
 import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.MessageQuestion
@@ -140,15 +143,21 @@ private fun AssistantLocalToolContent(
     // r10: 虚拟屏轮结束自动销毁开关（全局，放在虚拟屏工具旁边便于发现）
     val virtualScreenManager: me.rerere.rikkahub.vscreen.VirtualScreenManager = koinInject()
     var vsAutoDestroy by remember { mutableStateOf(virtualScreenManager.autoDestroyEnabled) }
-    // r11: 到点让 AI 在原会话发言（用户独占总闸）、天气默认城市
+    // r11: 到点让 AI 在原会话发言（用户独占总闸）、天气默认城市、晨报 RSS/Atom 摘要（默认严格关闭）
     var wakeAiMessage by remember { mutableStateOf(WakePrefs.aiMessageEnabled(context)) }
     var weatherCity by remember { mutableStateOf(WakePrefs.weatherCity(context)) }
+    var morningBriefingEnabled by remember { mutableStateOf(WakePrefs.morningBriefingEnabled(context)) }
+    var morningBriefingFeedsRaw by remember {
+        mutableStateOf(WakePrefs.morningBriefingFeedUrls(context).joinToString("\n"))
+    }
     var selfWakeTick by remember { mutableStateOf(0) }
     val phoneUseServiceOn = phoneUseManager.controller.collectAsStateWithLifecycle().value != null
     // 系统设置里勾选着但服务没连上：被系统停掉了，要关掉重开。从系统设置回来时重新读
     var phoneUseCheckedInSystem by remember { mutableStateOf(isPhoneUseCheckedInSystem(context)) }
     LifecycleResumeEffect(Unit) {
         phoneUseCheckedInSystem = isPhoneUseCheckedInSystem(context)
+        morningBriefingEnabled = WakePrefs.morningBriefingEnabled(context)
+        morningBriefingFeedsRaw = WakePrefs.morningBriefingFeedUrls(context).joinToString("\n")
         onPauseOrDispose {}
     }
     val phoneUseServiceStopped = !phoneUseServiceOn && phoneUseCheckedInSystem
@@ -487,6 +496,18 @@ private fun AssistantLocalToolContent(
                 }
             }
             toolItem(
+                option = LocalToolOption.WebBrowser,
+                icon = HugeIcons.GlobalSearch,
+                title = R.string.assistant_page_local_tools_web_browser_title,
+                description = R.string.assistant_page_local_tools_web_browser_desc,
+            )
+            toolItem(
+                option = LocalToolOption.NutritionHealth,
+                icon = HugeIcons.Favourite,
+                title = R.string.assistant_page_local_tools_nutrition_health_title,
+                description = R.string.assistant_page_local_tools_nutrition_health_desc,
+            )
+            toolItem(
                 option = LocalToolOption.ChartDisplay,
                 icon = HugeIcons.ChartLineData01,
                 title = R.string.assistant_page_local_tools_chart_display_title,
@@ -573,6 +594,58 @@ private fun AssistantLocalToolContent(
                     Text(stringResource(R.string.assistant_page_local_tools_wake_ai_message_title))
                 },
             )
+            switchItem(
+                checked = morningBriefingEnabled,
+                onCheckedChange = {
+                    morningBriefingEnabled = it
+                    WakePrefs.setMorningBriefingEnabled(context, it)
+                },
+                leadingContent = {
+                    CardGroupIcon(
+                        icon = HugeIcons.Sun01,
+                        containerColor = if (morningBriefingEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (morningBriefingEnabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                },
+                supportingContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_desc))
+                },
+                headlineContent = {
+                    Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_title))
+                },
+            )
+            if (morningBriefingEnabled) {
+                formItem(
+                    headlineContent = {
+                        Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_label))
+                    },
+                    supportingContent = {
+                        Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_desc))
+                    },
+                ) {
+                    OutlinedTextField(
+                        value = morningBriefingFeedsRaw,
+                        onValueChange = {
+                            morningBriefingFeedsRaw = it
+                            WakePrefs.setMorningBriefingFeedsRaw(context, it)
+                        },
+                        placeholder = {
+                            Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_placeholder))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        maxLines = 5,
+                    )
+                }
+            }
             toolItem(
                 option = LocalToolOption.Notifications,
                 icon = HugeIcons.Notification01,

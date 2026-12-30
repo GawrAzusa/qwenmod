@@ -127,6 +127,36 @@ private const val TAG = "ChatService"
 
 internal const val NO_REGENERATION_INPUT = "这条消息前面没有用户消息，无法重新生成"
 
+internal fun Conversation.syncFloatingWakeConversation(
+    title: String,
+    storedAssistant: Assistant,
+): Conversation {
+    val nextTitle = if (this.title.isBlank()) title else this.title
+    val pinned = this.config
+    val nextPinned = pinned?.copy(
+        workspaceId = storedAssistant.workspaceId,
+        enabledSkills = storedAssistant.enabledSkills,
+    )
+    val nextWorkspaceCwd = if (pinned != null && pinned.workspaceId != storedAssistant.workspaceId) {
+        null
+    } else {
+        this.workspaceCwd
+    }
+    return if (
+        nextTitle == this.title &&
+        nextPinned == pinned &&
+        nextWorkspaceCwd == this.workspaceCwd
+    ) {
+        this
+    } else {
+        copy(
+            title = nextTitle,
+            config = nextPinned,
+            workspaceCwd = nextWorkspaceCwd,
+        )
+    }
+}
+
 /** 重新生成第 [nodeIndex] 个节点的助手回复时发给模型的历史 */
 private fun Conversation.regenerationHistory(nodeIndex: Int): List<UIMessage> =
     currentMessages.take(nodeIndex).dropLastWhile { it.role == MessageRole.ASSISTANT }
@@ -996,12 +1026,23 @@ class ChatService(
 
     /**
      * MOD r18.6: 组合键小窗使用的固定会话；不存在时按当前助手创建，标题为空时补成 [title]。
-     * 已存在的用户对话不会被改名。
+     * 已存在的用户对话不会被改名；已固定会话配置时同步所属助手最新的 workspaceId 与 enabledSkills。
      */
     suspend fun ensureFloatingWakeConversation(conversationId: Uuid, title: String) {
+        val settings = settingsStore.awaitLoaded()
         withLoadedSession(conversationId) { session ->
-            if (session.state.value.title.isBlank()) {
-                session.update { it.copy(title = title) }
+            val current = session.state.value
+            val updated = current.syncFloatingWakeConversation(
+                title = title,
+                storedAssistant = settings.getStoredAssistantOf(current),
+            )
+            if (updated != current) {
+                session.update { conv ->
+                    conv.syncFloatingWakeConversation(
+                        title = title,
+                        storedAssistant = settings.getStoredAssistantOf(conv),
+                    )
+                }
                 session.flush()
             }
         }

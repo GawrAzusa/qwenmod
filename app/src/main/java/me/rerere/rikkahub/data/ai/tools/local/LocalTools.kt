@@ -91,6 +91,10 @@ class LocalTools(
 
     val fileSearchTool by lazy { buildFileSearchTool(context) }
 
+    val webBrowserTool by lazy { buildBrowserAutomationTool(context) }
+
+    val nutritionHealthTool by lazy { buildNutritionHealthTool(context) }
+
     val imageGenerationTool by lazy {
         buildImageGenerationTool(
             providers = { settingsStore.awaitLoaded().mediaGenerationProviders },
@@ -184,6 +188,12 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.Weather)) {
             tools.add(weatherTool)
+        }
+        if (options.contains(LocalToolOption.WebBrowser)) {
+            tools.add(webBrowserTool)
+        }
+        if (options.contains(LocalToolOption.NutritionHealth)) {
+            tools.add(nutritionHealthTool)
         }
         if (options.contains(LocalToolOption.VirtualScreen)) {
             tools.add(virtualScreenTool)

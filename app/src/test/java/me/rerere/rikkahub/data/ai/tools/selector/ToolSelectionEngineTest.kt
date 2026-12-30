@@ -187,7 +187,7 @@ class ToolSelectionEngineTest {
     @Test
     fun `workspace six are resident core regardless of message intent`() {
         val workspaceTools = BuiltInToolRouting.specs.filter { it.domain == "workspace" }.map { it.name }
-        assertEquals(6, workspaceTools.size)
+        assertEquals(7, workspaceTools.size)
         // 任意无关消息下，工作区六件也必须随 core 无条件出现在前面，不占 K
         val result = ToolSelectionEngine.select(baseInput("你好"))
         assertEquals(workspaceTools.toSet(), result.selectedBySource[ToolSelectionSource.CORE].orEmpty().toSet().intersect(workspaceTools.toSet()))

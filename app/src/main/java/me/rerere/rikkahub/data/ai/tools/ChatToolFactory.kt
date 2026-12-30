@@ -102,9 +102,20 @@ class ChatToolFactory(
         workspaceCwd: String? = null,
         snapshot: ConversationRoutingSnapshot? = null,
     ): ToolCreationResult {
+        val workspaceIdStr = assistant.workspaceId?.toString()
         val workspaceTools =
-            createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd, conversationId)
+            createWorkspaceToolsIfReady(workspaceIdStr, workspaceCwd, conversationId)
         val allSkills = if (assistant.enabledSkills.isNotEmpty()) skillManager.listSkills() else emptyList()
+        val skillWorkspaceBridge = if (workspaceTools.isNotEmpty() && !workspaceIdStr.isNullOrBlank()) {
+            workspaceRepository.layout(workspaceIdStr)?.let { wsLayout ->
+                LocalSkillWorkspaceBridge(
+                    workspaceVisibleSkillsRoot = "${wsLayout.workspaceDir.trimEnd('/')}/.skills",
+                    workspaceHostRootProvider = { workspaceRepository.localFilesDir(workspaceIdStr) },
+                )
+            }
+        } else {
+            null
+        }
         val builtinTools = buildList {
             if (assistant.enableMemory) {
                 addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
@@ -122,6 +133,7 @@ class ChatToolFactory(
                     createSkillTools(
                         enabledSkills = assistant.enabledSkills,
                         allSkills = allSkills,
+                        skillWorkspaceBridge = skillWorkspaceBridge,
                     )
                 )
             }

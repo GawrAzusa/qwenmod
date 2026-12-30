@@ -24,6 +24,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -54,6 +55,7 @@ import me.rerere.rikkahub.companion.CompanionDanmakuConfig
 import me.rerere.rikkahub.companion.CompanionDanmakuDensity
 import me.rerere.rikkahub.companion.CompanionDanmakuPermissionActivity
 import me.rerere.rikkahub.companion.CompanionDanmakuStyle
+import me.rerere.rikkahub.data.WakePrefs
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
@@ -145,6 +147,10 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     var wakeAccessibilityOn by remember { mutableStateOf(isWakeAccessibilityFallbackEnabled(context)) }
     var wakeAssistantRole by remember { mutableStateOf(assistantRoleState(context)) }
     val wakeAutoListen = remember { mutableStateOf(FloatingWakePrefs.isAutoListenOnWake(context)) }
+    var morningBriefingEnabled by remember { mutableStateOf(WakePrefs.morningBriefingEnabled(context)) }
+    var morningBriefingFeedsRaw by remember {
+        mutableStateOf(WakePrefs.morningBriefingFeedUrls(context).joinToString("\n"))
+    }
 
     // 从系统设置页授权回来后刷新
     LifecycleResumeEffect(Unit) {
@@ -154,6 +160,8 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
         wakeAccessibilityOn = isWakeAccessibilityFallbackEnabled(context)
         wakeAssistantRole = assistantRoleState(context)
         wakeAutoListen.value = FloatingWakePrefs.isAutoListenOnWake(context)
+        morningBriefingEnabled = WakePrefs.morningBriefingEnabled(context)
+        morningBriefingFeedsRaw = WakePrefs.morningBriefingFeedUrls(context).joinToString("\n")
         onPauseOrDispose {}
     }
 
@@ -361,6 +369,39 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
                     }
                     if (displaySetting.enableFloatingChatWindow || wakeAssistantRole == AssistantRoleState.HELD) {
                         wakeAutoListenItem(context, wakeAutoListen, settings.getSelectedASRProvider() != null)
+                    }
+                    switchItem(
+                        checked = morningBriefingEnabled,
+                        onCheckedChange = { enabled ->
+                            morningBriefingEnabled = enabled
+                            WakePrefs.setMorningBriefingEnabled(context, enabled)
+                        },
+                        headlineContent = { Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_title)) },
+                        supportingContent = { Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_desc)) },
+                    )
+                    if (morningBriefingEnabled) {
+                        formItem(
+                            headlineContent = {
+                                Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_label))
+                            },
+                            supportingContent = {
+                                Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_desc))
+                            },
+                        ) {
+                            OutlinedTextField(
+                                value = morningBriefingFeedsRaw,
+                                onValueChange = {
+                                    morningBriefingFeedsRaw = it
+                                    WakePrefs.setMorningBriefingFeedsRaw(context, it)
+                                },
+                                placeholder = {
+                                    Text(stringResource(R.string.assistant_page_local_tools_morning_briefing_feeds_placeholder))
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 2,
+                                maxLines = 5,
+                            )
+                        }
                     }
                     item(
                         onClick = { openBatteryOptimizationSettings(context, ignoringBatteryOptimizations) },

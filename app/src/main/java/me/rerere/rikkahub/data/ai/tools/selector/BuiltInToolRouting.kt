@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.data.ai.tools.selector
 
 import me.rerere.rikkahub.data.ai.tools.local.ALARM_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.NUTRITION_HEALTH_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.WEB_BROWSER_TOOL_NAME
 
 /**
  * R38 内置工具静态路由注册表（第一层）。
@@ -40,6 +42,7 @@ object BuiltInToolRouting {
         "get_device_info",
         "show_card",
         "workspace_read_file",
+        "workspace_search_notes",
         "workspace_write_file",
         "workspace_edit_file",
         "workspace_shell",
@@ -108,10 +111,13 @@ object BuiltInToolRouting {
         "memory_delete" to listOf("delete memory", "forget this", "forget that", "clear memory", "remove memory"),
         "search_web" to listOf("search web", "search online", "web search", "latest news", "look up online"),
         "scrape_web" to listOf("open webpage", "read webpage", "fetch webpage", "scrape page", "page content", "url content"),
+        WEB_BROWSER_TOOL_NAME to listOf("web browser", "open in browser", "browse website", "browser snapshot", "fill web form", "click on webpage", "navigate browser"),
+        NUTRITION_HEALTH_TOOL_NAME to listOf("meal nutrition", "calorie log", "log meal", "nutrition summary", "macros intake", "protein intake", "health connect nutrition"),
         "recent_chats" to listOf("recent chats", "chat history", "previous conversation", "last conversation", "past chats"),
         "conversation_search" to listOf("search chats", "search conversations", "find in chat", "search chat history", "find message"),
         "conversation_read" to listOf("read conversation", "open conversation", "chat details", "view conversation"),
         "workspace_read_file" to listOf("read file", "view file", "open file", "file content", "workspace file"),
+        "workspace_search_notes" to listOf("search notes", "find notes", "obsidian vault", "obsidian notes", "markdown notes", "frontmatter tag"),
         "workspace_write_file" to listOf("write file", "create file", "save file", "new file", "write to file"),
         "workspace_edit_file" to listOf("edit file", "modify file", "change file", "update code", "patch file"),
         "workspace_shell" to listOf("run command", "execute command", "command line", "run script", "build project"),
@@ -283,6 +289,14 @@ object BuiltInToolRouting {
             secondary = listOf("语音", "说出来"),
             negative = listOf("朗读出来", "语音播报"),
         ),
+        spec(
+            NUTRITION_HEALTH_TOOL_NAME, "health",
+            primary = listOf(
+                "营养记录", "饮食记录", "热量记录", "卡路里", "宏量营养", "蛋白质摄入",
+                "膳食营养", "今天吃了什么", "记录这顿饭", "饮食热量", "营养汇总", "健康连接",
+            ),
+            secondary = listOf("热量", "蛋白质", "碳水", "脂肪", "钠摄入", "餐食"),
+        ),
 
         // ---- 记忆 7 个 ----
         spec(
@@ -349,6 +363,15 @@ object BuiltInToolRouting {
             secondary = listOf("网页", "链接", "网址"),
             negative = listOf("打开应用", "打开设置"),
         ),
+        spec(
+            WEB_BROWSER_TOOL_NAME, "web",
+            primary = listOf(
+                "内置浏览器", "网页浏览器", "浏览器打开", "网页交互", "网页快照",
+                "填写表单", "点击网页", "网页点击", "网页填表", "浏览网页",
+            ),
+            secondary = listOf("浏览器", "表单", "翻页浏览"),
+            negative = listOf("系统设置", "相册"),
+        ),
 
         // ---- 会话 3 个 ----
         spec(
@@ -368,7 +391,7 @@ object BuiltInToolRouting {
             secondary = listOf("对话", "详情", "查看"),
         ),
 
-        // ---- 工作区 6 个 ----
+        // ---- 工作区 7 个 ----
         spec(
             "workspace_read_file", "workspace",
             primary = listOf(
@@ -377,6 +400,15 @@ object BuiltInToolRouting {
             ),
             secondary = listOf("读取", "文件", "内容", "read file"),
             negative = listOf("写文件", "编辑文件", "搜索文件", "找文件"),
+        ),
+        spec(
+            "workspace_search_notes", "workspace",
+            primary = listOf(
+                "搜笔记", "找笔记", "搜索笔记", "查找笔记", "笔记库", "知识库",
+                "obsidian", "读书笔记", "笔记标签", "markdown笔记", "工作区笔记",
+            ),
+            secondary = listOf("笔记", "双链", "frontmatter"),
+            negative = listOf("写文件", "保存记忆", "写入记忆"),
         ),
         spec(
             "workspace_write_file", "workspace",
