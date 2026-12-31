@@ -233,6 +233,9 @@ sealed class UIMessagePart {
     data class Notice(
         val title: String,
         val text: String,
+        // #25: 宿主/提醒/后台可携带结构化卡片；AI 对话内出卡走 show_card 工具，不占用该字段
+        @Serializable(with = RikkaCardJsonSerializer::class)
+        val card: RikkaCard? = null,
         override var metadata: JsonObject? = null,
     ) : UIMessagePart()
 }

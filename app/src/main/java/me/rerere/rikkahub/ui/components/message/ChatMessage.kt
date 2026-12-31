@@ -87,6 +87,7 @@ import me.rerere.rikkahub.ui.components.cards.HtmlCardBlock
 import me.rerere.rikkahub.ui.components.cards.HtmlCardSplitter
 import me.rerere.rikkahub.ui.components.cards.MessagePiece
 import me.rerere.rikkahub.ui.components.cards.RikkaCardView
+import me.rerere.rikkahub.ui.components.cards.openRikkaCardTarget
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
 import me.rerere.rikkahub.ui.components.richtext.preview.containsInlinePreviewFence
@@ -144,11 +145,17 @@ fun ChatMessage(
     }
     // 助手消息在第一个 token 之前也可能只有 Notice，那时要走下面的流程才有加载状态和操作栏
     if (message.role == MessageRole.USER && message.isNoticeOnly) {
+        val noticeNavController = LocalNavController.current
         ChatMessageNotices(
             message = message,
-            // 回复失败时这是最后一个节点，没有助手消息可以点重新生成
+            // 回复失败时这是最后一个节点，没有助手消息可以点重新生成；
+            // 卡片通知额外保留重试入口，生成结束后即使后面已有回复也能重新生成
             onRetry = onRegenerate.takeIf { lastMessage && !loading },
+            onCardRetry = onRegenerate.takeIf { !loading },
             onDelete = onDelete,
+            onOpenTarget = { target ->
+                openRikkaCardTarget(noticeNavController, assistant?.id, target)
+            },
             modifier = modifier,
         )
         return
@@ -436,16 +443,7 @@ private fun MessagePartsBlock(
                     RikkaCardView(
                         card = it,
                         onOpenTarget = { target ->
-                            when (target) {
-                                "home" -> navController.navigate(Screen.Home)
-                                "history" -> navController.navigate(Screen.History)
-                                "settings" -> navController.navigate(Screen.Setting)
-                                "web-server" -> navController.navigate(Screen.SettingWeb)
-                                "stats" -> navController.navigate(Screen.Stats)
-                                "assistant-tools" -> assistant?.id?.let { id ->
-                                    navController.navigate(Screen.AssistantLocalTool(id.toString()))
-                                }
-                            }
+                            openRikkaCardTarget(navController, assistant?.id, target)
                         },
                     )
                 }

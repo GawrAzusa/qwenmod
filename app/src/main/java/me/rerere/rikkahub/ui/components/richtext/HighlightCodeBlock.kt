@@ -70,7 +70,7 @@ import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewChrome
 import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewAuto
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFrame
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFullscreenDialog
-import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewTheme
+import me.rerere.rikkahub.ui.components.richtext.preview.rememberInlinePreviewTheme
 import me.rerere.rikkahub.ui.components.richtext.preview.InlineSvgPreview
 import me.rerere.rikkahub.ui.components.richtext.preview.buildStandaloneHtml
 import me.rerere.rikkahub.ui.components.richtext.preview.previewLanguageOf
@@ -94,7 +94,6 @@ fun HighlightCodeBlock(
 ) {
     val settings = LocalSettings.current.displaySetting
     val autoPreviewAllowed = LocalInlinePreviewAuto.current && settings.autoPreviewCodeBlocks
-    val darkMode = LocalDarkMode.current
     val clipboardManager = LocalClipboard.current
     val scope = rememberCoroutineScope()
 val toaster = LocalToaster.current
@@ -103,13 +102,9 @@ val toaster = LocalToaster.current
     val previewLanguage = remember(normalizedLanguage) { previewLanguageOf(normalizedLanguage) }
     val complete = completeCodeBlock || !isStreaming
     val colorScheme = MaterialTheme.colorScheme
-    val previewTheme = remember(darkMode, colorScheme) {
-        InlinePreviewTheme(
-            dark = darkMode,
-            surface = colorScheme.surface.toCssHex(),
-            onSurface = colorScheme.onSurface.toCssHex(),
-            primary = colorScheme.primary.toCssHex(),
-        )
+    val previewTheme = rememberInlinePreviewTheme()
+    val fullscreenTheme = remember(previewTheme, colorScheme.surface) {
+        previewTheme.copy(shellBackground = colorScheme.surface.toCssHex())
     }
     var manualPreviewMode by remember(normalizedLanguage) { mutableStateOf<Boolean?>(null) }
     val previewMode = previewLanguage != null && (manualPreviewMode ?: autoPreviewAllowed)
@@ -125,7 +120,7 @@ val toaster = LocalToaster.current
                         "html", "svg" -> buildStandaloneHtml(
                             code = code,
                             previewLanguage = previewLanguage,
-                            theme = previewTheme,
+                            theme = fullscreenTheme,
                         )
                         "mermaid" -> buildMermaidHtml(code = code, colorScheme = colorScheme)
                         else -> null
@@ -244,6 +239,7 @@ val toaster = LocalToaster.current
             title = fullscreenTitle,
             html = html,
             onDismiss = { fullscreenHtml = null },
+            theme = fullscreenTheme,
         )
     }
 }

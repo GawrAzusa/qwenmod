@@ -225,6 +225,51 @@ class ProgressiveHtmlTest {
     }
 
     @Test
+    fun `inline shells inject md theme variables and runtime bridge at document build time`() {
+        val theme = InlinePreviewTheme(
+            dark = true,
+            surface = "#121212",
+            onSurface = "#E6E1E5",
+            primary = "#D0BCFF",
+            shellBackground = "#1C1B1F",
+            colors = mapOf("--md-surface-container-low" to "#1D1B20"),
+        )
+        val variables = theme.allCssVariables()
+        assertEquals(33, variables.size)
+        assertEquals("#D0BCFF", variables["--md-primary"])
+        assertEquals("#1D1B20", variables["--md-surface-container-low"])
+        assertEquals("#1C1B1F", variables["--rikka-background"])
+        assertEquals("dark", theme.schemeName)
+
+        val shell = buildInlineHtmlShell(theme)
+        assertTrue(shell.contains("""<html data-theme="dark" class="dark" style="color-scheme:dark">"""))
+        assertTrue(shell.contains(":root { color-scheme: dark; --md-is-dark: 1;"))
+        assertTrue(shell.contains("--md-primary:#D0BCFF;"))
+        assertTrue(shell.contains("--rikka-background:#1C1B1F;"))
+        assertTrue(shell.contains("window.__rikkaApplyTheme"))
+        assertTrue(shell.contains("window.RikkaCardTheme"))
+        assertTrue(shell.contains("rikka-theme-change"))
+        assertTrue(shell.contains("prefers-color-scheme"))
+
+        val svgShell = buildInlineSvgShell(theme)
+        assertTrue(svgShell.contains("""<html data-theme="dark" class="dark" style="color-scheme:dark">"""))
+        assertTrue(svgShell.contains("--md-primary:#D0BCFF;"))
+        assertTrue(svgShell.contains("window.__rikkaApplyTheme"))
+
+        val standalone = buildStandaloneHtml("<div>hi</div>", "html", theme)
+        assertNotNull(standalone)
+        assertTrue(standalone!!.contains("--md-primary:#D0BCFF;"))
+        assertTrue(standalone.contains("window.__rikkaApplyTheme"))
+
+        val update = buildInlineThemeUpdateScript(
+            theme.copy(dark = false, primary = "#6750A4", colors = mapOf("--md-primary" to "#6750A4")),
+        )
+        assertTrue(update.contains("window.__rikkaApplyTheme"))
+        assertTrue(update.contains("\"light\""))
+        assertTrue(update.contains("\"--md-primary\":\"#6750A4\""))
+    }
+
+    @Test
     fun `standalone HTML keeps local scripts and strips remote ones`() {
         val theme = InlinePreviewTheme(dark = false, surface = "#ffffff", onSurface = "#000000", primary = "#0000ff")
         val html = buildStandaloneHtml(

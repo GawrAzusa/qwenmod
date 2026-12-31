@@ -34,6 +34,7 @@ import android.widget.FrameLayout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -217,7 +218,7 @@ private class InlinePreviewWebViewClient(
         state.isLoading = false
         state.isPageFinished = false
         Log.w(TAG, "inline preview renderer exited (crashed=${detail?.didCrash()})")
-        webView.release(rendererGone = true)
+        webView.scheduleRelease(rendererGone = true)
         return true
     }
 }
@@ -321,6 +322,27 @@ private class PreviewWebView(context: Context) : ViewportSoftwareLayer.ContentVi
         boundState = null
     }
 
+    @Volatile
+    private var releaseScheduled = false
+    @Volatile
+    private var releaseRendererGone = false
+
+    /**
+     * Defers the WebView teardown out of the current Compose layout/draw pass. Calling
+     * [release] synchronously from AndroidView.onRelease mutates native view state
+     * (visibility, stopLoading, onPause, removeJavascriptInterface) while Compose is detaching
+     * the preview node, which can re-enter measure/layout and crash with
+     * "LayoutNode should be attached to an owner".
+     */
+    fun scheduleRelease(rendererGone: Boolean = false) {
+        if (rendererGone) releaseRendererGone = true
+        if (releaseScheduled) return
+        releaseScheduled = true
+        mainHandler.post {
+            if (!isReleased) release(rendererGone = releaseRendererGone)
+        }
+    }
+
     fun release(rendererGone: Boolean = false) {
         if (isReleased) return
         if (BuildConfig.DEBUG) Log.d(TAG, "release preview WebView")
@@ -372,7 +394,7 @@ private class PreviewWebView(context: Context) : ViewportSoftwareLayer.ContentVi
 
 private val releasedClient = object : WebViewClient() {
     override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-        (view as? PreviewWebView)?.release(rendererGone = true)
+        (view as? PreviewWebView)?.scheduleRelease(rendererGone = true)
         return true
     }
 }
@@ -396,7 +418,7 @@ private class PreviewHost(
 
     fun release() {
         viewportRef?.layer = null
-        webView.release()
+        webView.scheduleRelease()
     }
 }
 
@@ -410,17 +432,35 @@ private class PreviewHost(
 internal fun InlinePreviewWebView(
     state: InlinePreviewWebState,
     modifier: Modifier = Modifier,
+    theme: InlinePreviewTheme? = null,
 ) {
+    val pageFinished = state.isPageFinished
     val viewport = if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
         remember { WebViewViewport() }
     } else {
         null
     }
     val touchLock = rememberUpdatedState(LocalInlinePreviewTouchLock.current)
+    val focusController = LocalInlinePreviewFocusController.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(Unit) {
-        onDispose { touchLock.value(false) }
+    DisposableEffect(state, focusController) {
+        val clearFocus: () -> Unit = { state.webView?.clearFocus() }
+        focusController?.attach(clearFocus)
+        onDispose {
+            clearFocus()
+            focusController?.detach(clearFocus)
+            mainHandler.post { touchLock.value(false) }
+        }
+    }
+    // Push the app theme into the loaded document without reloading it, so card state and
+    // `rikka-theme-change` listeners survive an app light/dark switch. The initial document
+    // already carries the same variables in :root for first-frame / parse-time reads.
+    LaunchedEffect(state, theme, pageFinished) {
+        if (theme == null || !pageFinished) return@LaunchedEffect
+        val webView = state.webView ?: return@LaunchedEffect
+        if (webView is PreviewWebView && webView.isReleased) return@LaunchedEffect
+        webView.evaluateJavascript(buildInlineThemeUpdateScript(theme), null)
     }
     // Timers, CSS animations and scripts inside a preview must not keep running while the app is
     // in the background. The web document and its state stay alive for a fast resume.
@@ -495,7 +535,6 @@ internal fun InlinePreviewWebView(
             host.bind(state)
         },
         onRelease = { host ->
-            viewport?.layer = null
             host.release()
         },
     )

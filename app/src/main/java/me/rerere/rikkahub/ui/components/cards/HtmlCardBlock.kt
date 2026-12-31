@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,12 +15,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -29,12 +32,13 @@ import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.richtext.preview.InlineHtmlPreview
+import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFocusController
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFrame
 import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewFullscreenDialog
-import me.rerere.rikkahub.ui.components.richtext.preview.InlinePreviewTheme
 import me.rerere.rikkahub.ui.components.richtext.preview.InlineSvgPreview
+import me.rerere.rikkahub.ui.components.richtext.preview.LocalInlinePreviewFocusController
 import me.rerere.rikkahub.ui.components.richtext.preview.buildStandaloneHtml
-import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.components.richtext.preview.rememberInlinePreviewTheme
 import me.rerere.rikkahub.utils.toCssHex
 
 private fun cardPreviewLanguage(html: String, sourceLanguage: String): String {
@@ -58,15 +62,10 @@ internal fun HtmlCardBlock(
     collapsedByDefault: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val darkMode = LocalDarkMode.current
-    val colorScheme = MaterialTheme.colorScheme
-    val previewTheme = remember(darkMode, colorScheme) {
-        InlinePreviewTheme(
-            dark = darkMode,
-            surface = colorScheme.surface.toCssHex(),
-            onSurface = colorScheme.onSurface.toCssHex(),
-            primary = colorScheme.primary.toCssHex(),
-        )
+    val previewTheme = rememberInlinePreviewTheme()
+    val fullscreenSurface = MaterialTheme.colorScheme.surface
+    val fullscreenTheme = remember(previewTheme, fullscreenSurface) {
+        previewTheme.copy(shellBackground = fullscreenSurface.toCssHex())
     }
     val previewLanguage = remember(html, sourceLanguage) {
         cardPreviewLanguage(html, sourceLanguage)
@@ -74,9 +73,14 @@ internal fun HtmlCardBlock(
     val resolvedTitle = title?.takeIf { it.isNotBlank() }
         ?: if (previewLanguage == "svg") "SVG" else "HTML"
     var expanded by remember(html, collapsedByDefault) { mutableStateOf(!collapsedByDefault) }
+    // Keep the preview mounted after the first expansion so collapsing never removes a focused
+    // AndroidView from the Compose tree (which can crash layout). It is simply clipped to zero
+    // height while collapsed; never-expanded cards still cost nothing.
+    var keepPreviewMounted by remember(html, collapsedByDefault) { mutableStateOf(!collapsedByDefault) }
+    val focusController = remember { InlinePreviewFocusController() }
     var fullscreen by remember(html) { mutableStateOf(false) }
-    val fullscreenHtml = remember(html, previewLanguage, previewTheme) {
-        runCatching { buildStandaloneHtml(html, previewLanguage, previewTheme) }.getOrNull()
+    val fullscreenHtml = remember(html, previewLanguage, fullscreenTheme) {
+        runCatching { buildStandaloneHtml(html, previewLanguage, fullscreenTheme) }.getOrNull()
     }
 
     Surface(
@@ -115,7 +119,18 @@ internal fun HtmlCardBlock(
                     }
                 }
                 IconButton(
-                    onClick = { expanded = !expanded },
+                    onClick = {
+                        if (expanded) {
+                            // Drop native WebView focus before hiding it. Removing a focused
+                            // AndroidView during composition can leave Compose placing a detached
+                            // LayoutNode ("LayoutNode should be attached to an owner").
+                            focusController.clear()
+                            expanded = false
+                        } else {
+                            expanded = true
+                            keepPreviewMounted = true
+                        }
+                    },
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
@@ -128,26 +143,33 @@ internal fun HtmlCardBlock(
                     )
                 }
             }
-            if (expanded) {
-                InlinePreviewFrame(
-                    previewLanguage = previewLanguage,
-                    code = html,
-                    complete = true,
-                    modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
-                ) { heightState, _ ->
-                    when (previewLanguage) {
-                        "svg" -> InlineSvgPreview(
-                            code = html,
-                            complete = true,
-                            theme = previewTheme,
-                            heightState = heightState,
-                        )
-                        else -> InlineHtmlPreview(
-                            code = html,
-                            complete = true,
-                            theme = previewTheme,
-                            heightState = heightState,
-                        )
+            if (keepPreviewMounted) {
+                val previewModifier = if (expanded) {
+                    Modifier.padding(start = 4.dp, end = 4.dp, bottom = 4.dp)
+                } else {
+                    Modifier.height(0.dp).clipToBounds()
+                }
+                CompositionLocalProvider(LocalInlinePreviewFocusController provides focusController) {
+                    InlinePreviewFrame(
+                        previewLanguage = previewLanguage,
+                        code = html,
+                        complete = true,
+                        modifier = previewModifier,
+                    ) { heightState, _ ->
+                        when (previewLanguage) {
+                            "svg" -> InlineSvgPreview(
+                                code = html,
+                                complete = true,
+                                theme = previewTheme,
+                                heightState = heightState,
+                            )
+                            else -> InlineHtmlPreview(
+                                code = html,
+                                complete = true,
+                                theme = previewTheme,
+                                heightState = heightState,
+                            )
+                        }
                     }
                 }
             }
@@ -159,6 +181,7 @@ internal fun HtmlCardBlock(
             title = resolvedTitle,
             html = fullscreenHtml,
             onDismiss = { fullscreen = false },
+            theme = fullscreenTheme,
         )
     }
 }

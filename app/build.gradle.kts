@@ -30,8 +30,8 @@ android {
         applicationId = "me.rerere.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 253
-        versionName = "3.8.15"
+        versionCode = 259
+        versionName = "3.8.21"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -363,6 +363,8 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.modelcontextprotocol.kotlin.sdk.server)
     testImplementation(libs.kotlinx.coroutines.test)
+    // The inline preview theme bridge needs a real JSONObject, not the Android JVM stub.
+    testRuntimeOnly("org.json:json:20250517")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

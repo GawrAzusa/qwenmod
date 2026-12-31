@@ -15,7 +15,75 @@ internal data class InlinePreviewTheme(
     val surface: String,
     val onSurface: String,
     val primary: String,
-)
+    val shellBackground: String = surface,
+    val colors: Map<String, String> = emptyMap(),
+    val fontFamily: String = "system-ui,-apple-system,Roboto,sans-serif",
+    val fontSizePx: Float = 15f,
+) {
+    val schemeName: String get() = if (dark) "dark" else "light"
+
+    /**
+     * Full CSS variable payload shared by the static shell and runtime theme updates.
+     * Every color is normalized to an absolute hex value so cards never observe empty strings
+     * or `transparent` while resolving `--md-*`.
+     */
+    fun allCssVariables(): Map<String, String> {
+        val background = safeCssColor(surface, if (dark) "#121212" else "#FFFBFE")
+        val foreground = safeCssColor(onSurface, if (dark) "#E6E1E5" else "#1C1B1F")
+        val accent = safeCssColor(primary, if (dark) "#D0BCFF" else "#6750A4")
+        val shell = safeCssColor(shellBackground, background)
+        val result = linkedMapOf(
+            "--md-background" to background,
+            "--md-on-background" to foreground,
+            "--md-surface" to background,
+            "--md-surface-container-lowest" to shell,
+            "--md-surface-container-low" to shell,
+            "--md-surface-container" to shell,
+            "--md-surface-container-high" to shell,
+            "--md-surface-container-highest" to shell,
+            "--md-on-surface" to foreground,
+            "--md-on-surface-variant" to foreground,
+            "--md-primary" to accent,
+            "--md-on-primary" to if (dark) "#000000" else "#FFFFFF",
+            "--md-primary-container" to accent,
+            "--md-on-primary-container" to if (dark) "#000000" else "#FFFFFF",
+            "--md-secondary" to accent,
+            "--md-on-secondary" to if (dark) "#000000" else "#FFFFFF",
+            "--md-secondary-container" to shell,
+            "--md-on-secondary-container" to foreground,
+            "--md-tertiary" to accent,
+            "--md-on-tertiary" to if (dark) "#000000" else "#FFFFFF",
+            "--md-tertiary-container" to shell,
+            "--md-on-tertiary-container" to foreground,
+            "--md-outline" to if (dark) "#938F99" else "#79747E",
+            "--md-outline-variant" to if (dark) "#49454F" else "#CAC4D0",
+            "--md-error" to if (dark) "#F2B8B5" else "#B3261E",
+            "--md-on-error" to if (dark) "#601410" else "#FFFFFF",
+            "--md-error-container" to if (dark) "#8C1D18" else "#F9DEDC",
+            "--md-on-error-container" to if (dark) "#F9DEDC" else "#410E0B",
+        )
+        result.keys.toList().forEach { name ->
+            val override = colors[name]
+            if (override != null) result[name] = safeCssColor(override, result.getValue(name))
+        }
+        result["--rikka-background"] = shell
+        result["--rikka-foreground"] = foreground
+        result["--rikka-accent"] = accent
+        result["--rikka-font-family"] = fontFamily.ifBlank { "system-ui,-apple-system,Roboto,sans-serif" }
+        result["--rikka-font-size"] = "${fontSizePx}px"
+        return result
+    }
+}
+
+private val cssHexColor = Regex("^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+private fun safeCssColor(value: String?, fallback: String): String {
+    val normalized = value?.trim()
+    return if (normalized != null && cssHexColor.matches(normalized)) normalized else fallback
+}
+
+private fun cssVariablesBlock(theme: InlinePreviewTheme): String =
+    theme.allCssVariables().entries.joinToString(separator = "") { (name, value) -> "$name:$value;" }
 
 internal const val INLINE_PREVIEW_CSP =
     "default-src 'none'; " +
@@ -27,24 +95,31 @@ internal const val INLINE_PREVIEW_CSP =
         "connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; " +
         "object-src 'none'; base-uri 'self'; form-action 'none'"
 
-private fun baseCss(theme: InlinePreviewTheme, fullscreen: Boolean): String = """
-    :root { color-scheme: ${if (theme.dark) "dark" else "light"}; }
-    html, body { margin: 0; padding: 0; background: transparent; }
-    html { -webkit-text-size-adjust: 100%; }
-    body { color: ${theme.onSurface}; }
-    a { color: ${theme.primary}; }
-    ${if (fullscreen) "html, body { width: 100%; height: 100%; }" else ""}
-""".trimIndent()
+private fun baseCss(theme: InlinePreviewTheme, fullscreen: Boolean): String {
+    val scheme = theme.schemeName
+    val isDarkFlag = if (theme.dark) "1" else "0"
+    return """
+        :root { color-scheme: $scheme; --md-is-dark: $isDarkFlag; ${cssVariablesBlock(theme)} }
+        html, body { margin: 0; padding: 0; background: var(--rikka-background); }
+        html { -webkit-text-size-adjust: 100%; color-scheme: $scheme; color: var(--md-on-surface); }
+        body { color: var(--md-on-surface); font-family: var(--rikka-font-family); font-size: var(--rikka-font-size); }
+        a { color: var(--md-primary); }
+        ${if (fullscreen) "html, body { width: 100%; height: 100%; }" else ""}
+    """.trimIndent()
+}
 
-internal fun buildInlineHtmlShell(theme: InlinePreviewTheme): String = """
+internal fun buildInlineHtmlShell(theme: InlinePreviewTheme): String {
+    val scheme = theme.schemeName
+    return """
     <!DOCTYPE html>
-    <html>
+    <html data-theme="$scheme" class="$scheme" style="color-scheme:$scheme">
     <head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <meta http-equiv="Content-Security-Policy" content="$INLINE_PREVIEW_CSP">
       <style>${baseCss(theme, fullscreen = false)}</style>
       <style id="rikka-streaming-styles"></style>
+      <script>$INLINE_PREVIEW_THEME_RUNTIME_SCRIPT</script>
       <script>
       (function() {
         var bridge = window.AndroidPreviewBridge;
@@ -166,6 +241,7 @@ internal fun buildInlineHtmlShell(theme: InlinePreviewTheme): String = """
           if (stylesCss !== lastStyles) {
             styleElement.textContent = stylesCss;
             lastStyles = stylesCss;
+            if (window.__rikkaSyncThemeCss) window.__rikkaSyncThemeCss();
           }
           if (bodyHtml !== lastBody) {
             removeInjectedScripts();
@@ -184,6 +260,7 @@ internal fun buildInlineHtmlShell(theme: InlinePreviewTheme): String = """
             if (finished) return;
             finished = true;
             window.setTimeout(function() {
+              if (window.__rikkaSyncThemeCss) window.__rikkaSyncThemeCss();
               document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
               window.dispatchEvent(new Event('load'));
               scheduleMeasure();
@@ -258,10 +335,13 @@ internal fun buildInlineHtmlShell(theme: InlinePreviewTheme): String = """
     <body></body>
     </html>
 """.trimIndent()
+}
 
-internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String = """
+internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String {
+    val scheme = theme.schemeName
+    return """
     <!DOCTYPE html>
-    <html>
+    <html data-theme="$scheme" class="$scheme" style="color-scheme:$scheme">
     <head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -271,6 +351,7 @@ internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String = """
         html, body { overflow: hidden; }
         body > svg { display: block; width: 100%; height: auto !important; max-width: 100%; }
       </style>
+      <script>$INLINE_PREVIEW_THEME_RUNTIME_SCRIPT</script>
       <script>
       (function() {
         var bridge = window.AndroidPreviewBridge;
@@ -376,6 +457,7 @@ internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String = """
               new ResizeObserver(scheduleMeasure).observe(svg);
             }
           }
+          if (window.__rikkaSyncThemeCss) window.__rikkaSyncThemeCss();
           scheduleMeasure();
           return true;
         }
@@ -383,6 +465,7 @@ internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String = """
         function init() {
           window.__rikkaUpdateSvg = updateSvg;
           window.addEventListener('resize', scheduleMeasure);
+          if (window.__rikkaSyncThemeCss) window.__rikkaSyncThemeCss();
           scheduleMeasure();
         }
 
@@ -397,6 +480,7 @@ internal fun buildInlineSvgShell(theme: InlinePreviewTheme): String = """
     <body></body>
     </html>
 """.trimIndent()
+}
 
 private fun ProgressiveHtmlSnapshot.effectiveStyles(): String {
     val imports = stylesheets.mapNotNull { canonicalizeAllowedLocalAssetUrl(it) }.distinct()
@@ -524,41 +608,47 @@ internal fun buildStandaloneHtml(
     code: String,
     previewLanguage: String,
     theme: InlinePreviewTheme,
-): String? = when (previewLanguage) {
-    "html" -> {
-        val snapshot = runCatching { completeProgressiveHtml(code) }.getOrNull() ?: return null
-        val prepared = snapshot.withAutoMath(complete = true)
-        val scripts = allowedScripts(prepared.scripts)
-        buildString {
-            append("<!DOCTYPE html><html><head><meta charset=\"UTF-8\">")
-            append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
-            append("<meta http-equiv=\"Content-Security-Policy\" content=\"$INLINE_PREVIEW_CSP\">")
-            append("<style>${baseCss(theme, fullscreen = true)}</style>")
-            append("<style>${prepared.effectiveStyles()}</style>")
-            scripts.filter { it.inHead }.forEach { append(scriptHtml(it)) }
-            append("</head><body${attributesToHtml(prepared.bodyAttributes)}>")
-            append(prepared.bodyHtml)
-            scripts.filterNot { it.inHead }.forEach { append(scriptHtml(it)) }
-            append("</body></html>")
+): String? {
+    val scheme = theme.schemeName
+    return when (previewLanguage) {
+        "html" -> {
+            val snapshot = runCatching { completeProgressiveHtml(code) }.getOrNull() ?: return null
+            val prepared = snapshot.withAutoMath(complete = true)
+            val scripts = allowedScripts(prepared.scripts)
+            buildString {
+                append("<!DOCTYPE html><html data-theme=\"$scheme\" class=\"$scheme\" style=\"color-scheme:$scheme\"><head><meta charset=\"UTF-8\">")
+                append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
+                append("<meta http-equiv=\"Content-Security-Policy\" content=\"$INLINE_PREVIEW_CSP\">")
+                append("<style>${baseCss(theme, fullscreen = true)}</style>")
+                append("<style>${prepared.effectiveStyles()}</style>")
+                append("<script>$INLINE_PREVIEW_THEME_RUNTIME_SCRIPT</script>")
+                scripts.filter { it.inHead }.forEach { append(scriptHtml(it)) }
+                append("</head><body${attributesToHtml(prepared.bodyAttributes)}>")
+                append(prepared.bodyHtml)
+                scripts.filterNot { it.inHead }.forEach { append(scriptHtml(it)) }
+                append("</body></html>")
+            }
         }
-    }
-    "svg" -> {
-        val svg = extractProgressiveSvg(code) ?: sanitizeSvgSource(code)
-        buildString {
-            append("<!DOCTYPE html><html><head><meta charset=\"UTF-8\">")
-            append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
-            append("<meta http-equiv=\"Content-Security-Policy\" content=\"$INLINE_PREVIEW_CSP\">")
-            append("<style>${baseCss(theme, fullscreen = true)}")
-            append("body { display: grid; place-items: center; padding: 16px; box-sizing: border-box; }")
-            append("body > svg { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }")
-            append("</style></head><body>$svg")
-            append("<script>(function(){var s=document.querySelector('body>svg');")
-            append("if(!s||s.hasAttribute('viewBox')||!s.hasAttribute('width')||!s.hasAttribute('height'))return;")
-            append("var w=s.width.baseVal,h=s.height.baseVal;")
-            append("if(w.unitType!==SVGLength.SVG_LENGTHTYPE_PERCENTAGE&&h.unitType!==SVGLength.SVG_LENGTHTYPE_PERCENTAGE&&w.value>0&&h.value>0){")
-            append("s.setAttribute('viewBox',[0,0,w.value,h.value].join(' '));}})();</script>")
-            append("</body></html>")
+        "svg" -> {
+            val svg = extractProgressiveSvg(code) ?: sanitizeSvgSource(code)
+            buildString {
+                append("<!DOCTYPE html><html data-theme=\"$scheme\" class=\"$scheme\" style=\"color-scheme:$scheme\"><head><meta charset=\"UTF-8\">")
+                append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
+                append("<meta http-equiv=\"Content-Security-Policy\" content=\"$INLINE_PREVIEW_CSP\">")
+                append("<style>${baseCss(theme, fullscreen = true)}")
+                append("body { display: grid; place-items: center; padding: 16px; box-sizing: border-box; }")
+                append("body > svg { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }")
+                append("</style>")
+                append("<script>$INLINE_PREVIEW_THEME_RUNTIME_SCRIPT</script>")
+                append("</head><body>$svg")
+                append("<script>(function(){var s=document.querySelector('body>svg');")
+                append("if(!s||s.hasAttribute('viewBox')||!s.hasAttribute('width')||!s.hasAttribute('height'))return;")
+                append("var w=s.width.baseVal,h=s.height.baseVal;")
+                append("if(w.unitType!==SVGLength.SVG_LENGTHTYPE_PERCENTAGE&&h.unitType!==SVGLength.SVG_LENGTHTYPE_PERCENTAGE&&w.value>0&&h.value>0){")
+                append("s.setAttribute('viewBox',[0,0,w.value,h.value].join(' '));}})();</script>")
+                append("</body></html>")
+            }
         }
+        else -> null
     }
-    else -> null
 }

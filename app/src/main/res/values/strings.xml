@@ -1424,6 +1424,8 @@
   <string name="chat_message_tool_show_card">Show card</string>
   <string name="chat_message_tool_show_card_with_title">Show card: %1$s</string>
   <string name="rikka_card_copied">Copied</string>
+  <string name="chat_notice_show_details">Show original</string>
+  <string name="chat_notice_hide_details">Hide original</string>
   <string name="error_fast_model_not_found">Fast model not found. Please select one in settings.</string>
   <string name="error_fast_model_provider_not_found">Provider of the fast model not found</string>
   <string name="assistant_page_clone_with_memories">Also copy memories</string>

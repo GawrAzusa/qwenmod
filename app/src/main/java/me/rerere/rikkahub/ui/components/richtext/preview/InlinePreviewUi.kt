@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -222,8 +223,14 @@ internal fun InlinePreviewFullscreenDialog(
     title: String,
     html: String,
     onDismiss: () -> Unit,
+    theme: InlinePreviewTheme? = null,
 ) {
     val bridge = remember { InlinePreviewBridge() }
+    val focusController = remember { InlinePreviewFocusController() }
+    val dismiss = {
+        focusController.clear()
+        onDismiss()
+    }
     DisposableEffect(bridge) {
         onDispose { bridge.dispose() }
     }
@@ -235,7 +242,7 @@ internal fun InlinePreviewFullscreenDialog(
         )
     }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -259,19 +266,22 @@ internal fun InlinePreviewFullscreenDialog(
                         modifier = Modifier.padding(start = 8.dp),
                     )
                     Spacer(Modifier.weight(1f))
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = dismiss) {
                         Icon(
                             imageVector = HugeIcons.Cancel01,
                             contentDescription = stringResource(R.string.cancel),
                         )
                     }
                 }
-                InlinePreviewWebView(
-                    state = state,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                )
+                CompositionLocalProvider(LocalInlinePreviewFocusController provides focusController) {
+                    InlinePreviewWebView(
+                        state = state,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        theme = theme,
+                    )
+                }
             }
         }
     }

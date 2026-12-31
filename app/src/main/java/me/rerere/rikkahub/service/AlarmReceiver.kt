@@ -11,21 +11,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import me.rerere.ai.ui.toNotificationSummary
 import me.rerere.common.android.RedactedLog
 import me.rerere.rikkahub.ALARM_CLOCK_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.ALARM_REMINDER_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.data.ai.tools.local.AlarmRegistry
+import me.rerere.rikkahub.data.ai.tools.local.ReminderPreset
 import me.rerere.rikkahub.data.ai.tools.local.ReminderRepeat
 import me.rerere.rikkahub.data.ai.tools.local.SELF_WAKE_MAX_STALE_MS
 import me.rerere.rikkahub.data.ai.tools.local.nextDailyTrigger
 import me.rerere.rikkahub.data.ai.tools.local.scheduleAlarmEntry
+import java.time.ZonedDateTime
 
 private const val TAG = "AlarmReceiver"
 
 // 基础提醒通知的 id 偏移：避开聊天完成通知（1）等其它通知 id
-private const val ALARM_NOTIFICATION_ID_BASE = 30000
+internal const val ALARM_NOTIFICATION_ID_BASE = 30000
 
 // r12: 日历事件被改到未来时，至少提前这么多毫秒才算"改期了"（避免几秒内的抖动反复重排）
 private const val CALENDAR_MOVED_SLACK_MS = 60_000L
@@ -98,7 +101,7 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         // 基础提醒通知：不依赖网络与模型，先保证提醒本身送达
-        postBaseNotification(context, id, label, kind, entry?.conversationId)
+        postBaseNotification(context, id, label, kind, entry?.conversationId, entry)
         // #27: 后台保活自检测试闹钟送达记录
         runCatching { BackgroundSelfTest.onAlarmDelivered(context, id) }
 
@@ -128,6 +131,7 @@ class AlarmReceiver : BroadcastReceiver() {
         label: String,
         kind: String,
         conversationId: String?,
+        entry: me.rerere.rikkahub.data.ai.tools.local.AlarmEntry?,
     ) {
         val notificationManager = NotificationManagerCompat.from(context)
         if (!notificationManager.areNotificationsEnabled()) return
@@ -147,13 +151,20 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         val category = if (kind == "alarm") NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER
+        // #25: 普通提醒/闹钟的基础通知也带上与卡片一致的一行摘要（含备注/日程内容）并启用大文本样式；
+        // 后续 ChatService 发出带深链的卡片摘要通知后会取消这条基础通知，避免通知栏重复
+        val summary = entry
+            ?.takeIf { !it.selfWake && it.preset != ReminderPreset.MORNING_BRIEF }
+            ?.let { ReminderWake.buildReminderCard(it, ZonedDateTime.now()).toNotificationSummary() }
+        val contentText = summary ?: if (kind == "alarm") "闹钟" else "提醒"
         val builder = NotificationCompat.Builder(
             context,
             if (kind == "alarm") ALARM_CLOCK_NOTIFICATION_CHANNEL_ID else ALARM_REMINDER_NOTIFICATION_CHANNEL_ID,
         )
             .setSmallIcon(R.drawable.ic_stat_rikkahub)
             .setContentTitle(label)
-            .setContentText(if (kind == "alarm") "闹钟" else "提醒")
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setPriority(if (kind == "alarm") NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
             .setCategory(category)
             .setAutoCancel(true)

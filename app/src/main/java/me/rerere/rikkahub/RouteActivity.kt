@@ -160,6 +160,8 @@ private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
 const val ACTION_OPEN_WEB_SERVER = "me.rerere.rikkahub.action.OPEN_WEB_SERVER"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
+// #25: 带卡片通知点击后直达对应消息节点
+private const val EXTRA_MESSAGE_ID = "messageId"
 
 // MOD r25：RouteActivity 是 exported，任何第三方 App 都能给它塞 conversationId。
 // 非法字符串会在 Screen.Chat 里触发 Uuid.parse 抛异常（甚至崩在导航前），
@@ -170,11 +172,12 @@ private val CONVERSATION_ID_PATTERN =
 private fun String?.asConversationId(): String? =
     this?.trim()?.takeIf { CONVERSATION_ID_PATTERN.matches(it) }
 
-/** 打开指定会话的聊天页 */
-fun conversationIntent(context: Context, conversationId: String): Intent =
+/** 打开指定会话的聊天页；可选 [messageId] 定位到具体消息节点 */
+fun conversationIntent(context: Context, conversationId: String, messageId: String? = null): Intent =
     Intent(context, RouteActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         putExtra(EXTRA_CONVERSATION_ID, conversationId)
+        if (!messageId.isNullOrBlank()) putExtra(EXTRA_MESSAGE_ID, messageId)
     }
 
 class RouteActivity : ComponentActivity() {
@@ -279,11 +282,14 @@ class RouteActivity : ComponentActivity() {
             )
             else -> mediaCreationDestination(intent)
                 ?: intent.getStringExtra(EXTRA_CONVERSATION_ID)?.asConversationId()?.let { conversationId ->
-                    val chat = Screen.Chat(conversationId)
+                    val messageId = intent.getStringExtra(EXTRA_MESSAGE_ID)?.asConversationId()
+                    val chat = Screen.Chat(conversationId, nodeId = messageId)
                     val navigator = Navigator(backStack)
                     // IM 模式下聊天页要紧挨着栈底的 Home，宽屏才能并排显示
                     if (navigator.isImMode) {
-                        if (navigator.currentChat?.id != conversationId) navigator.navigateToChat(chat)
+                        if (navigator.currentChat?.id != conversationId || messageId != null) {
+                            navigator.navigateToChat(chat)
+                        }
                         null
                     } else {
                         chat
