@@ -13,7 +13,6 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.AppScope
-import me.rerere.rikkahub.CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.conversationIntent
 import org.koin.android.ext.android.inject
@@ -163,8 +162,7 @@ class ChatGenerationForegroundService : Service() {
     }
 
     private fun buildNotification(generation: ActiveGeneration) =
-        NotificationCompat.Builder(this, CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+        ForegroundChannel.ChatLiveUpdate.notificationBuilder(this)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(
                 getString(

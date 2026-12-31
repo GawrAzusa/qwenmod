@@ -52,6 +52,7 @@ import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
 import me.rerere.rikkahub.di.repositoryModule
 import me.rerere.rikkahub.di.viewModelModule
+import me.rerere.rikkahub.service.ForegroundChannel
 import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.utils.CrashHandler
@@ -65,12 +66,8 @@ import org.koin.android.ext.koin.androidLogger
 import org.koin.androidx.workmanager.koin.workManagerFactory
 import org.koin.core.context.startKoin
 import java.io.File
-import java.util.Locale
 
 private const val TAG = "RikkaHubApp"
-
-// r13: 通知渠道配置版本+语言都没变时跳过重复创建（省掉冷启动 7 次系统 binder 调用）
-private const val NOTIFICATION_CHANNELS_VERSION = 1
 
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
@@ -341,21 +338,6 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
     }
 
     private fun ensureNotificationChannels() {
-        val prefs = getSharedPreferences("mod_boot", MODE_PRIVATE)
-        val locale = Locale.getDefault().toString()
-        if (prefs.getInt("notification_channels_version", 0) == NOTIFICATION_CHANNELS_VERSION &&
-            prefs.getString("notification_channels_locale", null) == locale
-        ) {
-            return
-        }
-        createNotificationChannel()
-        prefs.edit()
-            .putInt("notification_channels_version", NOTIFICATION_CHANNELS_VERSION)
-            .putString("notification_channels_locale", locale)
-            .apply()
-    }
-
-    private fun createNotificationChannel() {
         val notificationManager = NotificationManagerCompat.from(this)
         val chatCompletedChannel = NotificationChannelCompat
             .Builder(
@@ -365,46 +347,12 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
             .setName(getString(R.string.notification_channel_chat_completed))
             .setVibrationEnabled(true)
             .build()
-        notificationManager.createNotificationChannel(chatCompletedChannel)
-
-        val chatLiveUpdateChannel = NotificationChannelCompat
-            .Builder(
-                CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID,
-                NotificationManagerCompat.IMPORTANCE_LOW
-            )
-            .setName(getString(R.string.notification_channel_chat_live_update))
-            .setVibrationEnabled(false)
-            .build()
-        notificationManager.createNotificationChannel(chatLiveUpdateChannel)
-
-        val webServerChannel = NotificationChannelCompat
-            .Builder(WEB_SERVER_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
-            .setName(getString(R.string.notification_channel_web_server))
-            .setVibrationEnabled(false)
-            .setShowBadge(false)
-            .build()
-        notificationManager.createNotificationChannel(webServerChannel)
-
-        val mediaCreationChannel = NotificationChannelCompat
-            .Builder(MEDIA_CREATION_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_DEFAULT)
-            .setName(getString(R.string.media_creation_title))
-            .build()
-        notificationManager.createNotificationChannel(mediaCreationChannel)
-
-        val memoryDreamChannel = NotificationChannelCompat
-            .Builder(MEMORY_DREAM_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
-            .setName(getString(R.string.memory_dream_title))
-            .setVibrationEnabled(false)
-            .setShowBadge(false)
-            .build()
-        notificationManager.createNotificationChannel(memoryDreamChannel)
 
         val alarmReminderChannel = NotificationChannelCompat
             .Builder(ALARM_REMINDER_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
             .setName(getString(R.string.notification_channel_alarm_reminder))
             .setVibrationEnabled(true)
             .build()
-        notificationManager.createNotificationChannel(alarmReminderChannel)
 
         val alarmClockChannel = NotificationChannelCompat
             .Builder(ALARM_CLOCK_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
@@ -418,7 +366,12 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
                     .build(),
             )
             .build()
-        notificationManager.createNotificationChannel(alarmClockChannel)
+
+        // A restored preference cannot prove that Android still has these channels.
+        notificationManager.createNotificationChannelsCompat(
+            listOf(chatCompletedChannel, alarmReminderChannel, alarmClockChannel) +
+                ForegroundChannel.entries.map { it.channel(::getString) }
+        )
     }
 
     override fun onTerminate() {

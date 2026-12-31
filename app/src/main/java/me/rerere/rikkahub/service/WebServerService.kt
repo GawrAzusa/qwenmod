@@ -18,7 +18,6 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.ACTION_OPEN_WEB_SERVER
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
-import me.rerere.rikkahub.WEB_SERVER_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.web.WebServerManager
 import org.koin.android.ext.android.inject
@@ -155,8 +154,7 @@ class WebServerService : Service() {
         )
     }
 
-    private fun buildStartingNotification() = NotificationCompat.Builder(this, WEB_SERVER_NOTIFICATION_CHANNEL_ID)
-        .setSmallIcon(R.drawable.ic_stat_rikkahub)
+    private fun buildStartingNotification() = ForegroundChannel.WebServer.notificationBuilder(this)
         .setContentTitle(getString(R.string.notification_channel_web_server))
         .setContentText(getString(R.string.notification_web_server_starting))
         .setContentIntent(buildLaunchPendingIntent())
@@ -174,8 +172,7 @@ class WebServerService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, WEB_SERVER_NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+        return ForegroundChannel.WebServer.notificationBuilder(this)
             .setContentTitle(getString(R.string.notification_web_server_running))
             .setContentText(url)
             .setContentIntent(buildLaunchPendingIntent())

@@ -11,7 +11,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import me.rerere.rikkahub.MEMORY_DREAM_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.data.ai.MemoryDreamKeepAlive
@@ -133,8 +132,7 @@ class MemoryDreamForegroundService : Service() {
     }
 
     private fun buildNotification() =
-        NotificationCompat.Builder(this, MEMORY_DREAM_NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+        ForegroundChannel.MemoryDream.notificationBuilder(this)
             .setContentTitle(getString(R.string.memory_dreaming))
             .setContentText(getString(R.string.memory_dream_notification_text))
             .setContentIntent(

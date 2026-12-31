@@ -11,7 +11,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import me.rerere.rikkahub.MEDIA_CREATION_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import kotlin.uuid.Uuid
@@ -151,8 +150,7 @@ class MediaCreationForegroundService : Service() {
     }
 
     private fun buildNotification() =
-        NotificationCompat.Builder(this, MEDIA_CREATION_NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rikkahub)
+        ForegroundChannel.MediaCreation.notificationBuilder(this)
             .setContentTitle(getString(R.string.media_creation_title))
             .setContentText(getString(R.string.media_creation_notification_running, activeRecords.size))
             .setContentIntent(sessionPendingIntent(this, activeRecords.values.last()))

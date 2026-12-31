@@ -215,11 +215,6 @@ private var shareSession: AssistantScreenShareController.Session? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        ensureChannel()
-    }
-
     private fun prepareDanmaku() {
         if (overlay != null) return
         overlay = CompanionDanmakuOverlay(this)
@@ -294,6 +289,7 @@ private var shareSession: AssistantScreenShareController.Session? = null
 
     private fun enterForeground(notification: Notification): Boolean {
         return runCatching {
+            ensureChannel()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceCompat.startForeground(
                     this,
@@ -1219,9 +1215,7 @@ private var shareSession: AssistantScreenShareController.Session? = null
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        val nm = checkNotNull(getSystemService(NotificationManager::class.java))
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "AI 陪看弹幕", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "AI 陪看时的常驻控制条，可暂停或停止"
