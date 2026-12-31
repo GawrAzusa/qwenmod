@@ -241,7 +241,7 @@ class SenseVoiceASRController internal constructor(
 }
 
 @SuppressLint("MissingPermission") // Permission is requested by the chat / assistant entry point.
-private suspend fun recordSenseAudio(stopping: () -> Boolean, emit: suspend (ByteArray) -> Unit) {
+internal suspend fun recordSenseAudio(stopping: () -> Boolean, emit: suspend (ByteArray) -> Unit) {
     val channel = AudioFormat.CHANNEL_IN_MONO
     val format = AudioFormat.ENCODING_PCM_16BIT
     val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, channel, format)

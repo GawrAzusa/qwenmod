@@ -25,6 +25,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.asr.providers.SenseVoiceModelManager
 import me.rerere.asr.providers.SenseVoiceModelState
+import me.rerere.asr.providers.TinyAsrModelManager
+import me.rerere.asr.providers.TinyAsrModelState
 import me.rerere.asr.providers.prepareAndroidOnDeviceModel
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -288,6 +290,32 @@ class FloatingWakeController(
                         throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "SenseVoice prewarm failed", e)
+                    }
+                }
+            }
+        }
+        appScope.launch(Dispatchers.IO) {
+            settingsStore.awaitLoaded()
+            settingsStore.settingsFlow
+                .map { it.getSelectedASRProvider() as? ASRProviderSetting.TinyAsr }
+                .distinctUntilChanged()
+                .collectLatest { provider ->
+                    if (provider != null) TinyAsrModelManager.refresh(context, provider.language)
+                }
+        }
+        appScope.launch(Dispatchers.IO) {
+            settingsStore.awaitLoaded()
+            combine(settingsStore.settingsFlow, TinyAsrModelManager.states) { settings, states ->
+                val provider = settings.getSelectedASRProvider() as? ASRProviderSetting.TinyAsr
+                if (provider != null && states[provider.language] is TinyAsrModelState.Ready) provider else null
+            }.distinctUntilChanged().collectLatest { provider ->
+                if (provider != null && TinyAsrModelManager.isDownloaded(context, provider.language)) {
+                    try {
+                        TinyAsrModelManager.prewarm(context, provider)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "TinyASR prewarm failed", e)
                     }
                 }
             }

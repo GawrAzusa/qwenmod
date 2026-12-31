@@ -779,6 +779,7 @@
   <string name="setting_mcp_page_delete_header">Delete Header</string>
   <string name="setting_mcp_page_enable">Enable</string>
   <string name="setting_mcp_page_enable_desc">Whether to enable this MCP server</string>
+  <string name="setting_mcp_page_force_refresh">Force Refresh</string>
   <string name="setting_mcp_page_header_name">Header Name</string>
   <string name="setting_mcp_page_header_name_placeholder">e.g.: Authorization</string>
   <string name="setting_mcp_page_header_value">Header Value</string>
@@ -2282,6 +2283,15 @@
   <string name="setting_asr_sense_threshold">Voice detection threshold: %1$.2f</string>
   <string name="setting_asr_sense_sensitivity">Lower values detect quieter speech but may pick up more noise.</string>
   <string name="setting_asr_sense_threads">CPU threads: %1$d</string>
+  <string name="setting_asr_tiny_type">TinyASR (offline)</string>
+  <string name="setting_asr_tiny_hint">Open to download the offline model</string>
+  <string name="setting_asr_tiny_missing">TinyASR model not downloaded. Download it in Settings → Speech first.</string>
+  <string name="setting_asr_tiny_card">Offline model</string>
+  <string name="setting_asr_tiny_info">TinyASR INT4 single-language offline model · About 36–42 MB per language · 50–53 MB after unzip</string>
+  <string name="setting_asr_tiny_download">Download offline model (about %1$.0f MB)</string>
+  <string name="setting_asr_tiny_remove">Delete the models and any partial downloads? All TinyASR language models on this device share these directories.</string>
+  <string name="setting_asr_tiny_github">GitHub repository</string>
+  <string name="setting_asr_tiny_language_desc">TinyASR uses one model per language; switching languages requires downloading that model.</string>
   <string name="setting_asr_android_type">Pixel / Android On-Device</string>
   <string name="setting_asr_android_language_desc">Leave blank for the system language. Pixel GenAI maps zh-CN to cmn-Hans-CN. You can also enter en-US or another language tag.</string>
   <string name="setting_asr_android_prewarm">Check and warm up local AI model</string>

@@ -27,6 +27,8 @@ import me.rerere.asr.providers.OpenAIRealtimeASRController
 import me.rerere.asr.providers.SenseVoiceASRController
 import me.rerere.asr.providers.SenseVoiceModelManager
 import me.rerere.asr.providers.StepASRController
+import me.rerere.asr.providers.TinyAsrASRController
+import me.rerere.asr.providers.TinyAsrModelManager
 import me.rerere.asr.providers.VolcengineASRController
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -144,6 +146,11 @@ internal fun createVoiceAsr(
             val missing = context.getString(R.string.setting_asr_sense_missing)
             check(SenseVoiceModelManager.isDownloaded(context)) { missing }
             SenseVoiceASRController(context, provider, singleTurn = true, missingMessage = missing)
+        }
+        is ASRProviderSetting.TinyAsr -> {
+            val missing = context.getString(R.string.setting_asr_tiny_missing)
+            check(TinyAsrModelManager.isDownloaded(context, provider.language)) { missing }
+            TinyAsrASRController(context, provider, singleTurn = true, missingMessage = missing)
         }
         is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider, singleTurn = true)
         is ASRProviderSetting.OpenAIRealtime -> {

@@ -67,6 +67,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.McpServer
 import me.rerere.hugeicons.stroke.MessageBlocked
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
@@ -212,6 +213,7 @@ private fun McpServerItem(
 ) {
     val mcpManager = koinInject<McpManager>()
     val status by mcpManager.getStatus(item).collectAsStateWithLifecycle(McpStatus.Idle)
+    val scope = rememberCoroutineScope()
     var showDeleteDialog by remember { mutableStateOf(false) }
     var errorDetail by remember { mutableStateOf<McpStatus.Error?>(null) }
 
@@ -358,6 +360,11 @@ private fun McpServerItem(
 
             ItemActionMenu(
                 actions = listOf(
+                    ItemAction(
+                        text = stringResource(R.string.setting_mcp_page_force_refresh),
+                        icon = HugeIcons.Refresh01,
+                        onClick = { scope.launch { mcpManager.forceRefresh(item.id) } },
+                    ),
                     ItemAction(
                         text = stringResource(R.string.delete),
                         icon = HugeIcons.Delete01,

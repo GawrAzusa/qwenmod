@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,12 +45,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.asr.providers.SenseVoiceModelManager
 import me.rerere.asr.providers.SenseVoiceModelState
+import me.rerere.asr.providers.TinyAsrModelManager
+import me.rerere.asr.providers.TinyAsrModelState
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Delete01
@@ -324,6 +328,16 @@ private fun ASRProviderList(
                                 Text(stringResource(R.string.setting_asr_sense_hint), style = MaterialTheme.typography.labelSmall)
                             }
                         }
+                        if (provider is ASRProviderSetting.TinyAsr) {
+                            val context = LocalContext.current
+                            val states by TinyAsrModelManager.states.collectAsStateWithLifecycle()
+                            LaunchedEffect(provider.language) {
+                                TinyAsrModelManager.refresh(context, provider.language)
+                            }
+                            if (states[provider.language] !is TinyAsrModelState.Ready) {
+                                Text(stringResource(R.string.setting_asr_tiny_hint), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     },
                     onSelect = {
                         onUpdateSettings { it.copy(selectedASRProviderId = provider.id) }
@@ -399,6 +413,8 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
     var newProvider by remember { mutableStateOf<ASRProviderSetting?>(null) }
     val factories = remember {
         listOf<() -> ASRProviderSetting>(
+            { ASRProviderSetting.SenseVoice() },
+            { ASRProviderSetting.TinyAsr() },
             { ASRProviderSetting.OpenAIRealtime() },
             { ASRProviderSetting.DashScope() },
             { ASRProviderSetting.Volcengine() },
@@ -406,7 +422,6 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
             { ASRProviderSetting.Step() },
             { ASRProviderSetting.DeepSeek() },
             { ASRProviderSetting.AndroidOnDevice() },
-            { ASRProviderSetting.SenseVoice() },
         )
     }
 

@@ -35,6 +35,16 @@
   <string name="setting_asr_sense_threshold">语音检测阈值：%1$.2f</string>
   <string name="setting_asr_sense_sensitivity">阈值越低，越容易识别轻声说话，也越容易受到噪声干扰。</string>
   <string name="setting_asr_sense_threads">CPU 线程数：%1$d</string>
+  <string name="setting_asr_tiny_type">TinyASR（本地离线）</string>
+  <string name="setting_asr_tiny_hint">点此配置并下载本地模型</string>
+  <string name="setting_asr_tiny_missing">TinyASR 本地模型尚未下载，请先在「设置 → 语音」中下载模型</string>
+  <string name="setting_asr_tiny_card">本地模型管理</string>
+  <string name="setting_asr_tiny_info">TinyASR INT4 单语种离线模型 · 每语言约 36–42 MB 下载 · 解压后约 50–53 MB</string>
+  <string name="setting_asr_tiny_download">下载本地模型 (约 %1$.0f MB)</string>
+  <string name="setting_asr_tiny_remove">删除模型及未完成的下载？本机所有 TinyASR 语言模型共用这些目录。</string>
+  <string name="setting_asr_tiny_github">GitHub 源码仓库</string>
+  <string name="setting_asr_tiny_language_desc">TinyASR 每种语言使用独立模型，切换语言后需下载对应模型。</string>
+  <string name="setting_mcp_page_force_refresh">强制更新</string>
   <string name="setting_asr_android_type">Pixel / Android 端侧识别</string>
   <string name="setting_asr_android_language_desc">留空跟随系统语言。Pixel GenAI 会把 zh-CN 自动映射为 cmn-Hans-CN，也可输入 en-US 等语言标签。</string>
   <string name="setting_asr_android_prewarm">检查并预热本地 AI 模型</string>

@@ -181,6 +181,9 @@ class McpManager(
 
     suspend fun syncAll() = sessionRegistry.syncAll()
 
+    /** 强制重新连接并刷新该服务器的工具列表，不依赖修改配置参数 */
+    suspend fun forceRefresh(serverId: Uuid) = sessionRegistry.forceRefresh(serverId)
+
     fun startAuthorization(config: McpServerConfig, context: Context) {
         oauthCoordinator.startAuthorization(config, context)
     }

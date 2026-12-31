@@ -24,6 +24,7 @@ import me.rerere.asr.providers.MiMoASRController
 import me.rerere.asr.providers.OpenAIRealtimeASRController
 import me.rerere.asr.providers.SenseVoiceASRController
 import me.rerere.asr.providers.StepASRController
+import me.rerere.asr.providers.TinyAsrASRController
 import me.rerere.asr.providers.VolcengineASRController
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -115,6 +116,11 @@ private class CustomAsrStateImpl(
             is ASRProviderSetting.SenseVoice -> SenseVoiceASRController(
                 context, provider, singleTurn = false,
                 missingMessage = context.getString(R.string.setting_asr_sense_missing),
+            ) { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
+
+            is ASRProviderSetting.TinyAsr -> TinyAsrASRController(
+                context, provider, singleTurn = false,
+                missingMessage = context.getString(R.string.setting_asr_tiny_missing),
             ) { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
 
             is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider) {

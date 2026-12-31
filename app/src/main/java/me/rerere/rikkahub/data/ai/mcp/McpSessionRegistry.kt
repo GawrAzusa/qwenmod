@@ -307,6 +307,21 @@ internal class McpSessionRegistry(
         }
     }
 
+    /** 忽略配置是否变化，关闭当前连接并按已保存配置重新建连、重新拉取工具列表 */
+    suspend fun forceRefresh(serverId: Uuid) {
+        val session = sessions[serverId] ?: return
+        runDetached(session, cancelOnConfigChange = true) {
+            session.lifecycleMutex.withLock {
+                if (!isRegistered(session)) return@withLock
+                stopReconnect(session)
+                session.recoveryJob?.cancel()
+                session.recoveryJob = null
+                dropClient(session)
+                connectLocked(session)
+            }
+        }
+    }
+
     /**
      * 每轮对话盘点工具前调用：断开的服务器各在后台重连一次，最多等 [RECOVERY_WAIT] 让这一轮就能用上。
      * 自动重连还在退避的服务器除外：不提前重连也不等，留给自动重连按计划继续
